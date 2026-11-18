@@ -24,7 +24,8 @@ export type RouteFamily =
 export const ROUTE_PERFORMANCE_BUDGET = {
   maxInitialPayloadBytes: 102_400,
   maxRouteChunkBytes: 256_000,
-  maxLoginInitialJsGzipBytes: 307_200,
+  // 300 KiB until the Neon Auth UI kit left the login page; ~180 KiB measured after.
+  maxLoginInitialJsGzipBytes: 204_800,
   maxPrimaryServerCalls: 1,
 } as const;
 export type RoutePerformanceBudget = typeof ROUTE_PERFORMANCE_BUDGET;
