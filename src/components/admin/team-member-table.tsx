@@ -280,10 +280,20 @@ export function TeamMemberTable({
           <table className="min-w-full text-left text-sm">
             <thead className="border-b border-border text-xs text-muted-foreground">
               <tr>
-                <th className="px-4 py-2.5 font-medium">Member</th>
-                <th className="px-4 py-2.5 font-medium">Role</th>
-                <th className="px-4 py-2.5 font-medium">Membership window</th>
-                {canManage ? <th className="px-4 py-2.5 font-medium">Actions</th> : null}
+                <th scope="col" className="px-4 py-2.5 font-medium">
+                  Member
+                </th>
+                <th scope="col" className="px-4 py-2.5 font-medium">
+                  Role
+                </th>
+                <th scope="col" className="px-4 py-2.5 font-medium">
+                  Membership window
+                </th>
+                {canManage ? (
+                  <th scope="col" className="px-4 py-2.5 font-medium">
+                    Actions
+                  </th>
+                ) : null}
               </tr>
             </thead>
             <tbody className="divide-y divide-border">

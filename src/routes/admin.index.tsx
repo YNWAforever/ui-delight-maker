@@ -25,6 +25,7 @@ const adminOverviewQueryOptions = () =>
   });
 
 export const Route = createFileRoute("/admin/")({
+  head: () => ({ meta: [{ title: "Overview · Admin · Fimmick ClientOps" }] }),
   loader: ({ context }) => context.queryClient.ensureQueryData(adminOverviewQueryOptions()),
   errorComponent: AdminOverviewErrorState,
   component: AdminOverviewRoute,

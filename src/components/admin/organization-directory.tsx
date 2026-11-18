@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Building2, Plus, UsersRound } from "lucide-react";
 
 import { EmptyWorkspaceState, StatusBadge } from "@/components/sales";
 import { Button } from "@/components/ui/button";
+import { useRovingTabs } from "@/hooks/use-roving-tabs";
 import type { AdminOrganizationSearch } from "@/lib/admin/schemas";
 import type { OrganizationDirectory as OrganizationDirectoryData } from "@/server/repositories/admin-teams";
 
@@ -18,6 +19,9 @@ type OrganizationDirectoryProps = {
   onSelectUnit: (unit: { kind: "department" | "team"; id: string }) => void;
   onCreate: (kind: "department" | "team") => void;
 };
+
+const UNIT_KINDS = ["department", "team"] as const;
+type UnitKind = (typeof UNIT_KINDS)[number];
 
 function matchesStatus(status: "active" | "archived", filter: AdminOrganizationSearch["status"]) {
   return filter === "all" || status === filter;
@@ -82,6 +86,15 @@ export function OrganizationDirectory({
     (team) => matchesStatus(team.status, search.status) && matchesQuery(team.name, search.q),
   );
 
+  const baseId = useId();
+  const tabId = (kind: UnitKind) => `${baseId}-tab-${kind}`;
+  const panelId = (kind: UnitKind) => `${baseId}-panel-${kind}`;
+  const selectKind = useCallback(
+    (kind: UnitKind) => onSearchChange({ ...latestSearch.current, kind, unit: undefined }),
+    [onSearchChange],
+  );
+  const { getTabProps } = useRovingTabs(UNIT_KINDS, search.kind, selectKind);
+
   const canCreateSelectedKind = search.kind === "department" ? canManageDepartment : canManageTeam;
 
   return (
@@ -126,9 +139,10 @@ export function OrganizationDirectory({
         >
           <button
             type="button"
-            role="tab"
-            aria-selected={search.kind === "department"}
-            onClick={() => onSearchChange({ ...search, kind: "department", unit: undefined })}
+            id={tabId("department")}
+            aria-controls={panelId("department")}
+            {...getTabProps("department")}
+            onClick={() => selectKind("department")}
             className={
               "inline-flex min-h-9 shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm font-medium " +
               (search.kind === "department"
@@ -141,9 +155,10 @@ export function OrganizationDirectory({
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected={search.kind === "team"}
-            onClick={() => onSearchChange({ ...search, kind: "team", unit: undefined })}
+            id={tabId("team")}
+            aria-controls={panelId("team")}
+            {...getTabProps("team")}
+            onClick={() => selectKind("team")}
             className={
               "inline-flex min-h-9 shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm font-medium " +
               (search.kind === "team"
@@ -166,6 +181,7 @@ export function OrganizationDirectory({
             icon={Building2}
             empty="No departments match these filters."
             kind="department"
+            panelId={panelId("department")}
             units={departments}
             selectedUnitId={selectedUnitId}
             onSelectUnit={onSelectUnit}
@@ -175,6 +191,7 @@ export function OrganizationDirectory({
             icon={UsersRound}
             empty="No working teams match these filters."
             kind="team"
+            panelId={panelId("team")}
             units={teams}
             selectedUnitId={selectedUnitId}
             onSelectUnit={onSelectUnit}
@@ -190,6 +207,7 @@ function OrganizationUnitList({
   icon: Icon,
   empty,
   kind,
+  panelId,
   units,
   selectedUnitId,
   onSelectUnit,
@@ -198,12 +216,20 @@ function OrganizationUnitList({
   icon: typeof Building2;
   empty: string;
   kind: "department" | "team";
+  panelId: string;
   units: Array<{ id: string; name: string; status: "active" | "archived" }>;
   selectedUnitId?: string;
   onSelectUnit: (unit: { kind: "department" | "team"; id: string }) => void;
 }) {
   return (
-    <section aria-labelledby={"organization-" + kind + "-heading"} className="min-w-0">
+    // Both lists stay visible side by side; the type tab picks which kind the create control
+    // creates, so each list is the panel its tab controls.
+    <section
+      id={panelId}
+      role="tabpanel"
+      aria-labelledby={"organization-" + kind + "-heading"}
+      className="min-w-0"
+    >
       <div className="flex items-center justify-between gap-3">
         <h2
           id={"organization-" + kind + "-heading"}

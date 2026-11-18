@@ -86,11 +86,23 @@ export function EffectiveAccessTable({
         <table className="w-full min-w-[46rem] text-left text-sm">
           <thead className="border-b border-border bg-muted/30 text-xs uppercase text-muted-foreground">
             <tr>
-              <th className="px-3 py-3 font-medium">Capability</th>
-              <th className="px-3 py-3 font-medium">Role default</th>
-              <th className="px-3 py-3 font-medium">Explicit overrides</th>
-              <th className="px-3 py-3 font-medium">Effective access</th>
-              {onRevoke ? <th className="px-3 py-3 font-medium">Revoke</th> : null}
+              <th scope="col" className="px-3 py-3 font-medium">
+                Capability
+              </th>
+              <th scope="col" className="px-3 py-3 font-medium">
+                Role default
+              </th>
+              <th scope="col" className="px-3 py-3 font-medium">
+                Explicit overrides
+              </th>
+              <th scope="col" className="px-3 py-3 font-medium">
+                Effective access
+              </th>
+              {onRevoke ? (
+                <th scope="col" className="px-3 py-3 font-medium">
+                  Revoke
+                </th>
+              ) : null}
             </tr>
           </thead>
           <tbody className="divide-y divide-border">
@@ -204,11 +216,21 @@ export function OverrideHistory({ overrides }: OverrideHistoryProps) {
           <table className="w-full min-w-[42rem] text-left text-sm">
             <thead className="border-b border-border bg-muted/30 text-xs uppercase text-muted-foreground">
               <tr>
-                <th className="px-3 py-3 font-medium">Capability</th>
-                <th className="px-3 py-3 font-medium">Effect</th>
-                <th className="px-3 py-3 font-medium">Scope</th>
-                <th className="px-3 py-3 font-medium">Reason</th>
-                <th className="px-3 py-3 font-medium">State</th>
+                <th scope="col" className="px-3 py-3 font-medium">
+                  Capability
+                </th>
+                <th scope="col" className="px-3 py-3 font-medium">
+                  Effect
+                </th>
+                <th scope="col" className="px-3 py-3 font-medium">
+                  Scope
+                </th>
+                <th scope="col" className="px-3 py-3 font-medium">
+                  Reason
+                </th>
+                <th scope="col" className="px-3 py-3 font-medium">
+                  State
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
