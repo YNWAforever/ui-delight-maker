@@ -73,3 +73,37 @@ describe("domain HTTP errors before server-function serialization", () => {
     expect(allowed).not.toHaveBeenCalled();
   });
 });
+
+describe("database errors before server-function serialization", () => {
+  const pgError = (code: string, message: string) =>
+    Object.assign(new Error(message), { code, constraint: "leads_pkey" });
+
+  it.each([
+    ["23505", 409, "That record already exists."],
+    ["23503", 409, "A linked record was changed or removed. Refresh and try again."],
+    ["22P02", 400, "Some of the submitted values are not valid."],
+    ["23502", 400, "Some of the submitted values are not valid."],
+  ])("replaces SQLSTATE %s with a safe message and status", async (code, status, message) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const raw = pgError(code, 'duplicate key value violates unique constraint "leads_pkey"');
+    const response = { error: raw as unknown, context: {} };
+    const setStatus = vi.fn();
+    await withServerFunctionErrorStatus(async () => response, setStatus);
+    expect(response.error).toBeInstanceOf(OperationError);
+    expect((response.error as Error).message).toBe(message);
+    expect(setStatus).toHaveBeenCalledExactlyOnceWith(status);
+  });
+
+  it("never lets the driver text out, thrown or returned", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const raw = pgError("42703", 'column "secret_col" of relation "accounts" does not exist');
+    const caught = await withServerFunctionErrorStatus(async () => {
+      throw raw;
+    }, vi.fn()).catch((error: unknown) => error);
+    expect(caught).not.toBe(raw);
+    expect((caught as Error).message).toBe("Something went wrong. Please try again.");
+    expect(JSON.stringify({ message: (caught as Error).message })).not.toMatch(
+      /secret_col|accounts/,
+    );
+  });
+});

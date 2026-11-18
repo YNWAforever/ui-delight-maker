@@ -10,6 +10,7 @@ import {
   MoveLeadStageSchema,
   UpdateLeadSchema,
 } from "@/lib/operations/input-schemas";
+import { parseOperationInput } from "@/lib/operations/errors";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import { loadAgentPolicies } from "@/server/repositories/agent-policy";
 import { createServerFn } from "@tanstack/react-start";
@@ -133,7 +134,7 @@ async function authorizeLeadLinks(
 }
 
 export const createLead = createServerFn({ method: "POST" })
-  .validator((data: unknown) => CreateLeadSchema.parse(data))
+  .validator((data: unknown) => parseOperationInput(CreateLeadSchema, data))
   .handler(async ({ data }) => {
     const context = await loadRequestAuthorization();
     await requireCapability("leads.create", {}, context);
@@ -142,7 +143,7 @@ export const createLead = createServerFn({ method: "POST" })
   });
 
 export const updateLead = createServerFn({ method: "POST" })
-  .validator((data: unknown) => UpdateLeadSchema.parse(data))
+  .validator((data: unknown) => parseOperationInput(UpdateLeadSchema, data))
   .handler(async ({ data }) => {
     const context = await loadRequestAuthorization();
     await requireCapability("leads.update", { resourceType: "lead", resourceId: data.id }, context);
@@ -151,7 +152,7 @@ export const updateLead = createServerFn({ method: "POST" })
   });
 
 export const moveLeadStage = createServerFn({ method: "POST" })
-  .validator((data: unknown) => MoveLeadStageSchema.parse(data))
+  .validator((data: unknown) => parseOperationInput(MoveLeadStageSchema, data))
   .handler(async ({ data }) => {
     const context = await loadRequestAuthorization();
     await requireCapability("leads.update", { resourceType: "lead", resourceId: data.id }, context);
