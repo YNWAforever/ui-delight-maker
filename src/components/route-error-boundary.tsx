@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { Link, useRouter, useRouterState, type ErrorComponentProps } from "@tanstack/react-router";
 
-import { ErrorState, PermissionDeniedState } from "@/components/sales/states";
+import { ErrorState, PermissionDeniedState } from "@/components/sales/failure-states";
 import { Button } from "@/components/ui/button";
 import { isPermissionDenial } from "@/lib/errors";
 import { workspaceForPath } from "@/lib/workspace-access";

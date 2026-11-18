@@ -20,6 +20,7 @@ import { routeQueryOptions } from "@/lib/route-query";
 import type { RouterContext } from "@/router";
 
 import appCss from "../styles.css?url";
+import bodyFontUrl from "../assets/fonts/plus-jakarta-sans/plus-jakarta-sans-latin-wght-normal.woff2?url";
 
 const AuthenticatedAppShell = lazy(() =>
   import("@/components/authenticated-app-shell").then((module) => ({
@@ -119,6 +120,16 @@ export const Route = createRootRouteWithContext<RouterContext>()({
       { name: "description", content: "Lead follow-up client operations workspace" },
     ],
     links: [
+      // The latin upright face is what every page's text renders in. Preloading it starts the
+      // download with the HTML instead of after the stylesheet has been fetched and parsed.
+      // It is the exact file font.css references, so Vite emits one hashed URL for both.
+      {
+        rel: "preload",
+        href: bodyFontUrl,
+        as: "font",
+        type: "font/woff2",
+        crossOrigin: "anonymous",
+      },
       { rel: "stylesheet", href: appCss },
       { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
     ],

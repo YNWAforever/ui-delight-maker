@@ -25,8 +25,10 @@ function fontStack(body: string): string[] {
 }
 
 describe("typeface", () => {
-  it("declares --font-sans in the unlayered :root, after the Neon Auth import", () => {
-    expect(css.indexOf(":root {")).toBeGreaterThan(css.indexOf('@import "@neondatabase/auth-ui'));
+  it("declares --font-sans in the unlayered :root, with no Neon Auth bundle to override it", () => {
+    // The auth-ui stylesheet (and its system font stack) left with the auth-ui forms.
+    expect(css).not.toContain("@neondatabase/auth-ui");
+    expect(css.indexOf(":root {")).toBeGreaterThan(css.indexOf('@import "tailwindcss"'));
     expect(css.slice(0, css.indexOf(":root {"))).not.toMatch(/@layer [a-z-]+ \{\s*:root/);
     expect(fontStack(rootBlock())[0]).toBe("Plus Jakarta Sans");
   });
