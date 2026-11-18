@@ -16,7 +16,7 @@ import { AGENT_DEFINITIONS, AUXILIARY_AI_WORKFLOW_TYPES, agentNameFor } from "@/
  * The unfiltered Recent Runs list showed all five by name on the same screen.
  *
  * Two of the stale four — lead-intake and orchestrator — had no webhook, no dispatch path and
- * no inbound route at all. They were never dispatchable; they came from `src/lib/mock-data.ts`.
+ * no inbound route at all. They were never dispatchable; they came from the since-deleted `src/lib/mock-data.ts`.
  *
  * These tests pin the three couplings that have to hold for the section to mean anything.
  */
@@ -99,8 +99,6 @@ describe("agent catalogue", () => {
           continue;
         }
         if (!entry.name.endsWith(".ts")) continue;
-        // mock-data.ts is fixture text for stories and is not a dispatch path.
-        if (posixPath.endsWith("src/lib/mock-data.ts")) continue;
         const source = readFileSync(path, "utf8");
         for (const [match] of source.matchAll(/agent_name:\s*"[^"]+"/g)) {
           offenders.push(
