@@ -9,7 +9,7 @@ const {
   useSearchMock,
   triggerLeadAgentMock,
   triggerQuoteAgentMock,
-  updateLeadMock,
+  moveLeadStageMock,
   getLeadWorkspaceReadMock,
   toastErrorMock,
   toastSuccessMock,
@@ -19,7 +19,7 @@ const {
   useSearchMock: vi.fn(),
   triggerLeadAgentMock: vi.fn(),
   triggerQuoteAgentMock: vi.fn(),
-  updateLeadMock: vi.fn(),
+  moveLeadStageMock: vi.fn(),
   getLeadWorkspaceReadMock: vi.fn(),
   toastErrorMock: vi.fn(),
   toastSuccessMock: vi.fn(),
@@ -103,7 +103,7 @@ vi.mock("@/components/ui/select", () => ({
 }));
 vi.mock("@/server-functions/leads", () => ({
   triggerLeadAgent: triggerLeadAgentMock,
-  updateLead: updateLeadMock,
+  moveLeadStage: moveLeadStageMock,
 }));
 vi.mock("@/server-functions/quotes", () => ({ triggerQuoteAgent: triggerQuoteAgentMock }));
 vi.mock("@/server-functions/relationship-workspaces", () => ({
@@ -173,7 +173,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   useSearchMock.mockReturnValue({});
   getLeadWorkspaceReadMock.mockResolvedValue(workspaceRead);
-  updateLeadMock.mockResolvedValue({});
+  moveLeadStageMock.mockResolvedValue({});
   vi.mocked(Route.useLoaderData).mockReturnValue(workspaceRead as never);
 });
 
@@ -299,7 +299,7 @@ describe("Lead detail — optimistic status change", () => {
     // rejected write left it showing a status the database never took, and the only thing
     // that eventually corrected it was the 12-second poll — long enough for someone to act
     // on a lead they believe is qualified.
-    updateLeadMock.mockRejectedValue(new Error("Something went wrong. Please try again."));
+    moveLeadStageMock.mockRejectedValue(new Error("Something went wrong. Please try again."));
     renderLead();
 
     fireEvent.change(statusSelect(), { target: { value: "qualified" } });
@@ -318,8 +318,8 @@ describe("Lead detail — optimistic status change", () => {
       expect(toastSuccessMock).toHaveBeenCalledWith("Status updated to Qualified"),
     );
     expect(statusSelect().value).toBe("qualified");
-    expect(updateLeadMock).toHaveBeenCalledWith({
-      data: { id: "lead-1", updates: { status: "qualified" } },
+    expect(moveLeadStageMock).toHaveBeenCalledWith({
+      data: { id: "lead-1", status: "qualified" },
     });
   });
 
@@ -327,14 +327,14 @@ describe("Lead detail — optimistic status change", () => {
     // Two overlapping updates land in whichever order Postgres finishes them, and the
     // rollback in the loser's catch would then undo the winner's value.
     const request = deferred<unknown>();
-    updateLeadMock.mockReturnValue(request.promise);
+    moveLeadStageMock.mockReturnValue(request.promise);
     renderLead();
 
     fireEvent.change(statusSelect(), { target: { value: "qualified" } });
 
     expect(statusSelect().disabled).toBe(true);
     fireEvent.change(statusSelect(), { target: { value: "won" } });
-    expect(updateLeadMock).toHaveBeenCalledOnce();
+    expect(moveLeadStageMock).toHaveBeenCalledOnce();
 
     await act(async () => {
       request.resolve({});

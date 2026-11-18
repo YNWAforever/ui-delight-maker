@@ -1,5 +1,15 @@
 import { resolveDispatchableAgent } from "@/lib/agents";
-import { loadRequestAuthorization, requireCapability } from "@/server/auth/authorization.server";
+import {
+  loadRequestAuthorization,
+  requireCapability,
+  type RequestAuthorization,
+} from "@/server/auth/authorization.server";
+import { authorizeDomainLinks } from "@/server/auth/domain-links.server";
+import {
+  CreateLeadSchema,
+  MoveLeadStageSchema,
+  UpdateLeadSchema,
+} from "@/lib/operations/input-schemas";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import { loadAgentPolicies } from "@/server/repositories/agent-policy";
 import { createServerFn } from "@tanstack/react-start";
@@ -40,36 +50,6 @@ export type LeadListItem = Lead & {
   /** Absent legacy responses remain read-only. */
   can_update?: boolean;
 };
-
-type CreateLeadInput = Pick<Lead, "company_name" | "source"> & {
-  enquiry_text?: string | null;
-} & Partial<
-    Pick<
-      Lead,
-      | "contact_name"
-      | "contact_email"
-      | "contact_phone"
-      | "assigned_to"
-      | "contact_id"
-      | "account_id"
-      | "source_campaign_id"
-      | "campaign_member_id"
-    >
-  >;
-
-type UpdateLeadInput = Partial<
-  Pick<
-    Lead,
-    | "status"
-    | "assigned_to"
-    | "lead_score"
-    | "qualification_data"
-    | "contact_id"
-    | "account_id"
-    | "source_campaign_id"
-    | "campaign_member_id"
-  >
->;
 
 export const getLeads = createServerFn({ method: "GET" })
   .validator((data: unknown) => (data ?? {}) as GetLeadsInput)
@@ -136,32 +116,50 @@ export const getLeadTimelineSummary = createServerFn({ method: "GET" })
     return summariseLeadTimeline(data.leadId);
   });
 
+/**
+ * Authorize every parent a lead write points at, and the assignee. Checking only the lead itself
+ * let a caller attach a lead to an account, contact or campaign — or hand it to a profile — that
+ * they could not otherwise reach.
+ */
+async function authorizeLeadLinks(
+  capability: "leads.create" | "leads.update",
+  input: { assigned_to?: string | null },
+  context: RequestAuthorization,
+) {
+  await authorizeDomainLinks(capability, input, context);
+  if (input.assigned_to) {
+    await requireCapability(capability, { ownerProfileId: input.assigned_to }, context);
+  }
+}
+
 export const createLead = createServerFn({ method: "POST" })
-  .validator((data: unknown) => data as CreateLeadInput)
+  .validator((data: unknown) => CreateLeadSchema.parse(data))
   .handler(async ({ data }) => {
-    await requireCapability("leads.create");
-    await requireNeonAuthSession();
-    return createLeadInNeon(data);
+    const context = await loadRequestAuthorization();
+    await requireCapability("leads.create", {}, context);
+    await authorizeLeadLinks("leads.create", data, context);
+    return createLeadInNeon({ ...data, source: data.source ?? null });
   });
 
 export const updateLead = createServerFn({ method: "POST" })
-  .validator((data: unknown) => data as { id: string; updates: UpdateLeadInput })
+  .validator((data: unknown) => UpdateLeadSchema.parse(data))
   .handler(async ({ data }) => {
-    await requireCapability("leads.update", { resourceType: "lead", resourceId: data.id });
-    await requireNeonAuthSession();
+    const context = await loadRequestAuthorization();
+    await requireCapability("leads.update", { resourceType: "lead", resourceId: data.id }, context);
+    await authorizeLeadLinks("leads.update", data.updates, context);
     return updateLeadInNeon(data.id, data.updates);
   });
 
 export const moveLeadStage = createServerFn({ method: "POST" })
-  .validator((data: unknown) => data as { id: string; status: LeadStatus; reason?: string })
+  .validator((data: unknown) => MoveLeadStageSchema.parse(data))
   .handler(async ({ data }) => {
-    await requireCapability("leads.update", { resourceType: "lead", resourceId: data.id });
-    const session = await requireNeonAuthSession();
+    const context = await loadRequestAuthorization();
+    await requireCapability("leads.update", { resourceType: "lead", resourceId: data.id }, context);
     return moveLeadStageInNeon({
       id: data.id,
       status: data.status,
       reason: data.reason,
-      actorId: session.profile.id,
+      actorId: context.actor.profileId,
     });
   });
 
