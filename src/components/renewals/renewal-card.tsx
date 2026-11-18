@@ -27,6 +27,7 @@ export function RenewalCard({
   return (
     <Card
       role="button"
+      aria-pressed={selected}
       tabIndex={0}
       onClick={onSelect}
       onKeyDown={(e) => {
