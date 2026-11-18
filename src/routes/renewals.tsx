@@ -27,13 +27,9 @@ import { crmQueryKeys } from "@/lib/query-keys";
 import { routeQueryOptions } from "@/lib/route-query";
 import { getDerivedStatusLabel, isAtRisk, isOverdue, isStuck } from "@/lib/status-labels";
 import { getRenewalsRead } from "@/server-functions/operations";
-import type { Engagement, RenewalRisk, RenewalWindowBucket } from "@/lib/types";
+import type { RenewalReadRow, RenewalRisk, RenewalWindowBucket } from "@/lib/types";
 
-type RenewalRow = Engagement & {
-  client_company_name: string;
-  client_tier: string | null;
-  product_name: string;
-};
+type RenewalRow = RenewalReadRow;
 
 type RenewalsView = {
   rows: RenewalRow[];
@@ -183,7 +179,7 @@ function RenewalsPage() {
     initialData: loaderRead,
   });
 
-  const renewalRead = renewalsQuery.data as unknown as RenewalsView;
+  const renewalRead: RenewalsView = renewalsQuery.data;
   const rows = renewalRead.rows;
   const metrics = renewalRead.metrics;
   const asOf = renewalRead.asOf;

@@ -3,9 +3,9 @@ import { StatusBadge } from "@/components/status-badge";
 import { cn } from "@/lib/utils";
 import { annualizeValue } from "@/lib/engagement-utils";
 import { formatCompactHKD, formatDate } from "@/lib/format";
-import type { Engagement } from "@/lib/types";
+import type { Engagement, RenewalReadRow } from "@/lib/types";
 
-type RenewalRow = Engagement & { client_company_name: string; product_name: string };
+type RenewalRow = RenewalReadRow;
 
 const riskClass: Record<Engagement["renewal_risk"], string> = {
   high: "border-l-4 border-l-destructive",

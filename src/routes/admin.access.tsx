@@ -123,13 +123,15 @@ export const Route = createFileRoute("/admin/access")({
         context.queryClient.ensureQueryData(organizationQueryOptions()),
       ]);
       const selectedProfileId = requestedProfileId ?? users.items[0]?.id;
-      const selectedUser = selectedProfileId
-        ? await context.queryClient.ensureQueryData(selectedUserQueryOptions(selectedProfileId))
-        : null;
-      const overrides =
+      // Both depend only on the selected id, so they load together rather than one after the other.
+      const [selectedUser, overrides] = await Promise.all([
+        selectedProfileId
+          ? context.queryClient.ensureQueryData(selectedUserQueryOptions(selectedProfileId))
+          : Promise.resolve(null),
         selectedProfileId && selectedProfileId !== requestedProfileId
-          ? await context.queryClient.ensureQueryData(overridesQueryOptions(selectedProfileId))
-          : requestedOverrides;
+          ? context.queryClient.ensureQueryData(overridesQueryOptions(selectedProfileId))
+          : Promise.resolve(requestedOverrides),
+      ]);
       return {
         requests,
         users: users.items,

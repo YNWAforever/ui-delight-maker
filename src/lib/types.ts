@@ -916,3 +916,26 @@ export interface RelationshipSignal extends RelationshipSignalDraft {
   created_at: string;
   updated_at: string;
 }
+
+/** One renewal as the renewals read model returns it: an engagement projection plus names. */
+export type RenewalReadRow = Pick<
+  Engagement,
+  | "id"
+  | "client_id"
+  | "product_id"
+  | "owner"
+  | "value"
+  | "billing_period"
+  | "start_date"
+  | "renewal_date"
+  | "status"
+  | "health_score"
+  | "renewal_risk"
+  | "risk_reasoning"
+  | "next_action"
+  | "last_touch_at"
+> & {
+  client_company_name: string;
+  client_tier: string | null;
+  product_name: string;
+};
