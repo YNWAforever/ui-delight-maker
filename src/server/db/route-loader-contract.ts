@@ -81,6 +81,8 @@ const FAKE_PRODUCT_ID = "00000000-0000-0000-0000-000000000099";
 // only needs to be a syntactically valid UUID so every join/cast/subquery the route's read
 // performs still gets planned and executed by Postgres before the route's own "not found"
 // handling takes over.
+// Kept as the named baseline the per-entry comments below compare their budgets against.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 const MISSING_ID = "00000000-0000-4000-8000-000000000000";
 
 /**

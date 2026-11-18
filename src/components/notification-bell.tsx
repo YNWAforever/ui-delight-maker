@@ -5,7 +5,6 @@ import {
   AlertTriangle,
   Bell,
   CalendarClock,
-  Check,
   CheckCheck,
   Clock,
   MailOpen,

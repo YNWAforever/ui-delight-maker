@@ -35,7 +35,7 @@ import {
 } from "@/server/repositories/leads";
 import { summariseLeadTimeline } from "@/server/read-models/lead-timeline";
 import { serializeActivityLog, serializeAgentRun } from "@/lib/serializable";
-import type { Engagement, Lead, LeadStatus } from "@/lib/types";
+import type { Engagement, Lead } from "@/lib/types";
 
 type GetLeadsInput = {
   status?: string;

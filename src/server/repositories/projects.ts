@@ -1,4 +1,3 @@
-import { query, transaction } from "@/server/db/neon.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import {
   readDomainWorkspace,

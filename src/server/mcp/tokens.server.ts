@@ -10,7 +10,6 @@ import {
   type McpErrorCode,
   type McpTokenCreated,
   type McpTokenResolution,
-  type McpTokenScope,
   type McpTokenSummary,
 } from "@/lib/mcp/types";
 import { query, queryOne } from "@/server/db/neon.server";

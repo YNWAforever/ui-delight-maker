@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import type { ComponentType, ReactNode } from "react";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const navigateMock = vi.hoisted(() => vi.fn());
@@ -215,7 +215,6 @@ import { Route as LeadDetailRoute } from "../leads.$id";
 import { Route as ClientDetailRoute } from "../clients.$id";
 import { Route as AgentDetailRoute } from "../agents.$name";
 import { Route as SettingsRoute } from "../settings";
-import { getCompanyWorkspaceCore } from "@/server-functions/company-workspace";
 
 const leads = [
   { id: "lead-1", company_name: "First Company" },

@@ -9,7 +9,6 @@ import {
   HeadContent,
   ScriptOnce,
   Scripts,
-  redirect,
 } from "@tanstack/react-router";
 
 import { getAppShellRead } from "@/server-functions/app-shell";

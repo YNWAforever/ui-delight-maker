@@ -327,7 +327,7 @@ describe("quote workspace read models", () => {
     ["viewed", "version-issued"],
     ["accepted", "version-accepted"],
   ])("resolves the immutable %s document pointer", async (status, expectedVersionId) => {
-    queryOneMock.mockImplementation((sql: unknown, values?: unknown[]) => {
+    queryOneMock.mockImplementation((sql: unknown) => {
       const text = sqlText(sql);
       if (text.includes("from quotes")) return Promise.resolve({ ...quote, status });
       return Promise.resolve(null);
@@ -368,7 +368,7 @@ describe("quote workspace read models", () => {
     );
   });
   it("fails closed when an accepted quote has no accepted snapshot pointer", async () => {
-    queryOneMock.mockImplementation((sql: unknown, values?: unknown[]) => {
+    queryOneMock.mockImplementation((sql: unknown) => {
       if (sqlText(sql).includes("from quotes")) {
         return Promise.resolve({ ...quote, accepted_version_id: null, status: "accepted" });
       }

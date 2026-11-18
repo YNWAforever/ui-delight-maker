@@ -11,13 +11,6 @@ vi.mock("@/server/db/neon.server", () => ({
   transaction: vi.fn(),
 }));
 
-type PageResult = {
-  items: unknown[];
-  total: number;
-  page: number;
-  limit: number;
-};
-
 const loadAccountsPage = async () => (await import("../accounts")).listAccountsPage;
 const loadClientsPage = async () => (await import("../clients")).listClientsPage;
 const loadLeadsPage = async () => (await import("../leads")).listLeadsPage;

@@ -1,5 +1,4 @@
 import type { JsonValue, Quote, QuoteLineItem, QuoteVersion } from "@/lib/types";
-import { normalizeQuoteDocumentSections } from "@/lib/quote-document";
 
 export type QuotePdfQuote = Pick<
   Quote,

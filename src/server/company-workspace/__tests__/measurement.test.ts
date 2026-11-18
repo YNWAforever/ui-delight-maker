@@ -10,7 +10,7 @@ describe("Company Workspace optimized fixture measurements", () => {
     COMPANY_WORKSPACE_PERFORMANCE_FIXTURES.typical,
     COMPANY_WORKSPACE_PERFORMANCE_FIXTURES.highActivity,
   ])("reduces initial work for the $name fixture", (fixture) => {
-    const { baseline, optimized } = measureCompanyWorkspaceComparison(fixture);
+    const { optimized } = measureCompanyWorkspaceComparison(fixture);
 
     expect(optimized.serverCallCount).toBe(1);
     expect(optimized.databaseQueryCount).toBe(5);

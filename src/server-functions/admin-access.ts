@@ -3,7 +3,6 @@ import { AdminError } from "@/lib/admin/errors";
 import { z } from "zod";
 import {
   accessRequestSchema,
-  capabilitySchema,
   delegationSchema,
   nonEmptyReasonSchema,
   permissionOverrideSchema,

@@ -1,4 +1,3 @@
-import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import type { AppSession } from "@/lib/auth/neon-auth.server";
