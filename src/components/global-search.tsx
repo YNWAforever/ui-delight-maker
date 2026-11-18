@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useId, useRef } from "react";
 import { Search } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 
@@ -19,16 +19,21 @@ export function GlobalSearch({ iconOnly = false }: { iconOnly?: boolean }) {
   const [retryKey, setRetryKey] = useState(0);
   const navigate = useNavigate();
   const wrapRef = useRef<HTMLDivElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const baseId = useId();
+  const listboxId = `${baseId}-listbox`;
+  const panelId = `${baseId}-panel`;
+  const optionId = (index: number) => `${baseId}-option-${index}`;
 
   useEffect(() => {
-    const onClick = (e: MouseEvent) => {
+    const onClick = (e: PointerEvent) => {
       if (!wrapRef.current?.contains(e.target as Node)) {
         setOpen(false);
         setPanelOpen(false);
       }
     };
-    document.addEventListener("mousedown", onClick);
-    return () => document.removeEventListener("mousedown", onClick);
+    document.addEventListener("pointerdown", onClick);
+    return () => document.removeEventListener("pointerdown", onClick);
   }, []);
 
   useEffect(() => {
@@ -78,7 +83,11 @@ export function GlobalSearch({ iconOnly = false }: { iconOnly?: boolean }) {
     };
   }, [q, retryKey]);
 
-  useEffect(() => setActive(0), [q]);
+  useEffect(() => setActive(0), [q, results]);
+
+  const term = q.trim();
+  const listboxVisible = open && term.length >= 3 && !loading && !error && results.length > 0;
+  const activeIndex = listboxVisible && results[active] ? active : -1;
 
   const go = (r: WorkspaceSearchResult) => {
     setOpen(false);
@@ -105,16 +114,23 @@ export function GlobalSearch({ iconOnly = false }: { iconOnly?: boolean }) {
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
+      if (!listboxVisible) {
+        setOpen(true);
+        return;
+      }
       setActive((i) => Math.min(i + 1, results.length - 1));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setActive((i) => Math.max(i - 1, 0));
-    } else if (e.key === "Enter" && results[active]) {
+    } else if (e.key === "Enter" && listboxVisible && results[active]) {
       e.preventDefault();
       go(results[active]);
     } else if (e.key === "Escape") {
       setOpen(false);
-      setPanelOpen(false);
+      if (iconOnly && panelOpen) {
+        setPanelOpen(false);
+        toggleRef.current?.focus();
+      }
     }
   };
 
@@ -125,7 +141,12 @@ export function GlobalSearch({ iconOnly = false }: { iconOnly?: boolean }) {
         className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
       />
       <Input
+        role="combobox"
         aria-label="Search workspace"
+        aria-expanded={listboxVisible}
+        aria-controls={listboxId}
+        aria-autocomplete="list"
+        aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
         name="global-search"
         autoComplete="off"
         value={q}
@@ -138,7 +159,7 @@ export function GlobalSearch({ iconOnly = false }: { iconOnly?: boolean }) {
         placeholder="Search companies, people, leads, quotes, clients, tasks..."
         className="h-9 pl-9"
       />
-      {open && q.trim().length >= 3 && (
+      {open && term.length >= 3 && (
         <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-96 overflow-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md">
           {loading ? (
             <div role="status" className="px-3 py-6 text-center text-sm text-muted-foreground">
@@ -152,30 +173,37 @@ export function GlobalSearch({ iconOnly = false }: { iconOnly?: boolean }) {
               </Button>
             </div>
           ) : results.length === 0 ? (
-            <div className="px-3 py-6 text-center text-sm text-muted-foreground">
-              No results for "{q.trim()}"
+            <div role="status" className="px-3 py-6 text-center text-sm text-muted-foreground">
+              No results for "{term}"
             </div>
           ) : (
-            results.map((r, i) => (
-              <a
-                key={`${r.type}-${r.id}`}
-                href={r.href}
-                onMouseEnter={() => setActive(i)}
-                onClick={(event) => onResultClick(event, r)}
-                className={cn(
-                  "flex w-full items-center justify-between gap-3 rounded-sm px-3 py-2 text-left text-sm",
-                  i === active && "bg-accent text-accent-foreground",
-                )}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium">{r.title}</div>
-                  <div className="truncate text-xs text-muted-foreground">{r.subtitle}</div>
-                </div>
-                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                  {r.type}
-                </span>
-              </a>
-            ))
+            <div id={listboxId} role="listbox" aria-label="Search results">
+              {results.map((r, i) => (
+                <a
+                  key={`${r.type}-${r.id}`}
+                  id={optionId(i)}
+                  role="option"
+                  aria-selected={i === activeIndex}
+                  tabIndex={-1}
+                  href={r.href}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onMouseEnter={() => setActive(i)}
+                  onClick={(event) => onResultClick(event, r)}
+                  className={cn(
+                    "flex w-full items-center justify-between gap-3 rounded-sm px-3 py-2 text-left text-sm",
+                    i === active && "bg-accent text-accent-foreground",
+                  )}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium">{r.title}</div>
+                    <div className="truncate text-xs text-muted-foreground">{r.subtitle}</div>
+                  </div>
+                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                    {r.type}
+                  </span>
+                </a>
+              ))}
+            </div>
           )}
         </div>
       )}
@@ -186,15 +214,21 @@ export function GlobalSearch({ iconOnly = false }: { iconOnly?: boolean }) {
     return (
       <div ref={wrapRef}>
         <Button
+          ref={toggleRef}
           variant="ghost"
           size="icon"
           aria-label="Search"
+          aria-expanded={panelOpen}
+          aria-controls={panelId}
           onClick={() => setPanelOpen((v) => !v)}
         >
-          <Search className="h-4 w-4" />
+          <Search aria-hidden="true" className="h-4 w-4" />
         </Button>
         {panelOpen && (
-          <div className="fixed inset-x-0 top-14 z-30 border-b border-border bg-background p-3 shadow-md">
+          <div
+            id={panelId}
+            className="fixed inset-x-0 top-14 z-30 border-b border-border bg-background p-3 shadow-md"
+          >
             {field}
           </div>
         )}
