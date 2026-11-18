@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { NotificationRecord } from "@/lib/types";
@@ -61,7 +62,7 @@ const notification = (overrides: Partial<NotificationRecord> = {}): Notification
 
 function openBell() {
   const view = render(<NotificationBell />);
-  fireEvent.click(screen.getByRole("button", { name: "Notifications" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
   return view;
 }
 
@@ -211,5 +212,70 @@ describe("failed writes", () => {
     await waitFor(() => expect(toastErrorMock).toHaveBeenCalledTimes(1));
     expect(toastErrorMock.mock.calls[0][0]).toBe("Something went wrong. Please try again.");
     expect(screen.getByText("Quote send waiting on you")).toBeTruthy();
+  });
+});
+
+describe("bell accessibility", () => {
+  it("names the unread count and reports its expanded state", async () => {
+    hookState.unreadCount = 3;
+    const actor = userEvent.setup();
+    render(<NotificationBell />);
+    const trigger = screen.getByRole("button", { name: "Notifications, 3 unread" });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    await actor.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const panel = document.getElementById(trigger.getAttribute("aria-controls") ?? "");
+    expect(panel).toBe(screen.getByRole("region", { name: "Notifications" }));
+  });
+
+  it("uses a plain name when nothing is unread", () => {
+    hookState.unreadCount = 0;
+    hookState.notifications = [notification({ read_at: "2026-08-21T00:00:00.000Z" })];
+    render(<NotificationBell />);
+    expect(screen.getByRole("button", { name: "Notifications" })).toBeTruthy();
+  });
+
+  it("closes on Escape and returns focus to the trigger", async () => {
+    const actor = userEvent.setup();
+    render(<NotificationBell />);
+    const trigger = screen.getByRole("button", { name: /^Notifications/ });
+    await actor.click(trigger);
+    await actor.tab();
+    expect(
+      screen.getByRole("region", { name: "Notifications" }).contains(document.activeElement),
+    ).toBe(true);
+
+    await actor.keyboard("{Escape}");
+    expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("closes on an outside pointer press", async () => {
+    render(
+      <>
+        <NotificationBell />
+        <button>Outside</button>
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
+    expect(screen.getByRole("region", { name: "Notifications" })).toBeTruthy();
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Outside" }));
+    expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
+  });
+
+  it("tells screen readers which rows are unread", () => {
+    hookState.notifications = [
+      notification(),
+      notification({ id: "notification-2", title: "Old news", read_at: "2026-08-21T00:00:00Z" }),
+    ];
+    openBell();
+    const panel = screen.getByRole("region", { name: "Notifications" });
+    expect(
+      within(panel).getByRole("button", { name: /^Unread: Quote send waiting on you/ }),
+    ).toBeTruthy();
+    expect(within(panel).getByRole("button", { name: /^Old news/ })).toBeTruthy();
   });
 });

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useId } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   AlarmClock,
@@ -44,15 +44,29 @@ export function NotificationBell() {
   const [open, setOpen] = useState(false);
   const [markingAll, setMarkingAll] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
   const navigate = useNavigate();
 
   useEffect(() => {
-    const onClick = (e: MouseEvent) => {
+    if (!open) return;
+    // `pointerdown` covers mouse, touch and pen; `mousedown` alone missed touch dismissal.
+    const onPointerDown = (e: PointerEvent) => {
       if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
     };
-    document.addEventListener("mousedown", onClick);
-    return () => document.removeEventListener("mousedown", onClick);
-  }, []);
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Only Escape pressed from the trigger or panel belongs to this disclosure.
+      if (e.key !== "Escape" || !wrapRef.current?.contains(document.activeElement)) return;
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
 
   /**
    * One click: mark read, then go where `notificationTarget` says — or nowhere.
@@ -109,22 +123,33 @@ export function NotificationBell() {
   return (
     <div ref={wrapRef} className="relative">
       <Button
+        ref={triggerRef}
         variant="ghost"
         size="icon"
-        aria-label="Notifications"
+        aria-label={unreadCount > 0 ? `Notifications, ${unreadCount} unread` : "Notifications"}
+        aria-expanded={open}
+        aria-controls={panelId}
         className="relative"
         onClick={() => setOpen((s) => !s)}
       >
-        <Bell className="h-4 w-4" />
+        <Bell aria-hidden="true" className="h-4 w-4" />
         {unreadCount > 0 && (
-          <span className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-destructive-foreground">
+          <span
+            aria-hidden="true"
+            className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-destructive-foreground"
+          >
             {unreadCount}
           </span>
         )}
       </Button>
 
       {open && (
-        <div className="absolute right-0 top-full z-30 mt-2 w-80 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg">
+        <div
+          id={panelId}
+          role="region"
+          aria-label="Notifications"
+          className="absolute right-0 top-full z-30 mt-2 w-[min(20rem,calc(100vw-2rem))] overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg"
+        >
           <div className="flex items-center justify-between border-b border-border px-4 py-3">
             <span className="text-sm font-semibold">Notifications</span>
             {unreadCount > 0 && (
@@ -133,7 +158,7 @@ export function NotificationBell() {
                 disabled={markingAll}
                 className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
               >
-                <CheckCheck className="h-3 w-3" />
+                <CheckCheck aria-hidden="true" className="h-3 w-3" />
                 {markingAll ? "Marking…" : "Mark all read"}
               </button>
             )}
@@ -142,7 +167,7 @@ export function NotificationBell() {
           <div className="max-h-80 overflow-auto">
             {visible.length === 0 ? (
               <div className="flex flex-col items-center gap-2 px-4 py-8 text-sm text-muted-foreground">
-                <MailOpen className="h-6 w-6 opacity-50" />
+                <MailOpen aria-hidden="true" className="h-6 w-6 opacity-50" />
                 No notifications
               </div>
             ) : (
@@ -158,6 +183,7 @@ export function NotificationBell() {
                     )}
                   >
                     <div
+                      aria-hidden="true"
                       className={cn(
                         "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full",
                         typeColor[n.type],
@@ -166,6 +192,7 @@ export function NotificationBell() {
                       {typeIcon[n.type]}
                     </div>
                     <div className="min-w-0 flex-1">
+                      {isUnread && <span className="sr-only">Unread: </span>}
                       <p
                         className={cn(
                           "text-sm leading-snug",
@@ -181,7 +208,10 @@ export function NotificationBell() {
                       </p>
                     </div>
                     {isUnread && (
-                      <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-primary" />
+                      <span
+                        aria-hidden="true"
+                        className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-primary"
+                      />
                     )}
                   </button>
                 );
