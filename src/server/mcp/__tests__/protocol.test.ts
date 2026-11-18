@@ -603,3 +603,27 @@ describe("MCP endpoint transport behaviour", () => {
     expect(touched).toHaveLength(0);
   });
 });
+
+describe("McpRateLimiter memory bound", () => {
+  it("evicts keys that have gone quiet for a full window", () => {
+    let now = 0;
+    const limiter = new McpRateLimiter({ max: 5, windowMs: 1_000, now: () => now });
+    for (let i = 0; i < 1_000; i++) limiter.allow(`ip:10.0.${i >> 8}.${i & 255}`);
+    expect(limiter.size).toBe(1_000);
+
+    now = 1_000;
+    limiter.allow("ip:fresh");
+    expect(limiter.size).toBe(1);
+  });
+
+  it("keeps enforcing the limit for keys still inside the window", () => {
+    let now = 0;
+    const limiter = new McpRateLimiter({ max: 2, windowMs: 1_000, now: () => now });
+    expect(limiter.allow("token:a")).toBe(true);
+    now = 600;
+    expect(limiter.allow("token:a")).toBe(true);
+    now = 1_100; // sweep runs; token:a still has a hit at 600 inside the window
+    expect(limiter.allow("token:a")).toBe(true);
+    expect(limiter.allow("token:a")).toBe(false);
+  });
+});
