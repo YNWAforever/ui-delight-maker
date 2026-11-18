@@ -208,6 +208,9 @@ export async function resolveMcpAccessToken(rawToken: string): Promise<McpTokenR
         and t.revoked_at is null
         and (t.expires_at is null or t.expires_at > now())
         and p.status = 'active'
+        -- "Sign out everywhere" sets session_invalid_before; a token minted before it is a
+        -- credential from that revoked era, exactly like a cookie session (neon-auth.server.ts).
+        and (p.session_invalid_before is null or t.created_at >= p.session_invalid_before)
     `,
     [hashMcpAccessToken(rawToken)],
   );
