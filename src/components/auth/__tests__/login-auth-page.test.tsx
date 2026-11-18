@@ -1,21 +1,22 @@
 // @vitest-environment jsdom
 
-import type { ReactNode } from "react";
 import { renderToReadableStream } from "react-dom/server";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const providerPropsMock = vi.hoisted(() => vi.fn());
+const formPropsMock = vi.hoisted(() => vi.fn());
 
-vi.mock("@neondatabase/auth-ui", () => ({
-  AuthView: ({ path }: { path: string }) => <div>Auth view: {path}</div>,
-}));
-
-vi.mock("@/components/auth/neon-auth-provider", () => ({
-  NeonAuthProvider: ({ children, ...props }: { children: ReactNode; redirectTo: string }) => {
-    providerPropsMock(props);
-    return <div>{children}</div>;
+vi.mock("@/components/auth/auth-forms", () => ({
+  SignInForm: (props: { redirectTo: string }) => {
+    formPropsMock({ view: "sign-in", ...props });
+    return <div>Auth view: sign-in</div>;
   },
+  SignUpForm: (props: { redirectTo: string }) => {
+    formPropsMock({ view: "sign-up", ...props });
+    return <div>Auth view: sign-up</div>;
+  },
+  ForgotPasswordForm: () => <div>Auth view: forgot-password</div>,
+  ResetPasswordForm: () => <div>Auth view: reset-password</div>,
 }));
 
 import { LoginAuthPage } from "../login-auth-page";
@@ -55,20 +56,19 @@ describe("LoginAuthPage", () => {
       expect(screen.getByRole("link", { name: "Back to sign in" }).getAttribute("href")).toBe(
         "/login/sign-in",
       );
-      expect(providerPropsMock).toHaveBeenCalledWith(expect.objectContaining({ signUp: false }));
+      expect(screen.queryByText(/already have an account/i)).toBeNull();
     },
   );
   it("does not offer self signup from the normal login route", async () => {
     render(<LoginAuthPage authPath="sign-up" />);
-    await waitFor(() =>
-      expect(providerPropsMock).toHaveBeenCalledWith(expect.objectContaining({ signUp: false })),
-    );
     expect(await screen.findByText("Auth view: sign-in")).toBeTruthy();
+    expect(screen.queryByText("Auth view: sign-up")).toBeNull();
+    expect(formPropsMock).not.toHaveBeenCalledWith(expect.objectContaining({ view: "sign-up" }));
     expect(screen.queryByRole("link", { name: "Back to sign in" })).toBeNull();
     expect(screen.getByText(/administrator-invited account/i)).toBeTruthy();
   });
 
-  it("forwards an invitation completion redirect to Neon Auth", async () => {
+  it("forwards an invitation completion redirect to the sign-up form", async () => {
     render(
       <LoginAuthPage
         authPath="sign-up"
@@ -78,10 +78,13 @@ describe("LoginAuthPage", () => {
       />,
     );
 
-    await waitFor(() =>
-      expect(providerPropsMock).toHaveBeenCalledWith(
-        expect.objectContaining({ redirectTo: "/invite/raw-token/complete", signUp: true }),
-      ),
+    expect(await screen.findByText("Auth view: sign-up")).toBeTruthy();
+    expect(formPropsMock).toHaveBeenCalledWith({
+      view: "sign-up",
+      redirectTo: "/invite/raw-token/complete",
+    });
+    expect(screen.getByRole("link", { name: "Sign In" }).getAttribute("href")).toBe(
+      "/login/sign-in",
     );
     expect(screen.getByRole("heading", { name: "Join Fimmick ClientOps" })).toBeTruthy();
     expect(screen.getByText("Invitation for person@example.com")).toBeTruthy();

@@ -1,17 +1,12 @@
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import { ClientOnly } from "@tanstack/react-router";
 import { Sparkles } from "lucide-react";
+import { LoginAuthForm } from "@/components/auth/login-auth-form";
 import {
   WorkspaceAccessState,
   type WorkspaceAccessStateName,
 } from "@/components/auth/workspace-access-state";
 import { signOut } from "@/server-functions/auth";
-
-const LoginAuthForm = lazy(() =>
-  import("@/components/auth/login-auth-form").then((module) => ({
-    default: module.LoginAuthForm,
-  })),
-);
 
 type LoginAuthPageProps = {
   authPath?: string;
@@ -76,10 +71,10 @@ export function LoginAuthPage({
           </>
         ) : (
           <>
+            {/* The forms are small and ship with this page, but stay out of server HTML so a
+                submit can never fall through to a native GET before handlers attach. */}
             <ClientOnly fallback={<LoginAuthFormSkeleton />}>
-              <Suspense fallback={<LoginAuthFormSkeleton />}>
-                <LoginAuthForm authPath={authPath} redirectTo={redirectTo} />
-              </Suspense>
+              <LoginAuthForm authPath={authPath} redirectTo={redirectTo} />
             </ClientOnly>
             {(authPath === "forgot-password" || authPath === "reset-password") && (
               <a
