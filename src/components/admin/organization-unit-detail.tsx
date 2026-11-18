@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { Link } from "@tanstack/react-router";
 import type { BulkResult } from "@/lib/operations/bulk-contract";
 import { ExternalLink, ScrollText } from "lucide-react";
@@ -11,6 +12,7 @@ import type {
   OrganizationUnitDetail as OrganizationUnitDetailData,
   Team,
 } from "@/server/repositories/admin-teams";
+import { useRovingTabs } from "@/hooks/use-roving-tabs";
 import { TeamMemberTable, type TeamMemberRow, type TeamMemberUser } from "./team-member-table";
 
 /**
@@ -85,6 +87,12 @@ export function OrganizationUnitDetail({
   onUpdateMember,
   onEndMember,
 }: OrganizationUnitDetailProps) {
+  const tab = visibleTab(activeTab);
+  const baseId = useId();
+  const panelId = `${baseId}-panel`;
+  const tabId = (entry: VisibleTab) => `${baseId}-tab-${entry}`;
+  const { getTabProps } = useRovingTabs(VISIBLE_TABS, tab, onTabChange);
+
   if (!detail) {
     return (
       <aside className="border-l border-border px-4 py-8 text-center text-sm text-muted-foreground">
@@ -93,7 +101,6 @@ export function OrganizationUnitDetail({
     );
   }
 
-  const tab = visibleTab(activeTab);
   const isDepartment = detail.kind === "department";
   const unit = detail.unit;
   const openOwnedWorkCount = detail.openOwnedWorkCount;
@@ -163,8 +170,9 @@ export function OrganizationUnitDetail({
             <button
               key={entry}
               type="button"
-              role="tab"
-              aria-selected={tab === entry}
+              id={tabId(entry)}
+              aria-controls={panelId}
+              {...getTabProps(entry)}
               onClick={() => onTabChange(entry)}
               className={
                 "min-h-9 shrink-0 rounded-md px-3 py-2 text-sm font-medium " +
@@ -179,7 +187,13 @@ export function OrganizationUnitDetail({
         </div>
       </div>
 
-      <div className="space-y-5 px-4 py-5">
+      <div
+        id={panelId}
+        role="tabpanel"
+        aria-labelledby={tabId(tab)}
+        tabIndex={0}
+        className="space-y-5 px-4 py-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
         {tab === "overview" ? (
           <section>
             <h3 className="text-base font-medium text-foreground">Overview</h3>
