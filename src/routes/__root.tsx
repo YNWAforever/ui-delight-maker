@@ -7,6 +7,7 @@ import {
   useRouter,
   useRouterState,
   HeadContent,
+  ScriptOnce,
   Scripts,
   redirect,
 } from "@tanstack/react-router";
@@ -117,7 +118,10 @@ export const Route = createRootRouteWithContext<RouterContext>()({
       { title: "Fimmick ClientOps" },
       { name: "description", content: "Lead follow-up client operations workspace" },
     ],
-    links: [{ rel: "stylesheet", href: appCss }],
+    links: [
+      { rel: "stylesheet", href: appCss },
+      { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
+    ],
   }),
   shellComponent: RootShell,
   component: RootComponent,
@@ -129,12 +133,12 @@ function RootShell({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        <script
-          dangerouslySetInnerHTML={{
-            __html:
-              "try{var t=localStorage.getItem('theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches)){document.documentElement.classList.add('dark')}}catch(e){}",
-          }}
-        />
+        {/* ScriptOnce stamps the request's CSP nonce and removes itself before hydration. */}
+        <ScriptOnce>
+          {
+            "try{var t=localStorage.getItem('theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches)){document.documentElement.classList.add('dark')}}catch(e){}"
+          }
+        </ScriptOnce>
         <HeadContent />
       </head>
       <body>

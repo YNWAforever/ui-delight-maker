@@ -12,3 +12,25 @@ describe("vercel build output", () => {
     expect(scriptSource).not.toMatch(/lastMatchId:"/);
   });
 });
+
+describe("vercel static security headers", () => {
+  it("sends the hardening headers on every route", () => {
+    for (const header of [
+      '"X-Frame-Options": "DENY"',
+      '"X-Content-Type-Options": "nosniff"',
+      '"Referrer-Policy": "strict-origin-when-cross-origin"',
+      '"Permissions-Policy":',
+      '"Cross-Origin-Opener-Policy": "same-origin"',
+    ]) {
+      expect(scriptSource).toContain(header);
+    }
+  });
+
+  it("leaves the CSP to the SSR handler so the nonce policy is the only one", () => {
+    expect(scriptSource).not.toMatch(/"Content-Security-Policy":/);
+  });
+
+  it("does not publish Vite's source-path manifest", () => {
+    expect(scriptSource).toMatch(/rmSync\(resolve\(STATIC_DIR, "\.vite"\)/);
+  });
+});

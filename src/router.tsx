@@ -6,6 +6,7 @@ import type { AdminNavigationItem, Capability } from "./lib/admin/types";
 import { createAppQueryClient, CRM_STALE_TIME_MS } from "./lib/performance/query-policy";
 import { RouteErrorBoundary } from "./components/route-error-boundary";
 import { RoutePendingState } from "./components/navigation-feedback";
+import { getCspNonce } from "./lib/security/csp-nonce";
 
 export type RouterContext = {
   queryClient: QueryClient;
@@ -22,6 +23,7 @@ export const getRouter = () => {
   const router = createRouter({
     routeTree,
     context: { queryClient },
+    ssr: { nonce: getCspNonce() },
     scrollRestoration: true,
     defaultPreload: "intent",
     defaultPreloadStaleTime: CRM_STALE_TIME_MS,
