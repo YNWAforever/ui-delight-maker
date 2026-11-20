@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { postAuthJson } from "@/lib/auth/auth-request";
 
 export type WorkspaceAccessStateName =
   | "invited"
@@ -74,15 +75,6 @@ async function readErrorCode(response: Response) {
   } catch {
     return null;
   }
-}
-
-async function postAuthJson(path: string, body: Record<string, string>) {
-  return fetch(path, {
-    method: "POST",
-    credentials: "include",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
 }
 
 export function VerifyEmailForm({ email, onVerified }: { email: string; onVerified?: () => void }) {

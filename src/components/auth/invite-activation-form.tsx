@@ -3,10 +3,15 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { VerifyEmailForm } from "@/components/auth/workspace-access-state";
-import { getAuthClient } from "@/lib/auth/neon-auth";
+import { postAuthJson } from "@/lib/auth/auth-request";
 import { isStaffSignupEmail, STAFF_SIGNUP_DOMAIN } from "@/lib/auth/staff-email";
 
 type ActivationState = "loading" | "anonymous" | "verify" | "signed_in" | "different_account";
+type InvitationAuthResponse = { code?: string; user?: { email: string; emailVerified: boolean } };
+
+async function readAuthResponse(response: Response): Promise<InvitationAuthResponse | null> {
+  return response.json().catch(() => null);
+}
 
 export function InviteActivationForm({
   email,
@@ -27,7 +32,11 @@ export function InviteActivationForm({
     let cancelled = false;
     async function loadSession() {
       try {
-        const { data } = await getAuthClient().getSession();
+        const response = await fetch("/api/auth/get-session", {
+          credentials: "include",
+          cache: "no-store",
+        });
+        const data = response.ok ? await readAuthResponse(response) : null;
         if (cancelled) return;
         if (!data?.user) setState("anonymous");
         else if (data.user.email.trim().toLowerCase() !== email.trim().toLowerCase())
@@ -64,18 +73,22 @@ export function InviteActivationForm({
     setError(null);
     setBusy(true);
     try {
-      const auth = getAuthClient();
       if (mode === "sign-up" && canRegister) {
-        const { error } = await auth.signUp.email({ email, password, name: name.trim() });
-        if (error) {
+        const response = await postAuthJson("/api/auth/sign-up/email", {
+          email,
+          password,
+          name: name.trim(),
+        });
+        if (!response.ok) {
           setError("We could not create the account. If you already have one, sign in below.");
           return;
         }
         setPassword("");
         setState("verify");
       } else {
-        const { data, error } = await auth.signIn.email({ email, password });
-        if (error && error.code !== "EMAIL_NOT_VERIFIED") {
+        const response = await postAuthJson("/api/auth/sign-in/email", { email, password });
+        const data = await readAuthResponse(response);
+        if (!response.ok && data?.code !== "EMAIL_NOT_VERIFIED") {
           setError("Sign-in failed. Check your password or choose Create account.");
           return;
         }
@@ -95,8 +108,8 @@ export function InviteActivationForm({
     setError(null);
     setBusy(true);
     try {
-      const { error } = await getAuthClient().signOut();
-      if (error) throw error;
+      const response = await postAuthJson("/api/auth/sign-out", {});
+      if (!response.ok) throw new Error("Sign-out failed");
       setState("anonymous");
     } catch {
       setError("Sign-out failed. Please try again.");
