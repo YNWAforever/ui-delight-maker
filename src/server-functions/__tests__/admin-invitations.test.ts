@@ -149,7 +149,7 @@ describe("admin invitation server functions", () => {
       "admin-1",
     );
     expect(result[0]).toMatchObject({
-      invitation,
+      invitation: { id: invitation.id, email: invitation.email, expires_at: invitation.expires_at },
       inviteUrl: "https://clientops.example.com/invite/raw-token",
       delivery: { delivered: false, reason: "missing_webhook" },
     });

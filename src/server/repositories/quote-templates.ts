@@ -1,15 +1,39 @@
+import { OperationError } from "@/lib/operations/errors";
+import { QUOTE_BUSINESS_UNIT_NAMES, type QuoteBusinessUnit } from "@/lib/quote-business-units";
 import type { PdfDocumentType, PdfTemplate, QuoteTemplate } from "@/lib/types";
-import { query } from "@/server/db/neon.server";
+import { query, queryOne, type Queryable } from "@/server/db/neon.server";
 
-export async function listQuoteTemplates(): Promise<QuoteTemplate[]> {
-  return query<QuoteTemplate>(
-    `
-      select *
-      from quote_templates
-      where active = true
-      order by name
-    `,
+type BusinessUnitQuoteTemplate = QuoteTemplate & { business_unit: QuoteBusinessUnit };
+
+export async function listQuoteTemplates(): Promise<BusinessUnitQuoteTemplate[]> {
+  return query<BusinessUnitQuoteTemplate>(
+    `select id, name, description, active, business_unit, default_terms_and_conditions,
+            default_cover_text, default_scope_sections, default_assumptions, default_payment_terms,
+            default_validity_days, starter_line_items, default_pdf_template_id,
+            created_by, created_at, updated_at
+     from quote_templates
+     where active and business_unit is not null
+     order by array_position($1::text[], business_unit)`,
+    [Object.keys(QUOTE_BUSINESS_UNIT_NAMES)],
   );
+}
+
+export async function getBusinessUnitQuoteTemplate(id: string, db: Queryable) {
+  return queryOne<BusinessUnitQuoteTemplate>(
+    "select * from quote_templates where id = $1 and active and business_unit is not null",
+    [id],
+    db,
+  );
+}
+
+export async function updateBusinessUnitQuoteTerms(id: string, terms: string | null) {
+  const template = await queryOne<BusinessUnitQuoteTemplate>(
+    `update quote_templates set default_terms_and_conditions = $2
+     where id = $1 and active and business_unit is not null returning *`,
+    [id, terms],
+  );
+  if (!template) throw new OperationError("NOT_FOUND", "Business unit template is unavailable.");
+  return template;
 }
 
 export async function listPdfTemplates(documentType?: PdfDocumentType): Promise<PdfTemplate[]> {
@@ -33,26 +57,6 @@ export async function listPdfTemplates(documentType?: PdfDocumentType): Promise<
       where active = true
       order by document_type, name
     `,
-  );
-}
-
-export async function listRecentQuoteTemplates(limit = 10): Promise<QuoteTemplate[]> {
-  const boundedLimit = Math.min(10, Math.max(1, Math.trunc(limit)));
-  return query<QuoteTemplate>(
-    `
-      select
-        qt.id, qt.name, qt.description, qt.active, qt.default_cover_text,
-        qt.default_scope_sections, qt.default_assumptions, qt.default_payment_terms,
-        qt.default_validity_days, qt.starter_line_items, qt.default_pdf_template_id,
-        qt.created_by, qt.created_at, qt.updated_at
-      from quote_templates qt
-      left join quotes q on q.quote_template_id = qt.id
-      where qt.active = true
-      group by qt.id
-      order by max(q.created_at) desc nulls last, qt.name asc, qt.id asc
-      limit $1
-    `,
-    [boundedLimit],
   );
 }
 

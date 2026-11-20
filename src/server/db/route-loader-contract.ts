@@ -11,6 +11,7 @@ import { getJobSheetOperationsRead, listJobSheetsPage } from "@/server/repositor
 import { listLeadsPage } from "@/server/repositories/leads";
 import { countUnreadNotifications, listNotifications } from "@/server/repositories/notifications";
 import { listProducts } from "@/server/repositories/products";
+import { listQuoteTemplates } from "@/server/repositories/quote-templates";
 import { getQuoteWorkspaceDetail, listQuotesPage } from "@/server/repositories/quotes";
 import { listRelationshipIndexPage } from "@/server/repositories/relationship-signals";
 import { listTasks } from "@/server/repositories/tasks";
@@ -407,6 +408,11 @@ export const ROUTE_LOADER_CONTRACT: RouteLoaderContractEntry[] = [
     // *is* the path worth budgeting here. A stale or already-used invitation link is the real
     // way a signed-out visitor reaches this route with a token that hashes to no row — there
     // is no "found" case to prefer measuring instead.
+    route: "admin.quote-templates",
+    run: () => listQuoteTemplates(),
+    maxQueries: 1,
+  },
+  {
     route: "invite.$token",
     run: () => getInvitationPreview(MISSING_TOKEN),
     maxQueries: 1,
@@ -546,9 +552,6 @@ export const ACKNOWLEDGED_UNCOVERED_ROUTES: string[] = [
   // query to budget. Their state and redirect behavior is covered in T18 auth tests.
   "login",
   "login.$authPath",
-  // invite.$token.complete: its loader calls acceptUserInvitation (src/server-functions/
-  // admin-invitations.ts), which is a mutation — it accepts the invitation and inserts a
-  // profile row via requireNeonAuthIdentity() + acceptInvitation(). This gate covers read
-  // paths only, so it is intentionally left uncovered rather than exercised as a fake write.
+  // The legacy completion URL redirects to the invitation landing page without querying the database.
   "invite.$token.complete",
 ];

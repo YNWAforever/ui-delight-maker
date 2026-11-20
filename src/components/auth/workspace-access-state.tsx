@@ -85,7 +85,7 @@ async function postAuthJson(path: string, body: Record<string, string>) {
   });
 }
 
-function VerifyEmailForm({ email }: { email: string }) {
+export function VerifyEmailForm({ email, onVerified }: { email: string; onVerified?: () => void }) {
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -120,8 +120,8 @@ function VerifyEmailForm({ email }: { email: string }) {
         setError(errorMessageFromCode(await readErrorCode(response)));
         return;
       }
-      // autoSignInAfterVerification sets the session cookie, so reload into the active workspace.
-      window.location.replace("/");
+      if (onVerified) onVerified();
+      else window.location.replace("/");
     } catch {
       setError(NETWORK_ERROR);
     } finally {

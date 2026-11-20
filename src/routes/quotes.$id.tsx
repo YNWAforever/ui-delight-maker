@@ -30,6 +30,10 @@ import type { PricingTemplate, QuoteLineItem, QuoteStatus, QuoteVersion } from "
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { QuoteBusinessUnitSelect } from "@/components/quotes/quote-business-unit-select";
+import { QUOTE_BUSINESS_UNIT_NAMES, QUOTATION_TERMS_MAX_LENGTH } from "@/lib/quote-business-units";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
@@ -51,6 +55,7 @@ import {
   acceptQuoteAndCreateJobSheet,
   approveQuote,
   createQuoteRevision,
+  getQuoteTemplates,
   issueQuoteVersion,
   rejectQuote,
   requestQuoteApproval,
@@ -382,6 +387,19 @@ function QuoteDetail() {
     [quote.id]: quote.line_items ?? [],
   }));
   const [saving, setSaving] = useState(false);
+  const [termsDrafts, setTermsDrafts] = useState<
+    Record<string, { templateId: string; terms: string }>
+  >({});
+  const termsDraft = termsDrafts[quote.id];
+  const templateId = termsDraft?.templateId ?? quote.quote_template_id ?? "";
+  const terms = termsDraft?.terms ?? quote.terms_and_conditions ?? "";
+  const templatesQuery = useQuery({
+    queryKey: crmQueryKeys.quotes.section(quote.id, "business-unit-templates"),
+    queryFn: () => getQuoteTemplates(),
+    enabled: isEditMode,
+  });
+  const selectedTemplate = templatesQuery.data?.find((template) => template.id === templateId);
+  const businessUnit = selectedTemplate?.business_unit ?? quote.business_unit;
   const revisionKeysRef = useRef(new Map<string, string>());
   const lifecycleKeysRef = useRef(new Map<string, string>());
   const [acceptanceReference, setAcceptanceReference] = useState("");
@@ -404,6 +422,8 @@ function QuoteDetail() {
           ...documentRead.quote,
           total_value: totalValue,
           line_items: editItems,
+          business_unit: businessUnit,
+          terms_and_conditions: terms,
         }
       : documentRead?.quote;
   const clientName =
@@ -435,7 +455,14 @@ function QuoteDetail() {
     await updateQuote({
       data: {
         id: quote.id,
-        updates: { line_items: toQuoteCommercialLineItems(editItems), total_value: totalValue },
+        updates: {
+          line_items: toQuoteCommercialLineItems(editItems),
+          total_value: totalValue,
+          ...(termsDraft && {
+            quote_template_id: templateId || null,
+            terms_and_conditions: terms,
+          }),
+        },
       },
     });
   };
@@ -665,7 +692,13 @@ function QuoteDetail() {
       <WorkspaceHeader
         context="Convert"
         title={quote.number ?? "Quote"}
-        description={`${clientName} · ${formatCurrencyAmount(quote.total_value, quote.currency)}`}
+        description={[
+          clientName,
+          businessUnit ? QUOTE_BUSINESS_UNIT_NAMES[businessUnit] : null,
+          formatCurrencyAmount(quote.total_value, quote.currency),
+        ]
+          .filter(Boolean)
+          .join(" · ")}
         backHref={{ to: "/quotes", label: "All quotes" }}
         status={
           // When this page last fetched the quote, like every other freshness marker. The
@@ -735,6 +768,51 @@ function QuoteDetail() {
 
       <div className="grid grid-cols-1 gap-6 px-4 py-6 md:px-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
+          {isEditMode && (
+            <Card>
+              <CardContent className="space-y-4 p-5">
+                <QuoteBusinessUnitSelect
+                  templates={templatesQuery.data ?? []}
+                  value={selectedTemplate?.id ?? ""}
+                  terms={terms}
+                  disabled={saving}
+                  onSelect={(template) =>
+                    setTermsDrafts((current) => ({
+                      ...current,
+                      [quote.id]: {
+                        templateId: template.id,
+                        terms: template.default_terms_and_conditions ?? "",
+                      },
+                    }))
+                  }
+                />
+                {templatesQuery.isError && (
+                  <p role="alert" className="text-sm text-destructive">
+                    Business unit templates could not be loaded.{" "}
+                    <Button size="sm" variant="link" onClick={() => void templatesQuery.refetch()}>
+                      Retry
+                    </Button>
+                  </p>
+                )}
+                <div className="space-y-1.5">
+                  <Label htmlFor="draft-quotation-terms">Terms &amp; Conditions</Label>
+                  <Textarea
+                    id="draft-quotation-terms"
+                    value={terms}
+                    maxLength={QUOTATION_TERMS_MAX_LENGTH}
+                    disabled={saving}
+                    onChange={(event) => {
+                      const nextTerms = event.target.value;
+                      setTermsDrafts((current) => ({
+                        ...current,
+                        [quote.id]: { templateId, terms: nextTerms },
+                      }));
+                    }}
+                  />
+                </div>
+              </CardContent>
+            </Card>
+          )}
           <Card>
             <CardContent className="p-5">
               <Tabs

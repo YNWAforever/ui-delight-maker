@@ -8,6 +8,12 @@ const adminNavigationItems = [
   { key: "teams", label: "Teams", capability: "teams.view", href: "/admin/teams" },
   { key: "access", label: "Access", capability: "permissions.view", href: "/admin/access" },
   { key: "audit", label: "Audit", capability: "audit.view", href: "/admin/audit" },
+  {
+    key: "quote-templates",
+    label: "Quote templates",
+    capability: "quotes.manage_templates",
+    href: "/admin/quote-templates",
+  },
 ] as const satisfies readonly AdminNavigationItem[];
 
 export async function getAdminNavigationForContext(

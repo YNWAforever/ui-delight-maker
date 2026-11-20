@@ -33,6 +33,7 @@ import { Route as AdminIndexRouteImport } from './routes/admin.index'
 import { Route as AdminAccessRouteImport } from './routes/admin.access'
 import { Route as AdminAuditRouteImport } from './routes/admin.audit'
 import { Route as AdminPeopleRouteImport } from './routes/admin.people'
+import { Route as AdminQuoteTemplatesRouteImport } from './routes/admin.quote-templates'
 import { Route as AdminTeamsRouteImport } from './routes/admin.teams'
 import { Route as AgentsNameRouteImport } from './routes/agents.$name'
 import { Route as ApiBuildRouteImport } from './routes/api/build'
@@ -181,6 +182,11 @@ const AdminAuditRoute = AdminAuditRouteImport.update({
 const AdminPeopleRoute = AdminPeopleRouteImport.update({
   id: '/people',
   path: '/people',
+  getParentRoute: () => AdminRoute,
+} as any)
+const AdminQuoteTemplatesRoute = AdminQuoteTemplatesRouteImport.update({
+  id: '/quote-templates',
+  path: '/quote-templates',
   getParentRoute: () => AdminRoute,
 } as any)
 const AdminTeamsRoute = AdminTeamsRouteImport.update({
@@ -358,6 +364,7 @@ export interface FileRoutesByFullPath {
   '/admin/access': typeof AdminAccessRoute
   '/admin/audit': typeof AdminAuditRoute
   '/admin/people': typeof AdminPeopleRouteWithChildren
+  '/admin/quote-templates': typeof AdminQuoteTemplatesRoute
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
@@ -412,6 +419,7 @@ export interface FileRoutesByTo {
   '/admin/access': typeof AdminAccessRoute
   '/admin/audit': typeof AdminAuditRoute
   '/admin/people': typeof AdminPeopleRouteWithChildren
+  '/admin/quote-templates': typeof AdminQuoteTemplatesRoute
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
@@ -468,6 +476,7 @@ export interface FileRoutesById {
   '/admin/access': typeof AdminAccessRoute
   '/admin/audit': typeof AdminAuditRoute
   '/admin/people': typeof AdminPeopleRouteWithChildren
+  '/admin/quote-templates': typeof AdminQuoteTemplatesRoute
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
@@ -525,6 +534,7 @@ export interface FileRouteTypes {
     | '/admin/access'
     | '/admin/audit'
     | '/admin/people'
+    | '/admin/quote-templates'
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
@@ -579,6 +589,7 @@ export interface FileRouteTypes {
     | '/admin/access'
     | '/admin/audit'
     | '/admin/people'
+    | '/admin/quote-templates'
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
@@ -634,6 +645,7 @@ export interface FileRouteTypes {
     | '/admin/access'
     | '/admin/audit'
     | '/admin/people'
+    | '/admin/quote-templates'
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
@@ -870,6 +882,13 @@ declare module '@tanstack/react-router' {
       path: '/people'
       fullPath: '/admin/people'
       preLoaderRoute: typeof AdminPeopleRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/admin/quote-templates': {
+      id: '/admin/quote-templates'
+      path: '/quote-templates'
+      fullPath: '/admin/quote-templates'
+      preLoaderRoute: typeof AdminQuoteTemplatesRouteImport
       parentRoute: typeof AdminRoute
     }
     '/admin/teams': {
@@ -1118,6 +1137,7 @@ interface AdminRouteChildren {
   AdminAccessRoute: typeof AdminAccessRoute
   AdminAuditRoute: typeof AdminAuditRoute
   AdminPeopleRoute: typeof AdminPeopleRouteWithChildren
+  AdminQuoteTemplatesRoute: typeof AdminQuoteTemplatesRoute
   AdminTeamsRoute: typeof AdminTeamsRouteWithChildren
   AdminIndexRoute: typeof AdminIndexRoute
 }
@@ -1126,6 +1146,7 @@ const AdminRouteChildren: AdminRouteChildren = {
   AdminAccessRoute: AdminAccessRoute,
   AdminAuditRoute: AdminAuditRoute,
   AdminPeopleRoute: AdminPeopleRouteWithChildren,
+  AdminQuoteTemplatesRoute: AdminQuoteTemplatesRoute,
   AdminTeamsRoute: AdminTeamsRouteWithChildren,
   AdminIndexRoute: AdminIndexRoute,
 }

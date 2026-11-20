@@ -151,7 +151,7 @@ export const getCompanyWorkspaceRead = createServerFn({ method: "GET" })
     // gets an empty aggregate instead of data from a table it cannot read.
     const context = await loadRequestAuthorization();
     const access = await requireCapabilitySet(requiredCapabilitiesForSections(data.sections), {
-      optional: optionalSectionCapabilities,
+      optional: [...optionalSectionCapabilities, "accounts.update"],
       target: accountTarget(data.accountId),
       context,
     });
@@ -166,7 +166,11 @@ export const getCompanyWorkspaceRead = createServerFn({ method: "GET" })
         engagements: access["engagements.view"] === true,
       },
     );
-    return { ...read, sectionAccess: sectionAccessFor(access) };
+    return {
+      ...read,
+      sectionAccess: sectionAccessFor(access),
+      canUpdateAccount: access["accounts.update"] === true,
+    };
   });
 
 export const getCompanyWorkspaceCore = createServerFn({ method: "GET" })

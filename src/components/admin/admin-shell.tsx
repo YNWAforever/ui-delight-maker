@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { Link, useRouterState } from "@tanstack/react-router";
 import {
   FileKey2,
+  FileText,
   LayoutDashboard,
   ScrollText,
   UsersRound,
@@ -16,6 +17,7 @@ const icons: Record<AdminNavigationItem["key"], LucideIcon> = {
   teams: Users,
   access: FileKey2,
   audit: ScrollText,
+  "quote-templates": FileText,
 };
 
 type AdminShellProps = {

@@ -23,6 +23,8 @@ import { getN8nDispatchConfig, n8nFailureOutcome } from "@/lib/n8n";
 import { dispatchAgentWorkflow } from "@/server/workflows/n8n-dispatch.server";
 import { buildQuoteDraftPayload } from "@/lib/workflows/payloads";
 import { listPdfTemplates, listQuoteTemplates } from "@/server/repositories/quote-templates";
+import { transaction } from "@/server/db/neon.server";
+import { claimCommandReceipt, completeCommandReceipt } from "@/server/commands/receipts.server";
 import {
   createAgentRun,
   findActiveRun,
@@ -89,14 +91,14 @@ export type CreateQuoteInput = Pick<Quote, "lead_id" | "currency"> &
       | "line_items"
       | "total_value"
       | "valid_until"
-      | "number"
       | "quote_template_id"
       | "document_sections"
       | "cover_text"
       | "assumptions"
       | "payment_terms"
+      | "terms_and_conditions"
     >
-  >;
+  > & { idempotencyKey?: string };
 
 const lifecycleQuoteUpdateFields = new Set([
   "status",
@@ -202,7 +204,22 @@ export const createQuote = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireCapability("quotes.create");
     const session = await requireNeonAuthSession();
-    return createQuoteInNeon({ ...data, created_by: session.profile.id });
+    const { idempotencyKey, ...values } = data;
+    const input = { ...values, created_by: session.profile.id };
+    if (!idempotencyKey) return createQuoteInNeon(input);
+
+    return transaction(async (db) => {
+      const receipt = await claimCommandReceipt<Quote>(db, {
+        scope: "quote.create",
+        actorId: session.profile.id,
+        idempotencyKey,
+        payload: input,
+      });
+      if (receipt.kind === "replay") return receipt.result;
+      const quote = await createQuoteInNeon(input, db);
+      await completeCommandReceipt(db, receipt.id, quote);
+      return quote;
+    });
   });
 
 export const updateQuote = createServerFn({ method: "POST" })

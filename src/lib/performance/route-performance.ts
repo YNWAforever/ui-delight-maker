@@ -74,6 +74,7 @@ export const APP_ROUTE_FAMILIES: ReadonlyArray<RoutePerformanceRoute> = [
       "/admin",
       "/admin/people",
       "/admin/people/$id",
+      "/admin/quote-templates",
       "/admin/teams",
       "/admin/teams/$id",
       "/admin/access",

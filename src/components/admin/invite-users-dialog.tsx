@@ -15,6 +15,7 @@ import { toSafeErrorMessage } from "@/lib/errors";
 import {
   describeDelivery,
   readActivationLinks,
+  readInvitationIssues,
   type ActivationLink,
 } from "@/lib/invitation-delivery";
 import { getUserRoleLabel } from "@/lib/status-labels";
@@ -33,6 +34,7 @@ type InviteUsersDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSubmit: (invitations: InviteInput[]) => Promise<unknown> | unknown;
+  onRefreshLink?: (invitationId: string) => Promise<unknown>;
   triggerRef?: RefObject<HTMLButtonElement | null>;
   departments?: readonly { id: string; name: string }[];
   teams?: readonly { id: string; name: string }[];
@@ -55,6 +57,7 @@ export function InviteUsersDialog({
   open,
   onOpenChange,
   onSubmit,
+  onRefreshLink,
   triggerRef,
   departments = [],
   teams = [],
@@ -71,6 +74,11 @@ export function InviteUsersDialog({
   const [submitting, setSubmitting] = useState(false);
   const [resultMessage, setResultMessage] = useState<string | null>(null);
   const [activationLinks, setActivationLinks] = useState<ActivationLink[]>([]);
+  const [invitationIssues, setInvitationIssues] = useState<ReturnType<typeof readInvitationIssues>>(
+    [],
+  );
+  const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const busy = submitting || refreshingId !== null;
 
   // Hidden rather than unmounted, so without this the previous batch's error, success line,
   // activation links and selected teams are still on screen the next time the dialog opens.
@@ -79,11 +87,12 @@ export function InviteUsersDialog({
     setError(null);
     setResultMessage(null);
     setActivationLinks([]);
+    setInvitationIssues([]);
   }, [open]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (submitting) return;
+    if (busy) return;
 
     const emails = parseEmails(emailText);
     if (
@@ -122,11 +131,13 @@ export function InviteUsersDialog({
     setError(null);
     setResultMessage(null);
     setActivationLinks([]);
+    setInvitationIssues([]);
     setSubmitting(true);
     try {
       const result = await onSubmit(invitations);
       setResultMessage(describeDelivery(result, invitations.length));
       setActivationLinks(readActivationLinks(result));
+      setInvitationIssues(readInvitationIssues(result));
       setEmailText("");
     } catch (submissionError) {
       setError(toSafeErrorMessage(submissionError));
@@ -135,11 +146,34 @@ export function InviteUsersDialog({
     }
   }
 
+  async function refreshLink(invitationId: string) {
+    if (busy || !onRefreshLink) return;
+    setRefreshingId(invitationId);
+    setError(null);
+    try {
+      const result = await onRefreshLink(invitationId);
+      const [link] = readActivationLinks([result]);
+      if (!link) throw new Error("The new activation link is unavailable. Please try again.");
+      setActivationLinks((current) => [
+        ...current.filter((item) => item.email !== link.email),
+        link,
+      ]);
+      setInvitationIssues((current) =>
+        current.filter((item) => item.pendingInvitationId !== invitationId),
+      );
+      setResultMessage("Fresh activation link created.");
+    } catch (error) {
+      setError(toSafeErrorMessage(error));
+    } finally {
+      setRefreshingId(null);
+    }
+  }
+
   return (
     <Dialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && submitting) return;
+        if (!nextOpen && busy) return;
         onOpenChange(nextOpen);
       }}
     >
@@ -157,10 +191,10 @@ export function InviteUsersDialog({
             triggerRef.current.focus();
           }}
           onEscapeKeyDown={(event) => {
-            if (submitting) event.preventDefault();
+            if (busy) event.preventDefault();
           }}
           onPointerDownOutside={(event) => {
-            if (submitting) event.preventDefault();
+            if (busy) event.preventDefault();
           }}
         >
           {" "}
@@ -297,19 +331,48 @@ export function InviteUsersDialog({
               </p>
             ) : null}
             <ActivationLinkList links={activationLinks} />
+            {invitationIssues.length > 0 && (
+              <ul
+                aria-label="Invitations needing attention"
+                className="divide-y rounded-md border border-border"
+              >
+                {invitationIssues.map((issue, index) => {
+                  const pendingId = issue.pendingInvitationId;
+                  return (
+                    <li key={`${issue.email}:${index}`} className="space-y-1.5 p-3 text-sm">
+                      <p className="break-all font-medium">{issue.email}</p>
+                      <p className="text-muted-foreground">{issue.message}</p>
+                      {pendingId && onRefreshLink && (
+                        <button
+                          type="button"
+                          onClick={() => void refreshLink(pendingId)}
+                          disabled={busy}
+                          title="Replaces the previous activation link"
+                          className="text-sm font-medium text-primary underline underline-offset-4 disabled:opacity-50"
+                        >
+                          {refreshingId === pendingId
+                            ? "Generating…"
+                            : "Generate fresh activation link"}
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
 
             <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
               <button
                 type="button"
                 onClick={() => onOpenChange(false)}
-                disabled={submitting}
+                disabled={busy}
                 className="min-h-9 rounded-md border border-border px-3 py-2 text-sm font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {resultMessage ? "Close" : "Cancel"}
               </button>
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={busy}
                 className="min-h-9 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {submitting ? "Sending…" : "Send invitations"}

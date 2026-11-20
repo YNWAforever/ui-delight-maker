@@ -37,6 +37,7 @@ export const CLIENTOPS_MIGRATION_PATHS = [
   "neon/migrations/030_governed_agent_actions.sql",
   "neon/migrations/031_agent_tool_call_trace.sql",
   "neon/migrations/032_approval_sla_escalation.sql",
+  "neon/migrations/033_commercial_document_fields.sql",
 ] as const;
 
 export const CLIENTOPS_REQUIRED_TABLES = [
@@ -56,6 +57,7 @@ export const CLIENTOPS_REQUIRED_TABLES = [
   "pdf_templates",
   "quote_line_items",
   "quote_versions",
+  "quote_number_years",
   "job_sheets",
   "job_sheet_portions",
   "job_sheet_activity",
@@ -126,6 +128,7 @@ export const CLIENTOPS_REQUIRED_COLUMNS = [
   "leads.row_version",
   "clients.row_version",
   "accounts.row_version",
+  "accounts.client_code",
   "tasks.row_version",
   "leads.account_id",
   "leads.source_campaign_id",
@@ -142,6 +145,13 @@ export const CLIENTOPS_REQUIRED_COLUMNS = [
   "quotes.cover_text",
   "quotes.assumptions",
   "quotes.payment_terms",
+  "quotes.number_generated",
+  "quotes.business_unit",
+  "quotes.terms_and_conditions",
+  "quote_number_years.last_number",
+  "quote_templates.business_unit",
+  "quote_templates.default_terms_and_conditions",
+  "job_sheets.job_number",
   "quotes.accepted_at",
   "quotes.accepted_by",
   "quotes.parent_quote_id",

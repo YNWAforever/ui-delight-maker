@@ -137,6 +137,7 @@ function downloadSelectedJobSheets(rows: JobSheetListItem[]) {
   if (rows.length === 0) return;
   const columns: CsvColumn<JobSheetListItem>[] = [
     { header: "Job Sheet", value: (row) => row.number },
+    { header: "Job Number", value: (row) => row.job_number },
     { header: "Company", value: (row) => row.company_name },
     { header: "Quote", value: (row) => row.quote_number },
     { header: "Status", value: (row) => row.status },
@@ -283,6 +284,12 @@ function JobSheetsIndex() {
           {row.quote_number ?? "Open quote"}
         </Link>
       ),
+    },
+    {
+      id: "jobNumber",
+      header: "Job Number",
+      priority: "secondary",
+      cell: (row) => row.job_number ?? "—",
     },
     {
       id: "po",
@@ -504,6 +511,11 @@ function JobSheetsIndex() {
                       <span className="font-medium">{row.number}</span>
                       <JobSheetStatusBadge status={row.status} />
                     </span>
+                    {row.job_number && (
+                      <span className="mt-1 block text-xs text-muted-foreground">
+                        Job Number {row.job_number}
+                      </span>
+                    )}
                     <span className="mt-1 block text-xs text-muted-foreground">
                       {formatCurrencyAmount(row.total_amount, row.currency)} ·{" "}
                       {row.po_number ?? row.client_order_number ?? "No PO supplied"}

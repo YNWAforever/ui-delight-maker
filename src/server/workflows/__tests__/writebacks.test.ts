@@ -860,7 +860,7 @@ describe("workflow writebacks", () => {
       );
     });
 
-    it("parks a quote draft run when the draft asks for a send approval", async () => {
+    it("leaves the quote editable for business unit selection before send approval", async () => {
       mocks.getAgentRunForUpdateMock.mockResolvedValue({
         workflow_type: "draft_quote",
         id: "run-p3",
@@ -892,15 +892,12 @@ describe("workflow writebacks", () => {
           create_send_approval: true,
           confidence_score: 0.73,
         }),
-      ).resolves.toEqual({ quoteId: "quote-p3", approvalId: "approval-p3" });
+      ).resolves.toEqual({ quoteId: "quote-p3", approvalId: null });
 
-      expect(mocks.createApprovalMock).toHaveBeenCalledWith(
-        expect.objectContaining({ approval_type: "quote_send" }),
-        mocks.fakeDb,
-      );
+      expect(mocks.createApprovalMock).not.toHaveBeenCalled();
       expect(mocks.updateAgentRunResultMock).toHaveBeenCalledWith(
         "run-p3",
-        expect.objectContaining({ status: "waiting_approval", human_review_required: true }),
+        expect.objectContaining({ status: "completed", human_review_required: false }),
         mocks.fakeDb,
       );
     });

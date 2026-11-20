@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
 import {
@@ -64,7 +64,7 @@ import { getLifecycleLabel } from "@/lib/status-labels";
 import { userById } from "@/lib/users";
 import type { AccountContact, RelationshipSignal } from "@/lib/types";
 import type { AccountTimelineEntry, RelationshipSignalType } from "@/lib/relationship/types";
-import { triggerRelationshipIntelligence } from "@/server-functions/accounts";
+import { triggerRelationshipIntelligence, updateAccount } from "@/server-functions/accounts";
 import { getCompanyWorkspaceRead } from "@/server-functions/company-workspace";
 import { createAccountContact, updateAccountContact } from "@/server-functions/contacts";
 import { dismissRelationshipSignalFn } from "@/server-functions/relationship-signals";
@@ -139,6 +139,61 @@ const COMPANY_WORKSPACE_TABS = [
  * (IF-D1-10), so a real `profiles.id` never resolves through it. Reporting "Unassigned" for
  * an account that genuinely has an owner is the lie this avoids.
  */
+function ClientCodeField({
+  value,
+  onSave,
+}: {
+  value: string;
+  onSave: (code: string) => Promise<void>;
+}) {
+  const [code, setCode] = useState(value);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving || code.trim() === value) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await onSave(code);
+      toast.success("Client Code saved");
+    } catch (error) {
+      setError(toSafeErrorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form className="space-y-1.5" onSubmit={(event) => void save(event)}>
+      <Label htmlFor="account-client-code">Client Code</Label>
+      <div className="flex items-center gap-2">
+        <Input
+          id="account-client-code"
+          value={code}
+          maxLength={100}
+          disabled={saving}
+          onChange={(event) => setCode(event.target.value)}
+        />
+        <Button
+          size="sm"
+          variant="outline"
+          type="submit"
+          disabled={saving || code.trim() === value}
+        >
+          {saving ? "Saving…" : "Save"}
+        </Button>
+      </div>
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
 function ownerLabel(profileId: string | null | undefined): string {
   if (!profileId) return "Unassigned";
   return userById(profileId)?.name ?? "Assigned (name unavailable)";
@@ -528,6 +583,20 @@ function AccountDetailRoute() {
                     label="Lifecycle stage"
                     value={<LifecycleBadge stage={account.lifecycle_stage} />}
                   />
+                  {workspaceReadQuery.data.canUpdateAccount ? (
+                    <ClientCodeField
+                      key={`${account.id}:${account.client_code ?? ""}`}
+                      value={account.client_code ?? ""}
+                      onSave={async (clientCode) => {
+                        await updateAccount({
+                          data: { id: account.id, updates: { client_code: clientCode } },
+                        });
+                        await refreshAccount("account_profile");
+                      }}
+                    />
+                  ) : (
+                    <SummaryRow label="Client Code" value={account.client_code ?? "Not set"} />
+                  )}
                   <SummaryRow label="Tier" value={account.tier ?? "Unassigned"} />
                   <SummaryRow label="Industry" value={account.industry ?? "Unassigned"} />
                   <SummaryRow label="Region" value={account.region ?? "Unassigned"} />

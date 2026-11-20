@@ -46,7 +46,7 @@ import { crmQueryKeys } from "@/lib/query-keys";
 import { routeQueryOptions } from "@/lib/route-query";
 import { useIsExactPath } from "@/lib/routing-utils";
 import type { ReassignmentInventory } from "@/server/admin/reassignment.server";
-import { inviteUsers } from "@/server-functions/admin-invitations";
+import { inviteUsers, resendUserInvitation } from "@/server-functions/admin-invitations";
 import {
   changeAdminUserRoleFn,
   deactivateAdminUserWithReassignmentFn,
@@ -442,12 +442,10 @@ function AdminPeopleIndex() {
         actorRole={profile?.role}
         onSubmit={async (invitations) => {
           const result = await inviteUsers({ data: { invitations } });
-          // The route no longer toasts "Invitation batch processed" unconditionally. The
-          // dialog reports what the server said about delivery, and a batch whose email was
-          // never dispatched must not produce two independent success signals.
-          await refreshPeople();
+          void refreshPeople().catch(() => {});
           return result;
         }}
+        onRefreshLink={(invitationId) => resendUserInvitation({ data: { invitationId } })}
       />
 
       <UserRoleDialog

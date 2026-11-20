@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchDraft } from "@/hooks/use-search-draft";
 import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, Outlet, useNavigate, useRouter } from "@tanstack/react-router";
@@ -240,6 +240,8 @@ function QuotesIndex() {
   const activeQuery = search.q;
 
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+  const duplicateKeys = useRef(new Map<string, string>());
+  const duplicateLock = useRef(false);
 
   /**
    * The search box is committed to the URL, not held locally, because `listQuotesPage`
@@ -308,22 +310,23 @@ function QuotesIndex() {
    * is one of `editableQuoteUpdateColumns`, so a duplicate is a create plus an update, both
    * capability-checked server side.
    *
-   * `number` is deliberately not copied. It is not unique in the schema, so cloning it
-   * would put two different quotes on screen under one reference; the copy is a fresh draft
-   * and gets its number when it is issued, exactly like every other quote the builder
-   * creates.
+   * The new draft receives its own quotation number from the create command.
    *
    * The parent link is reported separately because it is a second write: a user who holds
    * `quotes.create` but not `quotes.update` still gets their copy, and is told the lineage
    * is missing rather than being shown an unqualified success.
    */
   const duplicateQuote = async (source: Quote) => {
-    if (duplicatingId) return;
+    if (duplicateLock.current) return;
+    duplicateLock.current = true;
     setDuplicatingId(source.id);
 
     try {
+      const idempotencyKey = duplicateKeys.current.get(source.id) ?? crypto.randomUUID();
+      duplicateKeys.current.set(source.id, idempotencyKey);
       const copy = await createQuote({
         data: {
+          idempotencyKey,
           lead_id: source.lead_id,
           client_id: source.client_id,
           contact_id: source.contact_id,
@@ -337,6 +340,7 @@ function QuotesIndex() {
           cover_text: source.cover_text,
           assumptions: source.assumptions,
           payment_terms: source.payment_terms,
+          terms_and_conditions: source.terms_and_conditions ?? null,
           line_items: toQuoteCommercialLineItems(source.line_items),
           total_value: source.total_value,
         },
@@ -363,9 +367,11 @@ function QuotesIndex() {
       );
 
       await navigate({ to: "/quotes/$id", params: { id: copy.id } });
+      duplicateKeys.current.delete(source.id);
     } catch (error) {
       toast.error(toSafeErrorMessage(error));
     } finally {
+      duplicateLock.current = false;
       setDuplicatingId(null);
     }
   };

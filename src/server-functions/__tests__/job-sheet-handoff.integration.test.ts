@@ -264,7 +264,7 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
     expect(after.canUpdateInvoiceByPortion[read.portions[0].id]).toBe(false);
   });
   it.runIf(hasDatabase)(
-    "records an explicit no-PO handoff and accepts a reconciled sheet",
+    "keeps a manual job number in the handoff and locks it on acceptance",
     async () => {
       const id = await seedJobSheet();
       const repository = await import("@/server/repositories/job-sheets");
@@ -274,6 +274,7 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
             id: string,
             input: {
               accountingOwner: string;
+              jobNumber?: string;
               poNumber: string | null;
               noPoReason: string | null;
               clientOrder: string | null;
@@ -288,6 +289,7 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
         id,
         {
           accountingOwner: actorId,
+          jobNumber: " 00073-HK ",
           poNumber: null,
           noPoReason: "The client does not issue purchase orders for this service.",
           clientOrder: null,
@@ -298,6 +300,22 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
       const accepted = await acceptJobSheet(id, { accepted_by: actorId });
       expect(accepted.status).toBe("accepted");
       expect(accepted.no_po_reason).toMatch(/does not issue purchase orders/);
+      const reopened = await repository.getJobSheetOperationsRead(id);
+      expect(reopened.jobSheet.job_number).toBe("00073-HK");
+      await expect(
+        updateHeader!(
+          id,
+          {
+            accountingOwner: actorId,
+            jobNumber: "Changed",
+            poNumber: null,
+            noPoReason: reopened.jobSheet.no_po_reason ?? null,
+            clientOrder: null,
+            billingInstructions: reopened.jobSheet.special_billing_instructions ?? null,
+          },
+          actorId,
+        ),
+      ).rejects.toThrow(/locked/i);
       const activity = await db().query(
         "select action from job_sheet_activity where job_sheet_id=$1 order by created_at desc limit 1",
         [id],
