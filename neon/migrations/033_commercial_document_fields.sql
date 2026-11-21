@@ -15,6 +15,7 @@ on conflict (year) do update
 set last_number = greatest(quote_number_years.last_number, excluded.last_number);
 
 alter table quotes add column if not exists number_generated boolean not null default false
+  constraint quotes_number_generated_check
   check (not number_generated or (number is not null and number ~ '^Q[0-9]{9}$' and right(number, 5) <> '00000'));
 create unique index if not exists quotes_generated_number_unique on quotes (number)
   where number_generated;
