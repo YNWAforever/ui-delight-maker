@@ -6,7 +6,7 @@
  * signed-out area still redirects. No credentials are used and no POST is sent.
  *
  * Usage:
- *   bun scripts/clientops/smoke-production.ts --expect <40-hex> [--base https://…]
+ *   bun scripts/clientops/smoke-production.ts --expect <40-hex> [--base https://?因
  */
 import { PRODUCTION_ORIGIN } from "./release-production";
 
@@ -83,12 +83,21 @@ export async function runSmoke(io: SmokeIo, config: SmokeConfig): Promise<Check[
   );
 
   for (const path of ["/quotes", "/job-sheets", "/admin"]) {
-    const response = await io.fetch(`${config.baseUrl}${path}`, { redirect: "manual" });
-    const location = response.headers.get("location") ?? "";
+    // Routes first canonicalise to their own URL (adding default query) and then redirect to
+    // /login, so a single manual hop would mistake the canonicalisation for a broken guard.
+    let url = `${config.baseUrl}${path}`;
+    let status = 0;
+    for (let hop = 0; hop < 4; hop += 1) {
+      const response = await io.fetch(url, { redirect: "manual" });
+      status = response.status;
+      const next = response.headers.get("location");
+      if (status < 300 || status >= 400 || !next) break;
+      url = new URL(next, url).toString();
+    }
     record(
       `signed-out redirect ${path}`,
-      response.status >= 300 && response.status < 400 && /\/login(?:[/?]|$)/.test(location),
-      `HTTP ${response.status} -> ${location || "no location"}`,
+      new URL(url).pathname.startsWith("/login"),
+      `ended at ${status} ${url}`,
     );
   }
 
