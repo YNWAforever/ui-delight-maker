@@ -157,41 +157,43 @@ export function AppSidebar({
       </SidebarHeader>
 
       <SidebarContent>
-        {renderGroup("Workspace", todayItems)}
-        {favorites.length > 0
-          ? renderGroup(
-              "Favorites",
-              favorites.map((favorite) => ({
-                title: favorite.label,
-                url: favorite.href,
-                icon: Star,
-              })),
-            )
-          : null}
-        {renderGroup("Acquire", acquireItems)}
-        {renderGroup("Convert", convertItems)}
-        {renderGroup("Deliver", deliverItems)}
-        {renderGroup("Retain & Grow", retainItems)}
-        {renderGroup("Operate", operateItems)}
-        {adminNavigation.length > 0 ? (
-          <>
-            {/* A rule rather than a group heading: one entry does not need a section
+        <nav aria-label="Primary" className="flex flex-col gap-2">
+          {renderGroup("Workspace", todayItems)}
+          {favorites.length > 0
+            ? renderGroup(
+                "Favorites",
+                favorites.map((favorite) => ({
+                  title: favorite.label,
+                  url: favorite.href,
+                  icon: Star,
+                })),
+              )
+            : null}
+          {renderGroup("Acquire", acquireItems)}
+          {renderGroup("Convert", convertItems)}
+          {renderGroup("Deliver", deliverItems)}
+          {renderGroup("Retain & Grow", retainItems)}
+          {renderGroup("Operate", operateItems)}
+          {adminNavigation.length > 0 ? (
+            <>
+              {/* A rule rather than a group heading: one entry does not need a section
                 label, but admin still needs separating from workflow navigation. */}
-            <SidebarSeparator />
-            {renderGroup(null, [
-              {
-                title: "Admin workspace",
-                // Point at the first destination this actor is permitted to open so the
-                // entry never lands on a page their capabilities exclude.
-                url: adminNavigation[0].href,
-                icon: UserCog,
-                // Keep the entry highlighted across every /admin/* sub-page, which the
-                // AdminShell sidebar then navigates.
-                activePath: "/admin",
-              },
-            ])}
-          </>
-        ) : null}
+              <SidebarSeparator />
+              {renderGroup(null, [
+                {
+                  title: "Admin workspace",
+                  // Point at the first destination this actor is permitted to open so the
+                  // entry never lands on a page their capabilities exclude.
+                  url: adminNavigation[0].href,
+                  icon: UserCog,
+                  // Keep the entry highlighted across every /admin/* sub-page, which the
+                  // AdminShell sidebar then navigates.
+                  activePath: "/admin",
+                },
+              ])}
+            </>
+          ) : null}
+        </nav>
       </SidebarContent>
 
       <SidebarFooter>

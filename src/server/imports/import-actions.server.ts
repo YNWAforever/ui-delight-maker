@@ -1,6 +1,5 @@
 import type { ImportRow } from "@/lib/csv-import";
 import { addMonthsToDateString } from "@/lib/engagement-utils";
-import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { query, queryOne, type Queryable } from "@/server/db/neon.server";
 import { authorizeImportRow, type ImportWriteEffect } from "./authorize-row.server";
 import {

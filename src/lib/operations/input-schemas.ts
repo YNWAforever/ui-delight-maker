@@ -321,3 +321,65 @@ export const AcceptQuoteSchema = IdSchema.extend({
   }),
   idempotencyKey: UuidSchema.optional(),
 });
+
+const LEAD_STATUSES = ["new", "qualified", "replied", "quoted", "approved", "won", "lost"] as const;
+const LEAD_SOURCES = [
+  "website",
+  "whatsapp",
+  "email",
+  "linkedin",
+  "csv",
+  "event",
+  "manual",
+] as const;
+
+/** Blank optional text from a form is stored as null, not as an empty string. */
+const optionalLeadText = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .nullish()
+    .transform((value) => (value ? value : null));
+
+export const CreateLeadSchema = z.strictObject({
+  company_name: z.string().trim().min(1).max(255),
+  source: z.enum(LEAD_SOURCES).nullish(),
+  enquiry_text: optionalLeadText(10_000),
+  contact_name: optionalLeadText(255),
+  contact_email: optionalLeadText(320).refine(
+    (value) => value === null || z.email().safeParse(value).success,
+    "Enter a valid email address",
+  ),
+  contact_phone: optionalLeadText(64),
+  assigned_to: ProfileIdSchema.nullish(),
+  contact_id: optionalId,
+  account_id: optionalId,
+  source_campaign_id: optionalId,
+  campaign_member_id: optionalId,
+});
+
+/**
+ * Field edits only. Status changes go through MoveLeadStageSchema so every transition writes its
+ * activity log; agent qualification data is written by workflow writebacks, never by a browser.
+ */
+export const UpdateLeadSchema = z.strictObject({
+  id: UuidSchema,
+  updates: z
+    .strictObject({
+      assigned_to: ProfileIdSchema.nullable(),
+      lead_score: z.number().int().min(0).max(100),
+      contact_id: UuidSchema.nullable(),
+      account_id: UuidSchema.nullable(),
+      source_campaign_id: UuidSchema.nullable(),
+      campaign_member_id: UuidSchema.nullable(),
+    })
+    .partial()
+    .refine((updates) => Object.keys(updates).length > 0, "No lead fields to update"),
+});
+
+export const MoveLeadStageSchema = z.strictObject({
+  id: UuidSchema,
+  status: z.enum(LEAD_STATUSES),
+  reason: z.string().trim().max(2_000).optional(),
+});

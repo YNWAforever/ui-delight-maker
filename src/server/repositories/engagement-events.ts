@@ -1,13 +1,6 @@
 import { query, transaction } from "@/server/db/neon.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
-import {
-  domainOperation,
-  insertDomainRow,
-  updateDomainRow,
-  readDomainRows,
-  requireDomainRow,
-  pickColumns,
-} from "./domain-sql";
+import { domainOperation, insertDomainRow, readDomainRows, pickColumns } from "./domain-sql";
 
 import type { ChannelIdentity, EngagementEvent } from "@/lib/types";
 

@@ -6,7 +6,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { crmQueryKeys } from "@/lib/query-keys";
-import type { Engagement } from "@/lib/types";
+import type { Engagement, RenewalReadRow } from "@/lib/types";
 
 /**
  * The half of the `/renewals` repaint fix that lives in this panel.
@@ -70,7 +70,7 @@ vi.mock("@/server-functions/client-contacts", () => ({ getClientContacts: vi.fn(
 
 import { RenewalsPreviewPanel } from "../renewals-preview-panel";
 
-const engagement: Engagement & { client_company_name: string; product_name: string } = {
+const engagement: Engagement & RenewalReadRow = {
   id: "eng-1",
   client_id: "client-1",
   product_id: "prod-1",
@@ -91,6 +91,7 @@ const engagement: Engagement & { client_company_name: string; product_name: stri
   created_at: "2026-01-01T00:00:00.000Z",
   updated_at: "2026-01-01T00:00:00.000Z",
   client_company_name: "Harbour Foods",
+  client_tier: null,
   product_name: "Social retainer",
 };
 

@@ -7,8 +7,8 @@ import {
   useRouter,
   useRouterState,
   HeadContent,
+  ScriptOnce,
   Scripts,
-  redirect,
 } from "@tanstack/react-router";
 
 import { getAppShellRead } from "@/server-functions/app-shell";
@@ -19,6 +19,7 @@ import { routeQueryOptions } from "@/lib/route-query";
 import type { RouterContext } from "@/router";
 
 import appCss from "../styles.css?url";
+import bodyFontUrl from "../assets/fonts/plus-jakarta-sans/plus-jakarta-sans-latin-wght-normal.woff2?url";
 
 const AuthenticatedAppShell = lazy(() =>
   import("@/components/authenticated-app-shell").then((module) => ({
@@ -117,7 +118,20 @@ export const Route = createRootRouteWithContext<RouterContext>()({
       { title: "Fimmick ClientOps" },
       { name: "description", content: "Lead follow-up client operations workspace" },
     ],
-    links: [{ rel: "stylesheet", href: appCss }],
+    links: [
+      // The latin upright face is what every page's text renders in. Preloading it starts the
+      // download with the HTML instead of after the stylesheet has been fetched and parsed.
+      // It is the exact file font.css references, so Vite emits one hashed URL for both.
+      {
+        rel: "preload",
+        href: bodyFontUrl,
+        as: "font",
+        type: "font/woff2",
+        crossOrigin: "anonymous",
+      },
+      { rel: "stylesheet", href: appCss },
+      { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
+    ],
   }),
   shellComponent: RootShell,
   component: RootComponent,
@@ -129,12 +143,12 @@ function RootShell({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        <script
-          dangerouslySetInnerHTML={{
-            __html:
-              "try{var t=localStorage.getItem('theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches)){document.documentElement.classList.add('dark')}}catch(e){}",
-          }}
-        />
+        {/* ScriptOnce stamps the request's CSP nonce and removes itself before hydration. */}
+        <ScriptOnce>
+          {
+            "try{var t=localStorage.getItem('theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches)){document.documentElement.classList.add('dark')}}catch(e){}"
+          }
+        </ScriptOnce>
         <HeadContent />
       </head>
       <body>

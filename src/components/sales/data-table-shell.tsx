@@ -12,6 +12,10 @@ import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/compon
 import { rowControlName } from "@/lib/row-label";
 import { cn } from "@/lib/utils";
 
+import { COLUMN_PRIORITY_CLASS, type ColumnPriority } from "./column-priority";
+
+export { COLUMN_PRIORITY_CLASS };
+
 /**
  * The one record table for every workspace list.
  *
@@ -29,7 +33,7 @@ import { cn } from "@/lib/utils";
  * has no viewport, so any JS width check renders one set of columns during SSR and a
  * different set on hydration — a visible column swap on every first paint.
  */
-export type ColumnPriority = "primary" | "secondary" | "tertiary";
+export type { ColumnPriority };
 
 export type ColumnDef<T> = {
   /** Stable id. Also the value handed back to `sort.onChange`. */
@@ -81,18 +85,6 @@ export type DataTableShellProps<T> = {
   /** Finance-heavy detail tables ONLY. Everywhere else, prune columns by priority. */
   allowHorizontalScroll?: boolean;
   className?: string;
-};
-
-/**
- * Exported because `LoadingSkeleton` has to reserve exactly the columns this table will
- * end up showing at every breakpoint. A second copy of these classes in the skeleton
- * would drift the first time a priority changes, and the symptom would be a column
- * appearing or vanishing on load — the layout shift the skeleton exists to prevent.
- */
-export const COLUMN_PRIORITY_CLASS: Record<ColumnPriority, string> = {
-  primary: "",
-  secondary: "hidden md:table-cell",
-  tertiary: "hidden lg:table-cell",
 };
 
 /**

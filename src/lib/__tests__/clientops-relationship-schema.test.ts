@@ -199,7 +199,6 @@ describe("getClientOpsSchemaMigrationDecision", () => {
       "utf8",
     );
     const types = readFileSync(new URL("../types.ts", import.meta.url), "utf8");
-    const mockData = readFileSync(new URL("../mock-data.ts", import.meta.url), "utf8");
     const settings = readFileSync(new URL("../../routes/settings.tsx", import.meta.url), "utf8");
 
     expect(seedData).toContain('role: "client_success"');
@@ -207,7 +206,6 @@ describe("getClientOpsSchemaMigrationDecision", () => {
     expect(types.replace(/\s+/g, " ")).toContain(
       '"super_admin" | "admin" | "manager" | "sales" | "client_success" | "accounting" | "read_only"',
     );
-    expect(mockData).not.toContain('role: "cs"');
     expect(settings).not.toContain('value="cs"');
   });
 

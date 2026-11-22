@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createFileRoute, Link, Outlet, useNavigate, useRouter } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus, Sparkles, Upload } from "lucide-react";
@@ -486,10 +486,23 @@ function NewLeadDialog({
    * second lead. The flag closes both holes.
    */
   const [submitting, setSubmitting] = useState(false);
+  /**
+   * Required-field errors are rendered inline and wired to their inputs with
+   * `aria-invalid`/`aria-describedby`; a toast alone is transient and is not tied to the field
+   * a screen-reader or keyboard user has to fix.
+   */
+  const [errors, setErrors] = useState<{ company?: string; contact?: string }>({});
+  const companyRef = useRef<HTMLInputElement>(null);
+  const contactRef = useRef<HTMLInputElement>(null);
 
   const submit = async () => {
     if (submitting) return;
-    if (!company.trim() || !contact.trim()) {
+    const nextErrors: { company?: string; contact?: string } = {};
+    if (!company.trim()) nextErrors.company = "Enter the company name.";
+    if (!contact.trim()) nextErrors.contact = "Enter the contact name.";
+    setErrors(nextErrors);
+    if (nextErrors.company || nextErrors.contact) {
+      (nextErrors.company ? companyRef : contactRef).current?.focus();
       toast.error("Company and contact name are required.");
       return;
     }
@@ -507,6 +520,7 @@ function NewLeadDialog({
       setContact("");
       setEmail("");
       setEnquiry("");
+      setErrors({});
     } catch (error) {
       toast.error(toSafeErrorMessage(error));
     } finally {
@@ -531,35 +545,67 @@ function NewLeadDialog({
         <DialogHeader>
           <DialogTitle>New lead</DialogTitle>
           <DialogDescription>
-            The Qualification Agent will pick it up automatically.
+            The Qualification Agent will pick it up automatically. Fields marked * are required.
           </DialogDescription>
         </DialogHeader>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="sm:col-span-2">
             <Label htmlFor="new-lead-company" className="text-xs">
               Company
+              <span aria-hidden="true" className="text-destructive">
+                {" "}
+                *
+              </span>
             </Label>
             <Input
+              ref={companyRef}
               id="new-lead-company"
               name="company"
               autoComplete="organization"
+              aria-required="true"
+              aria-invalid={errors.company ? true : undefined}
+              aria-describedby={errors.company ? "new-lead-company-error" : undefined}
               className="mt-1"
               value={company}
-              onChange={(e) => setCompany(e.target.value)}
+              onChange={(e) => {
+                setCompany(e.target.value);
+                if (errors.company) setErrors((current) => ({ ...current, company: undefined }));
+              }}
             />
+            {errors.company ? (
+              <p id="new-lead-company-error" className="mt-1 text-xs text-destructive">
+                {errors.company}
+              </p>
+            ) : null}
           </div>
           <div>
             <Label htmlFor="new-lead-contact" className="text-xs">
               Contact name
+              <span aria-hidden="true" className="text-destructive">
+                {" "}
+                *
+              </span>
             </Label>
             <Input
+              ref={contactRef}
               id="new-lead-contact"
               name="contact-name"
               autoComplete="name"
+              aria-required="true"
+              aria-invalid={errors.contact ? true : undefined}
+              aria-describedby={errors.contact ? "new-lead-contact-error" : undefined}
               className="mt-1"
               value={contact}
-              onChange={(e) => setContact(e.target.value)}
+              onChange={(e) => {
+                setContact(e.target.value);
+                if (errors.contact) setErrors((current) => ({ ...current, contact: undefined }));
+              }}
             />
+            {errors.contact ? (
+              <p id="new-lead-contact-error" className="mt-1 text-xs text-destructive">
+                {errors.contact}
+              </p>
+            ) : null}
           </div>
           <div>
             <Label htmlFor="new-lead-email" className="text-xs">

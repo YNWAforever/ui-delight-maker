@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AdminError } from "@/lib/admin/errors";
 import type { Queryable } from "@/server/db/neon.server";
 import type { ReassignmentDependencies } from "../reassignment.server";
 import {

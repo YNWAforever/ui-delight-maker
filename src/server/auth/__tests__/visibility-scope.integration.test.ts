@@ -1,11 +1,8 @@
-import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { USER_ROLES, type ActorAccessContext, type PermissionOverride } from "@/lib/admin/types";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { AppSession } from "@/lib/auth/neon-auth.server";
-import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
-import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import { buildVisibilityScope, type VisibleResourceType } from "../visibility-scope.server";
 import type { RequestAuthorization } from "../authorization.server";
 

@@ -109,8 +109,14 @@ export class McpRateLimiter {
     this.now = options.now ?? Date.now;
   }
 
+  /** Keys currently tracked; exposed so the eviction bound can be tested. */
+  get size(): number {
+    return this.hits.size;
+  }
+
   allow(key: string): boolean {
     const now = this.now();
+    this.sweep(now);
     const recent = (this.hits.get(key) ?? []).filter((at) => now - at < this.windowMs);
     if (recent.length >= this.max) {
       this.hits.set(key, recent);
@@ -119,6 +125,21 @@ export class McpRateLimiter {
     recent.push(now);
     this.hits.set(key, recent);
     return true;
+  }
+
+  private lastSweepAt = 0;
+
+  /**
+   * Drop keys with no hit inside the window, at most once per window. Without it the IP-keyed
+   * pre-auth bucket grew by one entry per distinct client for the life of the instance.
+   */
+  private sweep(now: number): void {
+    if (now - this.lastSweepAt < this.windowMs) return;
+    this.lastSweepAt = now;
+    for (const [key, hits] of this.hits) {
+      const last = hits[hits.length - 1];
+      if (last === undefined || now - last >= this.windowMs) this.hits.delete(key);
+    }
   }
 
   reset(key?: string): void {

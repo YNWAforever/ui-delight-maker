@@ -26,7 +26,6 @@ import { refreshAdminCapabilityScope } from "@/lib/admin-invalidation";
 import { AdminError } from "@/lib/admin/errors";
 import { adminOrganizationSearchSchema } from "@/lib/admin/schemas";
 import { toSafeErrorMessage } from "@/lib/errors";
-import { formatCount } from "@/lib/format";
 import { crmQueryKeys } from "@/lib/query-keys";
 import { routeQueryOptions } from "@/lib/route-query";
 import type {

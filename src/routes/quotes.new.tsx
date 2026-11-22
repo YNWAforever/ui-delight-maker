@@ -511,6 +511,7 @@ function QuoteBuilder() {
                       Client
                     </Label>
                     <Input
+                      aria-label="Search clients"
                       value={clientReferences.search}
                       onChange={(event) => clientReferences.setSearch(event.target.value)}
                       placeholder="Search clients"
@@ -536,6 +537,7 @@ function QuoteBuilder() {
                       Lead
                     </Label>
                     <Input
+                      aria-label="Search leads"
                       value={leadReferences.search}
                       onChange={(event) => leadReferences.setSearch(event.target.value)}
                       placeholder="Search leads"

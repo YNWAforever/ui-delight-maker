@@ -31,7 +31,7 @@ import { csvFileName, toCsv, type CsvColumn } from "@/lib/csv";
 import type { JobSheetListItem } from "@/server/repositories/job-sheets";
 import { useIsExactPath } from "@/lib/routing-utils";
 import type { JobSheetStatus } from "@/lib/types";
-import { JOB_SHEET_STATUS_VALUES, getJobSheetStatusLabel } from "@/lib/job-sheet-editor";
+import { JOB_SHEET_STATUS_VALUES, getJobSheetStatusLabel } from "@/lib/job-sheet-status";
 import { crmQueryKeys } from "@/lib/query-keys";
 import { routeQueryOptions } from "@/lib/route-query";
 import { getJobSheetsPage } from "@/server-functions/job-sheets";

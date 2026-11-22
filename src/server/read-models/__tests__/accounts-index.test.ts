@@ -143,7 +143,7 @@ describe("accounts index read model", () => {
   });
 
   it("keeps a high-activity account page within the 102,400 byte payload budget", async () => {
-    const accounts = Array.from({ length: 100 }, (_, index) => ({
+    const accounts = Array.from({ length: 100 }, () => ({
       id: `account-`,
       name: `High activity account `,
       industry: "Marketing",

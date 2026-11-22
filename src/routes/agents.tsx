@@ -9,7 +9,6 @@ import { toast } from "sonner";
 
 import {
   AttentionQueue,
-  EmptyWorkspaceState,
   ErrorState,
   MetricStrip,
   SectionHeader,

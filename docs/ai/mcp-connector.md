@@ -77,8 +77,9 @@ Key properties:
 - **Scopes are stored per token** (`read` now, `write` reserved) and enforced on dispatch: every
   v1 tool requires the `read` scope. A future `request:write` tool requires both the scope and the
   user's write capability.
-- **Fail closed**: missing/unreadable secret, malformed token, revoked token, expired token, or
-  inactive profile all return 401 before any data read.
+- **Fail closed**: missing/unreadable secret, malformed token, revoked token, expired token,
+  inactive profile, or a token minted before the profile's `session_invalid_before` ("sign out
+  everywhere") all return 401 before any data read.
 - Protocol version is negotiated from `initialize.params.protocolVersion` and the connector speaks
   `2025-06-18`, `2025-03-26`, and `2024-11-05`; an unsupported repeated `MCP-Protocol-Version`
   header is rejected with 400.
@@ -118,7 +119,7 @@ Deliberately not in v1: quote list (per-row linked-record redaction), agent-run/
 | --- | --- |
 | Token theft from DB | 256-bit random token, only SHA-256 stored; prefix stored for identification; raw value shown once |
 | Token leakage in logs | never logged; only token id/prefix; request bodies are not written to the audit table |
-| Stolen/leaked token | revoke in Account → Agent connector (immediate); expiry 30/90/365 days or never |
+| Stolen/leaked token | revoke in Account → Agent connector (immediate); "sign out everywhere" also ends every older token; expiry 30/90/365 days or never |
 | Over-broad access | token acts as its owner with the owner's current role and overrides; deactivation/role change applies next call |
 | Prompt injection making the agent exfiltrate data | read tools only read what the owner can see; no write/send/export tools; operator guidance to scope tokens per task; audit trail enables review |
 | Prompt injection making the agent write | write tools only create `pending` proposals; a human with `approvals.decide` decides; execution re-checks the approver's capability |

@@ -124,11 +124,6 @@ User forbids all Supabase functions. Storage, ownership and authentication use N
 
 Eight domain tables are registered in migration022; contacts use `account_contacts`, profile IDs are text, and all domain BFF reads use the existing visibility/capability policy. Preserve transaction, parent-link authorization and write allowlists. See [migration and evidence](docs/audit-fixes/2026-09-27/neon-only-2026-10-03.md). Historical data equivalence is unverified; no source import is authorized by this change.
 
-`src/lib/mock-data.ts` (1689 lines) has zero importers, but it is not free-standing: the test
-`src/lib/__tests__/clientops-relationship-schema.test.ts` reads it off disk with `readFileSync`
-to assert the stale `role: "cs"` value never reappears. Deleting the file means dropping that
-assertion in the same change, or the test throws.
-
 ## 2026-09-27 audit remediation
 
 The task and CO-01–CO-30 matrix lives in `docs/audit-fixes/2026-09-27/status.md`. Release and rollback steps, blocked external gates, and role UAT are in the adjacent `release-checklist.md`, `operations-runbook.md`, and `uat-results.md`. `/api/build` returns only a validated deployment commit SHA or null. Do not treat a local pure Vite build as migration, preview, or production evidence.

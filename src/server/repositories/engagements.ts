@@ -235,27 +235,9 @@ export type RenewalsReadFilters = {
   limit?: number;
 };
 
-export type RenewalReadRow = Pick<
-  Engagement,
-  | "id"
-  | "client_id"
-  | "product_id"
-  | "owner"
-  | "value"
-  | "billing_period"
-  | "start_date"
-  | "renewal_date"
-  | "status"
-  | "health_score"
-  | "renewal_risk"
-  | "risk_reasoning"
-  | "next_action"
-  | "last_touch_at"
-> & {
-  client_company_name: string;
-  client_tier: string | null;
-  product_name: string;
-};
+import type { RenewalReadRow } from "@/lib/types";
+
+export type { RenewalReadRow };
 
 export type ActiveProductSummary = { id: string; name: string; category: string | null };
 

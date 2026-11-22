@@ -22,10 +22,8 @@ import { toSafeErrorMessage } from "@/lib/errors";
 import { formatCount, formatPercentPoints } from "@/lib/format";
 import { formatCurrencyTotals } from "@/lib/money";
 import { crmQueryKeys } from "@/lib/query-keys";
+import { DEFAULT_RANGE, DEFAULT_REPORT, REPORT_IDS } from "@/lib/report-catalogue";
 import {
-  DEFAULT_RANGE,
-  DEFAULT_REPORT,
-  REPORT_IDS,
   REPORT_RANGES,
   REPORT_SPECS,
   buildReportSeries,

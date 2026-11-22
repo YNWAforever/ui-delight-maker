@@ -15,6 +15,7 @@ function fontStack(selector: string, token: string): string[] {
 
 describe("typeface", () => {
   it("keeps the public and print typeface outside the authenticated theme", () => {
+    expect(css).not.toContain("@neondatabase/auth-ui");
     expect(fontStack(":root", "--document-font-sans")[0]).toBe("Plus Jakarta Sans");
     expect(fontStack(":root", "--app-font-sans")).toEqual(["var(--document-font-sans)"]);
   });

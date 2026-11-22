@@ -9,7 +9,7 @@
  * Docs: https://vercel.com/docs/build-output-api/v3
  */
 
-import { mkdirSync, cpSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdirSync, cpSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -25,6 +25,9 @@ const FUNC_DIR = resolve(VERCEL_OUTPUT, "functions", "index.func");
 console.log("Copying dist/client → .vercel/output/static ...");
 mkdirSync(STATIC_DIR, { recursive: true });
 cpSync(resolve(root, "dist", "client"), STATIC_DIR, { recursive: true });
+// Vite's build manifest maps every source path (e.g. /vercel/path0/src/…) to its chunk. The bundle
+// budget check reads it from dist/; nothing in the browser does, so it must not be public.
+rmSync(resolve(STATIC_DIR, ".vite"), { recursive: true, force: true });
 
 // ── 1b. Patch dist/server/server.js when needed ───────────────────────────
 // TanStack Start v1.167.x emitted a server bundle where createServerFn only
@@ -253,6 +256,16 @@ writeFileSync(
 );
 
 // ── 3. Routing config ─────────────────────────────────────────────────────
+const SECURITY_HEADERS = {
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy":
+    "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()",
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Resource-Policy": "same-origin",
+};
+
 console.log("Writing .vercel/output/config.json ...");
 writeFileSync(
   resolve(VERCEL_OUTPUT, "config.json"),
@@ -269,13 +282,13 @@ writeFileSync(
           // Catch-all response headers for every route (static and SSR). `continue: true` keeps
           // normal routing intact; embedding protection matters because the app renders
           // authenticated CRM data and must not be frameable cross-origin.
+          //
+          // Content-Security-Policy is deliberately absent here: the SSR handler sends the full
+          // policy with a per-request script nonce (src/lib/security/csp-nonce.ts), and a second
+          // static CSP header would be enforced alongside it. X-Frame-Options keeps every
+          // response, HTML or not, out of frames.
           src: "/(.*)",
-          headers: {
-            "Content-Security-Policy": "frame-ancestors 'none'",
-            "X-Frame-Options": "DENY",
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "strict-origin-when-cross-origin",
-          },
+          headers: SECURITY_HEADERS,
           continue: true,
         },
         { handle: "filesystem" },

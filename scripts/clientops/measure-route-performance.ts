@@ -133,7 +133,6 @@ export function runRoutePerformanceMeasurement(
 ) {
   const measurements =
     mode === "verify" ? measureRoutePerformance() : measureRoutePerformanceBaseline();
-  const failingMeasurements = measurements.filter((measurement) => measurement.failures.length > 0);
   const browserMeasurements = measureRouteBrowserScenarios();
 
   writeOutput(

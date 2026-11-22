@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouterState } from "@tanstack/react-router";
 
-import { LoadingSkeleton } from "@/components/sales/states";
+import { LoadingSkeleton } from "@/components/sales/loading-skeleton";
 import { cn } from "@/lib/utils";
 import { workspaceForPath } from "@/lib/workspace-access";
 

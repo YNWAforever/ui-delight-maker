@@ -1,11 +1,4 @@
-import type {
-  ActivityLog,
-  Client,
-  ClientContact,
-  Engagement,
-  Quote,
-  RenewalRisk,
-} from "@/lib/types";
+import type { Client, ClientContact, Engagement, Quote, RenewalRisk } from "@/lib/types";
 import { serializeActivityLog, type SerializableActivityLog } from "@/lib/serializable";
 import { queryOne } from "@/server/db/neon.server";
 import { classifyDatabaseFailure, type DatabaseFailureKind } from "@/server/db/postgres-error";

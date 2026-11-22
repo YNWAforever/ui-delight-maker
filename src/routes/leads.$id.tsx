@@ -30,7 +30,7 @@ import { describeTriggerFailure, toSafeErrorMessage } from "@/lib/errors";
 import { formatCurrencyAmount, formatDate, formatDateTime } from "@/lib/format";
 import { getStatusLabel } from "@/lib/status-labels";
 import type { LeadStatus } from "@/lib/types";
-import { triggerLeadAgent, updateLead } from "@/server-functions/leads";
+import { moveLeadStage, triggerLeadAgent } from "@/server-functions/leads";
 import { triggerQuoteAgent } from "@/server-functions/quotes";
 import { crmQueryKeys } from "@/lib/query-keys";
 import { normalizeQualificationData } from "@/lib/workflows/qualification";
@@ -233,7 +233,7 @@ function LeadDetail() {
     setStatus(nextStatus);
     setStatusSaving(true);
     try {
-      await updateLead({ data: { id: lead.id, updates: { status: nextStatus } } });
+      await moveLeadStage({ data: { id: lead.id, status: nextStatus } });
       toast.success(`Status updated to ${getStatusLabel("leads", nextStatus).label}`);
       await invalidateLeadMutation(queryClient, lead.id, "status_change");
     } catch (error) {

@@ -54,10 +54,18 @@ export function WorkReassignmentTable({
         <table className="block w-full text-left text-sm sm:table sm:min-w-full">
           <thead className="sr-only border-b border-border text-xs text-muted-foreground sm:not-sr-only sm:table-header-group">
             <tr>
-              <th className="px-4 py-2.5 font-medium">Work area</th>
-              <th className="px-4 py-2.5 font-medium">Open records</th>
-              <th className="px-4 py-2.5 font-medium">History retained</th>
-              <th className="px-4 py-2.5 font-medium">Successor</th>
+              <th scope="col" className="px-4 py-2.5 font-medium">
+                Work area
+              </th>
+              <th scope="col" className="px-4 py-2.5 font-medium">
+                Open records
+              </th>
+              <th scope="col" className="px-4 py-2.5 font-medium">
+                History retained
+              </th>
+              <th scope="col" className="px-4 py-2.5 font-medium">
+                Successor
+              </th>
             </tr>
           </thead>
           <tbody className="block divide-y divide-border sm:table-row-group">

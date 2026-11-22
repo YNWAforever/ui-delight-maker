@@ -399,7 +399,6 @@ function ApprovalsInbox() {
     setBulk((current) => new Set(remainingBulkSelection(Array.from(current), result)));
     await queryClient.invalidateQueries({ queryKey: crmQueryKeys.approvals.all() });
   });
-  const decidingIds = review.decidingIds;
   const [refreshing, setRefreshing] = useState(false);
   const [assigningId, setAssigningId] = useState<string | null>(null);
 

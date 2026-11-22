@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -27,8 +26,6 @@ import {
   toXeroDrafts,
 } from "@/lib/job-sheet-editor";
 import { formatAcceptedValueSummary as formatAcceptedQueueValueSummary } from "@/lib/job-sheet-editor";
-
-const readRoute = (name: string) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
 
 const makePortion = (overrides: Partial<JobSheetPortion>): JobSheetPortion => ({
   id: "portion-1",

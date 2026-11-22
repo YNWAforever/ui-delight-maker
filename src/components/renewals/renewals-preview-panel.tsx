@@ -16,9 +16,9 @@ import { annualizeValue } from "@/lib/engagement-utils";
 import { describeTriggerFailure } from "@/lib/errors";
 import { formatCompactHKD, formatDate } from "@/lib/format";
 import { crmQueryKeys } from "@/lib/query-keys";
-import type { Engagement } from "@/lib/types";
+import type { Engagement, RenewalReadRow } from "@/lib/types";
 
-type RenewalRow = Engagement & { client_company_name: string; product_name: string };
+type RenewalRow = RenewalReadRow;
 
 type RenewalMutation = "score" | "touchpoint" | "renew" | "end";
 

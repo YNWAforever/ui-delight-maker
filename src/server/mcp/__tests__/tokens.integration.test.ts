@@ -172,6 +172,47 @@ describe("MCP access tokens on isolated PostgreSQL", () => {
     },
   );
 
+  it.runIf(hasDatabase)("treats tokens minted before sign-out-everywhere as revoked", async () => {
+    const before = await createMcpAccessToken({
+      profileId: OWNER,
+      name: "Pre sign-out laptop",
+      expiresInDays: null,
+    });
+    await expect(resolveMcpAccessToken(before.token)).resolves.toMatchObject({
+      profileId: OWNER,
+    });
+
+    // The same column that ends every cookie session also ends every older MCP credential. Pin
+    // the cut-off just after this token's own creation instant so the test is clock-independent.
+    await holder.pool!.query(
+      `update profiles
+          set session_invalid_before =
+            (select created_at from mcp_access_tokens where id = $2) + interval '1 millisecond'
+        where id = $1`,
+      [OWNER, before.id],
+    );
+    try {
+      await expect(resolveMcpAccessToken(before.token)).resolves.toBeNull();
+
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const after = await createMcpAccessToken({
+        profileId: OWNER,
+        name: "Post sign-out laptop",
+        expiresInDays: null,
+      });
+      await expect(resolveMcpAccessToken(after.token)).resolves.toMatchObject({
+        profileId: OWNER,
+      });
+      await expect(resolveMcpAccessToken(before.token)).resolves.toBeNull();
+      await revokeMcpAccessToken(OWNER, after.id);
+    } finally {
+      await holder.pool!.query("update profiles set session_invalid_before = null where id=$1", [
+        OWNER,
+      ]);
+      await revokeMcpAccessToken(OWNER, before.id);
+    }
+  });
+
   it.runIf(hasDatabase)("rejects a token whose profile is not active", async () => {
     const created = await createMcpAccessToken({
       profileId: SUSPENDED,

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { SidebarProvider } from "@/components/ui/sidebar";
 
@@ -212,5 +212,19 @@ describe("AppSidebar", () => {
       "/revenue-desk",
     );
     expect(screen.queryByRole("link", { name: "Today" })).toBeNull();
+  });
+
+  it("wraps the workspace links in a Primary navigation landmark", () => {
+    render(
+      <SidebarProvider>
+        <AppSidebar profile={null} onSignOut={vi.fn()} favorites={[]} />
+      </SidebarProvider>,
+    );
+
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    expect(within(nav).getByRole("link", { name: "Leads" })).toBeTruthy();
+    expect(within(nav).getByRole("link", { name: "Accounts" })).toBeTruthy();
+    // The account footer is not navigation.
+    expect(within(nav).queryByRole("button", { name: "Sign out" })).toBeNull();
   });
 });
