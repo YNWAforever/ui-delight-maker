@@ -262,6 +262,17 @@ describe("MCP tool registry", () => {
     expect(search?.inputSchema).toHaveProperty("properties.query");
   });
 
+  it("exposes no tool that could decide, approve, reject or execute an approval", () => {
+    const forbidden = /(?:approve|decide|reject|execute)/i;
+    const offenders = MCP_TOOLS.filter((tool) => forbidden.test(tool.definition.name));
+    expect(offenders.map((tool) => tool.definition.name)).toEqual([]);
+
+    // Proposals are the only write path a bot has: every write-scoped tool must be a proposal.
+    for (const tool of MCP_TOOLS.filter((candidate) => candidate.requiredScope === "write")) {
+      expect(tool.definition.name.startsWith("propose_")).toBe(true);
+    }
+  });
+
   it("rejects unknown arguments and out-of-range values for every tool", () => {
     for (const tool of MCP_TOOLS) {
       expect(tool.inputSchema.safeParse({ unexpected_argument: true }).success).toBe(false);
