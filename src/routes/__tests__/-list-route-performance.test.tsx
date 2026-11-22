@@ -15,8 +15,8 @@ const LIST_SEARCH = { page: 2, limit: 25 };
 
 const listRoutes: ListRouteContract[] = [
   {
-    name: "dashboard",
-    module: "index",
+    name: "revenue desk",
+    module: "revenue-desk",
     expectedKey: () => crmQueryKeys.dashboard(),
     search: {},
   },
@@ -121,6 +121,20 @@ describe("primary CRM list route query cache contracts", () => {
     await loader!({ context: { queryClient }, deps: { search: route.search } });
 
     expect(requestedKeys).toContainEqual(route.expectedKey());
+  });
+
+  it("fetches current overview counts with the selected queue filters on each visit", async () => {
+    const { Route } = await import("../index");
+    const deps = { kind: "approval", page: 2, weekday: 0 } as const;
+    const fetchQuery = vi.fn().mockResolvedValue({});
+    const loader = Route.options.loader;
+    if (typeof loader !== "function") throw new Error("Missing work overview loader");
+    const queryClient = new QueryClient();
+    vi.spyOn(queryClient, "fetchQuery").mockImplementation(fetchQuery);
+    await loader({ context: { queryClient }, deps } as Parameters<typeof loader>[0]);
+    expect(fetchQuery).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: crmQueryKeys.workOverview(deps), staleTime: 0 }),
+    );
   });
 
   it("deduplicates normalized URL filters while the route data is fresh", async () => {
