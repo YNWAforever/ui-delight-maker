@@ -536,7 +536,8 @@ function QuotesIndex() {
           )
         ) : (
           <ResponsiveRecordList
-            caption="Quotes"
+            breakpoint="container"
+            caption="Quotations"
             columns={columns}
             rows={rows}
             rowKey={(quote) => quote.id}

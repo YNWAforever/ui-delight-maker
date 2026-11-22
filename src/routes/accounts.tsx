@@ -570,6 +570,7 @@ function AccountsIndex() {
             )
           ) : (
             <ResponsiveRecordList
+              breakpoint="container"
               caption="Companies"
               columns={columns}
               rows={accounts}
