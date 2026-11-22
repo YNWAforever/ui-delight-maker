@@ -1,5 +1,13 @@
 import { z } from "zod";
-import type { AgentActionProposalInput } from "@/lib/agent-actions";
+import {
+  AGENT_ACTION_IDEMPOTENCY_KEY_MAX_LENGTH,
+  AGENT_ACTION_IDEMPOTENCY_KEY_MIN_LENGTH,
+  AGENT_ACTION_NOTE_MAX_LENGTH,
+  AGENT_ACTION_NOTE_MIN_LENGTH,
+  AGENT_ACTION_REFERENCE_MAX_LENGTH,
+  AGENT_ACTION_REFERENCE_MIN_LENGTH,
+  type AgentActionProposalInput,
+} from "@/lib/agent-actions";
 import { AdminError } from "@/lib/admin/errors";
 import type { AppSession } from "@/lib/auth/neon-auth.server";
 import {
@@ -444,14 +452,22 @@ const getQuoteTool: McpTool = {
 
 const proposeManualMessageSentSchema = z.strictObject({
   approval_id: idSchema,
-  reference: z.string().trim().min(3).max(255),
-  idempotency_key: z.string().trim().min(8).max(128),
+  reference: z
+    .string()
+    .trim()
+    .min(AGENT_ACTION_REFERENCE_MIN_LENGTH)
+    .max(AGENT_ACTION_REFERENCE_MAX_LENGTH),
+  idempotency_key: z
+    .string()
+    .trim()
+    .min(AGENT_ACTION_IDEMPOTENCY_KEY_MIN_LENGTH)
+    .max(AGENT_ACTION_IDEMPOTENCY_KEY_MAX_LENGTH),
 });
 
 /**
- * The only write-scoped tool: it records a `human_approvals` proposal through the supervised
- * command. The token evidence comes from the server-verified MCP context, never from the tool
- * arguments, and the command decides everything else (target state, proposer identity, dedupe).
+ * A write-scoped tool: it records a `human_approvals` proposal through the supervised command.
+ * The token evidence comes from the server-verified MCP context, never from the tool arguments,
+ * and the command decides everything else (target state, proposer identity, dedupe).
  */
 const proposeManualMessageSentTool: McpTool = {
   definition: {
@@ -477,6 +493,61 @@ const proposeManualMessageSentTool: McpTool = {
       status: result.status,
       approvalId: result.approvalId,
       targetApprovalId: result.targetApprovalId,
+      requiresApproval: result.requiresApproval,
+      message: result.message,
+    };
+  },
+};
+
+/**
+ * An ISO calendar date (`2026-11-12`, midnight UTC) or a full ISO 8601 instant. One occurrence
+ * time per touchpoint; a bare local time is rejected because the server cannot know its zone.
+ */
+const occurredAtSchema = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
+
+const proposeTouchpointNoteSchema = z.strictObject({
+  client_id: idSchema,
+  note: z.string().trim().min(AGENT_ACTION_NOTE_MIN_LENGTH).max(AGENT_ACTION_NOTE_MAX_LENGTH),
+  occurred_at: occurredAtSchema,
+  idempotency_key: z
+    .string()
+    .trim()
+    .min(AGENT_ACTION_IDEMPOTENCY_KEY_MIN_LENGTH)
+    .max(AGENT_ACTION_IDEMPOTENCY_KEY_MAX_LENGTH),
+});
+
+/**
+ * The second write-scoped tool, and the second allowlisted action: a proposal to log one
+ * touchpoint note on a client. `touchpoints` is client-scoped, so the target is a `client_id`,
+ * not an account. It writes nothing itself; approval inserts the touchpoint as the approver,
+ * through the same `createTouchpoint` repository the UI uses.
+ */
+const proposeTouchpointNoteTool: McpTool = {
+  definition: {
+    name: "propose_touchpoint_note",
+    title: "Propose touchpoint note",
+    description:
+      "Proposes logging a new touchpoint note on a client, with the date it happened. Requires the write scope: the proposal waits for a human approver and this tool never writes a touchpoint itself.",
+  },
+  inputSchema: proposeTouchpointNoteSchema,
+  requiredScope: "write",
+  async handler(context, args) {
+    const input = proposeTouchpointNoteSchema.parse(args);
+    const proposal: AgentActionProposalInput = {
+      action: "propose_touchpoint_note",
+      clientId: input.client_id,
+      note: input.note,
+      occurredAt: input.occurred_at,
+      idempotencyKey: input.idempotency_key,
+      tokenId: context.tokenId,
+      tokenName: context.tokenName,
+    };
+    const result = await proposeAgentActionCommand(context.authorization, proposal);
+    return {
+      status: result.status,
+      approvalId: result.approvalId,
+      action: proposal.action,
+      clientId: proposal.clientId,
       requiresApproval: result.requiresApproval,
       message: result.message,
     };
@@ -510,6 +581,7 @@ const listMyProposalsTool: McpTool = {
       id: proposal.id,
       action: proposal.action,
       targetApprovalId: proposal.targetApprovalId,
+      clientId: proposal.clientId,
       status: proposal.status,
       createdAt: proposal.createdAt,
       decidedAt: proposal.decidedAt,
@@ -523,7 +595,7 @@ const listMyProposalsTool: McpTool = {
  *
  * Adding a tool is one entry here: the MCP server registration, tools/list JSON Schema and the
  * protocol audit trail all read from this array. Read tools default to the `read` scope; the
- * write tool sets `requiredScope: "write"` and only creates a human approval — no tool writes a
+ * write tools set `requiredScope: "write"` and only create a human approval — no tool writes a
  * CRM record directly.
  */
 export const MCP_TOOLS: readonly McpTool[] = [
@@ -538,6 +610,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
   listTasksTool,
   getQuoteTool,
   proposeManualMessageSentTool,
+  proposeTouchpointNoteTool,
   listMyProposalsTool,
 ];
 

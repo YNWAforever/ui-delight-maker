@@ -22,11 +22,11 @@ to "what did the agent see, and what did it do with it?"
 The connector therefore ships in three layers, each independently useful and independently
 governable:
 
-| Layer | What it is | State |
-| --- | --- | --- |
-| A. Read tool surface | stateless `/api/mcp` + per-user hashed tokens + 10 read tools reusing BFF authorization | **shipped (PR #183)** |
-| B. Governed action surface | write tools as proposals or governed dispatches; in-product assistant on the same registry | next |
-| C. Intelligence core | semantic search, evals, budgets, incidents, proactive triggers, tool-call traces | after B, on top of roadmap Phase 2 |
+| Layer                      | What it is                                                                                 | State                              |
+| -------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------- |
+| A. Read tool surface       | stateless `/api/mcp` + per-user hashed tokens + 10 read tools reusing BFF authorization    | **shipped (PR #183)**              |
+| B. Governed action surface | write tools as proposals or governed dispatches; in-product assistant on the same registry | next                               |
+| C. Intelligence core       | semantic search, evals, budgets, incidents, proactive triggers, tool-call traces           | after B, on top of roadmap Phase 2 |
 
 ## 2. Honest baseline (what the AI layer cannot do yet)
 
@@ -54,7 +54,7 @@ Phase 1/2 work, so this section only names the delta that must land before agent
    deterministic counts, not model summaries.
 
 The connector must not paper over these. A read-only agent that can see accounts, leads, quotes,
-job sheets, tasks and approvals is valuable *because* it cannot write; write access without
+job sheets, tasks and approvals is valuable _because_ it cannot write; write access without
 traces, budgets and escalation would make the gaps dangerous.
 
 ## 3. Tranche A — read tool surface (shipped)
@@ -105,7 +105,7 @@ agent-run and approval detail tools (subject-level redaction), writes, browser/C
    `agent_action` rows keep their decision semantics. It runs only when an operator verifies the
    platform duration and enables `CLIENTOPS_APPROVAL_SLA_*`.
 
-### B2. Write tools as proposals (first slice shipped in PR #185)
+### B2. Write tools as proposals (first slice shipped in PR #185; touchpoint slice open)
 
 Agents never write directly. A write tool validates the target, records a normal `human_approvals`
 row with `approval_type='agent_action'`, and a person with `approvals.decide` decides it on
@@ -115,14 +115,16 @@ is always "pending approval" with the approval id — never a silent success.
 
 - first action: `record_manual_message_sent` → existing `recordManualMessageSentCommand` (records
   a send reference on an approved message request; the platform sends nothing);
-- `tidy_touchpoint_note` was evaluated and rejected as the first action: note tidy is an
-  untethered AI text transform with no supervised write target and no note-update path. The next
-  candidate is `propose_touchpoint_note` (insert-only, approver's `engagements.create`);
+- second action: `propose_touchpoint_note` → existing insert-only `createTouchpoint` repository,
+  targeting a `client_id` and gated on the approver's `engagements.create` on that client
+  (`touchpoints` is client-scoped, so there is no account-native target). `tidy_touchpoint_note`
+  stays rejected as an action of its own: note tidy is an untethered AI text transform with no note
+  update path, so the approved effect is a new touchpoint, never an edit;
 - next: `propose_agent_dispatch` (`agents.run`), then `propose_approval_decision` only after an
   explicit requester ≠ decider rule exists;
 - tokens default to read-only; the Agent connector UI can mint "read + propose writes" tokens.
-  Write scope gates the tool, `approvals.view` on the target gates proposal creation, and execution
-  re-checks the approver's capability;
+  Write scope gates the tool, the action's capability on the target gates proposal creation, and
+  execution re-checks the approver's capability;
 - design, data model and threat model: [mcp-write-proposals.md](mcp-write-proposals.md).
 
 ### B3. In-product assistant on the same registry
@@ -157,27 +159,27 @@ Sequence after B, reusing roadmap Phase 2 tables:
 
 ## 6. Prioritised backlog
 
-| Priority | Item | Why now |
-| --- | --- | --- |
-| P0 | MCP read connector (shipped) | first agent-native surface; no write risk |
-| P0 | Tool-call trace writer for n8n + MCP | prerequisite for agent observability and incident review; **shipped in Tranche B1** for MCP + governed AI; n8n dispatch/callback boundaries shipped in #188; scoped run-detail panels expose recorded evidence |
-| P0 | Approval SLA escalation writer | prerequisite for trustworthy proposals; **shipped in Tranche B1**, disabled until operator-verified runtime |
-| P1 | `mcp_write` proposals + first governed write (`record_manual_message_sent`) — shipped in PR #185 | proves the governed write path without adding an ungoverned write |
-| P1 | In-product assistant on the shared registry | user-facing value; uses same guardrails |
-| P1 | OAuth 2.1 via Neon Auth OAuth server + CIMD | web/desktop clients without long-lived tokens |
-| P1 | Prompt/model versioning + eval harness | makes AI changes attributable and reversible |
-| P2 | Semantic search + `search_crm` tool | better recall for agents and UI |
-| P2 | Budgets, incidents, proactive triggers | scale-out of governance |
+| Priority | Item                                                                                             | Why now                                                                                                                                                                                                        |
+| -------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P0       | MCP read connector (shipped)                                                                     | first agent-native surface; no write risk                                                                                                                                                                      |
+| P0       | Tool-call trace writer for n8n + MCP                                                             | prerequisite for agent observability and incident review; **shipped in Tranche B1** for MCP + governed AI; n8n dispatch/callback boundaries shipped in #188; scoped run-detail panels expose recorded evidence |
+| P0       | Approval SLA escalation writer                                                                   | prerequisite for trustworthy proposals; **shipped in Tranche B1**, disabled until operator-verified runtime                                                                                                    |
+| P1       | `mcp_write` proposals + first governed write (`record_manual_message_sent`) — shipped in PR #185 | proves the governed write path without adding an ungoverned write                                                                                                                                              |
+| P1       | In-product assistant on the shared registry                                                      | user-facing value; uses same guardrails                                                                                                                                                                        |
+| P1       | OAuth 2.1 via Neon Auth OAuth server + CIMD                                                      | web/desktop clients without long-lived tokens                                                                                                                                                                  |
+| P1       | Prompt/model versioning + eval harness                                                           | makes AI changes attributable and reversible                                                                                                                                                                   |
+| P2       | Semantic search + `search_crm` tool                                                              | better recall for agents and UI                                                                                                                                                                                |
+| P2       | Budgets, incidents, proactive triggers                                                           | scale-out of governance                                                                                                                                                                                        |
 
 ## 7. Risk register
 
-| Risk | v1 (read connector) | v2 (writes + assistant) |
-| --- | --- | --- |
-| Prompt injection via CRM text | read-only tools; no instruction execution from record content; strict token/tool allowlists | writes only as proposals; human decision; tool results framed as data |
-| Over-broad tokens | per-user tokens, current role/overrides at call time, revocable, expiring, rate-limited, audited | per-tool scopes; optional OAuth; no service tokens |
-| PII egress | only fields the user can see; audit stores no arguments/results | PII scope for contact fields; provider routing/no-training terms; demo-provenance filter |
-| Stale/cached data | direct Neon reads, `no-store`, `asOf` in envelope | `expected_version` CAS on proposals (approvals already CAS) |
-| Cost/abuse | 60 req/min per token, bounded limits, audit | budgets before dispatch, loop caps, cost attribution |
+| Risk                          | v1 (read connector)                                                                              | v2 (writes + assistant)                                                                  |
+| ----------------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| Prompt injection via CRM text | read-only tools; no instruction execution from record content; strict token/tool allowlists      | writes only as proposals; human decision; tool results framed as data                    |
+| Over-broad tokens             | per-user tokens, current role/overrides at call time, revocable, expiring, rate-limited, audited | per-tool scopes; optional OAuth; no service tokens                                       |
+| PII egress                    | only fields the user can see; audit stores no arguments/results                                  | PII scope for contact fields; provider routing/no-training terms; demo-provenance filter |
+| Stale/cached data             | direct Neon reads, `no-store`, `asOf` in envelope                                                | `expected_version` CAS on proposals (approvals already CAS)                              |
+| Cost/abuse                    | 60 req/min per token, bounded limits, audit                                                      | budgets before dispatch, loop caps, cost attribution                                     |
 
 ## 8. Metrics
 

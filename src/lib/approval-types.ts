@@ -1,4 +1,5 @@
 import type { ApprovalType } from "@/lib/types";
+import type { AgentActionType } from "@/lib/agent-actions";
 
 /**
  * What an approval request is, and what deciding it actually does.
@@ -42,9 +43,8 @@ export function approvalTypeLabel(type: string | null | undefined): string {
  *   readable in the Approvals workbench for copying and an operator may record a send
  *   reference. Neither action is a platform delivery receipt or an automatic send.
  * - `agent_action` → `applyAgentActionDecisionInTransaction`
- *   (src/server/commands/agent-action-execution.server.ts): records the proposed manual send
- *   reference on the target approved `message_send` draft through the same command a person
- *   uses. No message is sent and no delivery is claimed.
+ *   (src/server/commands/agent-action-execution.server.ts): the effect depends on the proposed
+ *   action, so it comes from `AGENT_ACTION_PROPOSED_ACTION` below rather than this map.
  * - The remaining types have no writeback that creates them today and no handler that acts on
  *   them, so they say exactly that.
  */
@@ -64,10 +64,60 @@ export const APPROVAL_PROPOSED_ACTION: Record<ApprovalType, string> = {
   cs_risk_review:
     "Approving writes the health score, renewal risk and suggested next action onto the engagement, then closes this request.",
   agent_action:
-    "Approving records the proposed manual send reference on the target approved draft and completes the handoff, then closes this proposal. ClientOps does not send the message and does not confirm delivery.",
+    "Approving executes the single action recorded on this proposal and closes it. Nothing else is written and no message is sent.",
 };
 
-export function approvalProposedAction(type: string | null | undefined): string {
+/**
+ * The per-action effect of approving an `agent_action` proposal. A proposal is only ever one of
+ * the allowlisted actions, so the reviewer reads the effect of *that* action, not a generic
+ * promise: the message variant records a send reference, the touchpoint variant inserts a row.
+ */
+const AGENT_ACTION_PROPOSED_ACTION: Record<AgentActionType, string> = {
+  record_manual_message_sent:
+    "Approving records the proposed manual send reference on the target approved draft and completes the handoff, then closes this proposal. ClientOps does not send the message and does not confirm delivery.",
+  propose_touchpoint_note:
+    "Approving inserts one new touchpoint note on the client and closes this proposal. No existing touchpoint is changed or deleted, and nothing is sent.",
+};
+
+/**
+ * The per-action effect of rejecting an `agent_action` proposal: the untouched target differs by
+ * action, and the reviewer is told which one stays as it is.
+ */
+const AGENT_ACTION_REJECTION_EFFECT: Record<AgentActionType, string> = {
+  record_manual_message_sent:
+    "Rejecting closes this proposal without executing it. The target draft still waits for a person to record the manual send.",
+  propose_touchpoint_note:
+    "Rejecting closes this proposal without inserting the note. No touchpoint is created.",
+};
+
+/** The action literal persisted in an approval's `context_data`, or null when absent. */
+export function agentActionFromContext(contextData: unknown): string | null {
+  if (!contextData || typeof contextData !== "object" || Array.isArray(contextData)) return null;
+  const action = (contextData as Record<string, unknown>).action;
+  return typeof action === "string" && action.trim().length > 0 ? action.trim() : null;
+}
+
+function agentActionCopy(
+  copy: Record<AgentActionType, string>,
+  action: string | null | undefined,
+): string | null {
+  if (!action) return null;
+  const actions: Record<string, string | undefined> = copy;
+  return actions[action] ?? null;
+}
+
+/**
+ * What approving does. `agentAction` is the proposal's action literal for `agent_action` rows;
+ * an unknown or missing one falls back to the generic sentence rather than inventing an effect.
+ */
+export function approvalProposedAction(
+  type: string | null | undefined,
+  agentAction?: string | null,
+): string {
+  if (type === "agent_action") {
+    const copy = agentActionCopy(AGENT_ACTION_PROPOSED_ACTION, agentAction);
+    if (copy) return copy;
+  }
   if (!type)
     return "Deciding records the outcome and releases the agent run that is waiting on it.";
   const actions: Record<string, string | undefined> = APPROVAL_PROPOSED_ACTION;
@@ -76,14 +126,19 @@ export function approvalProposedAction(type: string | null | undefined): string 
 
 /**
  * Rejecting is uniform apart from quote sends, which also mark the quote itself rejected
- * through `rejectQuote`.
+ * through `rejectQuote`, and agent actions, whose untouched target depends on the action.
  */
-export function approvalRejectionEffect(type: string | null | undefined): string {
+export function approvalRejectionEffect(
+  type: string | null | undefined,
+  agentAction?: string | null,
+): string {
   if (type === "quote_send") {
     return "Rejecting marks the quote rejected and closes this request. Reopening it means revising the quote and requesting approval again.";
   }
   if (type === "agent_action") {
-    return "Rejecting closes this proposal without executing it. The target draft still waits for a person to record the manual send.";
+    const copy = agentActionCopy(AGENT_ACTION_REJECTION_EFFECT, agentAction);
+    if (copy) return copy;
+    return "Rejecting closes this proposal without executing the recorded action. Nothing is written.";
   }
   return "Rejecting closes this request and releases the agent run. There is no undo.";
 }

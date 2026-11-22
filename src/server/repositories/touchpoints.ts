@@ -1,11 +1,11 @@
-import { query, transaction } from "@/server/db/neon.server";
+import { query, transaction, type Queryable } from "@/server/db/neon.server";
 import {
   touchAllActiveEngagementsForClient,
   touchEngagement,
 } from "@/server/repositories/engagements";
 import type { TouchpointNewSentiment, TouchpointNewType, TouchpointRecord } from "@/lib/types";
 
-type CreateTouchpointInput = {
+export type CreateTouchpointInput = {
   client_id: string;
   engagement_id?: string | null;
   contact_id?: string | null;
@@ -23,8 +23,15 @@ export async function listTouchpointsByClient(clientId: string, limit = 30) {
   );
 }
 
-export async function createTouchpoint(input: CreateTouchpointInput) {
-  return transaction(async (client) => {
+/**
+ * Insert one touchpoint (and its engagement touch, and the repository's own audit row).
+ *
+ * `db` composes the insert into an existing transaction — the governed agent-action executor
+ * calls it inside the approval decision so a reviewer's approval and its effect commit or roll
+ * back together. Without it the repository owns its transaction, as every other write does.
+ */
+export async function createTouchpoint(input: CreateTouchpointInput, db?: Queryable) {
+  const run = async (client: Queryable) => {
     const occurredAt = input.occurred_at ?? new Date().toISOString();
 
     const touchpointResult = await client.query<TouchpointRecord>(
@@ -70,5 +77,7 @@ export async function createTouchpoint(input: CreateTouchpointInput) {
     );
 
     return touchpoint;
-  });
+  };
+
+  return db ? run(db) : transaction(run);
 }

@@ -37,7 +37,11 @@ import { useClientNow } from "@/hooks/use-client-now";
 import { agentSlugForWorkflowType } from "@/lib/agents";
 import { ROLE_GRANTS } from "@/lib/admin/policy";
 import type { Capability } from "@/lib/admin/types";
-import { approvalProposedAction, approvalTypeLabel } from "@/lib/approval-types";
+import {
+  agentActionFromContext,
+  approvalProposedAction,
+  approvalTypeLabel,
+} from "@/lib/approval-types";
 import { toSafeErrorMessage } from "@/lib/errors";
 import { formatDateTime, formatPercent, relativeTime } from "@/lib/format";
 import { crmQueryKeys } from "@/lib/query-keys";
@@ -546,7 +550,14 @@ function AiReviewPage({
       {
         id: "proposed",
         title: "Proposed action",
-        content: <p className="text-sm">{approvalProposedAction(approval.approval_type)}</p>,
+        content: (
+          <p className="text-sm">
+            {approvalProposedAction(
+              approval.approval_type,
+              agentActionFromContext(approval.context_data),
+            )}
+          </p>
+        ),
       },
       {
         id: "agent-summary",

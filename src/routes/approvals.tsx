@@ -58,8 +58,12 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { useClientNow } from "@/hooks/use-client-now";
 import { AGENT_ACTION_LABELS, isAgentActionType } from "@/lib/agent-actions";
+import {
+  agentActionFromContext,
+  approvalProposedAction,
+  approvalTypeLabel,
+} from "@/lib/approval-types";
 import { slaChip } from "@/lib/approval-sla";
-import { approvalProposedAction, approvalTypeLabel } from "@/lib/approval-types";
 import { toSafeErrorMessage } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 import { crmQueryKeys } from "@/lib/query-keys";
@@ -141,9 +145,12 @@ const UNASSIGNED_VALUE = "__unassigned__";
 const AGENT_ACTION_TERM_CLASS = "text-xs font-medium uppercase tracking-wide text-muted-foreground";
 
 type AgentActionDetail = {
+  action: string | null;
   actionLabel: string;
   targetApprovalId: string | null;
   reference: string | null;
+  clientId: string | null;
+  note: string | null;
   tokenName: string | null;
   proposerProfileId: string | null;
 };
@@ -154,6 +161,8 @@ type AgentActionDetail = {
  * Every field is optional on the wire, so an unrecognised or missing one renders as a stated
  * absence rather than an invented value; `action` is shown verbatim when it is not one of the
  * actions this build knows, because a new server action is still a truthful review target.
+ * The fields are per action: the message variant carries a target approval and a reference, the
+ * touchpoint variant carries a client and the note text.
  */
 function agentActionDetail(approval: Approval): AgentActionDetail | null {
   if (approval.approval_type !== "agent_action") return null;
@@ -162,8 +171,9 @@ function agentActionDetail(approval: Approval): AgentActionDetail | null {
     raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const text = (value: unknown) =>
     typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-  const action = text(payload.action);
+  const action = agentActionFromContext(raw);
   return {
+    action,
     actionLabel:
       action === null
         ? "Unrecognised agent action"
@@ -172,44 +182,71 @@ function agentActionDetail(approval: Approval): AgentActionDetail | null {
           : action.replace(/_/g, " "),
     targetApprovalId: text(payload.target_approval_id),
     reference: text(payload.reference),
+    clientId: text(payload.client_id),
+    note: text(payload.note),
     tokenName: text(payload.token_name),
     proposerProfileId:
       text(payload.proposed_by_profile_id) ?? text(approval.requested_by_profile_id) ?? null,
   };
 }
 
-/** Structured summary of an agent proposal: identity, target and reference, never raw JSON. */
+/** Structured summary of an agent proposal: identity, target and payload, never raw JSON. */
 function AgentActionProposalDetails({ approval }: { approval: Approval }) {
   const detail = agentActionDetail(approval);
   if (!detail) return null;
+  const isTouchpointNote = detail.action === "propose_touchpoint_note";
   return (
     <dl className="space-y-3 text-sm">
       <div>
         <dt className={AGENT_ACTION_TERM_CLASS}>Action</dt>
         <dd className="mt-1">{detail.actionLabel}</dd>
       </div>
-      <div>
-        <dt className={AGENT_ACTION_TERM_CLASS}>Target approval</dt>
-        <dd className="mt-1">
-          {detail.targetApprovalId ? (
+      {detail.clientId ? (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Client</dt>
+          <dd className="mt-1">
             <Link
-              to="/approvals"
-              search={{ type: "message_send" }}
+              to="/clients/$id"
+              params={{ id: detail.clientId }}
               className="font-mono text-xs underline-offset-2 hover:underline"
             >
-              {detail.targetApprovalId}
+              {detail.clientId}
             </Link>
-          ) : (
-            "Not recorded"
-          )}
-        </dd>
-      </div>
-      <div>
-        <dt className={AGENT_ACTION_TERM_CLASS}>Reference</dt>
-        <dd className="mt-1 whitespace-pre-wrap break-words">
-          {detail.reference ?? "Not recorded"}
-        </dd>
-      </div>
+          </dd>
+        </div>
+      ) : null}
+      {isTouchpointNote ? null : (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Target approval</dt>
+          <dd className="mt-1">
+            {detail.targetApprovalId ? (
+              <Link
+                to="/approvals"
+                search={{ type: "message_send" }}
+                className="font-mono text-xs underline-offset-2 hover:underline"
+              >
+                {detail.targetApprovalId}
+              </Link>
+            ) : (
+              "Not recorded"
+            )}
+          </dd>
+        </div>
+      )}
+      {detail.note ? (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Note</dt>
+          <dd className="mt-1 whitespace-pre-wrap break-words">{detail.note}</dd>
+        </div>
+      ) : null}
+      {isTouchpointNote ? null : (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Reference</dt>
+          <dd className="mt-1 whitespace-pre-wrap break-words">
+            {detail.reference ?? "Not recorded"}
+          </dd>
+        </div>
+      )}
       <div>
         <dt className={AGENT_ACTION_TERM_CLASS}>Proposer</dt>
         <dd className="mt-1">
@@ -887,7 +924,10 @@ function ApprovalsInbox() {
             <div className="space-y-2">
               <p className="text-sm">{approval.context_summary ?? "No summary provided"}</p>
               <p className="text-sm text-muted-foreground">
-                {approvalProposedAction(approval.approval_type)}
+                {approvalProposedAction(
+                  approval.approval_type,
+                  agentActionFromContext(approval.context_data),
+                )}
               </p>
             </div>
           ) : (

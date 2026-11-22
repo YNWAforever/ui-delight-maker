@@ -1,12 +1,16 @@
 import { AdminError } from "@/lib/admin/errors";
 import type { HumanApproval } from "@/lib/types";
-import type { RequestAuthorization } from "@/server/auth/authorization.server";
+import { requireCapability, type RequestAuthorization } from "@/server/auth/authorization.server";
 import type { Queryable } from "@/server/db/neon.server";
 import { createActivityLog } from "@/server/repositories/activity-logs";
 import {
   loadMessageSendTargetForUpdate,
+  loadTouchpointClientTargetForUpdate,
   parseAgentActionProposalPayload,
+  type ProposeTouchpointNotePayload,
+  type RecordManualMessageSentPayload,
 } from "@/server/repositories/agent-action-proposals";
+import { createTouchpoint } from "@/server/repositories/touchpoints";
 import { recordManualMessageSentCommand } from "./message-handoff.server";
 
 /**
@@ -14,8 +18,8 @@ import { recordManualMessageSentCommand } from "./message-handoff.server";
  *
  * Called by `decideApprovalCommand` after `decideApprovalInTransaction` and only for an approved
  * `agent_action`. Everything here re-validates rather than trusting the proposal: the proposer is
- * re-read from the row, the action must be on the allowlist, and the target must still be an
- * approved `message_send` handoff awaiting a manual send. Any mismatch throws, which rolls the
+ * re-read from the row, the action must be one the payload parser recognises, and each action
+ * re-checks its own target and the *approver's* capability. Any mismatch throws, which rolls the
  * whole decision back — the proposal stays pending and the reviewer sees the error, so an
  * approval can never half-apply.
  */
@@ -39,10 +43,25 @@ export async function applyAgentActionDecisionInTransaction(
   if (!payload || payload.proposedByProfileId !== proposerProfileId) {
     throw new AdminError("CONFLICT", "The proposal payload is unavailable");
   }
-  if (payload.action !== "record_manual_message_sent") {
-    throw new AdminError("CONFLICT", "The proposed action is not supported");
-  }
 
+  switch (payload.action) {
+    case "record_manual_message_sent":
+      return applyProposedManualMessageSend(payload, approval, decisionContext, db);
+    case "propose_touchpoint_note":
+      return applyProposedTouchpointNote(payload, approval, decisionContext, db);
+  }
+}
+
+/**
+ * `record_manual_message_sent`: hand the send reference to the supervised command that owns the
+ * receipt key, capability check and handoff CAS.
+ */
+async function applyProposedManualMessageSend(
+  payload: RecordManualMessageSentPayload,
+  approval: HumanApproval,
+  decisionContext: RequestAuthorization,
+  db: Queryable,
+): Promise<void> {
   // Fail closed on any target drift since the proposal was created: another decision, a renewed
   // approval, or an already recorded send all make the proposal stale.
   const target = await loadMessageSendTargetForUpdate(db, payload.targetApprovalId);
@@ -82,6 +101,67 @@ export async function applyAgentActionDecisionInTransaction(
         target_approval_id: payload.targetApprovalId,
         action: payload.action,
         outcome: "manual_send_recorded",
+      },
+    },
+    db,
+  );
+}
+
+/**
+ * `propose_touchpoint_note`: insert exactly one new client touchpoint, as the approver.
+ *
+ * The approver's `engagements.create` on the client is the gate the UI applies in
+ * `createTouchpoint` (src/server-functions/touchpoints.ts); `touchpoints` is client-scoped, so the
+ * client named by the proposal is the same id the insert uses and no account is resolved in
+ * between. The client row is re-loaded for update: if it disappeared since the proposal was made,
+ * the decision fails closed. The insert goes through the shared repository inside this
+ * transaction. Nothing here updates or deletes a touchpoint: the action is insert-only, so
+ * re-deciding an approval can only ever add rows the reviewer saw.
+ */
+async function applyProposedTouchpointNote(
+  payload: ProposeTouchpointNotePayload,
+  approval: HumanApproval,
+  decisionContext: RequestAuthorization,
+  db: Queryable,
+): Promise<void> {
+  await requireCapability(
+    "engagements.create",
+    { resourceType: "client", resourceId: payload.clientId },
+    decisionContext,
+  );
+
+  // Fail closed when the client the reviewer authorised changed since the proposal was made.
+  const lookup = await loadTouchpointClientTargetForUpdate(db, payload.clientId);
+  if (lookup.kind !== "ready") {
+    throw new AdminError("CONFLICT", "The proposal target changed before the decision");
+  }
+
+  const touchpoint = await createTouchpoint(
+    {
+      client_id: lookup.target.clientId,
+      type: "note",
+      notes: payload.note,
+      occurred_at: payload.occurredAt,
+      logged_by: decisionContext.actor.profileId,
+    },
+    db,
+  );
+
+  // Execution evidence: the proposal, the client the reviewer authorised, the outcome and the
+  // inserted row. The note itself lives on the touchpoint and in the proposal payload.
+  await createActivityLog(
+    {
+      actor_type: "user",
+      actor_id: decisionContext.actor.profileId,
+      action: "applied proposed touchpoint note",
+      object_type: "approval",
+      object_id: approval.id,
+      diff_data: {
+        proposal_id: approval.id,
+        client_id: lookup.target.clientId,
+        action: payload.action,
+        outcome: "touchpoint_logged",
+        touchpoint_id: touchpoint.id,
       },
     },
     db,

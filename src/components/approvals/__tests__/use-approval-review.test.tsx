@@ -272,6 +272,26 @@ describe("approval review public preparation and command contract", () => {
     );
     expect(p.description).toContain(text);
   });
+  it("describes the touchpoint proposal as a client-scoped insert, not an account write", () => {
+    const h = mount();
+    const p = ready(
+      h.result.current.prepare(
+        intent({
+          record: record({
+            approval_type: "agent_action",
+            context_data: {
+              action: "propose_touchpoint_note",
+              client_id: "44444444-4444-4444-8444-444444444444",
+              note: "Called the client about the renewal.",
+              occurred_at: "2026-11-12T09:30:00.000Z",
+            },
+          }),
+        }),
+      ),
+    );
+    expect(p.description).toContain("inserts one new touchpoint note on the client");
+    expect(p.description).not.toMatch(/account/i);
+  });
 });
 
 describe("adapter timing and safe cache aftermath", () => {

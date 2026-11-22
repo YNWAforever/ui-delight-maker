@@ -37,7 +37,12 @@ import { proposeAgentActionCommand } from "@/server/commands/agent-action-propos
 import { decideApprovalCommand } from "@/server/commands/approval-decision.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import type { AppSession } from "@/lib/auth/neon-auth.server";
-import type { AgentActionProposalInput, AgentActionProposalResult } from "@/lib/agent-actions";
+import type {
+  AgentActionProposalInput,
+  AgentActionProposalResult,
+  ProposeTouchpointNoteProposalInput,
+  RecordManualMessageSentProposalInput,
+} from "@/lib/agent-actions";
 
 const hasDatabase = Boolean(process.env.DATABASE_TEST_URL);
 const suffix = randomUUID().slice(0, 8);
@@ -45,10 +50,13 @@ const proposerId = `t20-proposer-${suffix}`;
 const approverId = `t20-approver-${suffix}`;
 const managerId = `t20-manager-${suffix}`;
 const selfProposerId = `t20-self-${suffix}`;
+const readOnlyId = `t20-readonly-${suffix}`;
 const tokenId = randomUUID();
 
 const createdTargets: string[] = [];
 const createdProposals: string[] = [];
+const createdClients: string[] = [];
+const createdTouchpoints: string[] = [];
 const proposalKeys: string[] = [];
 
 const db = () => holder.pool!;
@@ -88,29 +96,71 @@ async function fixtureTarget(label: string): Promise<string> {
 }
 
 let keyCounter = 0;
-function proposalInput(
-  targetApprovalId: string,
-  overrides: Partial<AgentActionProposalInput> = {},
-): AgentActionProposalInput {
+function nextIdempotencyKey(): string {
   keyCounter += 1;
-  const key = `agent-t20-${suffix}-${keyCounter}`;
+  return `agent-t20-${suffix}-${keyCounter}`;
+}
+
+function messageSendInput(
+  targetApprovalId: string,
+  overrides: Partial<RecordManualMessageSentProposalInput> = {},
+): RecordManualMessageSentProposalInput {
   return {
     action: "record_manual_message_sent",
     targetApprovalId,
     reference: "WA-AUDIT-9911",
-    idempotencyKey: key,
+    idempotencyKey: nextIdempotencyKey(),
     tokenId,
     tokenName: "Audit token",
     ...overrides,
   };
 }
 
+const touchpointNote = "Quarterly check-in call: renewal confirmed, Q1 dates agreed.";
+
+function touchpointInput(
+  clientId: string,
+  overrides: Partial<ProposeTouchpointNoteProposalInput> = {},
+): ProposeTouchpointNoteProposalInput {
+  return {
+    action: "propose_touchpoint_note",
+    clientId,
+    note: touchpointNote,
+    occurredAt: "2026-11-12T09:30:00.000Z",
+    idempotencyKey: nextIdempotencyKey(),
+    tokenId,
+    tokenName: "Audit token",
+    ...overrides,
+  };
+}
+
+/**
+ * A touchpoint proposal targets a client, because `touchpoints` is client-scoped
+ * (`touchpoints.client_id`). The fixture creates the client row the proposal and the executor
+ * both read, owned by the proposer so a manager scope would allow it too.
+ */
+async function fixtureClient(label: string): Promise<string> {
+  const clientId = randomUUID();
+  createdClients.push(clientId);
+  await db().query(
+    "insert into clients (id,company_name,tier,account_owner) values ($1,$2,'SME',$3)",
+    [clientId, `T20 Client ${label}`, proposerId],
+  );
+  return clientId;
+}
+
 async function propose(
   actor: RequestAuthorization,
-  targetApprovalId: string,
-  overrides: Partial<AgentActionProposalInput> = {},
+  input: RecordManualMessageSentProposalInput,
+): Promise<{ result: AgentActionProposalResult; input: RecordManualMessageSentProposalInput }>;
+async function propose(
+  actor: RequestAuthorization,
+  input: ProposeTouchpointNoteProposalInput,
+): Promise<{ result: AgentActionProposalResult; input: ProposeTouchpointNoteProposalInput }>;
+async function propose(
+  actor: RequestAuthorization,
+  input: AgentActionProposalInput,
 ): Promise<{ result: AgentActionProposalResult; input: AgentActionProposalInput }> {
-  const input = proposalInput(targetApprovalId, overrides);
   const result = await proposeAgentActionCommand(actor, input);
   createdProposals.push(result.approvalId);
   proposalKeys.push(input.idempotencyKey);
@@ -142,6 +192,10 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
       "insert into profiles (id,email,name,role,status) values ($1,$2,'T20 Self Proposer','admin','active')",
       [selfProposerId, `${selfProposerId}@audit-t20.test`],
     );
+    await db().query(
+      "insert into profiles (id,email,name,role,status) values ($1,$2,'T20 Read Only','read_only','active')",
+      [readOnlyId, `${readOnlyId}@audit-t20.test`],
+    );
   }, 60_000);
 
   afterAll(async () => {
@@ -150,7 +204,7 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
     if (approvalIds.length) {
       await db().query(
         "delete from notifications where object_id = any($1::uuid[]) or user_id = any($2::text[])",
-        [approvalIds, [proposerId, approverId, managerId, selfProposerId]],
+        [approvalIds, [proposerId, approverId, managerId, selfProposerId, readOnlyId]],
       );
       await db().query("delete from activity_logs where object_id = any($1::uuid[])", [
         approvalIds,
@@ -161,14 +215,26 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
       );
       await db().query("delete from human_approvals where id = any($1::uuid[])", [approvalIds]);
     }
+    if (createdTouchpoints.length || createdClients.length) {
+      await db().query(
+        "delete from touchpoints where id = any($1::uuid[]) or client_id = any($2::uuid[])",
+        [createdTouchpoints, createdClients],
+      );
+    }
+    if (createdClients.length) {
+      await db().query("delete from activity_logs where object_id = any($1::uuid[])", [
+        createdClients,
+      ]);
+      await db().query("delete from clients where id = any($1::uuid[])", [createdClients]);
+    }
     await db().query(
       `delete from command_receipts
        where actor_id = any($1::text[])
          and scope in ('agent.proposal','approval.decision','message.manual_send')`,
-      [[proposerId, approverId, selfProposerId]],
+      [[proposerId, approverId, selfProposerId, readOnlyId]],
     );
     await db().query("delete from profiles where id = any($1::text[])", [
-      [proposerId, selfProposerId, approverId],
+      [proposerId, selfProposerId, approverId, readOnlyId],
     ]);
     await db().query("delete from profiles where id = $1", [managerId]);
     await holder.pool.end();
@@ -179,7 +245,10 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
     "proposes, lets a different approver execute, and replays the proposal idempotently",
     async () => {
       const target = await fixtureTarget("main");
-      const { result, input } = await propose(context(proposerId, "sales"), target);
+      const { result, input } = await propose(
+        context(proposerId, "sales"),
+        messageSendInput(target),
+      );
 
       expect(result).toMatchObject({
         status: "pending_approval",
@@ -267,7 +336,7 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
 
   it.runIf(hasDatabase)("never lets the proposer decide their own proposal", async () => {
     const target = await fixtureTarget("self");
-    const { result } = await propose(context(selfProposerId, "admin"), target);
+    const { result } = await propose(context(selfProposerId, "admin"), messageSendInput(target));
 
     await expect(
       decideApprovalCommand(context(selfProposerId, "admin"), {
@@ -296,7 +365,7 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
 
   it.runIf(hasDatabase)("rejects without executing the proposed action", async () => {
     const target = await fixtureTarget("rejected");
-    const { result } = await propose(context(proposerId, "sales"), target);
+    const { result } = await propose(context(proposerId, "sales"), messageSendInput(target));
 
     const decided = await decideApprovalCommand(context(approverId, "admin"), {
       id: result.approvalId,
@@ -325,7 +394,7 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
     "fails closed and rolls the decision back when the target changed after the proposal",
     async () => {
       const target = await fixtureTarget("drifted");
-      const { result } = await propose(context(proposerId, "sales"), target);
+      const { result } = await propose(context(proposerId, "sales"), messageSendInput(target));
       await db().query(
         `update approval_message_handoffs
          set handoff_status='manual_send_recorded',sent_reference='manual-other',
@@ -365,7 +434,7 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
 
   it.runIf(hasDatabase)("escalation never executes the proposed action", async () => {
     const target = await fixtureTarget("escalated");
-    const { result } = await propose(context(proposerId, "sales"), target);
+    const { result } = await propose(context(proposerId, "sales"), messageSendInput(target));
 
     const decided = await decideApprovalCommand(context(approverId, "admin"), {
       id: result.approvalId,
@@ -382,4 +451,227 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
     ).rows[0];
     expect(handoff.handoff_status).toBe("awaiting_manual_send");
   });
+
+  it.runIf(hasDatabase)(
+    "proposes a touchpoint note, then a different approver inserts exactly one touchpoint",
+    async () => {
+      const clientId = await fixtureClient("touchpoint-main");
+      const { result, input } = await propose(
+        context(proposerId, "client_success"),
+        touchpointInput(clientId),
+      );
+
+      expect(result).toMatchObject({
+        status: "pending_approval",
+        targetApprovalId: null,
+        requiresApproval: true,
+      });
+      const pending = (
+        await db().query<{
+          status: string;
+          requested_by_profile_id: string;
+          assigned_to: string | null;
+          context_data: Record<string, unknown>;
+        }>(
+          `select status,requested_by_profile_id,assigned_to,context_data
+           from human_approvals where id=$1`,
+          [result.approvalId],
+        )
+      ).rows[0];
+      expect(pending).toMatchObject({
+        status: "pending",
+        requested_by_profile_id: proposerId,
+        assigned_to: managerId,
+      });
+      expect(pending.context_data).toMatchObject({
+        action: "propose_touchpoint_note",
+        client_id: clientId,
+        note: input.note,
+        occurred_at: input.occurredAt,
+        proposal_key: `${tokenId}:${input.idempotencyKey}`,
+        proposed_by_profile_id: proposerId,
+        proposed_by_token_id: tokenId,
+        token_name: "Audit token",
+      });
+
+      const beforeApproval = await db().query<{ count: number }>(
+        "select count(*)::int as count from touchpoints where client_id=$1",
+        [clientId],
+      );
+      expect(beforeApproval.rows[0].count).toBe(0);
+
+      const decided = await decideApprovalCommand(context(approverId, "admin"), {
+        id: result.approvalId,
+        decision: "approved",
+        expectedVersion: 0,
+        idempotencyKey: randomUUID(),
+      });
+      expect(decided.status).toBe("approved");
+
+      const touchpoints = await db().query<{
+        id: string;
+        client_id: string;
+        type: string;
+        notes: string | null;
+        logged_by: string | null;
+      }>("select id,client_id,type,notes,logged_by from touchpoints where client_id=$1", [
+        clientId,
+      ]);
+      expect(touchpoints.rows).toHaveLength(1);
+      createdTouchpoints.push(touchpoints.rows[0].id);
+      expect(touchpoints.rows[0]).toMatchObject({
+        client_id: clientId,
+        type: "note",
+        notes: input.note,
+        logged_by: approverId,
+      });
+
+      const logs = await db().query<{
+        action: string;
+        actor_type: string;
+        actor_id: string;
+        diff_data: Record<string, unknown>;
+      }>("select action,actor_type,actor_id,diff_data from activity_logs where object_id=$1", [
+        result.approvalId,
+      ]);
+      expect(logs.rows.map((row) => row.action)).toEqual(
+        expect.arrayContaining([
+          "propose touchpoint note",
+          "approved approval",
+          "applied proposed touchpoint note",
+        ]),
+      );
+      expect(logs.rows.find((row) => row.action === "propose touchpoint note")).toMatchObject({
+        actor_type: "agent",
+        actor_id: tokenId,
+      });
+      expect(
+        logs.rows.find((row) => row.action === "applied proposed touchpoint note"),
+      ).toMatchObject({
+        actor_type: "user",
+        actor_id: approverId,
+      });
+      expect(
+        logs.rows.find((row) => row.action === "applied proposed touchpoint note")?.diff_data,
+      ).toMatchObject({
+        proposal_id: result.approvalId,
+        client_id: clientId,
+        action: "propose_touchpoint_note",
+        outcome: "touchpoint_logged",
+        touchpoint_id: touchpoints.rows[0].id,
+      });
+    },
+  );
+
+  it.runIf(hasDatabase)("requires engagements.create to propose a touchpoint note", async () => {
+    const clientId = await fixtureClient("touchpoint-denied");
+
+    await expect(
+      proposeAgentActionCommand(context(readOnlyId, "read_only"), touchpointInput(clientId)),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    const approvals = await db().query<{ count: number }>(
+      `select count(*)::int as count from human_approvals
+       where approval_type='agent_action' and context_data->>'client_id'=$1`,
+      [clientId],
+    );
+    expect(approvals.rows[0].count).toBe(0);
+    const touchpoints = await db().query<{ count: number }>(
+      "select count(*)::int as count from touchpoints where client_id=$1",
+      [clientId],
+    );
+    expect(touchpoints.rows[0].count).toBe(0);
+  });
+
+  it.runIf(hasDatabase)(
+    "never lets the proposer approve their own touchpoint proposal",
+    async () => {
+      const clientId = await fixtureClient("touchpoint-self");
+      const { result } = await propose(context(selfProposerId, "admin"), touchpointInput(clientId));
+
+      await expect(
+        decideApprovalCommand(context(selfProposerId, "admin"), {
+          id: result.approvalId,
+          decision: "approved",
+          expectedVersion: 0,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+      const touchpoints = await db().query<{ count: number }>(
+        "select count(*)::int as count from touchpoints where client_id=$1",
+        [clientId],
+      );
+      expect(touchpoints.rows[0].count).toBe(0);
+      const proposal = (
+        await db().query<{ status: string; row_version: number }>(
+          "select status,row_version from human_approvals where id=$1",
+          [result.approvalId],
+        )
+      ).rows[0];
+      expect(proposal).toEqual({ status: "pending", row_version: 0 });
+    },
+  );
+
+  it.runIf(hasDatabase)("a rejected touchpoint proposal never inserts", async () => {
+    const clientId = await fixtureClient("touchpoint-rejected");
+    const { result } = await propose(
+      context(proposerId, "client_success"),
+      touchpointInput(clientId),
+    );
+
+    const decided = await decideApprovalCommand(context(approverId, "admin"), {
+      id: result.approvalId,
+      decision: "rejected",
+      notes: "Not what we agreed in the call",
+      expectedVersion: 0,
+      idempotencyKey: randomUUID(),
+    });
+    expect(decided.status).toBe("rejected");
+
+    const touchpoints = await db().query<{ count: number }>(
+      "select count(*)::int as count from touchpoints where client_id=$1",
+      [clientId],
+    );
+    expect(touchpoints.rows[0].count).toBe(0);
+    const applied = await db().query(
+      "select 1 from activity_logs where action='applied proposed touchpoint note' and object_id=$1",
+      [result.approvalId],
+    );
+    expect(applied.rows).toHaveLength(0);
+  });
+
+  it.runIf(hasDatabase)(
+    "fails closed and rolls the decision back when the client target changed",
+    async () => {
+      const clientId = await fixtureClient("touchpoint-drifted");
+      const { result } = await propose(
+        context(proposerId, "client_success"),
+        touchpointInput(clientId),
+      );
+      await db().query("delete from clients where id=$1", [clientId]);
+
+      await expect(
+        decideApprovalCommand(context(approverId, "admin"), {
+          id: result.approvalId,
+          decision: "approved",
+          expectedVersion: 0,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+
+      const proposal = (
+        await db().query<{ status: string; row_version: number; decided_at: string | null }>(
+          "select status,row_version,decided_at from human_approvals where id=$1",
+          [result.approvalId],
+        )
+      ).rows[0];
+      expect(proposal).toEqual({ status: "pending", row_version: 0, decided_at: null });
+      const touchpoints = await db().query<{ count: number }>(
+        "select count(*)::int as count from touchpoints where client_id=$1",
+        [clientId],
+      );
+      expect(touchpoints.rows[0].count).toBe(0);
+    },
+  );
 });
