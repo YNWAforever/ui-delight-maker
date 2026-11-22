@@ -107,12 +107,20 @@ export const Route = createFileRoute("/admin/people")({
     const optionsPromise = context.queryClient.ensureQueryData(organizationQuery());
 
     try {
-      const [directory, selectedUser] = await Promise.all([directoryPromise, selectedUserPromise]);
-      await optionsPromise;
-      return { directory, selectedUser, forbidden: false };
+      const [directory, selectedUser, organization] = await Promise.all([
+        directoryPromise,
+        selectedUserPromise,
+        optionsPromise,
+      ]);
+      return { directory, selectedUser, organization, forbidden: false };
     } catch (error) {
       if (error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code)) {
-        return { directory: undefined, selectedUser: null, forbidden: true };
+        return {
+          directory: undefined,
+          selectedUser: null,
+          organization: undefined,
+          forbidden: true,
+        };
       }
       throw error;
     }
@@ -173,7 +181,11 @@ function AdminPeopleIndex() {
     initialData: loaderData.selectedUser ?? undefined,
     enabled: !loaderData.forbidden && Boolean(search.user),
   });
-  const organization = useQuery({ ...organizationQuery(), enabled: !loaderData.forbidden });
+  const organization = useQuery({
+    ...organizationQuery(),
+    initialData: loaderData.organization,
+    enabled: !loaderData.forbidden,
+  });
 
   const directory = directoryQuery.data;
   const selectedUser = selectedUserData ?? null;

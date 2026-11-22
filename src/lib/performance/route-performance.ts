@@ -41,7 +41,7 @@ export const APP_ROUTE_FAMILIES: ReadonlyArray<RoutePerformanceRoute> = [
     paths: ["/login", "/login/$authPath", "/invite/$token", "/invite/$token/complete"],
   },
   { id: "shell", paths: ["/__root"] },
-  { id: "dashboard", paths: ["/"] },
+  { id: "dashboard", paths: ["/", "/revenue-desk"] },
   { id: "accounts", paths: ["/accounts", "/accounts/$id"] },
   {
     id: "clients",

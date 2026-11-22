@@ -190,7 +190,7 @@ export function DataTableShell<T>({
       {caption && <caption className="sr-only">{caption}</caption>}
 
       <TableHeader>
-        <TableRow className="hover:bg-transparent">
+        <TableRow className="bg-muted/70 hover:bg-muted/70">
           {/* Selection is rendered only when asked for: a checkbox with no bulk action
               behind it is a control that promises something the page cannot do. */}
           {selection && (
@@ -278,7 +278,10 @@ export function DataTableShell<T>({
 
           return (
             <Fragment key={key}>
-              <TableRow data-state={selectedRowKey === key ? "selected" : undefined}>
+              <TableRow
+                data-state={selectedRowKey === key ? "selected" : undefined}
+                className="data-[state=selected]:bg-accent data-[state=selected]:shadow-[inset_3px_0_var(--primary)]"
+              >
                 {selection && (
                   <TableCell className="px-3 py-2.5">
                     <Checkbox

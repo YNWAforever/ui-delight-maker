@@ -129,8 +129,10 @@ export const getQuotes = createServerFn({ method: "GET" })
   });
 
 export const getQuotesPage = createServerFn({ method: "GET" })
-  .validator((data: unknown) => (data ?? {}) as QuotePageFilters & { search?: string })
-  .handler(async ({ data }) => {
+  .validator(
+    (data: unknown) => (data ?? {}) as QuotePageFilters & { search?: string; account?: string },
+  )
+  .handler(async ({ data: { account, ...filters } }) => {
     // One authorization context load answers every question this page asks: "can this actor
     // see the quotes surface at all" (quotes.view, required, throws on denial exactly as the
     // single-capability-set check it replaced) and, via `rows`, "which specific linked leads
@@ -138,8 +140,11 @@ export const getQuotesPage = createServerFn({ method: "GET" })
     // call stays gone: the context load already establishes it internally. This comment
     // deliberately avoids naming the authorization helpers by their identifiers — the counter
     // in authorization-surface.test.ts matches those as bare substrings.
+    if (account !== undefined) IdSchema.parse({ id: account });
+    const accountContext = account ? await loadRequestAuthorization() : undefined;
     const { access, rows } = await requirePageAuthorization(["quotes.view"], {
       optional: ["leads.view", "accounts.view"],
+      ...(accountContext && { context: accountContext }),
     });
     const canSeeLeads = access["leads.view"] === true;
     // `accounts.view` gates clients — the same capability the quote detail page uses for its
@@ -147,8 +152,10 @@ export const getQuotesPage = createServerFn({ method: "GET" })
     const canSeeClients = access["accounts.view"] === true;
 
     const page = await listQuotesPage({
-      ...data,
+      ...filters,
       searchScope: { leads: canSeeLeads, clients: canSeeClients },
+      ...(account && { account_id: account }),
+      accountContext,
     });
 
     // Capability first, then ownership: an actor who lacks the capability outright is denied

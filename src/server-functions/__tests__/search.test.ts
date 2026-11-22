@@ -50,11 +50,16 @@ describe("workspace search server function", () => {
     const { searchWorkspace } = await import("../search");
 
     await expect(searchWorkspace({ data: { query: "  Acme  ", limit: 10 } })).resolves.toEqual([]);
-    // The query spans accounts, contacts, leads and quotes, so any one view capability
-    // suffices. A bare session check previously skipped permission overrides and manager
-    // scope entirely.
+    // Any searchable entity's view capability admits the request. The repository scopes each branch.
     expect(requireAnyCapabilityMock).toHaveBeenCalledWith(
-      ["accounts.view", "contacts.view", "leads.view", "quotes.view", "tasks.view"],
+      [
+        "accounts.view",
+        "contacts.view",
+        "leads.view",
+        "quotes.view",
+        "tasks.view",
+        "job_sheets.view",
+      ],
       {},
       expect.anything(),
     );

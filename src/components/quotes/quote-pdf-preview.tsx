@@ -41,7 +41,7 @@ export function QuotePdfPreview({ quote, lineItems, clientName }: QuotePdfPrevie
   );
 
   return (
-    <article className="mx-auto max-w-3xl bg-white p-8 text-slate-950 print:max-w-none print:p-0">
+    <article className="mx-auto max-w-3xl bg-white p-8 font-(family-name:--document-font-sans) text-slate-950 print:max-w-none print:p-0">
       <header className="border-b border-slate-200 pb-6">
         <p className="text-sm font-semibold text-blue-600">
           {QUOTE_BUSINESS_UNIT_NAMES[quote.business_unit ?? "fimmick"]}

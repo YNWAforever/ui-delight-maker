@@ -215,7 +215,7 @@ describe("MetricStrip", () => {
 
     expect(root.className).toContain("grid-cols-2");
     expect(root.className).toContain("xl:grid-cols-3");
-    expect(root.className).toContain("rounded-lg");
+    expect(root.className).toContain("rounded-panel");
     expect(root.className).toContain("border");
     // No card inside the strip: the cells are plain divisions of it, with no shadow or
     // rounding of their own.

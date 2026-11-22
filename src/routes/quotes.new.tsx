@@ -437,17 +437,9 @@ function QuoteBuilder() {
     <>
       <WorkspaceHeader
         context="Convert"
-        title="New quote"
-        backHref={{ to: "/quotes", label: "All quotes" }}
-        description={
-          mode === "client"
-            ? client
-              ? `For ${client.company_name}`
-              : "Draft a quote using approved templates."
-            : lead
-              ? `For ${lead.company_name}`
-              : "Draft a quote using approved templates."
-        }
+        title="New quotation"
+        backHref={{ to: "/quotes", label: "All quotations" }}
+        description={mode === "client" ? client?.company_name : lead?.company_name}
       />
 
       <div className="grid grid-cols-1 gap-6 px-4 py-6 md:px-6 lg:grid-cols-3">
@@ -576,11 +568,14 @@ function QuoteBuilder() {
 
           {step === 2 && (
             <Card>
-              <CardHeader className="flex flex-row items-center justify-between">
+              <CardHeader className="gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <CardTitle className="text-base">Line items</CardTitle>
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <Select onValueChange={applyTemplate}>
-                    <SelectTrigger className="h-9 w-[220px]" aria-label="Apply pricing template">
+                    <SelectTrigger
+                      className="h-9 w-full min-w-0 sm:w-44"
+                      aria-label="Apply pricing template"
+                    >
                       <SelectValue placeholder="Apply template…" />
                     </SelectTrigger>
                     <SelectContent>

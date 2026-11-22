@@ -82,7 +82,7 @@ describe("ResponsiveRecordList", () => {
     );
 
     const table = container.querySelector("table");
-    expect(table?.parentElement?.className).toBe("hidden md:block");
+    expect(table?.parentElement?.className).toContain("hidden md:block");
     expect(container.querySelector("ul")?.className).toContain("md:hidden");
   });
 
@@ -98,7 +98,7 @@ describe("ResponsiveRecordList", () => {
       />,
     );
 
-    expect(container.querySelector("table")?.parentElement?.className).toBe("hidden lg:block");
+    expect(container.querySelector("table")?.parentElement?.className).toContain("hidden lg:block");
     expect(container.querySelector("ul")?.className).toContain("lg:hidden");
   });
 

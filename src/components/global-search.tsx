@@ -135,7 +135,7 @@ export function GlobalSearch({ iconOnly = false }: { iconOnly?: boolean }) {
         }}
         onFocus={() => q.trim().length >= 3 && setOpen(true)}
         onKeyDown={onKeyDown}
-        placeholder="Search companies, people, leads, quotes, clients, tasks..."
+        placeholder="Find a record"
         className="h-9 pl-9"
       />
       {open && q.trim().length >= 3 && (

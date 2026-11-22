@@ -124,7 +124,7 @@ vi.mock("@/server-functions/leads", () => ({
 vi.mock("@/server-functions/quotes", () => ({ triggerQuoteAgent: triggerQuoteAgentMock }));
 vi.mock("@/server-functions/tasks", () => ({ createTask: createTaskMock }));
 
-import { Route } from "../index";
+import { Route } from "../revenue-desk";
 
 const lead: Lead = {
   id: "lead-1",

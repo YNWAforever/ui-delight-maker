@@ -5,12 +5,17 @@ import { searchWorkspace as searchWorkspaceInNeon } from "@/server/repositories/
 export const searchWorkspace = createServerFn({ method: "GET" })
   .validator((data: unknown) => data as { query: string; limit?: number })
   .handler(async ({ data }) => {
-    // The query spans accounts, account_contacts, leads, quotes and clients, so holding any
-    // one of those view capabilities is enough to search. requireAnyCapability also brings
-    // the permission-override and manager-scope checks a bare session check skipped.
+    // Each search branch applies its own row visibility after this workspace-level gate.
     const context = await loadRequestAuthorization();
     await requireAnyCapability(
-      ["accounts.view", "contacts.view", "leads.view", "quotes.view", "tasks.view"],
+      [
+        "accounts.view",
+        "contacts.view",
+        "leads.view",
+        "quotes.view",
+        "tasks.view",
+        "job_sheets.view",
+      ],
       {},
       context,
     );

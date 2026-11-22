@@ -32,7 +32,7 @@ vi.mock("@/server-functions/leads", () => ({
 vi.mock("@/server-functions/quotes", () => ({ triggerQuoteAgent: vi.fn() }));
 vi.mock("@/server-functions/tasks", () => ({ createTask: vi.fn() }));
 
-import { Route } from "../index";
+import { Route } from "../revenue-desk";
 
 function renderLanding(access: {
   leads: boolean;

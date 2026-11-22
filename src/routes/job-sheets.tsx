@@ -26,7 +26,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { formatCount, formatCurrencyAmount, formatDate } from "@/lib/format";
+import { formatCurrencyAmount, formatDate } from "@/lib/format";
 import { csvFileName, toCsv, type CsvColumn } from "@/lib/csv";
 import type { JobSheetListItem } from "@/server/repositories/job-sheets";
 import { useIsExactPath } from "@/lib/routing-utils";
@@ -314,11 +314,7 @@ function JobSheetsIndex() {
 
   return (
     <>
-      <WorkspaceHeader
-        context="Deliver"
-        title="Accounting Job Sheets"
-        description={`${formatCount(jobSheetPage.total)} job sheets in this queue. Accepted quotes land here for billing handoff.`}
-      />
+      <WorkspaceHeader context="Deliver" title="Job Sheets" />
 
       <div className="space-y-6 px-4 py-6 md:px-6">
         <FilterToolbar
@@ -336,7 +332,7 @@ function JobSheetsIndex() {
         />
 
         <form
-          className="grid gap-3 rounded-md border p-4 md:grid-cols-3"
+          className="grid gap-3 rounded-panel border border-border bg-card p-4 md:grid-cols-3"
           onSubmit={(event) => {
             event.preventDefault();
             navigate({ search: (current) => ({ ...current, ...draft, page: 1 }), replace: true });

@@ -116,7 +116,7 @@ type CellState = "loaded" | "loading" | "error";
  * card colour instead of showing a grey block, as a `gap-px` divider grid would.
  */
 const STRIP_CLASS =
-  "grid grid-cols-2 overflow-hidden rounded-lg border border-border bg-card text-card-foreground";
+  "grid grid-cols-2 overflow-hidden rounded-panel border border-border bg-card text-card-foreground";
 // A lone last cell spans the row on two-column layouts rather than leaving half a row empty.
 const STRIP_CELL_CLASS =
   "relative -ml-px -mt-px min-w-0 border-l border-t border-border px-4 py-3 [&:last-child:nth-child(odd)]:col-span-2 xl:[&:last-child:nth-child(odd)]:col-span-1";

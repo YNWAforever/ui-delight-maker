@@ -20,7 +20,8 @@ export type Workspace = {
  * hidden only when even that permissive set says the read would be refused.
  */
 export const WORKSPACES: readonly Workspace[] = [
-  { url: "/", title: "Revenue Desk", requires: [] },
+  { url: "/", title: "Work overview", requires: [] },
+  { url: "/revenue-desk", title: "Revenue Desk", requires: ["leads.view"] },
   { url: "/leads", title: "Leads", requires: ["leads.view"] },
   { url: "/campaigns", title: "Campaigns", requires: ["campaigns.view"] },
   { url: "/ai-review", title: "AI Review", requires: ["approvals.view", "agents.view"] },

@@ -26,6 +26,7 @@ import { Route as QuotesRouteImport } from './routes/quotes'
 import { Route as RelationshipsRouteImport } from './routes/relationships'
 import { Route as RenewalsRouteImport } from './routes/renewals'
 import { Route as ReportsRouteImport } from './routes/reports'
+import { Route as RevenueDeskRouteImport } from './routes/revenue-desk'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as TasksRouteImport } from './routes/tasks'
 import { Route as AccountsIdRouteImport } from './routes/accounts.$id'
@@ -147,6 +148,11 @@ const RenewalsRoute = RenewalsRouteImport.update({
 const ReportsRoute = ReportsRouteImport.update({
   id: '/reports',
   path: '/reports',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const RevenueDeskRoute = RevenueDeskRouteImport.update({
+  id: '/revenue-desk',
+  path: '/revenue-desk',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsRoute = SettingsRouteImport.update({
@@ -358,6 +364,7 @@ export interface FileRoutesByFullPath {
   '/relationships': typeof RelationshipsRoute
   '/renewals': typeof RenewalsRoute
   '/reports': typeof ReportsRoute
+  '/revenue-desk': typeof RevenueDeskRoute
   '/settings': typeof SettingsRoute
   '/tasks': typeof TasksRoute
   '/accounts/$id': typeof AccountsIdRoute
@@ -413,6 +420,7 @@ export interface FileRoutesByTo {
   '/relationships': typeof RelationshipsRoute
   '/renewals': typeof RenewalsRoute
   '/reports': typeof ReportsRoute
+  '/revenue-desk': typeof RevenueDeskRoute
   '/settings': typeof SettingsRoute
   '/tasks': typeof TasksRoute
   '/accounts/$id': typeof AccountsIdRoute
@@ -470,6 +478,7 @@ export interface FileRoutesById {
   '/relationships': typeof RelationshipsRoute
   '/renewals': typeof RenewalsRoute
   '/reports': typeof ReportsRoute
+  '/revenue-desk': typeof RevenueDeskRoute
   '/settings': typeof SettingsRoute
   '/tasks': typeof TasksRoute
   '/accounts/$id': typeof AccountsIdRoute
@@ -528,6 +537,7 @@ export interface FileRouteTypes {
     | '/relationships'
     | '/renewals'
     | '/reports'
+    | '/revenue-desk'
     | '/settings'
     | '/tasks'
     | '/accounts/$id'
@@ -583,6 +593,7 @@ export interface FileRouteTypes {
     | '/relationships'
     | '/renewals'
     | '/reports'
+    | '/revenue-desk'
     | '/settings'
     | '/tasks'
     | '/accounts/$id'
@@ -639,6 +650,7 @@ export interface FileRouteTypes {
     | '/relationships'
     | '/renewals'
     | '/reports'
+    | '/revenue-desk'
     | '/settings'
     | '/tasks'
     | '/accounts/$id'
@@ -696,6 +708,7 @@ export interface RootRouteChildren {
   RelationshipsRoute: typeof RelationshipsRoute
   RenewalsRoute: typeof RenewalsRoute
   ReportsRoute: typeof ReportsRoute
+  RevenueDeskRoute: typeof RevenueDeskRoute
   SettingsRoute: typeof SettingsRoute
   TasksRoute: typeof TasksRoute
   ApiBuildRoute: typeof ApiBuildRoute
@@ -833,6 +846,13 @@ declare module '@tanstack/react-router' {
       path: '/reports'
       fullPath: '/reports'
       preLoaderRoute: typeof ReportsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/revenue-desk': {
+      id: '/revenue-desk'
+      path: '/revenue-desk'
+      fullPath: '/revenue-desk'
+      preLoaderRoute: typeof RevenueDeskRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings': {
@@ -1268,6 +1288,7 @@ const rootRouteChildren: RootRouteChildren = {
   RelationshipsRoute: RelationshipsRoute,
   RenewalsRoute: RenewalsRoute,
   ReportsRoute: ReportsRoute,
+  RevenueDeskRoute: RevenueDeskRoute,
   SettingsRoute: SettingsRoute,
   TasksRoute: TasksRoute,
   ApiBuildRoute: ApiBuildRoute,

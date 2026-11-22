@@ -25,6 +25,7 @@ import {
 import type { RequestAuthorization, RowAuthorizer } from "@/server/auth/authorization.server";
 import { resolveOwnerProfileIds } from "@/server/auth/resource-ownership";
 import { loadClientWorkspaceRead } from "@/server/read-models/client-workspace";
+import { readWorkOverview } from "@/server/read-models/work-overview";
 import { getDashboardReadModel } from "@/server/read-models/dashboard";
 import { loadRenewalsRead, loadReportSummary } from "@/server/read-models/operations";
 import {
@@ -395,6 +396,11 @@ export const ROUTE_LOADER_CONTRACT: RouteLoaderContractEntry[] = [
   },
   {
     route: "index",
+    run: () => readWorkOverview(jobSheetAuthorization, {}),
+    maxQueries: 1,
+  },
+  {
+    route: "revenue-desk",
     run: () => getDashboardReadModel(jobSheetAuthorization),
     maxQueries: 8,
   },
