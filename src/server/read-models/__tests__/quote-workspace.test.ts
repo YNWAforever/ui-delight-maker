@@ -284,6 +284,8 @@ describe("quote workspace read models", () => {
       quote,
       client: { id: "client-1", company_name: "Acme Client" },
       lead: { id: "lead-1", company_name: "Acme Lead", contact_name: "Ada" },
+      creatorName: null,
+      approverName: null,
     });
 
     expect(queryMock.mock.calls.some(([sql]) => sqlText(sql).includes("quote_versions"))).toBe(
@@ -292,6 +294,32 @@ describe("quote workspace read models", () => {
     expect(queryMock.mock.calls.some(([sql]) => sqlText(sql).includes("templates"))).toBe(false);
     const quoteCall = queryOneMock.mock.calls.find(([sql]) => sqlText(sql).includes("from quotes"));
     expect(sqlText(quoteCall?.[0])).not.toContain("select *");
+  });
+
+  it("names the creating and approving actors from their profiles", async () => {
+    const { getQuoteWorkspaceDetail } = await import("@/server/repositories/quotes");
+    const actedOn = { ...quote, created_by: "profile-creator", approved_by: "profile-approver" };
+    queryOneMock.mockImplementation((sql: unknown, values?: unknown[]) => {
+      const text = sqlText(sql);
+      if (text.includes("from quotes")) return Promise.resolve(actedOn);
+      if (text.includes("from clients")) {
+        return Promise.resolve({ id: "client-1", company_name: "Acme Client" });
+      }
+      if (text.includes("from leads")) {
+        return Promise.resolve({ id: "lead-1", company_name: "Acme Lead", contact_name: "Ada" });
+      }
+      if (text.includes("from profiles")) {
+        return Promise.resolve({
+          name: values?.[0] === "profile-creator" ? "Ada Lovelace" : "Grace Hopper",
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    await expect(getQuoteWorkspaceDetail("quote-1")).resolves.toMatchObject({
+      creatorName: "Ada Lovelace",
+      approverName: "Grace Hopper",
+    });
   });
 
   it("loads a deterministic quote-scoped version page capped at 25", async () => {
@@ -318,6 +346,8 @@ describe("quote workspace read models", () => {
       versions: [expect.objectContaining({ id: "version-accepted", snapshot: immutableSnapshot })],
       client: { id: "client-1", company_name: "Acme Client" },
       lead: { id: "lead-1", company_name: "Acme Lead", contact_name: "Ada" },
+      creatorName: null,
+      approverName: null,
     });
     const versionCall = queryMock.mock.calls.find(([sql]) =>
       sqlText(sql).includes("quote_versions"),
