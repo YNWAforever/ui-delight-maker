@@ -688,7 +688,7 @@ export async function getQuoteWorkspaceDetail(id: string) {
   const quote = await queryOne<Quote>(`select ${QUOTE_COLUMNS} from quotes where id = $1`, [id]);
   if (!quote) throw new Error("Quote not found");
 
-  const [client, lead] = await Promise.all([
+  const [client, lead, creator, approver] = await Promise.all([
     quote.client_id
       ? queryOne<QuoteClientSummary>(
           "select id, company_name, industry, tier from clients where id = $1",
@@ -701,7 +701,25 @@ export async function getQuoteWorkspaceDetail(id: string) {
           [quote.lead_id],
         )
       : Promise.resolve(null),
+    // Names come from the directory, so the detail rail can name the actor instead of
+    // printing "Name not available". Both ids are nullable on older rows.
+    quote.created_by
+      ? queryOne<{ name: string | null }>("select name from profiles where id = $1", [
+          quote.created_by,
+        ])
+      : Promise.resolve(null),
+    quote.approved_by
+      ? queryOne<{ name: string | null }>("select name from profiles where id = $1", [
+          quote.approved_by,
+        ])
+      : Promise.resolve(null),
   ]);
 
-  return { quote, client, lead };
+  return {
+    quote,
+    client,
+    lead,
+    creatorName: creator?.name ?? null,
+    approverName: approver?.name ?? null,
+  };
 }

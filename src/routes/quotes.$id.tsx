@@ -341,7 +341,7 @@ function QuoteDetail() {
     initialData: initialRead,
     staleTime: 30_000,
   });
-  const { quote, lead, client } = detailQuery.data;
+  const { quote, lead, client, creatorName, approverName } = detailQuery.data;
   const [versionPageByQuoteId, setVersionPageByQuoteId] = useState<Record<string, number>>({});
   const versionPage = versionPageByQuoteId[quote.id] ?? 1;
   const setVersionPage = (nextState: SetStateAction<number>) => {
@@ -1233,15 +1233,18 @@ function QuoteDetail() {
                 {/* IF-C2-28: these rows used to resolve ids through a hardcoded fixture map
                     that can never match a real profile, so "Approved by" printed "Pending"
                     on quotes that were in fact approved — contradicting the badge three rows
-                    above. Until a read model joins `profiles`, they say what is true. */}
+                    above. The detail read now resolves both actors from `profiles`; the
+                    fallback stays for rows whose profile has since been removed. */}
                 <Row label="Created by">
                   <span className="text-muted-foreground">
-                    {quote.created_by ? "Name not available" : "Not recorded"}
+                    {quote.created_by ? (creatorName ?? "Name not available") : "Not recorded"}
                   </span>
                 </Row>
                 <Row label="Approved by">
                   <span className="text-muted-foreground">
-                    {quote.approved_by ? "Name not available" : "Not approved yet"}
+                    {quote.approved_by
+                      ? (approverName ?? "Name not available")
+                      : "Not approved yet"}
                   </span>
                 </Row>
                 <Separator />
