@@ -154,7 +154,8 @@ export const getQuotesPage = createServerFn({ method: "GET" })
     const page = await listQuotesPage({
       ...filters,
       searchScope: { leads: canSeeLeads, clients: canSeeClients },
-      ...(account && { account_id: account, accountContext }),
+      ...(account && { account_id: account }),
+      accountContext,
     });
 
     // Capability first, then ownership: an actor who lacks the capability outright is denied

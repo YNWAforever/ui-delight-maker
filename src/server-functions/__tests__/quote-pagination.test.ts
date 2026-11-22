@@ -126,13 +126,16 @@ describe("paginated quote server function", () => {
     expect(result).toEqual({ items: [], total: 0, page: 2, limit: 25 });
   });
 
-  it("uses one caller context for an account-filtered read", async () => {
+  it("derives the account scope only from server authorization", async () => {
     const { getQuotesPage } = await import("../quotes");
     const accountContext = { actor: { profileId: "sales-1" } };
     const account_id = "8c9c1656-82b6-4a75-994d-fca440a94db4";
-    mocks.loadRequestAuthorization.mockResolvedValueOnce(accountContext);
+    const input = { ...pageData, accountContext: { actor: { profileId: "different-user" } } };
+    await getQuotesPage({ data: input });
+    expect(mocks.listQuotesPage.mock.lastCall?.[0].accountContext).toBeUndefined();
 
-    await getQuotesPage({ data: { ...pageData, account: account_id } });
+    mocks.loadRequestAuthorization.mockResolvedValueOnce(accountContext);
+    await getQuotesPage({ data: { ...input, account: account_id } });
 
     expect(mocks.requirePageAuthorization).toHaveBeenCalledWith(["quotes.view"], {
       optional: ["leads.view", "accounts.view"],
