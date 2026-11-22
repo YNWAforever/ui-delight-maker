@@ -1,5 +1,8 @@
 import { buildFilters, buildUpdate } from "@/server/db/query-builders";
 import { escapeLikePattern } from "@/lib/sql-like";
+import { BUSINESS_TIME_ZONE } from "@/lib/business-date";
+import { OperationError } from "@/lib/operations/errors";
+import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import type {
   Client,
   Lead,
@@ -55,22 +58,24 @@ type CreateQuoteInput = Pick<Quote, "lead_id" | "currency"> &
       | "line_items"
       | "total_value"
       | "valid_until"
-      | "number"
       | "quote_template_id"
       | "document_sections"
       | "cover_text"
       | "assumptions"
       | "payment_terms"
+      | "terms_and_conditions"
       | "created_by"
     >
   >;
 
 const editableQuoteUpdateColumns: Array<keyof Partial<Quote> & string> = [
   "quote_template_id",
+  "business_unit",
   "document_sections",
   "cover_text",
   "assumptions",
   "payment_terms",
+  "terms_and_conditions",
   "parent_quote_id",
   "change_order_reason",
   "total_value",
@@ -159,12 +164,17 @@ type QuoteAggregateRow = {
 const CURRENCY = "coalesce(nullif(q.currency, ''), 'HKD')";
 
 export async function listQuotesPage(
-  filters: QuotePageFilters & { search?: string; searchScope: QuoteListSearchScope },
+  filters: QuotePageFilters & {
+    search?: string;
+    searchScope: QuoteListSearchScope;
+    accountContext?: RequestAuthorization;
+  },
 ): Promise<QuoteListPage> {
   const parts = buildQuoteListQuery({
     filters,
     search: filters.search,
     searchScope: filters.searchScope,
+    accountContext: filters.accountContext,
   });
   const { page, limit, offset } = normalizePagination(filters);
 
@@ -285,17 +295,33 @@ async function updateQuoteRow(
 }
 
 export async function createQuote(input: CreateQuoteInput, db?: Queryable) {
-  const work = async (client?: Queryable) => {
+  const work = async (client: Queryable) => {
     const quote = await queryOne<Quote>(
       `
-      insert into quotes
-        (number, lead_id, client_id, contact_id, account_id, deal_id, status, total_value, currency, valid_until, line_items, quote_template_id, document_sections, cover_text, assumptions, payment_terms, created_by)
-      values
-        ($1, $2, $3, $4, $5, $6, 'draft', $7, coalesce($8, 'HKD'), $9, coalesce($10::jsonb, '[]'::jsonb), $11, coalesce($12::jsonb, '[]'::jsonb), $13, $14, $15, $16)
+      with allocated as (
+        insert into quote_number_years (year, last_number)
+        values (extract(year from (transaction_timestamp() at time zone $1::text))::integer, 1)
+        on conflict (year) do update set last_number = quote_number_years.last_number + 1
+        where quote_number_years.last_number < 99999
+        returning year, last_number
+      )
+      insert into quotes (
+        number, number_generated, lead_id, client_id, contact_id, account_id, deal_id,
+        status, total_value, currency, valid_until, line_items, quote_template_id, business_unit,
+        document_sections, cover_text, assumptions, payment_terms, created_by, terms_and_conditions
+      )
+      select
+        'Q' || lpad(allocated.year::text, 4, '0') || lpad(allocated.last_number::text, 5, '0'),
+        true, $2, $3, $4, $5, $6, 'draft', $7, coalesce($8, 'HKD'), $9,
+        coalesce($10::jsonb, '[]'::jsonb), $11, qt.business_unit,
+        coalesce($12::jsonb, '[]'::jsonb), $13, $14, $15, $16,
+        case when $18::boolean then $17 else qt.default_terms_and_conditions end
+      from allocated
+      left join quote_templates qt on qt.id = $11 and qt.active
       returning *
     `,
       [
-        input.number ?? null,
+        BUSINESS_TIME_ZONE,
         input.lead_id ?? null,
         input.client_id ?? null,
         input.contact_id ?? null,
@@ -311,11 +337,18 @@ export async function createQuote(input: CreateQuoteInput, db?: Queryable) {
         input.assumptions ?? null,
         input.payment_terms ?? null,
         input.created_by ?? null,
+        input.terms_and_conditions ?? null,
+        input.terms_and_conditions !== undefined,
       ],
       client,
     );
 
-    if (!quote) throw new Error("Failed to create quote");
+    if (!quote) {
+      throw new OperationError(
+        "INVALID_STATE",
+        "All quotation numbers for this year have been used.",
+      );
+    }
     if (input.line_items === undefined) {
       return quote;
     }
@@ -324,11 +357,7 @@ export async function createQuote(input: CreateQuoteInput, db?: Queryable) {
     return syncQuoteLineItemsColumn(quote.id, normalizedLineItems, client);
   };
 
-  if (db || input.line_items === undefined) {
-    return work(db);
-  }
-
-  return transaction((client) => work(client));
+  return db ? work(db) : transaction(work);
 }
 
 export async function updateQuote(id: string, updates: Partial<Quote>, db?: Queryable) {
@@ -479,8 +508,8 @@ export type QuoteLeadSummary = Pick<Lead, "id" | "company_name" | "contact_name"
 
 const QUOTE_COLUMNS = `
   id, number, lead_id, client_id, contact_id, account_id, deal_id, status,
-  quote_template_id, accepted_version_id, issued_version_id, document_sections,
-  cover_text, assumptions, payment_terms, accepted_at, accepted_by, parent_quote_id,
+  quote_template_id, business_unit, accepted_version_id, issued_version_id, document_sections,
+  cover_text, assumptions, payment_terms, terms_and_conditions, accepted_at, accepted_by, parent_quote_id,
   change_order_reason, total_value, currency, valid_until, line_items, pdf_url,
   created_by, approved_by, created_at, updated_at
 `;

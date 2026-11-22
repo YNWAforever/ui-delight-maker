@@ -1,6 +1,8 @@
 import { buildFilters, buildUpdate } from "@/server/db/query-builders";
 import { query, queryOne, type Queryable } from "@/server/db/neon.server";
 import { escapeLikePattern } from "@/lib/sql-like";
+import { parseOperationInput } from "@/lib/operations/errors";
+import { CommercialReferenceSchema } from "@/lib/operations/input-schemas";
 import type { Account } from "@/lib/types";
 import {
   normalizePagination,
@@ -54,6 +56,7 @@ export type CreateAccountInput = Pick<Account, "name"> &
   Partial<
     Pick<
       Account,
+      | "client_code"
       | "website"
       | "domain"
       | "industry"
@@ -70,6 +73,7 @@ export type CreateAccountInput = Pick<Account, "name"> &
 
 const accountUpdateColumns: Array<keyof Partial<Account> & string> = [
   "name",
+  "client_code",
   "website",
   "domain",
   "industry",
@@ -162,9 +166,9 @@ export async function createAccount(input: CreateAccountInput, db?: Queryable) {
   const account = await queryOne<Account>(
     `
       insert into accounts
-        (name, website, domain, industry, region, tier, lifecycle_stage, account_owner, cs_owner, source, tags, notes)
+        (name, website, domain, industry, region, tier, lifecycle_stage, account_owner, cs_owner, source, tags, notes, client_code)
       values
-        ($1, $2, $3, $4, $5, $6, coalesce($7, 'prospect'), $8, $9, $10, coalesce($11, '{}'::text[]), $12)
+        ($1, $2, $3, $4, $5, $6, coalesce($7, 'prospect'), $8, $9, $10, coalesce($11, '{}'::text[]), $12, $13)
       returning *
     `,
     [
@@ -180,6 +184,7 @@ export async function createAccount(input: CreateAccountInput, db?: Queryable) {
       input.source ?? null,
       input.tags ?? null,
       input.notes ?? null,
+      parseOperationInput(CommercialReferenceSchema, input.client_code ?? null),
     ],
     db,
   );
@@ -189,7 +194,11 @@ export async function createAccount(input: CreateAccountInput, db?: Queryable) {
 }
 
 export async function updateAccount(id: string, updates: Partial<Account>, db?: Queryable) {
-  const update = buildUpdate(updates, accountUpdateColumns, 1);
+  const values = { ...updates };
+  if (values.client_code !== undefined) {
+    values.client_code = parseOperationInput(CommercialReferenceSchema, values.client_code);
+  }
+  const update = buildUpdate(values, accountUpdateColumns, 1);
   const account = await queryOne<Account>(
     `
       update accounts

@@ -37,6 +37,13 @@ export type CreateInvitationInput = {
   expiresAt?: Date | string;
 };
 
+export class PendingInvitationError extends Error {
+  constructor() {
+    super("A pending invitation already exists for this email");
+    this.name = "PendingInvitationError";
+  }
+}
+
 export type InvitationIdentity = {
   id: string;
   email?: string | null;
@@ -149,7 +156,7 @@ export function createInvitationRepository(dependencies: InvitationRepositoryDep
           [email],
         );
         if (existing.rows[0]) {
-          throw new Error("A pending invitation already exists for this email");
+          throw new PendingInvitationError();
         }
 
         const inserted = await db.query<UserInvitation>(
@@ -180,10 +187,22 @@ export function createInvitationRepository(dependencies: InvitationRepositoryDep
       return { invitation, rawToken };
     } catch (error) {
       if (isUniqueViolation(error)) {
-        throw new Error("A pending invitation already exists for this email");
+        throw new PendingInvitationError();
       }
       throw error;
     }
+  }
+
+  async function getPendingInvitationByEmail(email: string) {
+    return transaction(async (db) => {
+      const result = await db.query<UserInvitation>(
+        `select * from user_invitations
+         where lower(email) = $1 and status = 'pending' and expires_at > $2
+         limit 1`,
+        [normalizeInvitationEmail(email), now().toISOString()],
+      );
+      return result.rows[0] ?? null;
+    });
   }
 
   async function getInvitationById(invitationId: string) {
@@ -321,20 +340,7 @@ export function createInvitationRepository(dependencies: InvitationRepositoryDep
             primary_department_id, manager_profile_id
           )
           values ($1, $2, $3, $4, $5, 'active', $6, $7)
-          on conflict (id) do update set
-            email = excluded.email,
-            name = coalesce(excluded.name, profiles.name),
-            avatar_url = coalesce(excluded.avatar_url, profiles.avatar_url),
-            role = excluded.role,
-            status = 'active',
-            primary_department_id = excluded.primary_department_id,
-            manager_profile_id = excluded.manager_profile_id,
-            suspended_at = null,
-            suspended_by = null,
-            suspension_reason = null,
-            deactivated_at = null,
-            deactivated_by = null,
-            deactivation_reason = null
+          on conflict do nothing
           returning ${PROFILE_COLUMNS}
         `,
         [
@@ -477,6 +483,7 @@ export function createInvitationRepository(dependencies: InvitationRepositoryDep
 
   return {
     createInvitation,
+    getPendingInvitationByEmail,
     getInvitationById,
     getInvitationPreview,
     getInvitationLandingState,
@@ -489,6 +496,7 @@ export function createInvitationRepository(dependencies: InvitationRepositoryDep
 const invitationRepository = createInvitationRepository();
 
 export const createInvitation = invitationRepository.createInvitation;
+export const getPendingInvitationByEmail = invitationRepository.getPendingInvitationByEmail;
 export const getInvitationById = invitationRepository.getInvitationById;
 export const getInvitationPreview = invitationRepository.getInvitationPreview;
 export const getInvitationLandingState = invitationRepository.getInvitationLandingState;

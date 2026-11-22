@@ -43,6 +43,7 @@ export type AccountPreviewSummary = {
 
 type AccountPreviewPanelProps = {
   account: AccountPreviewSummary | null;
+  canViewQuotes?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   isFavorite?: boolean;
@@ -56,6 +57,7 @@ type AccountPreviewPanelProps = {
 
 export function AccountPreviewPanel({
   account,
+  canViewQuotes = false,
   open,
   onOpenChange,
   isFavorite = false,
@@ -188,6 +190,13 @@ export function AccountPreviewPanel({
                 load out of a single-page app, discarding the query cache and the router
                 state on the way into the account it had just previewed.
               */}
+              {canViewQuotes && (
+                <Button asChild variant="outline" className="h-11 w-full">
+                  <Link to="/quotes" search={{ account: account.id }}>
+                    <FileText aria-hidden="true" /> View quotations
+                  </Link>
+                </Button>
+              )}
               <Button asChild className="h-11 w-full">
                 <Link to={workspaceHref}>
                   Open full workspace

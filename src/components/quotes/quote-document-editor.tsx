@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { QUOTATION_TERMS_MAX_LENGTH } from "@/lib/quote-business-units";
 import {
   createEmptyQuoteDocumentSection,
   normalizeQuoteDocumentSections,
@@ -119,6 +120,16 @@ export function QuoteDocumentEditor({ value, onChange }: QuoteDocumentEditorProp
           name="quote-payment-terms"
           value={value.payment_terms}
           onChange={(event) => onChange({ ...value, payment_terms: event.target.value })}
+          className="min-h-[100px]"
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="quote-terms-and-conditions">Terms &amp; Conditions</Label>
+        <Textarea
+          id="quote-terms-and-conditions"
+          value={value.terms_and_conditions}
+          maxLength={QUOTATION_TERMS_MAX_LENGTH}
+          onChange={(event) => onChange({ ...value, terms_and_conditions: event.target.value })}
           className="min-h-[100px]"
         />
       </div>

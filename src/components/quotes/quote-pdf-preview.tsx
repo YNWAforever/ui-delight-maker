@@ -1,5 +1,6 @@
 import { formatCurrencyAmount, formatDate } from "@/lib/format";
 import { normalizeQuoteDocumentSections } from "@/lib/quote-document";
+import { QUOTE_BUSINESS_UNIT_NAMES } from "@/lib/quote-business-units";
 import type { QuotePdfQuote, QuotePdfSourceError } from "@/lib/quote-pdf-source";
 import type { QuoteLineItem } from "@/lib/types";
 
@@ -40,9 +41,11 @@ export function QuotePdfPreview({ quote, lineItems, clientName }: QuotePdfPrevie
   );
 
   return (
-    <article className="mx-auto max-w-3xl bg-white p-8 text-slate-950 print:max-w-none print:p-0">
+    <article className="mx-auto max-w-3xl bg-white p-8 font-(family-name:--document-font-sans) text-slate-950 print:max-w-none print:p-0">
       <header className="border-b border-slate-200 pb-6">
-        <p className="text-sm font-semibold text-blue-600">Fimmick</p>
+        <p className="text-sm font-semibold text-blue-600">
+          {QUOTE_BUSINESS_UNIT_NAMES[quote.business_unit ?? "fimmick"]}
+        </p>
         <h1 className="mt-2 text-2xl font-semibold">Quote {quote.number ?? ""}</h1>
         <p className="mt-1 text-sm text-slate-600">{clientName}</p>
         <p className="mt-1 text-sm text-slate-600">Valid until {formatDate(quote.valid_until)}</p>
@@ -115,6 +118,17 @@ export function QuotePdfPreview({ quote, lineItems, clientName }: QuotePdfPrevie
             Payment Terms
           </h2>
           <p className="mt-2 whitespace-pre-wrap text-sm">{quote.payment_terms}</p>
+        </section>
+      )}
+
+      {quote.terms_and_conditions && (
+        <section className="mt-6">
+          <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+            Terms &amp; Conditions
+          </h2>
+          <p className="mt-2 whitespace-pre-wrap break-words text-sm">
+            {quote.terms_and_conditions}
+          </p>
         </section>
       )}
     </article>

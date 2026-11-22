@@ -1,7 +1,10 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { AlertTriangle, LogIn } from "lucide-react";
-import { LoginAuthPage } from "@/components/auth/login-auth-page";
-import { getInvitationLandingState } from "@/server-functions/admin-invitations";
+import { InviteActivationForm } from "@/components/auth/invite-activation-form";
+import {
+  acceptUserInvitation,
+  getInvitationLandingState,
+} from "@/server-functions/admin-invitations";
 
 export const Route = createFileRoute("/invite/$token")({
   head: () => ({
@@ -64,11 +67,29 @@ function InvitationPage() {
   }
 
   return (
-    <LoginAuthPage
-      authPath="sign-up"
-      redirectTo={`/invite/${encodeURIComponent(token)}/complete`}
-      title="Join Fimmick ClientOps"
-      description={`Invitation for ${data.preview.email} as ${roleLabel(data.preview.intendedRole)}`}
-    />
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="flex min-h-screen items-center justify-center bg-background px-4 py-8"
+    >
+      <section aria-labelledby="invite-heading" className="w-full max-w-sm space-y-6">
+        <div>
+          <h1 id="invite-heading" className="text-2xl font-semibold">
+            Join Fimmick ClientOps
+          </h1>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Invited as {roleLabel(data.preview.intendedRole)}
+          </p>
+        </div>
+        <InviteActivationForm
+          key={token}
+          email={data.preview.email}
+          onActivate={async () => {
+            await acceptUserInvitation({ data: { token } });
+            window.location.replace("/account?welcome=1");
+          }}
+        />
+      </section>
+    </main>
   );
 }

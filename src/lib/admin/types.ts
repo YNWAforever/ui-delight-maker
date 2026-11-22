@@ -51,6 +51,7 @@ export const CAPABILITIES = [
   "quotes.request_approval",
   "quotes.approve",
   "quotes.issue",
+  "quotes.manage_templates",
   "approvals.view",
   "approvals.decide",
   "engagements.view",
@@ -72,7 +73,7 @@ export const CAPABILITIES = [
 export type Capability = (typeof CAPABILITIES)[number];
 
 export type AdminNavigationItem = {
-  key: "overview" | "people" | "teams" | "access" | "audit";
+  key: "overview" | "people" | "teams" | "access" | "audit" | "quote-templates";
   label: string;
   capability: Capability;
   href: string;

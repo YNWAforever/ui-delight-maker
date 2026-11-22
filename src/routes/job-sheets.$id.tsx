@@ -1255,6 +1255,7 @@ function JobSheetDetailPage() {
                     ? "Not available with your access"
                     : "Not linked"}
               </DetailRow>
+              <DetailRow label="Job Number">{jobSheet.job_number ?? "Not supplied"}</DetailRow>
               <DetailRow label="PO number">{jobSheet.po_number ?? "Not supplied"}</DetailRow>
               <DetailRow label="No PO reason">{jobSheet.no_po_reason ?? "Not supplied"}</DetailRow>
               <DetailRow label="Client order">

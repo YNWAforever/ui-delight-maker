@@ -1,6 +1,7 @@
 // src/lib/types.ts
 // Canonical types matching the Neon schema in neon/migrations/.
 
+import type { QuoteBusinessUnit } from "@/lib/quote-business-units";
 import type { RelationshipSignalDraft } from "@/lib/relationship/types";
 
 export type LeadStatus = "new" | "qualified" | "replied" | "quoted" | "approved" | "won" | "lost";
@@ -230,12 +231,14 @@ export interface Quote {
   deal_id: string | null;
   status: QuoteStatus;
   quote_template_id: string | null;
+  business_unit?: QuoteBusinessUnit | null;
   accepted_version_id: string | null;
   issued_version_id: string | null;
   document_sections: JsonValue;
   cover_text: string | null;
   assumptions: string | null;
   payment_terms: string | null;
+  terms_and_conditions?: string | null;
   accepted_at: string | null;
   accepted_by: string | null;
   parent_quote_id: string | null;
@@ -260,6 +263,8 @@ export interface QuoteTemplate {
   default_scope_sections: JsonValue;
   default_assumptions: string | null;
   default_payment_terms: string | null;
+  business_unit?: QuoteBusinessUnit | null;
+  default_terms_and_conditions?: string | null;
   default_validity_days: number;
   starter_line_items: JsonValue;
   default_pdf_template_id: string | null;
@@ -307,6 +312,7 @@ export interface QuoteVersion {
 export interface JobSheet {
   id: string;
   number: string;
+  job_number?: string | null;
   quote_id: string;
   accepted_quote_version_id: string;
   account_id: string | null;
@@ -530,6 +536,7 @@ export interface DashboardStats {
 export interface Account {
   id: string;
   name: string;
+  client_code?: string | null;
   website?: string | null;
   domain: string | null;
   industry: string | null;

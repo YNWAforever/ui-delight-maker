@@ -207,7 +207,7 @@ vi.mock("@/server-functions/company-workspace", () => ({
   getCompanyWorkspaceCore: vi.fn(),
   getCompanyWorkspaceRead: vi.fn(),
 }));
-import { Route } from "../index";
+import { Route } from "../revenue-desk";
 import { Route as AccountsRoute } from "../accounts";
 import { Route as QuoteRoute } from "../quotes.$id";
 import { Route as AccountDetailRoute } from "../accounts.$id";

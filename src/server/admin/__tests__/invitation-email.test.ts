@@ -50,6 +50,19 @@ describe("dispatchInvitationEmail", () => {
     );
   });
 
+  it("reports a dispatch failure without losing the saved invitation", async () => {
+    triggerN8nMock.mockRejectedValueOnce(new Error("mail service unavailable"));
+    const { dispatchInvitationEmail } = await import("../invitation-email.server");
+    await expect(
+      dispatchInvitationEmail({
+        email: "fixture@example.com",
+        inviteUrl: "https://app.example.com/invite/fixture-token",
+        expiresAt: "2026-12-01T12:00:00.000Z",
+        inviterName: "Fixture admin",
+      }),
+    ).resolves.toEqual({ delivered: false, reason: "dispatch_failed" });
+  });
+
   it("reports a missing webhook without dispatching", async () => {
     delete process.env.N8N_USER_INVITATION_WEBHOOK_URL;
     getN8nDispatchConfigMock.mockReturnValue(null);

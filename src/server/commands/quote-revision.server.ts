@@ -9,6 +9,7 @@ import { toJsonValue } from "@/lib/serializable";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { transaction, type Queryable } from "@/server/db/neon.server";
 import { createQuote, updateQuote, updateQuoteLifecycle } from "@/server/repositories/quotes";
+import { getBusinessUnitQuoteTemplate } from "@/server/repositories/quote-templates";
 import { createQuoteVersion } from "@/server/repositories/quote-versions";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 
@@ -102,7 +103,23 @@ export async function updateQuoteCommercial(
     if (current.status !== "draft" && current.status !== "revised") {
       throw new OperationError("INVALID_STATE", "Quote commercial content is locked");
     }
-    return updateQuote(input.id, input.patch, db);
+    const patch: Partial<Quote> = { ...input.patch };
+    if (
+      patch.quote_template_id !== undefined &&
+      patch.quote_template_id !== current.quote_template_id
+    ) {
+      const template = patch.quote_template_id
+        ? await getBusinessUnitQuoteTemplate(patch.quote_template_id, db)
+        : null;
+      if (patch.quote_template_id && !template) {
+        throw new OperationError("INVALID_INPUT", "Choose an available business unit template.");
+      }
+      patch.business_unit = template?.business_unit ?? null;
+      if (patch.terms_and_conditions === undefined) {
+        patch.terms_and_conditions = template?.default_terms_and_conditions ?? null;
+      }
+    }
+    return updateQuote(input.id, patch, db);
   });
 }
 
@@ -194,6 +211,10 @@ export async function createQuoteRevisionInTransaction(
       assumptions: patch.assumptions !== undefined ? patch.assumptions : snapshot.quote.assumptions,
       payment_terms:
         patch.payment_terms !== undefined ? patch.payment_terms : snapshot.quote.payment_terms,
+      terms_and_conditions:
+        patch.terms_and_conditions !== undefined
+          ? patch.terms_and_conditions
+          : (snapshot.quote.terms_and_conditions ?? null),
       created_by: context.actor.profileId,
     },
     db,

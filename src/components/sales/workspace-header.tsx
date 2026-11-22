@@ -66,7 +66,7 @@ export function WorkspaceHeader({
   return (
     <header
       className={cn(
-        "border-b border-border bg-background/80 px-4 py-4 backdrop-blur md:px-6",
+        "min-w-0 border-b border-border bg-background px-4 py-5 md:px-6 md:py-6",
         className,
       )}
     >
@@ -85,8 +85,7 @@ export function WorkspaceHeader({
         <div className="min-w-0">
           {/* Sentence case, not an upper-cased eyebrow repeating the sidebar group (UX-29). */}
           <p className="text-xs font-medium text-muted-foreground">{context}</p>
-          {/* One page-title size at every width: 24/32, weight 600 (direction, type scale). */}
-          <h1 className="mt-0.5 text-2xl font-semibold tracking-[-0.01em] text-balance text-foreground">
+          <h1 className="mt-0.5 text-[clamp(1.75rem,3vw,2.625rem)] leading-[1.1] font-extrabold tracking-[-0.04em] text-balance break-words text-(--brand-ink)">
             {title}
           </h1>
           {description && (

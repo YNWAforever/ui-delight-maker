@@ -76,15 +76,18 @@ describe("invitation activation routes", () => {
     await expect(loader({ params: { token: "raw-token" } })).resolves.toEqual({ state });
   });
 
-  it("accepts the invitation and redirects to the welcome account view", async () => {
+  it("returns legacy completion links to the activation page without accepting them on GET", () => {
     const loader = InvitationCompletionRoute.options.loader as unknown as (context: {
       params: { token: string };
-    }) => Promise<unknown>;
+    }) => never;
 
-    await expect(loader({ params: { token: "raw-token" } })).rejects.toMatchObject({
-      href: "/account?welcome=1",
-      isRedirect: true,
-    });
-    expect(acceptUserInvitationMock).toHaveBeenCalledWith({ data: { token: "raw-token" } });
+    expect(() => loader({ params: { token: "raw-token" } })).toThrow(
+      expect.objectContaining({
+        to: "/invite/$token",
+        params: { token: "raw-token" },
+        isRedirect: true,
+      }),
+    );
+    expect(acceptUserInvitationMock).not.toHaveBeenCalled();
   });
 });

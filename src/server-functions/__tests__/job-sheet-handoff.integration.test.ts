@@ -52,6 +52,7 @@ vi.mock("@/server/db/neon.server", () => ({
   },
 }));
 
+import { readWorkOverview } from "@/server/read-models/work-overview";
 import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import {
@@ -65,6 +66,8 @@ import {
   resolveAssignableProfile,
 } from "@/server/repositories/assignable-profiles";
 import { getJobSheetRead } from "@/server-functions/operations";
+import { listQuotesPage } from "@/server/repositories/quotes";
+import { searchWorkspace } from "@/server/repositories/workspace-search";
 import { productionBulkHandler } from "@/server/operations/bulk-actions.server";
 
 const hasDatabase = Boolean(process.env.DATABASE_TEST_URL);
@@ -170,6 +173,170 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
     holder.pool = null;
   });
 
+  it.runIf(hasDatabase)(
+    "scopes queue totals, currency, terms, pagination and each scheduled job day",
+    async () => {
+      const sheet = await seedJobSheet({ accountingOwner: actorId });
+      await db().query(
+        "update job_sheet_portions set target_invoice_date='2031-01-06' where job_sheet_id=$1",
+        [sheet],
+      );
+      const portions = await db().query(
+        "insert into job_sheet_portions(job_sheet_id,name,amount,target_invoice_date) values($1,'Final',50,'2031-01-08') returning id",
+        [sheet],
+      );
+      const {
+        rows: [lead],
+      } = await db().query(
+        "insert into leads(company_name,status,source) values('Overview company','new','manual') returning id",
+      );
+      const { rows: quotes } = await db().query(
+        `insert into quotes(number,lead_id,created_by,total_value,currency,status,valid_until,terms_and_conditions)
+      select 'Overview '||i,$1,$2,i*100,case when i=1 then 'USD' else 'HKD' end,'pending_approval','2031-01-06','Saved wording' from generate_series(1,5) i returning id`,
+        [lead.id, actorId],
+      );
+      const ctx = context();
+      ctx.actor.role = "manager";
+      ctx.now = new Date("2031-01-05T17:00:00Z");
+      const all = await readWorkOverview(ctx, {});
+      expect(all.today).toBe("2031-01-06");
+      expect(all.counts).toEqual({ approval: 5, draft: 0, job: 1 });
+      expect(all.amounts).toEqual([
+        { currency: "HKD", amount: "1400.00" },
+        { currency: "USD", amount: "100.00" },
+      ]);
+      expect(all.records).toHaveLength(4);
+      expect(all.records[0].terms).toBe("Saved wording");
+      expect(all.week.map((d) => d.jobs)).toEqual([1, 0, 1, 0, 0, 0, 0]);
+      expect((await readWorkOverview(ctx, { page: 999 })).records).toHaveLength(2);
+      expect((await readWorkOverview(ctx, { weekday: 2 })).records[0]).toMatchObject({
+        id: sheet,
+        day: "2031-01-08",
+      });
+      const scoped = {
+        ...ctx,
+        overrides: [
+          {
+            profileId: actorId,
+            capability: "quotes.view",
+            effect: "deny",
+            resourceType: "quote",
+            resourceId: quotes[0].id,
+          },
+          {
+            profileId: actorId,
+            capability: "job_sheets.view",
+            effect: "deny",
+            resourceType: "job_sheet_portion",
+            resourceId: portions.rows[0].id,
+          },
+        ] as const,
+      };
+      const hidden = await readWorkOverview(
+        { ...scoped, overrides: [...scoped.overrides] },
+        { weekday: 2 },
+      );
+      expect(hidden.counts.approval).toBe(4);
+      expect(hidden.amounts).toEqual([{ currency: "HKD", amount: "1400.00" }]);
+      expect(hidden.records).toEqual([]);
+      expect(hidden.week[2].jobs).toBe(0);
+    },
+  );
+
+  it.runIf(hasDatabase)(
+    "scopes account quotations and their totals to visible records",
+    async () => {
+      const accountId = randomUUID();
+      const otherAccountId = randomUUID();
+      const leadId = randomUUID();
+      const otherLeadId = randomUUID();
+      const visibleQuote = randomUUID();
+      const deniedQuote = randomUUID();
+      await db().query(
+        "insert into accounts(id,name,account_owner) values($1,'Selected company',$3),($2,'Other company',$3)",
+        [accountId, otherAccountId, actorId],
+      );
+      await db().query(
+        "insert into leads(id,company_name,status,source,account_id) values($1,'Selected company','new','manual',$3),($2,'Other company','new','manual',$4)",
+        [leadId, otherLeadId, accountId, otherAccountId],
+      );
+      await db().query(
+        `insert into quotes(id,number,lead_id,account_id,created_by,total_value,currency,status) values
+       ($1,'QA-SCOPED-1',$3,$5,$7,120,'HKD','draft'),($2,'QA-SCOPED-2',$3,$5,$7,230,'USD','draft'),
+       ($8,'QA-OTHER',$4,$6,$7,390,'HKD','draft')`,
+        [
+          visibleQuote,
+          deniedQuote,
+          leadId,
+          otherLeadId,
+          accountId,
+          otherAccountId,
+          actorId,
+          randomUUID(),
+        ],
+      );
+      const actor = context();
+      actor.overrides = [
+        {
+          profileId: actorId,
+          capability: "quotes.view",
+          effect: "deny",
+          resourceType: "quote",
+          resourceId: deniedQuote,
+        },
+      ];
+      const filters = {
+        account_id: accountId,
+        accountContext: actor,
+        search: "QA-SCOPED",
+        searchScope: { leads: false, clients: true },
+      };
+      const visible = await listQuotesPage(filters);
+      expect(visible.items.map((row) => row.id)).toEqual([visibleQuote]);
+      expect(visible.total).toBe(1);
+      expect(visible.aggregates).toEqual([
+        { status: "draft", count: 1, currency: "HKD", total: 120 },
+      ]);
+      const missing = await listQuotesPage({ ...filters, account_id: randomUUID() });
+      actor.overrides.push({
+        profileId: actorId,
+        capability: "accounts.view",
+        effect: "deny",
+        resourceType: "account",
+        resourceId: accountId,
+      });
+      expect(await listQuotesPage(filters)).toEqual(missing);
+      expect(missing).toMatchObject({ items: [], aggregates: [], total: 0 });
+    },
+  );
+
+  it.runIf(hasDatabase)("finds Job Sheets by number within the reader's visibility", async () => {
+    const sheetId = await seedJobSheet({ accountingOwner: actorId });
+    const ctx = context();
+    await db().query("update job_sheets set job_number=$2 where id=$1", [sheetId, "JS-SEARCH-89"]);
+    const reference = `JS-AUDIT-${sheetId}`;
+    for (const term of ["JS-SEARCH-89", reference]) {
+      expect(await searchWorkspace(term, 20, ctx)).toContainEqual({
+        id: sheetId,
+        type: "Job Sheet",
+        title: "JS-SEARCH-89",
+        subtitle: "accounting review",
+        href: `/job-sheets/${sheetId}`,
+        matchedOn: "job sheet",
+      });
+    }
+    ctx.overrides = [
+      {
+        profileId: actorId,
+        capability: "job_sheets.view",
+        effect: "deny",
+        resourceType: "job_sheet",
+        resourceId: sheetId,
+      },
+    ];
+    expect(await searchWorkspace(reference, 20, ctx)).toEqual([]);
+  });
+
   async function readAs(
     role:
       | "super_admin"
@@ -264,7 +431,7 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
     expect(after.canUpdateInvoiceByPortion[read.portions[0].id]).toBe(false);
   });
   it.runIf(hasDatabase)(
-    "records an explicit no-PO handoff and accepts a reconciled sheet",
+    "keeps a manual job number in the handoff and locks it on acceptance",
     async () => {
       const id = await seedJobSheet();
       const repository = await import("@/server/repositories/job-sheets");
@@ -274,6 +441,7 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
             id: string,
             input: {
               accountingOwner: string;
+              jobNumber?: string;
               poNumber: string | null;
               noPoReason: string | null;
               clientOrder: string | null;
@@ -288,6 +456,7 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
         id,
         {
           accountingOwner: actorId,
+          jobNumber: " 00073-HK ",
           poNumber: null,
           noPoReason: "The client does not issue purchase orders for this service.",
           clientOrder: null,
@@ -298,6 +467,22 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
       const accepted = await acceptJobSheet(id, { accepted_by: actorId });
       expect(accepted.status).toBe("accepted");
       expect(accepted.no_po_reason).toMatch(/does not issue purchase orders/);
+      const reopened = await repository.getJobSheetOperationsRead(id);
+      expect(reopened.jobSheet.job_number).toBe("00073-HK");
+      await expect(
+        updateHeader!(
+          id,
+          {
+            accountingOwner: actorId,
+            jobNumber: "Changed",
+            poNumber: null,
+            noPoReason: reopened.jobSheet.no_po_reason ?? null,
+            clientOrder: null,
+            billingInstructions: reopened.jobSheet.special_billing_instructions ?? null,
+          },
+          actorId,
+        ),
+      ).rejects.toThrow(/locked/i);
       const activity = await db().query(
         "select action from job_sheet_activity where job_sheet_id=$1 order by created_at desc limit 1",
         [id],

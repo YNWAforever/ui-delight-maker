@@ -113,7 +113,7 @@ export function FilterToolbar({
   const filterControls = filters.map((filter) => <FilterSelect key={filter.id} filter={filter} />);
 
   return (
-    <div className={cn("flex flex-wrap items-center gap-2", className)}>
+    <div className={cn("flex min-w-0 flex-wrap items-center gap-2", className)}>
       {search && (
         <Input
           type="search"
@@ -142,7 +142,7 @@ export function FilterToolbar({
             >
               <SheetHeader>
                 <SheetTitle>Filters</SheetTitle>
-                <SheetDescription id={sheetDescriptionId}>
+                <SheetDescription id={sheetDescriptionId} className="sr-only">
                   Changes apply to the list immediately.
                 </SheetDescription>
               </SheetHeader>

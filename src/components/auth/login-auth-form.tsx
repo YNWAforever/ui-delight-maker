@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader } from "@/components/ui/card";
+import { WorkspaceAccessState } from "@/components/auth/workspace-access-state";
 import {
   ForgotPasswordForm,
   ResetPasswordForm,
@@ -36,8 +38,19 @@ function resolveAuthView(authPath: string, redirectTo: string): AuthViewName {
 }
 
 export function LoginAuthForm({ authPath, redirectTo }: LoginAuthFormProps) {
+  const [verificationEmail, setVerificationEmail] = useState<string>();
   const view = resolveAuthView(authPath, redirectTo);
   const copy = VIEW_COPY[view];
+
+  if (view === "sign-in" && verificationEmail) {
+    return (
+      <WorkspaceAccessState
+        state="unverified"
+        email={verificationEmail}
+        onSignOut={() => setVerificationEmail(undefined)}
+      />
+    );
+  }
 
   return (
     <Card className="w-full max-w-sm">
@@ -48,7 +61,9 @@ export function LoginAuthForm({ authPath, redirectTo }: LoginAuthFormProps) {
         <CardDescription className="text-xs md:text-sm">{copy.description}</CardDescription>
       </CardHeader>
       <CardContent>
-        {view === "sign-in" && <SignInForm redirectTo={redirectTo} />}
+        {view === "sign-in" && (
+          <SignInForm redirectTo={redirectTo} onEmailVerificationRequired={setVerificationEmail} />
+        )}
         {view === "forgot-password" && <ForgotPasswordForm />}
         {view === "reset-password" && <ResetPasswordForm />}
         {view === "sign-up" && <SignUpForm redirectTo={redirectTo} />}

@@ -1,4 +1,5 @@
 import type { JsonValue, Quote, QuoteLineItem, QuoteVersion } from "@/lib/types";
+import { readQuoteBusinessUnit } from "@/lib/quote-business-units";
 
 export type QuotePdfQuote = Pick<
   Quote,
@@ -9,6 +10,8 @@ export type QuotePdfQuote = Pick<
   | "cover_text"
   | "assumptions"
   | "payment_terms"
+  | "terms_and_conditions"
+  | "business_unit"
   | "document_sections"
 >;
 
@@ -109,6 +112,9 @@ export function readQuotePdfSnapshot(snapshot: JsonValue): QuotePdfSnapshotData 
       cover_text: typeof snapshot.cover_text === "string" ? snapshot.cover_text : null,
       assumptions: typeof snapshot.assumptions === "string" ? snapshot.assumptions : null,
       payment_terms: typeof snapshot.payment_terms === "string" ? snapshot.payment_terms : null,
+      terms_and_conditions:
+        typeof snapshot.terms_and_conditions === "string" ? snapshot.terms_and_conditions : null,
+      business_unit: readQuoteBusinessUnit(snapshot.business_unit),
       document_sections: snapshot.document_sections ?? [],
     },
     lineItems,

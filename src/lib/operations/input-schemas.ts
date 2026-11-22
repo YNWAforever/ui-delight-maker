@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { QUOTATION_TERMS_MAX_LENGTH } from "@/lib/quote-business-units";
 
 export const UuidSchema = z.uuid();
 
@@ -20,6 +21,13 @@ export const DateOnlySchema = z
 
 const optionalId = UuidSchema.nullable().optional();
 const optionalText = z.string().max(10_000).nullable().optional();
+
+export const CommercialReferenceSchema = z
+  .string()
+  .trim()
+  .max(100)
+  .transform((value) => value || null)
+  .nullable();
 
 export const TaskCreateSchema = z.strictObject({
   title: z.string().trim().min(1).max(255),
@@ -99,12 +107,20 @@ export const BulkIdsSchema = z
   .max(100)
   .refine((ids) => new Set(ids).size === ids.length, "Duplicate IDs are not allowed");
 
+export const QuotationTermsSchema = z
+  .string()
+  .trim()
+  .max(QUOTATION_TERMS_MAX_LENGTH)
+  .transform((value) => value || null)
+  .nullable();
+
 const quoteCommercialFields = {
   quote_template_id: UuidSchema.nullable(),
   document_sections: z.json(),
   cover_text: optionalText,
   assumptions: optionalText,
   payment_terms: optionalText,
+  terms_and_conditions: QuotationTermsSchema.optional(),
   parent_quote_id: UuidSchema.nullable(),
   change_order_reason: optionalText,
   total_value: MoneySchema.nullable(),
@@ -133,7 +149,8 @@ export const QuoteCreateSchema = z.strictObject({
   account_id: optionalId,
   deal_id: optionalId,
   quote_template_id: optionalId,
-  number: z.string().trim().min(1).max(100).nullable().optional(),
+  idempotencyKey: UuidSchema.optional(),
+  terms_and_conditions: QuotationTermsSchema.optional(),
   line_items: quoteCommercialFields.line_items.optional(),
   total_value: MoneySchema.nullable().optional(),
   valid_until: DateOnlySchema.nullable().optional(),
@@ -168,6 +185,7 @@ export const QuoteRevisionSchema = z.strictObject({
       cover_text: optionalText,
       assumptions: optionalText,
       payment_terms: optionalText,
+      terms_and_conditions: QuotationTermsSchema.optional(),
     })
     .optional(),
   idempotencyKey: UuidSchema,

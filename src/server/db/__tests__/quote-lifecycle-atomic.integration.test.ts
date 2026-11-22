@@ -34,6 +34,12 @@ vi.mock("@/server/db/neon.server", () => ({
 import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import { createQuoteVersion } from "@/server/repositories/quote-versions";
+import { createQuote } from "@/server/repositories/quotes";
+import {
+  listQuoteTemplates,
+  updateBusinessUnitQuoteTerms,
+} from "@/server/repositories/quote-templates";
+import { resolveQuotePdfSource } from "@/lib/quote-pdf-source";
 import {
   acceptQuoteCommand,
   acceptQuoteInTransaction,
@@ -84,8 +90,9 @@ async function seedQuote(
     [leadId],
   );
   await db.query(
-    `insert into quotes (id,lead_id,status,total_value,currency,line_items,created_by)
-     values ($1,$2,$3,$4,'HKD','[]'::jsonb,$5)`,
+    `insert into quotes (id,lead_id,status,total_value,currency,line_items,created_by,quote_template_id,business_unit)
+     select $1,$2,$3,$4,'HKD','[]'::jsonb,$5,id,business_unit
+     from quote_templates where business_unit = 'fimmick'`,
     [id, leadId, status, total, owner],
   );
   return id;
@@ -178,6 +185,142 @@ describe("atomic quote lifecycle on isolated PostgreSQL", () => {
     await holder.pool?.end();
     holder.pool = null;
   });
+
+  it.runIf(hasDatabase)("allocates consecutive numbers across concurrent drafts", async () => {
+    const seedId = await seedQuote(holder.pool!, actorId, "draft");
+    const { lead_id } = (
+      await holder.pool!.query("select lead_id from quotes where id=$1", [seedId])
+    ).rows[0];
+    const input = { lead_id, currency: "HKD", created_by: actorId };
+    holder.connectionPids.clear();
+    const drafts = await Promise.all(Array.from({ length: 8 }, () => createQuote(input)));
+    expect(holder.connectionPids.size).toBeGreaterThan(1);
+    const numbers = drafts.map((quote) => quote.number!).sort();
+    expect(new Set(numbers).size).toBe(8);
+    const prefix = numbers[0].slice(0, 5);
+    const first = Number(numbers[0].slice(5));
+    expect(numbers).toEqual(
+      Array.from({ length: 8 }, (_, i) => prefix + String(first + i).padStart(5, "0")),
+    );
+  });
+
+  it.runIf(hasDatabase)(
+    "resets at Hong Kong midnight and rolls back an unused number",
+    async () => {
+      await withRollback(async (client) => {
+        const seedId = await seedQuote(client, actorId, "draft");
+        const { lead_id } = (await client.query("select lead_id from quotes where id=$1", [seedId]))
+          .rows[0];
+        const input = { lead_id, currency: "HKD", created_by: actorId };
+        const at = (timestamp: string): Queryable => ({
+          query: async <T>(sql: string, values?: readonly unknown[]) => ({
+            rows: (
+              await client.query(
+                sql.replace("transaction_timestamp()", `timestamptz '${timestamp}'`),
+                values ? [...values] : [],
+              )
+            ).rows as T[],
+          }),
+        });
+        const before = at("2099-12-31T15:59:59Z");
+        const after = at("2099-12-31T16:00:00Z");
+        await client.query("delete from quote_number_years where year in (2099,2100)");
+        expect((await createQuote(input, before)).number).toBe("Q209900001");
+        await client.query("savepoint failed_create");
+        expect((await createQuote(input, after)).number).toBe("Q210000001");
+        await client.query("rollback to savepoint failed_create");
+        expect((await createQuote(input, after)).number).toBe("Q210000001");
+        await client.query("update quote_number_years set last_number=99999 where year=2100");
+        await expect(createQuote(input, after)).rejects.toThrow(
+          "All quotation numbers for this year have been used",
+        );
+        expect(
+          (
+            await client.query(
+              "select number from quotes where number like 'Q2100%' order by number",
+            )
+          ).rows,
+        ).toEqual([{ number: "Q210000001" }]);
+      });
+    },
+  );
+
+  it.runIf(hasDatabase)(
+    "copies business terms and renders an issued snapshot after defaults change",
+    async () => {
+      const templates = await listQuoteTemplates();
+      expect(templates.map((template) => template.name)).toEqual([
+        "Fimmick",
+        "Adfocate",
+        "Fimmick CRM",
+        "Eldage",
+        "Kinnso",
+      ]);
+      const [fimmick, adfocate] = templates;
+      const originalTerms = adfocate.default_terms_and_conditions ?? null;
+      try {
+        await updateBusinessUnitQuoteTerms(adfocate.id, "Adfocate fixture terms");
+        expect(
+          (await listQuoteTemplates()).find((item) => item.id === fimmick.id)
+            ?.default_terms_and_conditions,
+        ).toBe(fimmick.default_terms_and_conditions);
+        const seedId = await seedQuote(holder.pool!, actorId, "draft");
+        const { lead_id } = (
+          await holder.pool!.query("select lead_id from quotes where id=$1", [seedId])
+        ).rows[0];
+        const unassigned = await createQuote({ lead_id, currency: "HKD", created_by: actorId });
+        const draft = await createQuote({
+          lead_id,
+          currency: "HKD",
+          quote_template_id: adfocate.id,
+          total_value: 100,
+          created_by: actorId,
+          line_items: [
+            {
+              id: "fixture-item",
+              service: "Consultation",
+              description: "",
+              qty: 1,
+              unit_price: 100,
+            },
+          ],
+        });
+        expect(draft).toMatchObject({
+          business_unit: "adfocate",
+          terms_and_conditions: "Adfocate fixture terms",
+        });
+        await withRollback(async (client) => {
+          await expect(
+            requestQuoteApprovalInTransaction(
+              client as unknown as Queryable,
+              context(actorId, "admin"),
+              { id: unassigned.id },
+            ),
+          ).rejects.toThrow("Choose a business unit template");
+        });
+        const issued = await withRollback(async (client) => {
+          await client.query("update quotes set status='approved' where id=$1", [draft.id]);
+          await seedApproval(client, draft.id, actorId, "approved");
+          return issueQuoteInTransaction(
+            client as unknown as Queryable,
+            context(actorId, "admin"),
+            { id: draft.id },
+          );
+        });
+        await updateBusinessUnitQuoteTerms(adfocate.id, "Updated default terms");
+        expect(resolveQuotePdfSource(issued.quote, [issued.version])).toMatchObject({
+          state: "snapshot",
+          quote: {
+            number: draft.number,
+            business_unit: "adfocate",
+            terms_and_conditions: "Adfocate fixture terms",
+          },
+        });
+      } finally {
+        await updateBusinessUnitQuoteTerms(adfocate.id, originalTerms);
+      }
+    },
+  );
 
   it.runIf(hasDatabase)(
     "rolls back the approval and notification after quote state write fails",

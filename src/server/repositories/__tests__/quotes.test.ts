@@ -45,7 +45,6 @@ describe("quotes repository line items", () => {
     const { createQuote } = await import("../quotes");
 
     const result = await createQuote({
-      number: "Q-1001",
       lead_id: "lead-1",
       client_id: "client-1",
       contact_id: "contact-1",
@@ -68,11 +67,9 @@ describe("quotes repository line items", () => {
     expect(mockTransaction).toHaveBeenCalled();
     expect(mockQueryOne).toHaveBeenNthCalledWith(
       1,
-      expect.stringContaining(
-        "(number, lead_id, client_id, contact_id, account_id, deal_id, status, total_value, currency, valid_until, line_items, quote_template_id, document_sections, cover_text, assumptions, payment_terms, created_by)",
-      ),
+      expect.stringContaining("insert into quote_number_years"),
       [
-        "Q-1001",
+        "Asia/Hong_Kong",
         "lead-1",
         "client-1",
         "contact-1",
@@ -96,6 +93,8 @@ describe("quotes repository line items", () => {
         "Assume approvals within 48 hours.",
         "50% upfront.",
         "user-1",
+        null,
+        false,
       ],
       expect.any(Object),
     );

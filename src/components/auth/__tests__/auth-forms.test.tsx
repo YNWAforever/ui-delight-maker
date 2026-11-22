@@ -140,6 +140,21 @@ describe("SignInForm", () => {
     expect(navigateMock).not.toHaveBeenCalled();
   });
 
+  it("opens verification when Neon requires it during sign-in", async () => {
+    const user = userEvent.setup();
+    fetchMock.mockResolvedValue(jsonResponse({ code: "EMAIL_NOT_VERIFIED" }, { status: 403 }));
+    renderWithClient(<LoginAuthForm authPath="sign-in" redirectTo="/" />);
+
+    await user.type(screen.getByLabelText("Email"), "person@fimmick.com");
+    await user.type(screen.getByLabelText("Password"), "test-credential");
+    await user.click(screen.getByRole("button", { name: "Login" }));
+
+    expect(await screen.findByRole("heading", { name: "Verify your email address" })).toBeTruthy();
+    expect(screen.getByText("person@fimmick.com")).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Verification code" })).toBeTruthy();
+    expect(navigateMock).not.toHaveBeenCalled();
+  });
+
   it("falls back to the server message, then to the HTTP status", async () => {
     const user = userEvent.setup();
     fetchMock

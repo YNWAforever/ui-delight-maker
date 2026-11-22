@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 
 import { renderToReadableStream } from "react-dom/server";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const formPropsMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/components/auth/auth-forms", () => ({
-  SignInForm: (props: { redirectTo: string }) => {
+  SignInForm: (props: {
+    redirectTo: string;
+    onEmailVerificationRequired: (email: string) => void;
+  }) => {
     formPropsMock({ view: "sign-in", ...props });
     return <div>Auth view: sign-in</div>;
   },
@@ -100,6 +103,22 @@ describe("LoginAuthPage", () => {
     expect(screen.getByRole("button", { name: /different account/i })).toBeTruthy();
     expect(screen.queryByText(/Auth view:/)).toBeNull();
     expect(screen.queryByText(/Loading sign-in form/)).toBeNull();
+  });
+
+  it("offers code verification when Neon blocks sign-in until email is verified", async () => {
+    render(<LoginAuthPage authPath="sign-in" />);
+    expect(await screen.findByText("Auth view: sign-in")).toBeTruthy();
+    const { onEmailVerificationRequired } = formPropsMock.mock.lastCall?.[0] as {
+      onEmailVerificationRequired: (email: string) => void;
+    };
+
+    act(() => onEmailVerificationRequired("staff@fimmick.com"));
+    expect(screen.getByRole("heading", { name: "Verify your email address" })).toBeTruthy();
+    expect(screen.getByText("staff@fimmick.com")).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Verification code" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Use a different account" }));
+    expect(screen.getByText("Auth view: sign-in")).toBeTruthy();
   });
 
   it("gives the public skip link one focusable main target", () => {

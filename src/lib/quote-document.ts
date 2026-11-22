@@ -4,6 +4,7 @@ export type QuoteDocumentDraft = {
   cover_text: string;
   assumptions: string;
   payment_terms: string;
+  terms_and_conditions: string;
   document_sections: JsonValue;
 };
 

@@ -17,7 +17,7 @@ export type InvitationEmailInput = {
 
 export type InvitationEmailResult =
   | { delivered: true }
-  | { delivered: false; reason: "missing_webhook" };
+  | { delivered: false; reason: "missing_webhook" | "dispatch_failed" };
 
 export async function dispatchInvitationEmail(
   input: InvitationEmailInput,
@@ -36,6 +36,10 @@ export async function dispatchInvitationEmail(
     inviter_name: input.inviterName,
   };
 
-  await triggerN8n(config, payload);
-  return { delivered: true };
+  try {
+    await triggerN8n(config, payload);
+    return { delivered: true };
+  } catch {
+    return { delivered: false, reason: "dispatch_failed" };
+  }
 }

@@ -15,7 +15,7 @@ import {
   storeAuthNotice,
   type AuthNotice,
 } from "@/lib/auth/auth-navigation";
-import { authErrorText, postAuthRequest } from "@/lib/auth/auth-requests";
+import { AuthRequestError, authErrorText, postAuthRequest } from "@/lib/auth/auth-requests";
 import { crmQueryKeys } from "@/lib/query-keys";
 
 /**
@@ -82,7 +82,13 @@ function leaveForSignIn(notice: AuthNotice) {
   navigateTo(authViewHref("sign-in", searchWithoutResetToken()));
 }
 
-export function SignInForm({ redirectTo }: { redirectTo: string }) {
+export function SignInForm({
+  redirectTo,
+  onEmailVerificationRequired,
+}: {
+  redirectTo: string;
+  onEmailVerificationRequired?: (email: string) => void;
+}) {
   const form = useAuthForm(signInSchema, { email: "", password: "" });
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useStoredNotice();
@@ -101,6 +107,14 @@ export function SignInForm({ redirectTo }: { redirectTo: string }) {
           await postAuthRequest("sign-in/email", { ...data, rememberMe: true });
           completeSignIn();
         } catch (error) {
+          if (
+            error instanceof AuthRequestError &&
+            error.code === "EMAIL_NOT_VERIFIED" &&
+            onEmailVerificationRequired
+          ) {
+            onEmailVerificationRequired(data.email);
+            return;
+          }
           form.reset("password");
           setNotice({ variant: "error", message: authErrorText(error) });
           setSubmitting(false);

@@ -87,7 +87,7 @@ function TableSkeleton({ rows, priorities }: { rows: number; priorities: ColumnP
   return (
     <table className="w-full border-collapse text-left text-sm">
       <TableHeader>
-        <TableRow className="hover:bg-transparent">
+        <TableRow className="bg-muted/70 hover:bg-muted/70">
           {priorities.map((priority, index) => (
             <TableHead
               key={index}
@@ -120,7 +120,7 @@ function CardsSkeleton({ rows }: { rows: number }) {
   return (
     <ul className="space-y-3">
       {indexes(rows).map((row) => (
-        <li key={row} className="rounded-lg border border-border bg-card">
+        <li key={row} className="rounded-panel border border-border bg-card">
           <div className="flex items-start gap-3 p-4">
             <div className="min-w-0 flex-1 space-y-2 text-sm">
               <Skeleton className="h-5 w-40" />

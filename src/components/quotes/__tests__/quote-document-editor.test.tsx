@@ -34,6 +34,7 @@ const draft: QuoteDocumentDraft = {
   cover_text: "",
   assumptions: "",
   payment_terms: "",
+  terms_and_conditions: "",
   document_sections: [section("Scope"), section("Timeline"), section("Terms")],
 };
 

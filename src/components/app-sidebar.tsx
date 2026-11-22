@@ -1,3 +1,4 @@
+import wordmark from "@/assets/brand/fimmick-wordmark.png";
 import { Link, useRouterState } from "@tanstack/react-router";
 import { isSidebarItemActive } from "@/lib/sidebar-active";
 import type { Profile, WorkspaceFavorite } from "@/lib/types";
@@ -42,7 +43,10 @@ import {
   SidebarSeparator,
 } from "@/components/ui/sidebar";
 
-const todayItems = [{ title: "Revenue Desk", url: "/", icon: LayoutDashboard }];
+const todayItems = [
+  { title: "Work overview", url: "/", icon: LayoutDashboard },
+  { title: "Revenue Desk", url: "/revenue-desk", icon: BarChart3 },
+];
 
 // Groups follow the lifecycle a relationship actually moves through — acquire, convert,
 // deliver, retain — rather than the order these pages happened to be built in. Campaigns
@@ -141,28 +145,20 @@ export function AppSidebar({
   return (
     <Sidebar collapsible="icon">
       <SidebarHeader>
-        <div className="flex items-center gap-2 px-2 py-1.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-primary-foreground">
-            <Sparkles className="h-4 w-4" />
-          </div>
-          <div className="flex flex-col leading-tight group-data-[collapsible=icon]:hidden">
-            <span className="text-sm font-semibold">Fimmick ClientOps</span>
-            <span className="text-xs text-muted-foreground">Total CRM + AI Operations</span>
-          </div>
+        <div className="flex items-center group-data-[collapsible=icon]:hidden">
+          <img
+            src={wordmark}
+            width="916"
+            height="224"
+            alt="FIMMICK"
+            className="h-14 w-auto rounded-md bg-white p-3.5"
+          />
         </div>
       </SidebarHeader>
 
       <SidebarContent>
         <nav aria-label="Primary" className="flex flex-col gap-2">
-          {renderGroup(
-            "Today",
-            // The landing is the Revenue Desk only for sessions that can read leads; everyone
-            // else lands on a page titled "Today", so the link says that (UX-15). An unknown
-            // capability set keeps the default.
-            capabilities.length > 0 && !capabilities.includes("leads.view")
-              ? todayItems.map((item) => ({ ...item, title: "Today" }))
-              : todayItems,
-          )}
+          {renderGroup("Workspace", todayItems)}
           {favorites.length > 0
             ? renderGroup(
                 "Favorites",

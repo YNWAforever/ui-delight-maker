@@ -46,7 +46,7 @@ import { crmQueryKeys } from "@/lib/query-keys";
 import { routeQueryOptions } from "@/lib/route-query";
 import { useIsExactPath } from "@/lib/routing-utils";
 import type { ReassignmentInventory } from "@/server/admin/reassignment.server";
-import { inviteUsers } from "@/server-functions/admin-invitations";
+import { inviteUsers, resendUserInvitation } from "@/server-functions/admin-invitations";
 import {
   changeAdminUserRoleFn,
   deactivateAdminUserWithReassignmentFn,
@@ -107,12 +107,20 @@ export const Route = createFileRoute("/admin/people")({
     const optionsPromise = context.queryClient.ensureQueryData(organizationQuery());
 
     try {
-      const [directory, selectedUser] = await Promise.all([directoryPromise, selectedUserPromise]);
-      await optionsPromise;
-      return { directory, selectedUser, forbidden: false };
+      const [directory, selectedUser, organization] = await Promise.all([
+        directoryPromise,
+        selectedUserPromise,
+        optionsPromise,
+      ]);
+      return { directory, selectedUser, organization, forbidden: false };
     } catch (error) {
       if (error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code)) {
-        return { directory: undefined, selectedUser: null, forbidden: true };
+        return {
+          directory: undefined,
+          selectedUser: null,
+          organization: undefined,
+          forbidden: true,
+        };
       }
       throw error;
     }
@@ -173,7 +181,11 @@ function AdminPeopleIndex() {
     initialData: loaderData.selectedUser ?? undefined,
     enabled: !loaderData.forbidden && Boolean(search.user),
   });
-  const organization = useQuery({ ...organizationQuery(), enabled: !loaderData.forbidden });
+  const organization = useQuery({
+    ...organizationQuery(),
+    initialData: loaderData.organization,
+    enabled: !loaderData.forbidden,
+  });
 
   const directory = directoryQuery.data;
   const selectedUser = selectedUserData ?? null;
@@ -442,12 +454,10 @@ function AdminPeopleIndex() {
         actorRole={profile?.role}
         onSubmit={async (invitations) => {
           const result = await inviteUsers({ data: { invitations } });
-          // The route no longer toasts "Invitation batch processed" unconditionally. The
-          // dialog reports what the server said about delivery, and a batch whose email was
-          // never dispatched must not produce two independent success signals.
-          await refreshPeople();
+          void refreshPeople().catch(() => {});
           return result;
         }}
+        onRefreshLink={(invitationId) => resendUserInvitation({ data: { invitationId } })}
       />
 
       <UserRoleDialog

@@ -7,6 +7,7 @@ export type CompanyWorkspaceMutation =
   | "dismiss_relationship_signal"
   | "run_relationship_intelligence"
   | "account_contact"
+  | "account_profile"
   | "accept_quote"
   | "change_quote"
   | "change_task";
@@ -42,6 +43,7 @@ const affectedTargets: Record<CompanyWorkspaceMutation, CompanyWorkspaceQueryTar
   run_relationship_intelligence: ["overview", "intelligence", "activity"],
   // A stakeholder write changes `core.contacts`, which arrives with the overview read.
   account_contact: ["overview"],
+  account_profile: ["overview"],
   // Acceptance writes a job sheet as well as the quote, which is why this is the one quote
   // mutation that reaches delivery_finance.
   accept_quote: ["overview", "commercial", "delivery_finance", "activity"],

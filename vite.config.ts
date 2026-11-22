@@ -49,6 +49,17 @@ function isChartOnlyHelper(moduleId: string, meta: ModuleInfoReader) {
 function clientopsVendorChunk(id: string, meta: ModuleInfoReader) {
   const moduleId = id.replaceAll("\\", "/");
   if (
+    moduleId.endsWith("/src/components/auth/login-auth-form.tsx") ||
+    moduleId.includes("/node_modules/@neondatabase/auth/") ||
+    moduleId.includes("/node_modules/@neondatabase/auth-ui/") ||
+    moduleId.includes("/node_modules/@neondatabase/neon-js/dist/auth/") ||
+    moduleId.includes("/node_modules/@daveyplate/better-auth-ui/") ||
+    moduleId.includes("/node_modules/@better-auth/") ||
+    moduleId.includes("/node_modules/better-auth/")
+  ) {
+    return "vendor-auth";
+  }
+  if (
     moduleId.endsWith("/src/components/reports/report-charts.tsx") ||
     moduleId.includes("/node_modules/recharts/") ||
     moduleId.includes("/node_modules/d3-") ||

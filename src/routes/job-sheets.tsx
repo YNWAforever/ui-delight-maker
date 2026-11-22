@@ -26,7 +26,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { formatCount, formatCurrencyAmount, formatDate } from "@/lib/format";
+import { formatCurrencyAmount, formatDate } from "@/lib/format";
 import { csvFileName, toCsv, type CsvColumn } from "@/lib/csv";
 import type { JobSheetListItem } from "@/server/repositories/job-sheets";
 import { useIsExactPath } from "@/lib/routing-utils";
@@ -137,6 +137,7 @@ function downloadSelectedJobSheets(rows: JobSheetListItem[]) {
   if (rows.length === 0) return;
   const columns: CsvColumn<JobSheetListItem>[] = [
     { header: "Job Sheet", value: (row) => row.number },
+    { header: "Job Number", value: (row) => row.job_number },
     { header: "Company", value: (row) => row.company_name },
     { header: "Quote", value: (row) => row.quote_number },
     { header: "Status", value: (row) => row.status },
@@ -285,6 +286,12 @@ function JobSheetsIndex() {
       ),
     },
     {
+      id: "jobNumber",
+      header: "Job Number",
+      priority: "secondary",
+      cell: (row) => row.job_number ?? "—",
+    },
+    {
       id: "po",
       header: "PO / order",
       priority: "secondary",
@@ -307,11 +314,7 @@ function JobSheetsIndex() {
 
   return (
     <>
-      <WorkspaceHeader
-        context="Deliver"
-        title="Accounting Job Sheets"
-        description={`${formatCount(jobSheetPage.total)} job sheets in this queue. Accepted quotes land here for billing handoff.`}
-      />
+      <WorkspaceHeader context="Deliver" title="Job Sheets" />
 
       <div className="space-y-6 px-4 py-6 md:px-6">
         <FilterToolbar
@@ -329,7 +332,7 @@ function JobSheetsIndex() {
         />
 
         <form
-          className="grid gap-3 rounded-md border p-4 md:grid-cols-3"
+          className="grid gap-3 rounded-panel border border-border bg-card p-4 md:grid-cols-3"
           onSubmit={(event) => {
             event.preventDefault();
             navigate({ search: (current) => ({ ...current, ...draft, page: 1 }), replace: true });
@@ -504,6 +507,11 @@ function JobSheetsIndex() {
                       <span className="font-medium">{row.number}</span>
                       <JobSheetStatusBadge status={row.status} />
                     </span>
+                    {row.job_number && (
+                      <span className="mt-1 block text-xs text-muted-foreground">
+                        Job Number {row.job_number}
+                      </span>
+                    )}
                     <span className="mt-1 block text-xs text-muted-foreground">
                       {formatCurrencyAmount(row.total_amount, row.currency)} ·{" "}
                       {row.po_number ?? row.client_order_number ?? "No PO supplied"}
