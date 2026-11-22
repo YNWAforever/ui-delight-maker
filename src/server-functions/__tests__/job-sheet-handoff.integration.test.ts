@@ -52,6 +52,7 @@ vi.mock("@/server/db/neon.server", () => ({
   },
 }));
 
+import { readWorkOverview } from "@/server/read-models/work-overview";
 import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import {
@@ -169,6 +170,76 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
     await pool().end();
     holder.pool = null;
   });
+
+  it.runIf(hasDatabase)(
+    "scopes queue totals, currency, terms, pagination and each scheduled job day",
+    async () => {
+      const sheet = await seedJobSheet({ accountingOwner: actorId });
+      await db().query(
+        "update job_sheet_portions set target_invoice_date='2031-01-06' where job_sheet_id=$1",
+        [sheet],
+      );
+      const portions = await db().query(
+        "insert into job_sheet_portions(job_sheet_id,name,amount,target_invoice_date) values($1,'Final',50,'2031-01-08') returning id",
+        [sheet],
+      );
+      const {
+        rows: [lead],
+      } = await db().query(
+        "insert into leads(company_name,status,source) values('Overview company','new','manual') returning id",
+      );
+      const { rows: quotes } = await db().query(
+        `insert into quotes(number,lead_id,created_by,total_value,currency,status,valid_until,terms_and_conditions)
+      select 'Overview '||i,$1,$2,i*100,case when i=1 then 'USD' else 'HKD' end,'pending_approval','2031-01-06','Saved wording' from generate_series(1,5) i returning id`,
+        [lead.id, actorId],
+      );
+      const ctx = context();
+      ctx.actor.role = "manager";
+      ctx.now = new Date("2031-01-05T17:00:00Z");
+      const all = await readWorkOverview(ctx, {});
+      expect(all.today).toBe("2031-01-06");
+      expect(all.counts).toEqual({ approval: 5, draft: 0, job: 1 });
+      expect(all.amounts).toEqual([
+        { currency: "HKD", amount: "1400.00" },
+        { currency: "USD", amount: "100.00" },
+      ]);
+      expect(all.records).toHaveLength(4);
+      expect(all.records[0].terms).toBe("Saved wording");
+      expect(all.week.map((d) => d.jobs)).toEqual([1, 0, 1, 0, 0, 0, 0]);
+      expect((await readWorkOverview(ctx, { page: 999 })).records).toHaveLength(2);
+      expect((await readWorkOverview(ctx, { weekday: 2 })).records[0]).toMatchObject({
+        id: sheet,
+        day: "2031-01-08",
+      });
+      const scoped = {
+        ...ctx,
+        overrides: [
+          {
+            profileId: actorId,
+            capability: "quotes.view",
+            effect: "deny",
+            resourceType: "quote",
+            resourceId: quotes[0].id,
+          },
+          {
+            profileId: actorId,
+            capability: "job_sheets.view",
+            effect: "deny",
+            resourceType: "job_sheet_portion",
+            resourceId: portions.rows[0].id,
+          },
+        ] as const,
+      };
+      const hidden = await readWorkOverview(
+        { ...scoped, overrides: [...scoped.overrides] },
+        { weekday: 2 },
+      );
+      expect(hidden.counts.approval).toBe(4);
+      expect(hidden.amounts).toEqual([{ currency: "HKD", amount: "1400.00" }]);
+      expect(hidden.records).toEqual([]);
+      expect(hidden.week[2].jobs).toBe(0);
+    },
+  );
 
   async function readAs(
     role:

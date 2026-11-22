@@ -43,7 +43,7 @@ describe("route performance review regressions", () => {
     ).toEqual([
       ["auth", ["/login", "/login/$authPath", "/invite/$token", "/invite/$token/complete"], []],
       ["shell", ["/__root"], []],
-      ["dashboard", ["/"], []],
+      ["dashboard", ["/", "/revenue-desk"], []],
       ["accounts", ["/accounts", "/accounts/$id"], []],
       ["clients", ["/clients", "/clients/$id", "/clients/import"], ["/clients/import"]],
       // `/leads/import` is not exempt from the initial-payload budget the way `/clients/import`
