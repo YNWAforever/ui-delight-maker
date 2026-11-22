@@ -1,0 +1,555 @@
+.work-overview {
+  background: var(--background);
+  color: var(--foreground);
+  padding: clamp(16px, 2.3vw, 36px);
+  min-height: 100%;
+  font-size: 14px;
+}
+.work-overview svg {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+}
+.work-overview button,
+.work-overview summary {
+  cursor: pointer;
+}
+.work-overview :focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.work-overview small {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.wo-heading,
+.wo-card-heading,
+.wo-metric-icons,
+.wo-queue footer,
+.wo-primary,
+.wo-links,
+.wo-record dl,
+.wo-detail-label,
+.wo-legend,
+.wo-tabs {
+  display: flex;
+  align-items: center;
+}
+.wo-heading {
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.wo-heading h1 {
+  color: var(--brand-ink);
+  font-size: clamp(28px, 3vw, 42px);
+  font-weight: 900;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+}
+.wo-heading p {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+.wo-primary {
+  background: var(--brand-magenta);
+  color: white;
+  font-weight: 700;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  line-height: 1.3;
+  font-size: 14px;
+  text-decoration: none;
+}
+.wo-primary:hover {
+  background: var(--brand-magenta-hover);
+}
+.wo-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(246px, 27%);
+  gap: clamp(12px, 1.5vw, 24px);
+  align-items: start;
+}
+.wo-main {
+  min-width: 0;
+  display: grid;
+  gap: 16px;
+}
+.wo-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--panel-radius);
+  overflow: hidden;
+}
+.wo-card-heading {
+  justify-content: space-between;
+  gap: 10px;
+  padding: 18px 18px 10px;
+}
+.wo-card-heading h2,
+.wo-record h2,
+.wo-record h3 {
+  font-size: 21px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--brand-ink);
+}
+.wo-card-heading h2 span {
+  display: inline-block;
+  vertical-align: middle;
+  font-size: 12px;
+  letter-spacing: 0;
+  background: var(--background);
+  padding: 3px 7px;
+  border-radius: 6px;
+}
+.wo-card-heading button,
+.wo-links a {
+  color: var(--primary);
+  font-weight: 700;
+  font-size: 13px;
+}
+.wo-metrics {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.wo-metric {
+  padding: 16px;
+  text-align: left;
+  display: flex;
+  align-items: start;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 140px;
+}
+.wo-metric:hover,
+.wo-metric[aria-pressed="true"] {
+  border-color: var(--primary);
+}
+.wo-metric-icons {
+  justify-content: space-between;
+  width: 100%;
+  color: var(--muted-foreground);
+}
+.wo-metric-icons > svg {
+  width: 13px;
+}
+.wo-metric i,
+.wo-name i {
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  background: var(--background);
+}
+.wo-metric.approval i,
+.wo-pill.approval {
+  background: var(--brand-selection);
+  color: var(--primary);
+}
+.wo-metric.job i,
+.wo-pill.job {
+  background: var(--brand-success-tint);
+}
+.wo-metric b {
+  line-height: 1.25;
+}
+.wo-metric strong {
+  font-size: 34px;
+  font-weight: 900;
+  line-height: 1;
+  color: var(--brand-ink);
+}
+.wo-metric small {
+  overflow-wrap: anywhere;
+}
+.wo-tabs {
+  gap: 4px;
+  padding: 2px 15px 12px;
+  flex-wrap: wrap;
+}
+.wo-tabs button,
+.wo-chart button small {
+  border-radius: 7px;
+  padding: 5px 9px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.wo-tabs [aria-pressed="true"],
+.wo-plot [aria-pressed="true"] small {
+  background: var(--brand-selection);
+  color: var(--primary);
+}
+.wo-row,
+.wo-labels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 126px 60px;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  padding: 10px 16px;
+  width: 100%;
+}
+.wo-labels {
+  background: var(--background);
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 700;
+}
+.wo-row {
+  border-top: 1px solid var(--border);
+  min-height: 62px;
+}
+.wo-row:hover {
+  background: var(--background);
+}
+.wo-row[aria-pressed="true"] {
+  background: var(--brand-selection);
+  box-shadow: inset 3px 0 var(--primary);
+}
+.wo-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.wo-name > span {
+  min-width: 0;
+}
+.wo-name strong,
+.wo-name small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wo-name strong {
+  font-size: 14px;
+}
+.wo-mobile-date {
+  display: none;
+}
+.wo-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  justify-self: start;
+  border-radius: 999px;
+  background: var(--background);
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.wo-pill:before,
+.wo-legend span:before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.wo-pill.job:before,
+.wo-legend .jobs:before {
+  background: var(--brand-green);
+}
+.wo-date {
+  font-size: 12px;
+}
+.wo-queue footer {
+  justify-content: space-between;
+  padding: 9px 15px;
+  border-top: 1px solid var(--border);
+}
+.wo-queue footer div {
+  display: flex;
+  gap: 4px;
+}
+.wo-queue footer button {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px;
+}
+.wo-queue footer button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.wo-empty {
+  padding: 25px 18px;
+  color: var(--muted-foreground);
+}
+.wo-chart {
+  padding-bottom: 14px;
+}
+.wo-legend {
+  padding: 0 18px;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.wo-legend span,
+.wo-detail-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.wo-legend span:before {
+  background: var(--brand-magenta);
+}
+.wo-plot {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+  padding: 0 14px;
+}
+.wo-bars {
+  display: flex;
+  height: 90px;
+  align-items: end;
+  justify-content: center;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+}
+.wo-bars i {
+  display: flex;
+  justify-content: center;
+  align-items: start;
+  background: var(--brand-magenta);
+  color: #fff;
+  width: min(26%, 21px);
+  border-radius: 4px 4px 0 0;
+  position: relative;
+  min-height: 2px;
+}
+.wo-bars i.jobs {
+  background: var(--brand-green);
+  color: #343434;
+}
+.wo-bars b {
+  position: absolute;
+  bottom: 100%;
+  color: var(--foreground);
+  font-size: 11px;
+  font-style: normal;
+}
+.wo-chart button small {
+  display: inline-block;
+  padding: 3px;
+}
+.wo-detail-label {
+  font-weight: 700;
+  margin-bottom: 9px;
+}
+.wo-record > header {
+  position: relative;
+  overflow: hidden;
+  padding: 17px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.wo-record > header:before {
+  content: "";
+  position: absolute;
+  top: -42px;
+  right: -30px;
+  width: 91px;
+  height: 91px;
+  border-radius: 50%;
+  background: var(--brand-selection);
+}
+.wo-record > header:after {
+  content: "";
+  display: block;
+  width: 35px;
+  height: 4px;
+  background: var(--brand-green);
+  margin-top: 10px;
+}
+.wo-record > header h2 {
+  margin-top: 4px;
+  position: relative;
+  overflow-wrap: anywhere;
+}
+.wo-record-body {
+  padding: 17px;
+}
+.wo-record h3 {
+  margin-top: 9px;
+  overflow-wrap: anywhere;
+}
+.wo-value {
+  padding: 12px;
+  background: var(--background);
+  border-radius: 8px;
+  margin: 17px 0;
+}
+.wo-value strong {
+  display: block;
+  font-size: 22px;
+  color: var(--brand-ink);
+  overflow-wrap: anywhere;
+}
+.wo-record dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  font-size: 13px;
+  margin-bottom: 15px;
+}
+.wo-record dt {
+  color: var(--muted-foreground);
+}
+.wo-record dd {
+  text-align: right;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.wo-terms {
+  border-top: 1px solid var(--border);
+  padding: 13px 0;
+  color: var(--primary);
+  font-weight: 700;
+}
+.wo-terms p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 18rem;
+  overflow: auto;
+  font-weight: 400;
+  color: var(--foreground);
+  margin-top: 6px;
+}
+.wo-terms strong {
+  display: block;
+  color: var(--foreground);
+  margin-top: 6px;
+}
+.wo-record .wo-primary {
+  justify-content: space-between;
+}
+.wo-confidential {
+  display: block;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  margin-top: 12px;
+}
+.wo-links {
+  gap: 10px 20px;
+  flex-wrap: wrap;
+  margin-top: 18px;
+}
+.wo-links a:hover {
+  text-decoration: underline;
+}
+.wo-sheet {
+  width: min(94vw, 420px);
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 14px;
+}
+.wo-sheet .wo-detail-label {
+  margin: 0 0 14px;
+}
+@media (max-width: 1099px) {
+  .wo-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wo-detail {
+    display: none;
+  }
+}
+@media (max-width: 630px) {
+  .work-overview {
+    padding: 15px 10px;
+  }
+  .wo-heading {
+    margin-bottom: 16px;
+  }
+  .wo-heading .wo-primary {
+    font-size: 12px;
+    padding: 9px;
+  }
+  .wo-metrics {
+    gap: 5px;
+  }
+  .wo-metric {
+    padding: 10px 8px;
+    min-height: 126px;
+  }
+  .wo-metric b {
+    font-size: 12px;
+  }
+  .wo-metric strong {
+    font-size: 28px;
+  }
+  .wo-metric small {
+    font-size: 11px;
+  }
+  .wo-metric-icons > svg {
+    display: none;
+  }
+  .wo-labels,
+  .wo-row {
+    grid-template-columns: minmax(0, 1fr) 107px;
+    gap: 5px;
+    padding-left: 10px;
+    padding-right: 9px;
+  }
+  .wo-labels span:last-child,
+  .wo-date {
+    display: none;
+  }
+  .wo-mobile-date {
+    display: inline;
+  }
+  .wo-name i {
+    width: 26px;
+    height: 28px;
+  }
+  .wo-labels,
+  .wo-pill {
+    font-size: 10px;
+  }
+  .wo-name {
+    gap: 6px;
+  }
+  .wo-card-heading,
+  .wo-legend {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .wo-tabs {
+    padding-left: 9px;
+  }
+  .wo-card-heading h2 {
+    font-size: 18px;
+  }
+  .wo-plot {
+    gap: 3px;
+    padding: 0 8px;
+  }
+  .wo-record > header {
+    padding-right: 35px;
+  }
+  .wo-sheet {
+    padding: 20px 12px;
+  }
+  .wo-legend {
+    font-size: 11px;
+  }
+}
+
+.wo-detail {
+  position: sticky;
+  top: 72px;
+}

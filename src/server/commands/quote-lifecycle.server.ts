@@ -14,6 +14,7 @@ import {
 import { createJobSheetFromAcceptedQuote } from "@/server/repositories/job-sheets";
 import type { JobSheet } from "@/lib/types";
 import { updateQuoteLifecycle } from "@/server/repositories/quotes";
+import { getBusinessUnitQuoteTemplate } from "@/server/repositories/quote-templates";
 import { lockQuoteAndAuthorize } from "./quote-revision.server";
 
 export type RequestQuoteApprovalInput = {
@@ -37,6 +38,12 @@ export async function requestQuoteApprovalInTransaction(
   }
   if (quote.status !== "draft" && quote.status !== "revised") {
     throw new OperationError("INVALID_STATE", "Quote is not ready for approval request");
+  }
+  const template = quote.quote_template_id
+    ? await getBusinessUnitQuoteTemplate(quote.quote_template_id, db)
+    : null;
+  if (!template || template.business_unit !== quote.business_unit) {
+    throw new OperationError("INVALID_STATE", "Choose a business unit template before submitting.");
   }
 
   if (input.assignedTo) {

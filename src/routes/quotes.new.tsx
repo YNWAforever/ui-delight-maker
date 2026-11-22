@@ -15,6 +15,8 @@ import { toast } from "sonner";
 import { z } from "zod";
 
 import { ErrorState, StickyActionBar, WorkspaceHeader } from "@/components/sales";
+import { QuoteBusinessUnitSelect } from "@/components/quotes/quote-business-unit-select";
+import type { QuoteTemplate } from "@/lib/types";
 import { normalizeQuoteDocumentSections, type QuoteDocumentDraft } from "@/lib/quote-document";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -153,20 +155,21 @@ function QuoteBuilder() {
   const products = productReferences.data.items;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const initialQuoteTemplate = quoteTemplates[0];
-
   const [step, setStep] = useState(1);
   const [mode, setMode] = useState<"lead" | "client">(initialClientId ? "client" : "lead");
   const [validUntil, setValidUntil] = useState(defaultValidUntil);
   const [discount, setDiscount] = useState(0);
   const [items, setItems] = useState<LineItem[]>([]);
   const [pending, setPending] = useState<PendingWrite>(null);
-  const [quoteTemplateId, setQuoteTemplateId] = useState(initialQuoteTemplate?.id ?? "");
+  const saving = useRef(false);
+  const createAttempt = useRef<{ payload: string; key: string } | null>(null);
+  const [quoteTemplateId, setQuoteTemplateId] = useState("");
   const [documentDraft, setDocumentDraft] = useState<QuoteDocumentDraft>({
-    cover_text: initialQuoteTemplate?.default_cover_text ?? "",
-    assumptions: initialQuoteTemplate?.default_assumptions ?? "",
-    payment_terms: initialQuoteTemplate?.default_payment_terms ?? "",
-    document_sections: initialQuoteTemplate?.default_scope_sections ?? [],
+    cover_text: "",
+    assumptions: "",
+    payment_terms: "",
+    terms_and_conditions: "",
+    document_sections: [],
   });
 
   // The actor's effective capabilities, target-independent and override-aware (unlike a
@@ -237,14 +240,13 @@ function QuoteBuilder() {
     toast.success(`Added template: ${tpl.service}`);
   };
 
-  const applyQuoteTemplate = (templateId: string) => {
-    const template = quoteTemplates.find((item) => item.id === templateId);
-    setQuoteTemplateId(templateId);
-    if (!template) return;
+  const applyQuoteTemplate = (template: QuoteTemplate) => {
+    setQuoteTemplateId(template.id);
     setDocumentDraft({
       cover_text: template.default_cover_text ?? "",
       assumptions: template.default_assumptions ?? "",
       payment_terms: template.default_payment_terms ?? "",
+      terms_and_conditions: template.default_terms_and_conditions ?? "",
       document_sections: template.default_scope_sections,
     });
   };
@@ -320,7 +322,12 @@ function QuoteBuilder() {
    * persisted a second quote and a second approval row — duplicating a financial document.
    */
   const persistQuote = async (action: "draft" | "submit") => {
-    if (pending) return;
+    if (saving.current) return;
+    if (action === "submit" && !activeQuoteTemplate) {
+      setStep(3);
+      toast.error("Select a business unit template.");
+      return;
+    }
 
     if (items.length === 0) {
       toast.error("Add at least one line item.");
@@ -335,6 +342,7 @@ function QuoteBuilder() {
       return;
     }
 
+    saving.current = true;
     setPending(action);
 
     try {
@@ -352,6 +360,7 @@ function QuoteBuilder() {
         cover_text: documentDraft.cover_text,
         assumptions: documentDraft.assumptions,
         payment_terms: documentDraft.payment_terms,
+        terms_and_conditions: documentDraft.terms_and_conditions,
         document_sections: documentDraft.document_sections,
         line_items: pricedItems.map(({ id: _id, ...rest }) => ({
           id: _id,
@@ -360,7 +369,13 @@ function QuoteBuilder() {
         total_value: total,
       } satisfies CreateQuoteInput;
 
-      const quote = await createQuote({ data: payload });
+      const serialized = JSON.stringify(payload);
+      if (createAttempt.current?.payload !== serialized) {
+        createAttempt.current = { payload: serialized, key: crypto.randomUUID() };
+      }
+      const quote = await createQuote({
+        data: { ...payload, idempotencyKey: createAttempt.current.key },
+      });
 
       /**
        * The button says "Submit for approval", so actually request one. This used to create a
@@ -409,9 +424,11 @@ function QuoteBuilder() {
       }
 
       await navigate({ to: "/quotes/$id", params: { id: quote.id } });
+      createAttempt.current = null;
     } catch (error) {
       toast.error(toSafeErrorMessage(error));
     } finally {
+      saving.current = false;
       setPending(null);
     }
   };
@@ -420,17 +437,9 @@ function QuoteBuilder() {
     <>
       <WorkspaceHeader
         context="Convert"
-        title="New quote"
-        backHref={{ to: "/quotes", label: "All quotes" }}
-        description={
-          mode === "client"
-            ? client
-              ? `For ${client.company_name}`
-              : "Draft a quote using approved templates."
-            : lead
-              ? `For ${lead.company_name}`
-              : "Draft a quote using approved templates."
-        }
+        title="New quotation"
+        backHref={{ to: "/quotes", label: "All quotations" }}
+        description={mode === "client" ? client?.company_name : lead?.company_name}
       />
 
       <div className="grid grid-cols-1 gap-6 px-4 py-6 md:px-6 lg:grid-cols-3">
@@ -559,11 +568,14 @@ function QuoteBuilder() {
 
           {step === 2 && (
             <Card>
-              <CardHeader className="flex flex-row items-center justify-between">
+              <CardHeader className="gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <CardTitle className="text-base">Line items</CardTitle>
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <Select onValueChange={applyTemplate}>
-                    <SelectTrigger className="h-9 w-[220px]" aria-label="Apply pricing template">
+                    <SelectTrigger
+                      className="h-9 w-full min-w-0 sm:w-44"
+                      aria-label="Apply pricing template"
+                    >
                       <SelectValue placeholder="Apply template…" />
                     </SelectTrigger>
                     <SelectContent>
@@ -707,24 +719,12 @@ function QuoteBuilder() {
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <Label htmlFor="quote-template" className="text-xs">
-                    Quote template
-                  </Label>
-                  <Select value={quoteTemplateId} onValueChange={applyQuoteTemplate}>
-                    <SelectTrigger id="quote-template" className="mt-1.5">
-                      <SelectValue placeholder="Select quote template" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {quoteTemplates.map((template) => (
-                        <SelectItem key={template.id} value={template.id}>
-                          {template.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    PDF template: {activePdfTemplateName}
-                  </p>
+                  <QuoteBusinessUnitSelect
+                    templates={quoteTemplates}
+                    value={quoteTemplateId}
+                    terms={documentDraft.terms_and_conditions}
+                    onSelect={applyQuoteTemplate}
+                  />
                 </div>
               </CardContent>
             </Card>
@@ -759,7 +759,8 @@ function QuoteBuilder() {
                     }
                   />
                   <KV label="Valid until" value={formatDate(validUntil)} />
-                  <KV label="Quote template" value={activeQuoteTemplate?.name ?? "—"} />
+                  <KV label="Business unit" value={activeQuoteTemplate?.name ?? "—"} />
+                  <KV label="Quotation number" value="Assigned when saved" />
                   <KV label="PDF template" value={activePdfTemplateName} />
                   <KV label="Items" value={String(items.length)} />
                   <KV label="Discount" value={`${discount}%`} />
@@ -786,6 +787,10 @@ function QuoteBuilder() {
                   <ReviewBlock label="Cover text" value={documentDraft.cover_text} />
                   <ReviewBlock label="Assumptions" value={documentDraft.assumptions} />
                   <ReviewBlock label="Payment terms" value={documentDraft.payment_terms} />
+                  <ReviewBlock
+                    label="Terms & Conditions"
+                    value={documentDraft.terms_and_conditions}
+                  />
                 </div>
                 <ReviewBlock
                   label="Document sections"

@@ -41,6 +41,7 @@ describe("Company Workspace deep read server function", () => {
     vi.clearAllMocks();
     requireCapabilitySet.mockResolvedValue({
       "accounts.view": true,
+      "accounts.update": true,
       "leads.view": true,
       "quotes.view": true,
       "engagements.view": true,
@@ -73,6 +74,7 @@ describe("Company Workspace deep read server function", () => {
           "engagements.view",
           "tasks.view",
           "job_sheets.view",
+          "accounts.update",
         ],
         target: { resourceType: "account", resourceId: "account-1" },
         context: expect.anything(),
@@ -97,7 +99,14 @@ describe("Company Workspace deep read server function", () => {
     await getCompanyWorkspaceRead({ data: { accountId: "account-1", sections: [] } });
 
     expect(requireCapabilitySet).toHaveBeenCalledWith(["accounts.view"], {
-      optional: ["leads.view", "quotes.view", "engagements.view", "tasks.view", "job_sheets.view"],
+      optional: [
+        "leads.view",
+        "quotes.view",
+        "engagements.view",
+        "tasks.view",
+        "job_sheets.view",
+        "accounts.update",
+      ],
       target: { resourceType: "account", resourceId: "account-1" },
       context: expect.anything(),
     });
@@ -111,6 +120,7 @@ describe("Company Workspace deep read server function", () => {
       data: { accountId: "account-1", sections: [] },
     });
 
+    expect(result.canUpdateAccount).toBe(true);
     expect(result.sectionAccess).toEqual({
       commercial: true,
       delivery_finance: true,
@@ -134,6 +144,7 @@ describe("Company Workspace deep read server function", () => {
     // accounts.view is required for the read itself, so intelligence (accounts-only) and
     // activity (accounts+engagements) stay available; commercial and delivery lose their
     // own data capabilities and are hidden by the UI.
+    expect(result.canUpdateAccount).toBe(false);
     expect(result.sectionAccess).toEqual({
       commercial: false,
       delivery_finance: false,

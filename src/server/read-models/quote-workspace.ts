@@ -9,7 +9,7 @@ import {
 } from "@/server/repositories/quotes";
 import {
   listCompactQuotePdfTemplates,
-  listRecentQuoteTemplates,
+  listQuoteTemplates,
 } from "@/server/repositories/quote-templates";
 import {
   getQuoteDocumentVersion,
@@ -33,7 +33,7 @@ export async function loadQuoteCreateBootstrap(input: QuoteCreateBootstrapInput 
   const [pricingTemplates, quoteTemplates, pdfTemplates, leads, clients, products] =
     await Promise.all([
       listQuoteCreatePricingTemplates(10, input.productId),
-      listRecentQuoteTemplates(10),
+      listQuoteTemplates(),
       listCompactQuotePdfTemplates(10),
       listQuoteReferencePage({ kind: "lead", selectedId: input.leadId, page: 1, limit: 25 }),
       listQuoteReferencePage({

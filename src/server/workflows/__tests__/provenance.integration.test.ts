@@ -335,7 +335,7 @@ describe("AI provenance migration and callback facts on real PostgreSQL", () => 
     },
   );
   it.runIf(hasDatabase)(
-    "accepts_authoritative_total_200 with one quote and approval under concurrent replay",
+    "saves one numbered quote with authoritative totals under concurrent replay",
     async () => {
       const { runId, subjectId, payload } = await fixture("draft_quote");
       payload.create_send_approval = true;
@@ -345,9 +345,14 @@ describe("AI provenance migration and callback facts on real PostgreSQL", () => 
       ]);
       expect(results[0]).toEqual(results[1]);
       const quotes = (
-        await holder.pool!.query("select total_value from quotes where lead_id=$1", [subjectId])
+        await holder.pool!.query(
+          "select number, status, total_value from quotes where lead_id=$1",
+          [subjectId],
+        )
       ).rows;
-      expect(quotes).toEqual([{ total_value: 200 }]);
+      expect(quotes).toEqual([
+        { number: expect.stringMatching(/^Q\d{9}$/), status: "draft", total_value: 200 },
+      ]);
       expect(
         (
           await holder.pool!.query(
@@ -355,7 +360,7 @@ describe("AI provenance migration and callback facts on real PostgreSQL", () => 
             [runId],
           )
         ).rows[0].n,
-      ).toBe(1);
+      ).toBe(0);
     },
   );
   it.runIf(hasDatabase).each(workflows)(
@@ -414,16 +419,16 @@ describe("AI provenance migration and callback facts on real PostgreSQL", () => 
     },
   );
   it.runIf(hasDatabase)(
-    "rolls back the quote when approval creation fails, then retries exactly once",
+    "rolls back the quote when line item creation fails, then retries exactly once",
     async () => {
       const { runId, subjectId, payload } = await fixture("draft_quote");
       payload.create_send_approval = true;
       await holder.pool!.query(
-        `create function synthetic_quote_failure() returns trigger language plpgsql as $$ begin if new.agent_run_id='${runId}' then raise exception 'synthetic approval failure'; end if; return new; end $$; create trigger synthetic_quote_failure before insert on human_approvals for each row execute function synthetic_quote_failure()`,
+        `create function synthetic_quote_failure() returns trigger language plpgsql as $$ begin if exists (select 1 from quotes where id=new.quote_id and lead_id='${subjectId}') then raise exception 'synthetic line item failure'; end if; return new; end $$; create trigger synthetic_quote_failure before insert on quote_line_items for each row execute function synthetic_quote_failure()`,
       );
       try {
         await expect(writeQuoteDraftResult(payload as never)).rejects.toThrow(
-          "synthetic approval failure",
+          "synthetic line item failure",
         );
         expect(
           (
@@ -442,7 +447,7 @@ describe("AI provenance migration and callback facts on real PostgreSQL", () => 
         ).toEqual({ status: "running", execution_metadata: null });
       } finally {
         await holder.pool!.query(
-          "drop trigger synthetic_quote_failure on human_approvals; drop function synthetic_quote_failure()",
+          "drop trigger synthetic_quote_failure on quote_line_items; drop function synthetic_quote_failure()",
         );
       }
       const first = await writeQuoteDraftResult(payload as never),

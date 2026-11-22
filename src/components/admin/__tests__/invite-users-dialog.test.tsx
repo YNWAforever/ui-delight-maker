@@ -95,7 +95,7 @@ describe("InviteUsersDialog", () => {
     await waitFor(() => expect(document.activeElement).toBe(trigger));
     expect(onSubmit).not.toHaveBeenCalled();
   });
-  it("shows a copyable activation link for every invitation that was not emailed", async () => {
+  it("shows a copyable activation link for every successful invitation", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     const onSubmit = vi.fn().mockResolvedValue([
@@ -121,8 +121,9 @@ describe("InviteUsersDialog", () => {
     const link = await screen.findByRole("textbox", { name: "ada@example.com" });
     expect((link as HTMLInputElement).value).toBe("https://clientops.example/invite/raw-token-1");
     expect((link as HTMLInputElement).readOnly).toBe(true);
-    // The emailed invitee needs no link on screen.
-    expect(screen.queryByRole("textbox", { name: "bob@example.com" })).toBeNull();
+    expect(
+      (screen.getByRole("textbox", { name: "bob@example.com" }) as HTMLInputElement).value,
+    ).toBe("https://clientops.example/invite/raw-token-2");
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
 
     await userEvent.click(

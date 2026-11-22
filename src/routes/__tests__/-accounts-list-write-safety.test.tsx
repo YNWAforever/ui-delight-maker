@@ -45,6 +45,7 @@ vi.mock("@tanstack/react-router", () => ({
     fullPath: path,
     useLoaderData: vi.fn(),
     useSearch: vi.fn(),
+    useRouteContext: () => ({ capabilities: ["accounts.view", "quotes.view"] }),
   }),
   Link: ({ to, children }: { to?: string; children?: ReactNode }) => <a href={to}>{children}</a>,
   Outlet: () => null,

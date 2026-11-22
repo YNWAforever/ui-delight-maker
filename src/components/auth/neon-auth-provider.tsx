@@ -1,4 +1,4 @@
-import type { ComponentProps, ReactNode } from "react";
+import { useMemo, type ComponentProps, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { NeonAuthUIProvider } from "@neondatabase/auth-ui";
 import { crmQueryKeys } from "@/lib/query-keys";
@@ -9,14 +9,24 @@ type NeonAuthProviderProps = Omit<
   "authClient" | "children"
 > & {
   children: ReactNode;
+  onEmailVerificationRequired?: (email: string) => void;
 };
 
-export function NeonAuthProvider({ children, onSessionChange, ...props }: NeonAuthProviderProps) {
+export function NeonAuthProvider({
+  children,
+  onEmailVerificationRequired,
+  onSessionChange,
+  ...props
+}: NeonAuthProviderProps) {
   const queryClient = useQueryClient();
+  const authClient = useMemo(
+    () => getAuthClient(onEmailVerificationRequired),
+    [onEmailVerificationRequired],
+  );
 
   return (
     <NeonAuthUIProvider
-      authClient={getAuthClient()}
+      authClient={authClient}
       {...props}
       onSessionChange={async () => {
         queryClient.removeQueries({ queryKey: crmQueryKeys.shell(), exact: true });

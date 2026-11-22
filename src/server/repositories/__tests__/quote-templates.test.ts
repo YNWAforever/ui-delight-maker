@@ -9,15 +9,16 @@ vi.mock("@/server/db/neon.server", () => ({
 describe("quote template repository", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("lists active quote templates ordered by name", async () => {
+  it("lists active business unit templates in business unit order", async () => {
     mockQuery.mockResolvedValue([]);
     const { listQuoteTemplates } = await import("../quote-templates");
 
     await listQuoteTemplates();
 
-    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("from quote_templates"));
-    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("where active = true"));
-    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("order by name"));
+    expect(mockQuery).toHaveBeenCalledWith(
+      expect.stringContaining("where active and business_unit is not null"),
+      [["fimmick", "adfocate", "fimmick_crm", "eldage", "kinnso"]],
+    );
   });
 
   it("lists active PDF templates by document type", async () => {

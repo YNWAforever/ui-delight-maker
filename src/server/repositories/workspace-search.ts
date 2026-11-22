@@ -8,7 +8,7 @@ import {
 
 export type WorkspaceSearchResult = {
   id: string;
-  type: "Company" | "Person" | "Lead" | "Quote" | "Client" | "Task";
+  type: "Company" | "Person" | "Lead" | "Quote" | "Client" | "Task" | "Job Sheet";
   title: string;
   subtitle: string;
   href: string;
@@ -42,6 +42,7 @@ export async function searchWorkspace(
   const quoteScope = scope("quote", "q");
   const clientScope = scope("client", "c");
   const taskScope = scope("task", "t");
+  const jobSheetScope = scope("job_sheet", "js");
 
   const rows = await query<WorkspaceSearchRow>(
     `select * from (
@@ -86,6 +87,12 @@ export async function searchWorkspace(
               '/tasks', 'task', 6
        from tasks t
        where (t.title ilike $1 or coalesce(t.description, '') ilike $1) and ${taskScope}
+
+       union all
+       select js.id::text, 'Job Sheet', coalesce(nullif(js.job_number, ''), js.number::text),
+              replace(js.status, '_', ' '), '/job-sheets/' || js.id::text, 'job sheet', 7
+       from job_sheets js
+       where (js.job_number ilike $1 or js.number::text ilike $1) and ${jobSheetScope}
      ) results
      order by type_order, lower(title)
      limit $2`,

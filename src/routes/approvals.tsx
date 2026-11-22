@@ -1061,7 +1061,6 @@ function ApprovalsInbox() {
       <WorkspaceHeader
         context="Convert"
         title="Approval Desk"
-        description={`${totals.pending} waiting on a human decision, ${totals.escalated} with changes requested.`}
         status={
           clientNow === null ? undefined : (
             <StaleDataIndicator

@@ -189,8 +189,9 @@ describe("requesting approval on a quote", () => {
       [LEAD_ID],
     );
     await db().query(
-      `insert into quotes (id, number, lead_id, status, total_value, currency, created_by)
-       values ($1,'FIM-Q-BD6',$2,'draft',125000.00,'HKD',$3)`,
+      `insert into quotes (id, number, lead_id, status, total_value, currency, created_by, quote_template_id, business_unit)
+       select $1,'FIM-Q-BD6',$2,'draft',125000.00,'HKD',$3,id,business_unit
+       from quote_templates where business_unit = 'fimmick' `,
       [QUOTE_ID, LEAD_ID, ACTOR],
     );
   });

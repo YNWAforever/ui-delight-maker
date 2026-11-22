@@ -3,41 +3,47 @@ import { CLIENTOPS_SCHEMA_CONTRACT, verifyClientOpsDatabase } from "../clientops
 
 function contractQueryStub(
   columnTypes: Record<string, string> = {},
-  missingConstraints: readonly string[] = [],
+  missingObjects: readonly string[] = [],
 ) {
   return {
     query: vi.fn(async (text: string) => {
       if (text.includes("information_schema.tables")) {
         return {
-          rows: CLIENTOPS_SCHEMA_CONTRACT.relations.map((table_name) => ({ table_name })),
+          rows: CLIENTOPS_SCHEMA_CONTRACT.relations
+            .filter((name) => !missingObjects.includes(name))
+            .map((table_name) => ({ table_name })),
         };
       }
 
       if (text.includes("information_schema.columns")) {
         return {
-          rows: Object.entries(CLIENTOPS_SCHEMA_CONTRACT.columns).map(([object, contract]) => {
-            const [table_name, column_name] = object.split(".");
-            return {
-              table_name,
-              column_name,
-              data_type: columnTypes[`public.${object}`] ?? contract.type,
-              is_nullable: contract.nullable ? "YES" : "NO",
-            };
-          }),
+          rows: Object.entries(CLIENTOPS_SCHEMA_CONTRACT.columns)
+            .filter(([name]) => !missingObjects.includes(name))
+            .map(([object, contract]) => {
+              const [table_name, column_name] = object.split(".");
+              return {
+                table_name,
+                column_name,
+                data_type: columnTypes[`public.${object}`] ?? contract.type,
+                is_nullable: contract.nullable ? "YES" : "NO",
+              };
+            }),
         };
       }
 
       if (text.includes("pg_constraint")) {
         return {
           rows: CLIENTOPS_SCHEMA_CONTRACT.constraints
-            .filter((name) => !missingConstraints.includes(name))
+            .filter((name) => !missingObjects.includes(name))
             .map((constraint_name) => ({ constraint_name })),
         };
       }
 
       if (text.includes("pg_indexes")) {
         return {
-          rows: CLIENTOPS_SCHEMA_CONTRACT.indexes.map((indexname) => ({ indexname })),
+          rows: CLIENTOPS_SCHEMA_CONTRACT.indexes
+            .filter((name) => !missingObjects.includes(name))
+            .map((indexname) => ({ indexname })),
         };
       }
       if (text.includes("information_schema.triggers")) {
@@ -98,6 +104,38 @@ describe("verifyClientOpsDatabase", () => {
     expect(result).toMatchObject({
       ready: false,
       mismatches: [{ category: "missing_constraint", object: constraint }],
+    });
+  });
+
+  it("rejects a database missing the commercial document migration", async () => {
+    const columns = [
+      "quote_number_years.year",
+      "quote_number_years.last_number",
+      "quotes.number_generated",
+      "quotes.business_unit",
+      "quotes.terms_and_conditions",
+      "quote_templates.business_unit",
+      "quote_templates.default_terms_and_conditions",
+      "accounts.client_code",
+      "job_sheets.job_number",
+    ];
+    const db = contractQueryStub({}, [
+      "quote_number_years",
+      ...columns,
+      "quote_templates_business_unit_key",
+      "quotes_generated_number_unique",
+    ]);
+
+    const result = await verifyClientOpsDatabase(db);
+
+    expect(result).toMatchObject({
+      ready: false,
+      mismatches: expect.arrayContaining([
+        { category: "missing_relation", object: "public.quote_number_years" },
+        ...columns.map((column) => ({ category: "missing_column", object: `public.${column}` })),
+        { category: "missing_constraint", object: "quote_templates_business_unit_key" },
+        { category: "missing_index", object: "quotes_generated_number_unique" },
+      ]),
     });
   });
 

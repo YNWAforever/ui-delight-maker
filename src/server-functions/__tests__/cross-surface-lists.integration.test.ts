@@ -148,9 +148,12 @@ describe("job-sheet queue SQL visibility", () => {
       client_order_number text, created_at timestamptz, total_amount numeric,
       currency text, sales_owner text, accounting_owner text,
       account_id text, client_id text, accounting_notes text, xero_customer_reference text,
-      locked_at timestamptz
+      locked_at timestamptz, job_number text
     ) on commit drop`);
-    await holder.client.query(`insert into job_sheets values
+    await holder.client.query(`insert into job_sheets
+      (id, number, quote_id, status, po_number, client_order_number, created_at, total_amount,
+       currency, sales_owner, accounting_owner, account_id, client_id, accounting_notes,
+       xero_customer_reference, locked_at) values
       ('sheet-allowed','JS-1','quote-1','ready',null,null,now(),100.25,'HKD','actor-1',null,null,null,'allowed private note',null,'2026-09-27T04:00:00Z'),
       ('sheet-denied','JS-2','quote-2','ready',null,null,now(),200.50,'HKD','actor-1',null,null,null,'denied private note',null,null),
       ('sheet-other','JS-3','quote-3','ready',null,null,now(),300.75,'HKD','other-1',null,null,null,'other private note',null,null)`);

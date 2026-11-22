@@ -13,7 +13,7 @@ describe("workspaceForPath", () => {
   });
 
   it("matches the home page only exactly and does not confuse prefixes", () => {
-    expect(workspaceForPath("/")?.title).toBe("Revenue Desk");
+    expect(workspaceForPath("/")?.title).toBe("Work overview");
     expect(workspaceForPath("/leadsx")).toBeUndefined();
     expect(workspaceForPath("/unknown")).toBeUndefined();
   });

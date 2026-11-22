@@ -147,6 +147,11 @@ describe("quote workspace read models", () => {
 
     expect(result.pricingTemplates).toHaveLength(1);
     expect(result.quoteTemplates).toHaveLength(1);
+    const quoteTemplateCall = queryMock.mock.calls.find(([sql]) =>
+      sqlText(sql).includes("from quote_templates"),
+    );
+    expect(sqlText(quoteTemplateCall?.[0])).toContain("where active and business_unit is not null");
+    expect(sqlText(quoteTemplateCall?.[0])).not.toContain("select *");
     expect(result.pdfTemplates).toHaveLength(1);
     expect(result.leads).toMatchObject({ total: 1, page: 1, limit: 25 });
     expect(result.clients).toMatchObject({ total: 1, page: 1, limit: 25 });
@@ -157,7 +162,7 @@ describe("quote workspace read models", () => {
       result.products.items.length,
     );
 
-    for (const table of ["pricing_templates", "quote_templates", "pdf_templates"]) {
+    for (const table of ["pricing_templates", "pdf_templates"]) {
       const call = queryMock.mock.calls.find(([sql]) => sqlText(sql).includes(`from ${table}`));
       expect(sqlText(call?.[0])).not.toContain("select *");
       expect(sqlText(call?.[0])).toMatch(/order by .*id.*limit \$\d+/);

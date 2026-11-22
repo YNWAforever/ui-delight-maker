@@ -1,12 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { STAFF_SIGNUP_DOMAIN, isStaffSignupEmail } from "@/lib/auth/staff-email";
 import { getNeonAuthCookieHeader, getNeonAuthUrl } from "@/lib/auth/neon-auth.server";
 
 const BODYLESS_METHODS = new Set(["GET", "HEAD"]);
 const REQUEST_HEADERS = ["accept", "authorization", "content-type", "referer", "user-agent"];
 const SIGN_UP_EMAIL_PATH = "sign-up/email";
 const PASSWORD_RESET_PATH = "request-password-reset";
-const SIGN_UP_DOMAIN = "fimmick.com";
-const SIGN_UP_DOMAIN_ERROR = "Sign up is only available for @fimmick.com email addresses.";
+const SIGN_UP_DOMAIN_ERROR = `Sign up is only available for @${STAFF_SIGNUP_DOMAIN} email addresses.`;
 const CROSS_ORIGIN_ERROR = "Cross-origin authentication requests are not allowed.";
 
 type AuthProxyArgs = {
@@ -112,10 +112,6 @@ function getProxyRequestHeaders(request: Request) {
   return headers;
 }
 
-function isAllowedSignUpEmail(email: unknown) {
-  return typeof email === "string" && email.trim().toLowerCase().endsWith(`@${SIGN_UP_DOMAIN}`);
-}
-
 async function validateSignUpRequest(request: Request, path: string) {
   if (request.method !== "POST" || path !== SIGN_UP_EMAIL_PATH) return null;
 
@@ -124,7 +120,7 @@ async function validateSignUpRequest(request: Request, path: string) {
     .json()
     .catch(() => null)) as { email?: unknown } | null;
 
-  if (isAllowedSignUpEmail(payload?.email)) return null;
+  if (isStaffSignupEmail(payload?.email)) return null;
 
   return Response.json(
     { message: SIGN_UP_DOMAIN_ERROR },

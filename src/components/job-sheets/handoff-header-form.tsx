@@ -19,6 +19,7 @@ export function HandoffHeaderForm({
   onSave: (input: UpdateJobSheetHeaderInput) => Promise<void>;
 }) {
   const [accountingOwner, setAccountingOwner] = useState(jobSheet.accounting_owner ?? "");
+  const [jobNumber, setJobNumber] = useState(jobSheet.job_number ?? "");
   const [poNumber, setPoNumber] = useState(jobSheet.po_number ?? "");
   const [noPoReason, setNoPoReason] = useState(jobSheet.no_po_reason ?? "");
   const [clientOrder, setClientOrder] = useState(jobSheet.client_order_number ?? "");
@@ -34,6 +35,7 @@ export function HandoffHeaderForm({
 
   useEffect(() => {
     setAccountingOwner(jobSheet.accounting_owner ?? "");
+    setJobNumber(jobSheet.job_number ?? "");
     setPoNumber(jobSheet.po_number ?? "");
     setNoPoReason(jobSheet.no_po_reason ?? "");
     setClientOrder(jobSheet.client_order_number ?? "");
@@ -43,6 +45,7 @@ export function HandoffHeaderForm({
     jobSheet.id,
     jobSheet.updated_at,
     jobSheet.accounting_owner,
+    jobSheet.job_number,
     jobSheet.po_number,
     jobSheet.no_po_reason,
     jobSheet.client_order_number,
@@ -61,6 +64,7 @@ export function HandoffHeaderForm({
     try {
       await onSave({
         accountingOwner,
+        ...(locked ? {} : { jobNumber: jobNumber.trim() || null }),
         poNumber: poNumber.trim() || null,
         noPoReason: poNumber.trim() ? null : noPoReason.trim() || null,
         clientOrder: clientOrder.trim() || null,
@@ -98,6 +102,16 @@ export function HandoffHeaderForm({
           <p className="text-sm">Accounting owner: {jobSheet.accounting_owner ?? "Unassigned"}</p>
         )}
         <div className="grid gap-4 md:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor="job-sheet-job-number">Job Number</Label>
+            <Input
+              id="job-sheet-job-number"
+              value={jobNumber}
+              onChange={(event) => setJobNumber(event.target.value)}
+              disabled={!editable || busy || locked}
+              maxLength={100}
+            />
+          </div>
           <div className="space-y-1.5">
             <Label htmlFor="job-sheet-po">PO number</Label>
             <Input

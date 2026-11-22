@@ -44,6 +44,7 @@ export type AcceptJobSheetInput = {
 
 export type UpdateJobSheetHeaderInput = {
   accountingOwner: string;
+  jobNumber?: string | null;
   poNumber: string | null;
   noPoReason: string | null;
   clientOrder: string | null;
@@ -138,6 +139,7 @@ export type JobSheetListItem = Pick<
   JobSheet,
   | "id"
   | "number"
+  | "job_number"
   | "quote_id"
   | "status"
   | "locked_at"
@@ -154,7 +156,7 @@ export type JobSheetListItem = Pick<
 };
 
 const JOB_SHEET_LIST_COLUMNS =
-  "js.id, js.number, js.quote_id, js.status, js.locked_at, js.po_number, js.client_order_number, js.created_at, js.total_amount, js.currency, js.accounting_owner, q.number as quote_number, coalesce(c.company_name,a.name,l.company_name) as company_name, (js.xero_customer_reference is not null) as has_xero_customer_reference";
+  "js.id, js.number, js.job_number, js.quote_id, js.status, js.locked_at, js.po_number, js.client_order_number, js.created_at, js.total_amount, js.currency, js.accounting_owner, q.number as quote_number, coalesce(c.company_name,a.name,l.company_name) as company_name, (js.xero_customer_reference is not null) as has_xero_customer_reference";
 const JOB_SHEET_LIST_FROM =
   "from job_sheets js left join quotes q on q.id=js.quote_id left join leads l on l.id=q.lead_id left join clients c on c.id=js.client_id left join accounts a on a.id=js.account_id";
 
@@ -495,6 +497,10 @@ export async function updateJobSheetHeader(
         : trimmed(input.acceptedScopeSummary, 2000);
     const changes = {
       accounting_owner: input.accountingOwner,
+      job_number:
+        input.jobNumber === undefined
+          ? (current.job_number ?? null)
+          : trimmed(input.jobNumber, 100),
       po_number: poNumber,
       no_po_reason: noPoReason,
       client_order_number: clientOrder,
@@ -502,22 +508,26 @@ export async function updateJobSheetHeader(
       accepted_scope_summary: acceptedScopeSummary,
     };
     const changedFields = Object.entries(changes)
-      .filter(([key, value]) => current[key as keyof JobSheet] !== value)
+      .filter(([key, value]) => (current[key as keyof JobSheet] ?? null) !== value)
       .map(([key]) => key);
     if (!changedFields.length) return current;
     if (
       (current.status === "accepted" || current.locked_at) &&
       changedFields.some((field) =>
-        ["po_number", "no_po_reason", "client_order_number", "accepted_scope_summary"].includes(
-          field,
-        ),
+        [
+          "job_number",
+          "po_number",
+          "no_po_reason",
+          "client_order_number",
+          "accepted_scope_summary",
+        ].includes(field),
       )
     ) {
       throw new Error("Accepted Job Sheet commercial handoff fields are locked");
     }
     const updated = await queryOne<JobSheet>(
       `update job_sheets set accounting_owner=$2,po_number=$3,no_po_reason=$4,
-       client_order_number=$5,special_billing_instructions=$6,accepted_scope_summary=$7,
+       client_order_number=$5,special_billing_instructions=$6,accepted_scope_summary=$7,job_number=$8,
        updated_at=now() where id=$1 returning *`,
       [
         id,
@@ -527,6 +537,7 @@ export async function updateJobSheetHeader(
         changes.client_order_number,
         changes.special_billing_instructions,
         changes.accepted_scope_summary,
+        changes.job_number,
       ],
       db,
     );
@@ -639,7 +650,7 @@ export type JobSheetOperationsRead = JobSheetDetail & {
 export async function getJobSheetOperationsRead(id: string): Promise<JobSheetOperationsRead> {
   const row = await queryOne<JobSheetOperationsRow>(
     `
-      select js.id, js.number, js.quote_id, js.accepted_quote_version_id,
+      select js.id, js.number, js.job_number, js.quote_id, js.accepted_quote_version_id,
              js.account_id, js.client_id, js.contact_id, js.sales_owner,
              js.accounting_owner, js.status, js.accepted_scope_summary,
              js.po_number, js.no_po_reason, js.row_version, js.client_order_number, js.xero_customer_reference,

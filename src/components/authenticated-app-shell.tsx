@@ -1,3 +1,4 @@
+import wordmark from "@/assets/brand/fimmick-wordmark.png";
 import type { QueryClient } from "@tanstack/react-query";
 import { Outlet, useRouter } from "@tanstack/react-router";
 import { toast } from "sonner";
@@ -32,7 +33,7 @@ export function AuthenticatedAppShell({
     <SidebarProvider>
       <NavigationProgress />
       <RouteAnnouncer />
-      <div className="flex min-h-screen w-full bg-background">
+      <div data-clientops-shell className="flex min-h-screen w-full bg-background">
         <AppSidebar
           profile={profile}
           favorites={favorites}
@@ -53,12 +54,19 @@ export function AuthenticatedAppShell({
           }}
         />
         <div className="flex min-w-0 flex-1 flex-col">
-          <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-border bg-background/80 px-4 backdrop-blur">
+          <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-border bg-card/90 px-4 backdrop-blur max-[370px]:gap-0.5 max-[370px]:px-1.5">
             <SidebarTrigger />
+            <img
+              alt="FIMMICK"
+              src={wordmark}
+              width="916"
+              height="224"
+              className="h-12 w-auto rounded-md bg-white p-3 md:hidden"
+            />
             <div className="hidden max-w-md flex-1 md:block lg:max-w-xl">
               <GlobalSearch />
             </div>
-            <div className="ml-auto flex items-center gap-2 [&_button[aria-label]]:h-10 [&_button[aria-label]]:w-10">
+            <div className="ml-auto flex items-center gap-1 min-[371px]:gap-2 [&_button[aria-label]]:h-10 [&_button[aria-label]]:w-10">
               <div className="md:hidden">
                 <GlobalSearch iconOnly />
               </div>

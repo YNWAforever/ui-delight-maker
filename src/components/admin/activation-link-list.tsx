@@ -6,14 +6,6 @@ import { Input } from "@/components/ui/input";
 import { formatDateTime } from "@/lib/format";
 import type { ActivationLink } from "@/lib/invitation-delivery";
 
-/**
- * Activation links the inviter has to pass on by hand.
- *
- * Shown when an invitation was created but not emailed — today every invitation, because
- * invitation email is deliberately not configured. Each link sits in a read-only field so it
- * can be read, selected and copied; the copy result is announced, and when the clipboard is
- * blocked the link is selected so Ctrl+C still works.
- */
 export function ActivationLinkList({ links }: { links: readonly ActivationLink[] }) {
   const headingId = useId();
   if (links.length === 0) return null;
@@ -55,11 +47,14 @@ function ActivationLinkRow({ link }: { link: ActivationLink }) {
         <label htmlFor={inputId} className="break-all text-sm font-medium text-foreground">
           {link.email || "Invitee"}
         </label>
-        {link.expiresAt ? (
-          <span className="text-xs text-muted-foreground">
-            Expires {formatDateTime(link.expiresAt)}
-          </span>
-        ) : null}
+        <span className="text-xs text-muted-foreground">
+          {link.delivery === "requested"
+            ? "Email requested"
+            : link.delivery === "failed"
+              ? "Email request failed"
+              : "Share link manually"}
+          {link.expiresAt ? ` · Expires ${formatDateTime(link.expiresAt)}` : ""}
+        </span>
       </div>
       <div className="flex gap-2">
         <Input

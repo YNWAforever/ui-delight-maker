@@ -643,7 +643,7 @@ export async function writeQuoteDraftResult(payload: QuoteDraftWritebackPayload)
       const quote = await createQuote(
         {
           lead_id: payload.lead_id,
-          number: payload.quote.number ?? null,
+          created_by: agentRun.created_by ?? null,
           currency: payload.quote.currency,
           total_value: payload.quote.total_value,
           valid_until: payload.quote.valid_until ?? null,
@@ -652,37 +652,18 @@ export async function writeQuoteDraftResult(payload: QuoteDraftWritebackPayload)
         db,
       );
 
-      // The condition is unchanged and stays where it was; the effective policy gates it.
-      const policies = await loadAgentPolicies();
-      const approval =
-        agentParksForApproval("draft_quote", policies) && payload.create_send_approval
-          ? await createApproval(
-              {
-                agent_run_id: payload.agent_run_id,
-                approval_type: "quote_send",
-                requested_by: "Quote Draft Agent",
-                context_data: {
-                  lead_id: payload.lead_id,
-                  quote_id: quote.id,
-                  confidence_score: payload.confidence_score,
-                },
-                context_summary: payload.context_summary ?? "Review drafted quote before sending.",
-              },
-              db,
-            )
-          : null;
-
+      // A staff member chooses the business unit before requesting approval to send.
       await updateAgentRunResult(
         payload.agent_run_id,
         {
-          status: approval ? "waiting_approval" : "completed",
+          status: "completed",
           output_data: {
             quote_id: quote.id,
-            approval_id: approval?.id ?? null,
+            approval_id: null,
           },
           output_summary: payload.context_summary ?? "Draft quote created.",
           confidence_score: payload.confidence_score,
-          human_review_required: Boolean(approval),
+          human_review_required: false,
           ...writebackTelemetry(payload),
         },
         db,
@@ -696,15 +677,12 @@ export async function writeQuoteDraftResult(payload: QuoteDraftWritebackPayload)
           action: "created draft quote",
           object_type: "quote",
           object_id: quote.id,
-          diff_data: { lead_id: payload.lead_id, approval_id: approval?.id ?? null },
+          diff_data: { lead_id: payload.lead_id, approval_id: null },
         },
         db,
       );
 
-      return {
-        quoteId: quote.id,
-        approvalId: approval?.id ?? null,
-      };
+      return { quoteId: quote.id, approvalId: null };
     },
   );
 }

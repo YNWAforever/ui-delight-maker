@@ -1,17 +1,19 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { AdminError } from "@/lib/admin/errors";
+import { toSafeErrorMessage } from "@/lib/errors";
 import { invitationInputSchema } from "@/lib/admin/schemas";
 import type { UserRole } from "@/lib/admin/types";
 import { requireNeonAuthIdentity } from "@/lib/auth/neon-auth.server";
-import { dispatchInvitationEmail } from "@/server/admin/invitation-email.server";
 import { requireCapability } from "@/server/auth/authorization.server";
 import {
   acceptInvitation,
   createInvitation,
   getInvitationById,
+  getPendingInvitationByEmail,
   getInvitationPreview as getInvitationPreviewFromRepository,
   getInvitationLandingState as getInvitationLandingStateFromRepository,
+  PendingInvitationError,
   resendInvitation,
   revokeInvitation,
   type UserInvitation,
@@ -31,17 +33,25 @@ const MANAGER_INVITABLE_ROLES = new Set<UserRole>([
 ]);
 
 function inviteBaseUrl() {
+  const preview = process.env.VERCEL_ENV === "preview" ? process.env.VERCEL_URL?.trim() : undefined;
   const explicit = process.env.APP_BASE_URL?.trim();
-  if (explicit) return explicit.replace(/\/$/, "");
-
-  const vercelUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
-  if (vercelUrl) return `https://${vercelUrl.replace(/^https?:\/\//, "").replace(/\/$/, "")}`;
-
-  return "http://localhost:5173";
-}
-
-function invitationUrl(rawToken: string) {
-  return `${inviteBaseUrl()}/invite/${encodeURIComponent(rawToken)}`;
+  const production =
+    process.env.VERCEL_ENV === "preview"
+      ? undefined
+      : process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  const vercelUrl = preview || (!explicit && production);
+  const base = vercelUrl
+    ? `https://${vercelUrl.replace(/^https?:\/\//, "")}`
+    : explicit || (process.env.VERCEL_ENV ? "" : "http://localhost:5173");
+  try {
+    const url = new URL(base);
+    if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) {
+      return url.origin;
+    }
+  } catch {
+    // An invalid origin should fail before an invitation is stored.
+  }
+  throw new AdminError("VALIDATION_FAILED", "The invitation link address is unavailable.");
 }
 
 function assertCanAssignRole(actorRole: UserRole, intendedRole: UserRole) {
@@ -81,57 +91,109 @@ function inviterName(session: Awaited<ReturnType<typeof requireCapability>>) {
 }
 
 async function deliverInvitation(
-  invitation: Pick<UserInvitation, "email" | "expires_at">,
+  baseUrl: string,
+  invitation: UserInvitation,
   rawToken: string,
   name: string,
 ) {
-  const inviteUrl = invitationUrl(rawToken);
+  const { id, email, expires_at } = invitation;
+  const inviteUrl = new URL(`/invite/${encodeURIComponent(rawToken)}`, baseUrl).href;
+  const { dispatchInvitationEmail } = await import("@/server/admin/invitation-email.server");
   const delivery = await dispatchInvitationEmail({
-    email: invitation.email,
+    email,
     inviteUrl,
-    expiresAt: invitation.expires_at,
+    expiresAt: expires_at,
     inviterName: name,
   });
-  return { inviteUrl, delivery };
+  return { invitation: { id, email, expires_at }, inviteUrl, delivery };
+}
+
+type InviteResult =
+  | Awaited<ReturnType<typeof deliverInvitation>>
+  | {
+      email: string;
+      message: string;
+      pendingInvitationId?: string;
+    };
+
+type InviterSession = Awaited<ReturnType<typeof requireCapability>>;
+
+async function requireStoredInvitationScope(session: InviterSession, invitation: UserInvitation) {
+  assertCanAssignRole(session.profile.role, invitation.intended_role);
+  if (
+    session.profile.role === "manager" &&
+    !invitation.primary_department_id &&
+    !invitation.manager_profile_id &&
+    invitation.initial_team_ids.length === 0
+  ) {
+    throw new AdminError("OUTSIDE_SCOPE", "Invitation is outside your management scope");
+  }
+  await requireInvitationTargets(invitation);
+}
+
+async function recoverPendingInvitation(email: string, session: InviterSession) {
+  try {
+    const pending = await getPendingInvitationByEmail(email);
+    if (!pending) return undefined;
+    await requireStoredInvitationScope(session, pending);
+    return pending.id;
+  } catch {
+    return undefined;
+  }
 }
 
 export const inviteUsers = createServerFn({ method: "POST" })
   .validator((data: unknown) => inviteBatchSchema.parse(data))
   .handler(async ({ data }) => {
     const session = await requireCapability("users.invite");
-    const results = [];
-
-    for (const input of data.invitations) {
+    const baseUrl = inviteBaseUrl();
+    const requests = data.invitations.map((input) => {
       assertCanAssignRole(session.profile.role, input.role);
-      const managerProfileId =
-        input.managerProfileId ?? (session.profile.role === "manager" ? session.profile.id : null);
-      if (session.profile.role === "manager") {
+      return {
+        email: input.email.trim().toLowerCase(),
+        intendedRole: input.role,
+        primaryDepartmentId: input.primaryDepartmentId ?? null,
+        managerProfileId:
+          input.managerProfileId ??
+          (session.profile.role === "manager" ? session.profile.id : null),
+        initialTeamIds: input.initialTeamIds,
+      };
+    });
+    if (session.profile.role === "manager") {
+      for (const request of requests) {
         await requireInvitationTargets({
-          intended_role: input.role,
-          primary_department_id: input.primaryDepartmentId ?? null,
-          manager_profile_id: managerProfileId,
-          initial_team_ids: input.initialTeamIds,
+          intended_role: request.intendedRole,
+          primary_department_id: request.primaryDepartmentId,
+          manager_profile_id: request.managerProfileId,
+          initial_team_ids: request.initialTeamIds,
         });
       }
-
-      const created = await createInvitation(
-        {
-          email: input.email.trim().toLowerCase(),
-          intendedRole: input.role,
-          primaryDepartmentId: input.primaryDepartmentId ?? null,
-          managerProfileId,
-          initialTeamIds: input.initialTeamIds,
-        },
-        session.profile.id,
-      );
-      const delivery = await deliverInvitation(
-        created.invitation,
-        created.rawToken,
-        inviterName(session),
-      );
-      results.push({ invitation: created.invitation, ...delivery });
     }
 
+    const results: InviteResult[] = [];
+    for (const request of requests) {
+      try {
+        const created = await createInvitation(request, session.profile.id);
+        results.push(
+          await deliverInvitation(
+            baseUrl,
+            created.invitation,
+            created.rawToken,
+            inviterName(session),
+          ),
+        );
+      } catch (error) {
+        const pendingInvitationId =
+          error instanceof PendingInvitationError
+            ? await recoverPendingInvitation(request.email, session)
+            : undefined;
+        results.push({
+          email: request.email,
+          message: toSafeErrorMessage(error),
+          pendingInvitationId,
+        });
+      }
+    }
     return results;
   });
 
@@ -164,35 +226,23 @@ async function authorizeStoredInvitation(invitationId: string) {
     throw new AdminError("CONFLICT", "Invitation not found");
   }
 
-  assertCanAssignRole(session.profile.role, invitation.intended_role);
-  if (
-    session.profile.role === "manager" &&
-    !invitation.primary_department_id &&
-    !invitation.manager_profile_id &&
-    invitation.initial_team_ids.length === 0
-  ) {
-    throw new AdminError("OUTSIDE_SCOPE", "Invitation is outside your management scope");
-  }
-  await requireInvitationTargets(invitation);
-  return { session, invitation };
+  await requireStoredInvitationScope(session, invitation);
+  return session;
 }
 
 export const resendUserInvitation = createServerFn({ method: "POST" })
   .validator((data: unknown) => invitationIdSchema.parse(data))
   .handler(async ({ data }) => {
-    const { session } = await authorizeStoredInvitation(data.invitationId);
+    const session = await authorizeStoredInvitation(data.invitationId);
+    const baseUrl = inviteBaseUrl();
     const resent = await resendInvitation(data.invitationId, session.profile.id);
-    const delivery = await deliverInvitation(
-      resent.invitation,
-      resent.rawToken,
-      inviterName(session),
-    );
-    return { invitation: resent.invitation, ...delivery };
+    return deliverInvitation(baseUrl, resent.invitation, resent.rawToken, inviterName(session));
   });
 
 export const revokeUserInvitation = createServerFn({ method: "POST" })
   .validator((data: unknown) => invitationIdSchema.parse(data))
   .handler(async ({ data }) => {
-    const { session } = await authorizeStoredInvitation(data.invitationId);
-    return revokeInvitation(data.invitationId, session.profile.id);
+    const session = await authorizeStoredInvitation(data.invitationId);
+    const { id, status } = await revokeInvitation(data.invitationId, session.profile.id);
+    return { id, status };
   });

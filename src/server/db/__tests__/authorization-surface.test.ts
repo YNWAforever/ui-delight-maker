@@ -242,7 +242,8 @@ import { describe, expect, it } from "vitest";
  */
 // Run-detail read: +1 required agents.view gate; the read model then checks the subject's
 // row-level visibility (or actor ownership for Note Tidy) before loading trace metadata.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 242;
+// Quote template settings add two gates and their import. Invitation recovery adds one scope check.
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 246;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {

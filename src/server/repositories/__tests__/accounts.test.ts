@@ -104,7 +104,7 @@ describe("accounts repository", () => {
 
     expect(mockQueryOne).toHaveBeenCalledWith(
       expect.stringContaining("insert into accounts"),
-      ["Acme", null, null, null, null, null, null, null, null, null, null, null],
+      ["Acme", null, null, null, null, null, null, null, null, null, null, null, null],
       undefined,
     );
   });

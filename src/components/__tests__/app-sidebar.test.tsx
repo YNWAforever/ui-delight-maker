@@ -141,12 +141,12 @@ describe("AppSidebar", () => {
     }
     // A group with nothing left in it is not rendered as an empty heading.
     expect(screen.queryByText("Acquire")).toBeNull();
-    for (const shown of ["Today", "Quotes", "Approvals", "Job Sheets", "Renewals"]) {
+    for (const shown of ["Work overview", "Quotes", "Approvals", "Job Sheets", "Renewals"]) {
       expect(screen.getByRole("link", { name: shown })).toBeTruthy();
     }
-    // Without leads the landing page is titled "Today", and its link says so (UX-15).
+    // Accounting retains the home workspace without a sales-only navigation link.
     expect(screen.queryByRole("link", { name: "Revenue Desk" })).toBeNull();
-    expect(screen.getByRole("link", { name: "Today" }).getAttribute("href")).toBe("/");
+    expect(screen.getByRole("link", { name: "Work overview" }).getAttribute("href")).toBe("/");
   });
 
   it("hides nothing when the capability set could not be loaded", () => {
@@ -196,7 +196,7 @@ describe("AppSidebar", () => {
   it.each([
     ["a session that can read leads", ["leads.view"]],
     ["a session whose capabilities are unknown", []],
-  ])("calls the landing page Revenue Desk for %s", (_name, capabilities) => {
+  ])("offers the sales desk alongside the overview for %s", (_name, capabilities) => {
     render(
       <SidebarProvider>
         <AppSidebar
@@ -208,7 +208,9 @@ describe("AppSidebar", () => {
       </SidebarProvider>,
     );
 
-    expect(screen.getByRole("link", { name: "Revenue Desk" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Revenue Desk" }).getAttribute("href")).toBe(
+      "/revenue-desk",
+    );
     expect(screen.queryByRole("link", { name: "Today" })).toBeNull();
   });
 });

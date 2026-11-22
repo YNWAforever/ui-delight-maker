@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchDraft } from "@/hooks/use-search-draft";
 import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, Outlet, useNavigate, useRouter } from "@tanstack/react-router";
@@ -83,6 +83,7 @@ const quoteListSearchSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50).catch(50),
   status: z.string().default(ALL_STATUSES).catch(ALL_STATUSES),
   q: z.string().default("").catch(""),
+  account: z.uuid().optional().catch(undefined),
 });
 
 type QuoteListSearch = z.infer<typeof quoteListSearchSchema>;
@@ -106,6 +107,7 @@ function toPageFilters(search: QuoteListSearch) {
     status: status === ALL_STATUSES ? undefined : status,
     // Empty is "no search", not "match the empty string".
     search: search.q.trim() || undefined,
+    ...(search.account && { account: search.account }),
   };
 }
 
@@ -232,6 +234,8 @@ function QuotesIndex() {
   const quotePage = Route.useLoaderData();
   const search = Route.useSearch();
   const status = normalizeStatus(search.status);
+  const { capabilities = [] } = Route.useRouteContext();
+  const canCreateQuote = capabilities.includes("quotes.create");
   const navigate = useNavigate({ from: Route.fullPath });
   const router = useRouter();
   const queryClient = useQueryClient();
@@ -240,6 +244,8 @@ function QuotesIndex() {
   const activeQuery = search.q;
 
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+  const duplicateKeys = useRef(new Map<string, string>());
+  const duplicateLock = useRef(false);
 
   /**
    * The search box is committed to the URL, not held locally, because `listQuotesPage`
@@ -297,7 +303,7 @@ function QuotesIndex() {
 
   const clearFilters = () => {
     setSearchDraft("");
-    setSearchParams({ status: ALL_STATUSES, q: "", page: 1 });
+    setSearchParams({ status: ALL_STATUSES, q: "", page: 1, account: undefined });
   };
 
   /**
@@ -308,22 +314,23 @@ function QuotesIndex() {
    * is one of `editableQuoteUpdateColumns`, so a duplicate is a create plus an update, both
    * capability-checked server side.
    *
-   * `number` is deliberately not copied. It is not unique in the schema, so cloning it
-   * would put two different quotes on screen under one reference; the copy is a fresh draft
-   * and gets its number when it is issued, exactly like every other quote the builder
-   * creates.
+   * The new draft receives its own quotation number from the create command.
    *
    * The parent link is reported separately because it is a second write: a user who holds
    * `quotes.create` but not `quotes.update` still gets their copy, and is told the lineage
    * is missing rather than being shown an unqualified success.
    */
   const duplicateQuote = async (source: Quote) => {
-    if (duplicatingId) return;
+    if (duplicateLock.current) return;
+    duplicateLock.current = true;
     setDuplicatingId(source.id);
 
     try {
+      const idempotencyKey = duplicateKeys.current.get(source.id) ?? crypto.randomUUID();
+      duplicateKeys.current.set(source.id, idempotencyKey);
       const copy = await createQuote({
         data: {
+          idempotencyKey,
           lead_id: source.lead_id,
           client_id: source.client_id,
           contact_id: source.contact_id,
@@ -337,6 +344,7 @@ function QuotesIndex() {
           cover_text: source.cover_text,
           assumptions: source.assumptions,
           payment_terms: source.payment_terms,
+          terms_and_conditions: source.terms_and_conditions ?? null,
           line_items: toQuoteCommercialLineItems(source.line_items),
           total_value: source.total_value,
         },
@@ -363,9 +371,11 @@ function QuotesIndex() {
       );
 
       await navigate({ to: "/quotes/$id", params: { id: copy.id } });
+      duplicateKeys.current.delete(source.id);
     } catch (error) {
       toast.error(toSafeErrorMessage(error));
     } finally {
+      duplicateLock.current = false;
       setDuplicatingId(null);
     }
   };
@@ -441,28 +451,39 @@ function QuotesIndex() {
    * search that matched nothing is a filtered empty, and its way out is Clear — which also
    * returns to page 1.
    */
-  const hasActiveFilter = status !== ALL_STATUSES || activeQuery !== "";
+  const hasActiveFilter = status !== ALL_STATUSES || activeQuery !== "" || Boolean(search.account);
   const isEmptyWorkspace = quotePage.total === 0 && !hasActiveFilter;
 
   return (
     <>
       <WorkspaceHeader
         context="Convert"
-        title="Quotes"
-        description={`${formatCount(quotePage.total)} quotes match this view, across draft, approval, sent and accepted states.`}
+        title="Quotations"
         primaryAction={
-          <Button size="sm" asChild>
-            <Link to="/quotes/new">
-              <Plus aria-hidden="true" className="mr-2 h-4 w-4" /> New quote
-            </Link>
-          </Button>
+          canCreateQuote && (
+            <Button size="sm" asChild>
+              <Link to="/quotes/new">
+                <Plus aria-hidden="true" /> New quotation
+              </Link>
+            </Button>
+          )
         }
       />
 
       <div className="space-y-6 px-4 py-6 md:px-6">
         <MetricStrip metrics={metrics} columns={4} />
 
-        <Card className="min-w-0 p-3">
+        <Card className="min-w-0 space-y-2 p-3 shadow-none">
+          {search.account && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => setSearchParams({ account: undefined, page: 1 })}
+            >
+              Clear account filter
+            </Button>
+          )}
           <FilterToolbar
             search={{
               value: searchDraft,
@@ -492,9 +513,11 @@ function QuotesIndex() {
               title="No quotes yet"
               description="A quote is created from an active lead or an existing client."
               action={
-                <Button size="sm" variant="outline" asChild>
-                  <Link to="/quotes/new">Create quote</Link>
-                </Button>
+                canCreateQuote && (
+                  <Button size="sm" variant="outline" asChild>
+                    <Link to="/quotes/new">New quotation</Link>
+                  </Button>
+                )
               }
             />
           ) : (
@@ -505,6 +528,7 @@ function QuotesIndex() {
                   ? null
                   : `Status: ${getStatusLabel("quotes", status).label}`,
                 activeQuery ? `Search: "${activeQuery}"` : null,
+                search.account ? "Selected account" : null,
               ]
                 .filter(Boolean)
                 .join(" · ")}
@@ -512,7 +536,8 @@ function QuotesIndex() {
           )
         ) : (
           <ResponsiveRecordList
-            caption="Quotes"
+            breakpoint="container"
+            caption="Quotations"
             columns={columns}
             rows={rows}
             rowKey={(quote) => quote.id}

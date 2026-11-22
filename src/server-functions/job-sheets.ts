@@ -5,6 +5,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireNeonAuthSession } from "@/lib/auth/neon-auth.server";
 import {
+  CommercialReferenceSchema,
   IdSchema,
   JobSheetMutationSchema,
   XeroConfirmSchema,
@@ -101,6 +102,7 @@ export const updateJobSheetPortions = createServerFn({ method: "POST" })
 const JobSheetHeaderSchema = z.strictObject({
   id: z.string().uuid(),
   accountingOwner: z.string().min(1).max(200),
+  jobNumber: CommercialReferenceSchema.optional(),
   poNumber: z.string().max(100).nullable(),
   noPoReason: z.string().max(500).nullable(),
   clientOrder: z.string().max(100).nullable(),
