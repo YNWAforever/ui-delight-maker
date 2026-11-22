@@ -10,7 +10,7 @@ prompting.
 | Kind                               | Tools                                                                                                                                       |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | Read                               | `whoami`, `search`, `list_accounts`, `get_account`, `list_leads`, `get_lead`, `list_job_sheets`, `get_job_sheet`, `list_tasks`, `get_quote` |
-| Propose (write-scoped tokens only) | `propose_manual_message_sent`                                                                                                               |
+| Propose (write-scoped tokens only) | `propose_manual_message_sent`, `propose_touchpoint_note`                                                                                    |
 | Inspect its own proposals          | `list_my_proposals`                                                                                                                         |
 
 There is **no** tool that approves, decides, or executes an approval. A proposal lands on
@@ -51,14 +51,17 @@ resolved from the token, never from tool arguments.
 
 `propose_manual_message_sent` validates the draft, checks the caller's capability on the target, and
 records a `human_approvals` row with `approval_type='agent_action'`. The tool returns
-`pending_approval` with the approval id — never a silent success. Rejection never executes; a failed
-execution rolls back the whole decision.
+`pending_approval` with the approval id — never a silent success. `propose_touchpoint_note` does the
+same for a bounded note on an account, gated on the caller's `engagements.create`; approval inserts
+one touchpoint and never edits an existing one. Rejection never executes; a failed execution rolls
+back the whole decision.
 
 `list_my_proposals` lets the bot report status back without reading the approvals inbox.
 
 ## Roadmap position
 
-This is tranche A plus the first write slice from `docs/ai/ai-crm-roadmap.md`. Next in order:
-`propose_touchpoint_note` (insert-only), then `propose_agent_dispatch`, then OAuth 2.1 so hosted
-clients hold no long-lived token (`docs/ai/mcp-connector.md`, Phase 2). The assistant surface
-(`/assistant`) reuses the same registry, so the governance here applies to it unchanged.
+This is tranche A plus the write slice from `docs/ai/ai-crm-roadmap.md`: a manual-send reference
+and, since the touchpoint slice, an insert-only `propose_touchpoint_note` proposal. Next in order:
+`propose_agent_dispatch`, then OAuth 2.1 so hosted clients hold no long-lived token
+(`docs/ai/mcp-connector.md`, Phase 2). The assistant surface (`/assistant`) reuses the same
+registry, so the governance here applies to it unchanged.

@@ -104,7 +104,8 @@ Key properties:
 | Tool | Token scope | Grants | Effect |
 | --- | --- | --- | --- |
 | `propose_manual_message_sent` | `write` | `approvals.view` on the target approval | records a `pending` `agent_action` approval that records a manual send reference on an approved message request; the platform sends nothing |
-| `list_my_proposals` | `read` | own proposals only | the token owner's proposals with status, target approval and timestamps |
+| `propose_touchpoint_note` | `write` | `engagements.create` on the account | records a `pending` `agent_action` approval that logs one new touchpoint note on the account's client workspace; insert-only, nothing is updated or sent |
+| `list_my_proposals` | `read` | own proposals only | the token owner's proposals with status, target approval (null for a touchpoint note), account and timestamps |
 
 A write tool result is always `status: "pending_approval"` with the approval id; approval happens
 on `/approvals`, where the decision executes the underlying command. Rejection leaves the target
@@ -230,10 +231,11 @@ OAuth as a second verifier:
 Prerequisites to schedule before phase 2: custom SMTP (production checklist), Neon Auth trusted
 domains for every origin, and an end-to-end MCP Inspector run against a staging deployment.
 
-## Phase 3: governed write tools (v1.5 first slice)
+## Phase 3: governed write tools (v1.5)
 
 Write tools are the product's differentiator, but they land on the existing governance layer,
-not as unguarded API writes. The first slice (this branch) implements exactly one action:
+not as unguarded API writes. The shipped slice implements two actions —
+`record_manual_message_sent` and, since the touchpoint slice, `propose_touchpoint_note`:
 
 - a write tool requires the token's `write` scope **and** the owner's current capabilities on the
   target;
@@ -241,10 +243,10 @@ not as unguarded API writes. The first slice (this branch) implements exactly on
   bounded input snapshot, unique proposal key) instead of writing;
 - the tool result is `pending_approval` with the approval id — never a silent success;
 - a person with `approvals.decide` approves/rejects on `/approvals`. Approval executes the
-  existing command (for v1.5: `recordManualMessageSentCommand`) inside the decision transaction
-  under the approver's authorization, with receipts, CAS, self-approval denial and audit;
+  existing command (for v1.5: `recordManualMessageSentCommand`, or the insert-only
+  `createTouchpoint` for a proposed note) inside the decision transaction under the approver's
+  authorization, with receipts, CAS, self-approval denial and audit;
 - rejection never executes, and a failed execution rolls back the whole decision.
 
 Read [Governed agent actions](mcp-write-proposals.md) for the data model, threat model, runbook
-queries and the ordered next actions (`propose_touchpoint_note`, `propose_agent_dispatch`,
-`propose_approval_decision`).
+queries and the ordered next actions (`propose_agent_dispatch`, `propose_approval_decision`).

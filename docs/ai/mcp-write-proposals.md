@@ -1,6 +1,8 @@
 # Governed agent actions (MCP write proposals)
 
-Status: shipped on `main` in PR #185 (migration 030 applied to production out of band before deploy).
+Status: `record_manual_message_sent` shipped on `main` in PR #185 (migration 030 applied to
+production out of band before deploy). `propose_touchpoint_note` is the second action on
+`codex/touchpoint-proposal`; it is `context_data`-only, so it needs no new migration.
 Audience: engineering, security review, operations.
 
 ## Why
@@ -10,17 +12,19 @@ has the authority to take, but never write directly. Every proposal is a normal 
 it lands in `/approvals`, a person with `approvals.decide` decides it, and only an approval
 *executes* the action — inside the same database transaction as the decision.
 
-This is deliberately not a generic "agent can call any write" switch. v1 exposes exactly one
-action, mapped to an existing command:
+This is deliberately not a generic "agent can call any write" switch. The allowlist is exactly
+these actions, each mapped to an existing supervised command:
 
 | Proposal action | Existing command | Effect |
 | --- | --- | --- |
 | `record_manual_message_sent` | `recordManualMessageSentCommand` (`src/server/commands/message-handoff.server.ts`) | Records the send reference on an approved `message_send` handoff and completes the waiting agent run. No message is sent and no delivery is claimed by the platform. |
+| `propose_touchpoint_note` | `createTouchpoint` (`src/server/repositories/touchpoints.ts`) | Inserts one new touchpoint note on the account's client workspace. Insert-only: an existing touchpoint is never updated or deleted. |
 
-`tidy_touchpoint_note` was evaluated and rejected as a first action: the product's note tidy is
-an AI text transform (`src/server-functions/ai-note-tidy.ts`) with no supervised target and no
-note-update write path; presenting it as a governed write would be misleading. Candidate next
-actions are listed at the end.
+`tidy_touchpoint_note` remains rejected as its own action: the product's note tidy is an AI text
+transform (`src/server-functions/ai-note-tidy.ts`) with no supervised target and no note-update
+write path; presenting it as a governed write would be misleading. What ships instead is
+touchpoint *creation* from a proposed note — the reviewer approves an insert, not an edit.
+Candidate next actions are listed at the end.
 
 ## Flow
 
@@ -51,6 +55,30 @@ list_my_proposals. A failure during execution rolls the whole decision transacti
 proposal stays pending and the reviewer sees an error — an approval can never half-apply.
 ```
 
+```
+MCP agent (write-scoped token)
+  │ tools/call propose_touchpoint_note {account_id, note, occurred_at, idempotency_key}
+  ▼
+proposeAgentActionCommand  (receipt: agent.proposal)
+  │ validates: token write scope, engagements.create on the account, the account exists,
+  │           the account resolves to exactly one client workspace, note bounds 1..2000,
+  │           occurred_at is an ISO calendar date or instant
+  │ dedupe: receipt replay or open proposal_key
+  ▼
+human_approvals row: context_data={action, account_id, note, occurred_at, proposal_key,
+  proposed_by_token_id, token_name}, assigned_to=<owner's manager or null>
+  ▼
+/approvals → human with approvals.decide (not the proposer) decides
+  ▼
+decideApprovalCommand (one transaction)
+  │ if approved: applyAgentActionDecisionInTransaction
+  │    re-check self-approval, approver's engagements.create, account/client still resolvable
+  │    createTouchpoint({client_id, type:"note", notes, occurred_at, logged_by=approver}, db)
+  │ activity_logs: "applied proposed touchpoint note" with proposal, account, action, outcome
+  ▼
+one touchpoint row, or the decision rolls back and the proposal stays pending.
+```
+
 ## Data model (migration 030)
 
 Additive only:
@@ -66,64 +94,98 @@ Additive only:
 
 No write/execution columns are added to `human_approvals`: the transition trigger makes terminal
 rows immutable, so execution evidence is `activity_logs` + the target command's own receipt/state.
+`propose_touchpoint_note` adds no schema at all — `action`, `account_id`, `note` and `occurred_at`
+live in `context_data`, and its effect is a normal `touchpoints` row.
 
 ## Contracts
 
 Shared (`src/lib/agent-actions.ts`):
 
 ```ts
-export const AGENT_ACTION_TYPES = ["record_manual_message_sent"] as const;
+export const AGENT_ACTION_TYPES = ["record_manual_message_sent", "propose_touchpoint_note"] as const;
 export type AgentActionType = (typeof AGENT_ACTION_TYPES)[number];
-export type AgentActionProposalInput = {
-  action: AgentActionType;
-  targetApprovalId: string; // uuid of an approved message_send approval
-  reference: string; // trimmed, 3..255
-  idempotencyKey: string; // trimmed, 8..128, caller-stable for retries
-};
+export type AgentActionProposalInput =
+  | {
+      action: "record_manual_message_sent";
+      targetApprovalId: string; // uuid of an approved message_send approval
+      reference: string; // trimmed, 3..255
+      idempotencyKey: string; // trimmed, 8..128, caller-stable for retries
+      tokenId: string;
+      tokenName: string;
+    }
+  | {
+      action: "propose_touchpoint_note";
+      accountId: string; // uuid of the account the note belongs to
+      note: string; // trimmed, 1..2000
+      occurredAt: string; // ISO calendar date (midnight UTC) or ISO 8601 instant
+      idempotencyKey: string;
+      tokenId: string;
+      tokenName: string;
+    };
 export type AgentActionProposalResult = {
   status: "pending_approval";
   approvalId: string;
-  targetApprovalId: string;
+  targetApprovalId: string | null; // null for actions with no approval target
   requiresApproval: true;
   message: string;
 };
 ```
+
+`AgentActionProposalPayload` (server repository) is the same discriminated union in snake_case,
+persisted in `context_data` and parsed strictly per action: the action literal selects the variant,
+every field that variant requires is validated (ids, bounds, dates), and a missing or malformed one
+makes the payload unavailable. It is never coerced into a guessed action, and `context_data` is
+data, never code — no branch executes it.
 
 MCP tools (added to the registry):
 
 - `propose_manual_message_sent` — `requiredScope: "write"`; schema
   `{approval_id: uuid, reference: 3..255, idempotency_key: 8..128}`; returns the result above as
   text content; safe error contract unchanged (`MCP_TOOL_ERROR_MESSAGES`).
+- `propose_touchpoint_note` — `requiredScope: "write"`; schema
+  `{account_id: uuid, note: 1..2000, occurred_at: ISO calendar date or instant, idempotency_key: 8..128}`;
+  returns `{status, approvalId, action, accountId, requiresApproval, message}`.
 - `list_my_proposals` — `requiredScope: "read"`; `{status?: "pending"|"approved"|"rejected"|"escalated", limit?: 1..50}`;
   returns only proposals whose `requested_by_profile_id` equals the token's profile: id, action,
-  target approval id, status, created/decided timestamps, reviewer notes.
+  target approval id (null for the touchpoint variant), account id, status, created/decided
+  timestamps, reviewer notes.
 
 Commands:
 
 - `proposeAgentActionCommand(context, input)` — one transaction; `claimCommandReceipt` scope
-  `agent.proposal` keyed `(actor profile, idempotencyKey)`; `requireCapability("approvals.view",
-  {resourceType:"human_approval", resourceId: targetApprovalId})`; validates target
-  (`message_send`, `approved`, handoff `awaiting_manual_send`); derives `proposal_key` from
-  token id + idempotency key; inserts the approval via `createApproval` and activity log; returns
-  the result; replays return the stored result.
+  `agent.proposal` keyed `(actor profile, idempotencyKey)` with the action's own receipt payload;
+  then one branch per action:
+  - `record_manual_message_sent`: `requireCapability("approvals.view",
+    {resourceType:"human_approval", resourceId: targetApprovalId})`, validates the target
+    (`message_send`, `approved`, handoff `awaiting_manual_send`).
+  - `propose_touchpoint_note`: `requireCapability("engagements.create",
+    {resourceType:"account", resourceId: accountId})`, requires the account to exist and resolve
+    to exactly one linked client workspace, bounds the note.
+
+  Both derive `proposal_key` from token id + idempotency key, insert the approval via
+  `createApproval`, write an activity log (`propose manual message send` /
+  `propose touchpoint note`) and return the result; replays return the stored result.
 - `applyAgentActionDecisionInTransaction(approval, decisionContext, db)` — only called for
   `approval_type='agent_action'` with decision `approved`; hard-deny
-  `requested_by_profile_id === decisionContext.actor.profileId`; re-check action allowlist,
-  target state and the approver's capability (`approvals.decide` + target row scope, enforced by
-  the target command) then call `recordManualMessageSentCommand` with the decision transaction
-  and a derived key (`agent_action:<proposal id>`); write activity log with ids/outcome only.
+  `requested_by_profile_id === decisionContext.actor.profileId`; re-parse the payload per action,
+  re-check the target state and the approver's capability, then call the supervised command in the
+  decision transaction. `record_manual_message_sent` re-checks the approver's row scope by
+  delegating to `recordManualMessageSentCommand`; `propose_touchpoint_note` re-checks
+  `engagements.create` on the account and inserts the touchpoint as the approver
+  (`logged_by = approver`). Activity logs carry ids/outcome only.
 
 ## Security controls
 
 | Risk | Control |
 | --- | --- |
 | Silent write | Agents only create `pending` approvals; the tool result says `pending_approval`; no command path writes the target directly |
-| Privilege escalation | Proposal creation requires `approvals.view` on the target; execution re-checks with the **approver's** context inside `decideApprovalCommand` (the same path humans use) |
+| Privilege escalation | Proposal creation requires the action's capability on its target (`approvals.view` for a message send, `engagements.create` for a touchpoint note); execution re-checks with the **approver's** context inside `decideApprovalCommand` (the same path humans use) |
 | Self-approval | `requested_by_profile_id` is server-recorded; decision blocked when approver is the proposer (also hide the action in the UI); no override in v1 |
-| Double apply | decision receipt (`approval.decision`) + target command receipt (`message.manual_send`) + CAS on handoff; execution in the decision transaction |
-| Stale/false target | Both proposal creation and execution require the target to be `approved` with handoff `awaiting_manual_send`; any state change since proposal makes execution fail closed (reviewer sees the error, proposal stays pending) |
-| Prompt-injected reference text | bounded string (3..255), rendered as data; never used to build SQL or HTML; stored in `context_data` only |
-| PII | `context_data` contains the action, ids, token name and the human-visible reference only — no drafts, notes, contacts |
+| Double apply | decision receipt (`approval.decision`) + target command receipt (`message.manual_send`) + CAS on handoff for the message variant; one open proposal per `proposal_key`; the touchpoint variant is insert-only, so a retried decision cannot mutate an existing touchpoint |
+| Stale/false target | Both proposal creation and execution require the target to be in the expected state (message: `approved` + `awaiting_manual_send`; touchpoint: the account exists and resolves to exactly one client workspace); any state change since proposal makes execution fail closed (reviewer sees the error, proposal stays pending) |
+| Prompt-injected text | The message `reference` is bounded 3..255 and the touchpoint `note` 1..2000; both are stored in `context_data`, rendered as text, and never used to build SQL or HTML |
+| Touchpoint scope | The MCP surface exposes accounts, but `touchpoints` rows are client-360 scoped (`client_id`); the proposal is refused unless the account resolves to exactly one linked client workspace, so an insert can never target an id from the wrong table |
+| PII | `context_data` contains the action, ids, token name and — for the touchpoint variant only — the note the reviewer must read before it becomes a CRM record; no contacts or unrelated drafts |
 | Token scope | write tools require the token's `write` scope; tokens default read-only; UI offers "read-only" vs "read + propose writes"; protocol instructions updated |
 | Stranded proposal | assigned to the proposer's manager when known; admins see all; managers can claim through the standard queue |
 | Recovery/escalation | recovery only touches approvals with `agent_run_id` (proposals have none); executor runs only on `approved`, so rejected/escalated proposals never execute |
@@ -131,37 +193,56 @@ Commands:
 ## UI
 
 - `/approvals` gains the `agent_action` type/filter/label and a plain-language "Proposed action"
-  description. Detail renders the proposal's ids/reference/proposer; the action button text stays
+  description. Detail renders the proposal's own fields: the action label from
+  `AGENT_ACTION_LABELS`, target approval and reference for the message variant, account id and the
+  proposed note for the touchpoint variant, plus the proposer. Raw `context_data` JSON is never
+  dumped. The "Proposed action" consequence sentence is chosen per action
+  (`AGENT_ACTION_PROPOSED_ACTION` in `src/lib/approval-types.ts`), and the action button text stays
   "Approve"/"Reject" (approving executes the recorded action).
 - Account → Agent connector: token creation gains scope choice; the one-time reveal and list show
   "Read-only" vs "Read + propose writes" and explain that writes are proposals requiring approval.
 
 ## Operations
 
-- Apply migration 030 out-of-band before deploying (same gate as 029).
+- Apply migration 030 out-of-band before deploying (same gate as 029); the touchpoint action needs
+  no migration.
 - Runbook queries: open proposals per token, proposals pending > SLA, execution failures
-  (decision rolled back — reviewer retries after fixing the target), audit via `activity_logs`.
+  (decision rolled back — reviewer retries after fixing the target), audit via `activity_logs`
+  (`propose *` for the proposal, `applied proposed *` for the approved effect, plus the touchpoint
+  repository's own `logged touchpoint (note)` row).
 - Rollback: revoke write-scoped tokens (SQL in `mcp-connector.md`); proposals stop at creation
-  because the MCP tool requires the write scope.
+  because the MCP tools require the write scope.
 
 ## Tests
 
-- Unit: proposal validation/allowlist, self-approval denial, read-scope vs write-scope tool
-  gating, `list_my_proposals` profile filtering, token scope issuance.
+- Unit: proposal validation/allowlist per action, note/reference/occurred-at bounds, the
+  `engagements.create` vs `approvals.view` split, self-approval denial, per-action payload parsing
+  (malformed/unknown rejected), execution inserting exactly one touchpoint under the approver with
+  one audit row, rejected proposals never executing, read-scope vs write-scope tool gating,
+  `list_my_proposals` profile filtering, token scope issuance.
 - DB-gated integration: propose → approval pending → non-proposer approves → execution recorded
-  on target + activity log; replay returns same approval; proposer cannot approve own proposal;
-  rejected proposal never executes; target changed after proposal → execution fails, decision
-  rolled back; escalation/recovery does not execute.
-- UI: approvals filter/detail/decision rendering for `agent_action`; token scope selector and
-  reveal copy.
+  on the target + activity log for both actions; replay returns the same approval; proposer cannot
+  approve own proposal; rejected proposal never executes; target changed after proposal → execution
+  fails, decision rolled back; escalation/recovery does not execute; a read-only profile cannot
+  propose a touchpoint note.
+- UI: approvals filter/detail/decision rendering for both `agent_action` variants; token scope
+  selector and reveal copy.
 - Contract: migration 030 registered (migration paths, tables/columns/constraints/indexes) and
   schema contract tests updated.
 
 ## Known limitations (v1.5)
 
-- **One action only.** `record_manual_message_sent` is the entire allowlist; a new action must map
-  to an existing supervised command and be added to `AGENT_ACTION_TYPES` plus the executor
-  allowlist. The proposal row is not a generic script runner and `context_data` is never executed.
+- **Two actions only.** `record_manual_message_sent` and `propose_touchpoint_note` are the entire
+  allowlist; a new action must map to an existing supervised command and be added to
+  `AGENT_ACTION_TYPES` plus the executor allowlist. The proposal row is not a generic script
+  runner and `context_data` is never executed.
+- **Touchpoint targets are client-scoped.** The MCP surface exposes accounts, so the touchpoint
+  variant resolves the account's *single* linked client workspace. An account with no client
+  workspace (a prospect) or with several cannot be proposed against; the reviewer sees a conflict
+  instead of a guess. Account-native touchpoints (`success_touchpoints`) are a separate surface.
+- **Touchpoint type is fixed.** The action always inserts `type = 'note'` with a neutral sentiment;
+  the agent cannot choose an engagement, contact or sentiment, and it cannot update or delete an
+  existing touchpoint.
 - **Manager row scope.** A manager can propose or decide only where the normal
   `approvals.view`/`approvals.decide` row scope allows it; an unassigned target message draft may
   require an admin. There is deliberately no override in v1.
@@ -180,8 +261,6 @@ Commands:
 
 ## Next actions (after this slice)
 
-1. `propose_touchpoint_note` — insert a new touchpoint from a proposed/tidied note through the
-   existing `createTouchpoint` repository (approver's `engagements.create`; insert-only).
-2. `propose_agent_dispatch` — `agents.run` + policy/webhook re-check at execution.
-3. `propose_approval_decision` — only with an explicit requester≠decider rule and a second
+1. `propose_agent_dispatch` — `agents.run` + policy/webhook re-check at execution.
+2. `propose_approval_decision` — only with an explicit requester≠decider rule and a second
    approver class; never expose the existing decide command directly.

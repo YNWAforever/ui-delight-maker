@@ -43,9 +43,10 @@ export const MCP_MAX_REQUEST_BYTES = 1_000_000;
  */
 export const MCP_SERVER_INSTRUCTIONS =
   "Fimmick ClientOps CRM. Read tools are scoped to the token owner's capabilities and row visibility. " +
-  "Tokens with the write scope can call propose_manual_message_sent to propose recording a manual " +
-  "message-send reference for human approval; a proposal only creates a pending request and never " +
-  "writes or executes anything itself. list_my_proposals shows the token owner's proposal status. " +
+  "Tokens with the write scope can call propose_manual_message_sent (record a manual message-send " +
+  "reference) or propose_touchpoint_note (log a new touchpoint note) to propose an action for human " +
+  "approval; a proposal only creates a pending request and never writes or executes anything itself. " +
+  "list_my_proposals shows the token owner's proposal status. " +
   "Every action takes effect only after a human approver decides it.";
 
 export const MCP_RATE_LIMIT_PER_MINUTE = 60;

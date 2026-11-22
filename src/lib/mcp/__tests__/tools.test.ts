@@ -69,6 +69,7 @@ vi.mock("@/server/repositories/workspace-search", () => ({
 
 const QUOTE_ID = "9f461e2c-5f3a-4d3f-9c2b-7a8e6d5c4b3a";
 const APPROVAL_ID = "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e6f";
+const ACCOUNT_ID = "b1a2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 
 const EXPECTED_TOOL_NAMES = [
   "whoami",
@@ -82,6 +83,7 @@ const EXPECTED_TOOL_NAMES = [
   "list_tasks",
   "get_quote",
   "propose_manual_message_sent",
+  "propose_touchpoint_note",
   "list_my_proposals",
 ];
 
@@ -235,8 +237,11 @@ describe("MCP tool registry", () => {
     expect(MCP_TOOLS.map((tool) => tool.definition.name)).toEqual(EXPECTED_TOOL_NAMES);
 
     const writeTools = MCP_TOOLS.filter((tool) => tool.requiredScope === "write");
-    expect(writeTools.map((tool) => tool.definition.name)).toEqual(["propose_manual_message_sent"]);
-    expect(MCP_TOOLS.length).toBe(12);
+    expect(writeTools.map((tool) => tool.definition.name)).toEqual([
+      "propose_manual_message_sent",
+      "propose_touchpoint_note",
+    ]);
+    expect(MCP_TOOLS.length).toBe(13);
 
     for (const tool of MCP_TOOLS) {
       expect(tool.definition.name).toMatch(/^[a-z][a-z0-9_]*$/);
@@ -672,11 +677,143 @@ describe("propose_manual_message_sent", () => {
   });
 });
 
+describe("propose_touchpoint_note", () => {
+  const validArgs = {
+    account_id: ACCOUNT_ID,
+    note: "Called the client about the renewal.",
+    occurred_at: "2026-11-12T09:30:00Z",
+    idempotency_key: "idem-key-0002",
+  };
+
+  it("calls the supervised proposal command with the verified token evidence", async () => {
+    const context = writeContext();
+    const { result, errorCode } = await executeMcpTool(
+      toolNamed("propose_touchpoint_note"),
+      context,
+      validArgs,
+    );
+
+    expect(errorCode).toBeNull();
+    expect(result.isError).toBeFalsy();
+    expect(mocks.proposeAgentActionCommand).toHaveBeenCalledTimes(1);
+    expect(mocks.proposeAgentActionCommand).toHaveBeenCalledWith(context.authorization, {
+      action: "propose_touchpoint_note",
+      accountId: ACCOUNT_ID,
+      note: "Called the client about the renewal.",
+      occurredAt: "2026-11-12T09:30:00Z",
+      idempotencyKey: "idem-key-0002",
+      tokenId: "token-1",
+      tokenName: "Claude Code",
+    });
+    expect(textPayload(result)).toEqual({
+      status: "pending_approval",
+      approvalId: "approval-proposal-1",
+      action: "propose_touchpoint_note",
+      accountId: ACCOUNT_ID,
+      requiresApproval: true,
+      message: "Proposal recorded. It is waiting for a person with approval authority.",
+    });
+  });
+
+  it("trims arguments, accepts an ISO calendar date and never trusts injected identity", async () => {
+    const context = writeContext();
+    await executeMcpTool(toolNamed("propose_touchpoint_note"), context, {
+      ...validArgs,
+      note: "   Note trimmed   ",
+      occurred_at: "2026-11-12",
+      idempotency_key: "   idem-trimmed   ",
+    });
+
+    expect(mocks.proposeAgentActionCommand).toHaveBeenCalledWith(
+      context.authorization,
+      expect.objectContaining({
+        note: "Note trimmed",
+        occurredAt: "2026-11-12",
+        idempotencyKey: "idem-trimmed",
+        tokenId: "token-1",
+        tokenName: "Claude Code",
+      }),
+    );
+
+    mocks.proposeAgentActionCommand.mockClear();
+    for (const injected of [
+      { tokenId: "token-other" },
+      { tokenName: "Other token" },
+      { profileId: "profile-2" },
+    ]) {
+      const { errorCode } = await executeMcpTool(toolNamed("propose_touchpoint_note"), context, {
+        ...validArgs,
+        ...injected,
+      });
+      expect(errorCode).toBe("invalid_input");
+    }
+    expect(mocks.proposeAgentActionCommand).not.toHaveBeenCalled();
+  });
+
+  it("rejects missing, malformed and out-of-range arguments without calling the command", async () => {
+    const context = writeContext();
+    const invalidArguments = [
+      {},
+      { ...validArgs, account_id: "not-a-uuid" },
+      { ...validArgs, note: "   " },
+      { ...validArgs, note: "n".repeat(2001) },
+      { ...validArgs, occurred_at: "12/11/2026" },
+      { ...validArgs, occurred_at: "2026-11-12T09:30:00" },
+      { ...validArgs, occurred_at: undefined },
+      { ...validArgs, idempotency_key: "short" },
+      { ...validArgs, idempotency_key: "i".repeat(129) },
+    ];
+
+    for (const args of invalidArguments) {
+      const { result, errorCode } = await executeMcpTool(
+        toolNamed("propose_touchpoint_note"),
+        context,
+        args,
+      );
+      expect(errorCode).toBe("invalid_input");
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toBe(MCP_TOOL_ERROR_MESSAGES.invalidInput);
+    }
+    expect(mocks.proposeAgentActionCommand).not.toHaveBeenCalled();
+  });
+
+  it("refuses a read-only token before the command can run", async () => {
+    const { result, errorCode } = await executeMcpTool(
+      toolNamed("propose_touchpoint_note"),
+      testContext(),
+      validArgs,
+    );
+
+    expect(errorCode).toBe("forbidden");
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe(MCP_TOOL_ERROR_MESSAGES.forbidden);
+    expect(mocks.proposeAgentActionCommand).not.toHaveBeenCalled();
+  });
+
+  it("maps a changed target to the safe conflict message", async () => {
+    mocks.proposeAgentActionCommand.mockRejectedValueOnce(
+      new AdminError("CONFLICT", "The account has no client workspace to log a touchpoint against"),
+    );
+
+    const { result, errorCode } = await executeMcpTool(
+      toolNamed("propose_touchpoint_note"),
+      writeContext(),
+      validArgs,
+    );
+
+    expect(errorCode).toBe("invalid_input");
+    expect(result.content[0].text).toBe(MCP_TOOL_ERROR_MESSAGES.conflict);
+    expect(result.content[0].text).not.toMatch(/client workspace|account/i);
+  });
+});
+
 describe("list_my_proposals", () => {
   const summary = {
     id: "approval-proposal-1",
     action: "record_manual_message_sent" as const,
     targetApprovalId: APPROVAL_ID,
+    accountId: null,
+    note: null,
     status: "pending" as const,
     createdAt: "2026-11-12T10:00:00.000Z",
     decidedAt: null,
@@ -699,6 +836,7 @@ describe("list_my_proposals", () => {
         id: "approval-proposal-1",
         action: "record_manual_message_sent",
         targetApprovalId: APPROVAL_ID,
+        accountId: null,
         status: "pending",
         createdAt: "2026-11-12T10:00:00.000Z",
         decidedAt: null,
@@ -706,6 +844,35 @@ describe("list_my_proposals", () => {
       },
     ]);
     expect(result.content[0].text).not.toContain("internal approval context summary");
+  });
+
+  it("maps a touchpoint proposal with a null target approval and its account", async () => {
+    mocks.listAgentActionProposalsForProfile.mockResolvedValue([
+      {
+        ...summary,
+        action: "propose_touchpoint_note",
+        targetApprovalId: null,
+        accountId: ACCOUNT_ID,
+        note: "Called the client about the renewal.",
+      },
+    ]);
+    const { result, errorCode } = await run("list_my_proposals", {});
+
+    expect(errorCode).toBeNull();
+    expect(textPayload(result)).toEqual([
+      {
+        id: "approval-proposal-1",
+        action: "propose_touchpoint_note",
+        targetApprovalId: null,
+        accountId: ACCOUNT_ID,
+        status: "pending",
+        createdAt: "2026-11-12T10:00:00.000Z",
+        decidedAt: null,
+        reviewerNotes: null,
+      },
+    ]);
+    // The note is review material for /approvals, not part of the personal status list.
+    expect(result.content[0].text).not.toContain("Called the client about the renewal.");
   });
 
   it("is available to a read+write token too", async () => {

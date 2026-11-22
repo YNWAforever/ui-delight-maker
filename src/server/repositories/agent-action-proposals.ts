@@ -1,5 +1,11 @@
-import type { AgentActionProposalSummary, AgentActionType } from "@/lib/agent-actions";
-import { isAgentActionType } from "@/lib/agent-actions";
+import type { AgentActionProposalSummary } from "@/lib/agent-actions";
+import {
+  AGENT_ACTION_NOTE_MAX_LENGTH,
+  AGENT_ACTION_REFERENCE_MAX_LENGTH,
+  AGENT_ACTION_REFERENCE_MIN_LENGTH,
+  isAgentActionType,
+  normalizeAgentActionOccurredAt,
+} from "@/lib/agent-actions";
 import { AdminError } from "@/lib/admin/errors";
 import type { ApprovalStatus, HumanApproval } from "@/lib/types";
 import type { MessageHandoff } from "@/server/commands/message-handoff.server";
@@ -19,23 +25,52 @@ export function isApprovalUuid(value: unknown): value is string {
 }
 
 /**
- * The persisted proposal payload. `context_data` is the only store for a proposal's action and
- * ids; it is read back at decision time and re-validated there (fail closed on any drift).
- * Keys are snake_case because `context_data` is exposed to the existing approval surfaces
- * untouched.
+ * The persisted proposal payload, one variant per allowlisted action.
+ *
+ * `context_data` is the only store for a proposal's action and its target; it is read back at
+ * decision time and re-validated there (fail closed on any drift). Keys are snake_case because
+ * `context_data` is exposed to the existing approval surfaces untouched. A payload that does not
+ * match one of these variants exactly is unavailable — never coerced into a guessed action.
  */
-export type AgentActionProposalPayload = {
-  action: AgentActionType;
-  targetApprovalId: string;
-  reference: string;
+type AgentActionProposalPayloadBase = {
   proposalKey: string;
   proposedByProfileId: string;
   proposedByTokenId: string;
   tokenName: string;
 };
 
+export type RecordManualMessageSentPayload = AgentActionProposalPayloadBase & {
+  action: "record_manual_message_sent";
+  targetApprovalId: string;
+  reference: string;
+};
+
+export type ProposeTouchpointNotePayload = AgentActionProposalPayloadBase & {
+  action: "propose_touchpoint_note";
+  accountId: string;
+  note: string;
+  occurredAt: string;
+};
+
+export type AgentActionProposalPayload =
+  | RecordManualMessageSentPayload
+  | ProposeTouchpointNotePayload;
+
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function parseProposalPayloadBase(
+  payload: Record<string, unknown>,
+): AgentActionProposalPayloadBase | null {
+  const proposalKey = nonEmptyString(payload.proposal_key);
+  const proposedByProfileId = nonEmptyString(payload.proposed_by_profile_id);
+  const proposedByTokenId = payload.proposed_by_token_id;
+  const tokenName = nonEmptyString(payload.token_name);
+  if (!proposalKey || !proposedByProfileId || !isApprovalUuid(proposedByTokenId) || !tokenName) {
+    return null;
+  }
+  return { proposalKey, proposedByProfileId, proposedByTokenId, tokenName };
 }
 
 /** Strict reader: a malformed payload is an unavailable proposal, never a guessed action. */
@@ -43,34 +78,39 @@ export function parseAgentActionProposalPayload(value: unknown): AgentActionProp
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const payload = value as Record<string, unknown>;
   const action = payload.action;
-  const targetApprovalId = payload.target_approval_id;
-  const reference = nonEmptyString(payload.reference);
-  const proposalKey = nonEmptyString(payload.proposal_key);
-  const proposedByProfileId = nonEmptyString(payload.proposed_by_profile_id);
-  const proposedByTokenId = nonEmptyString(payload.proposed_by_token_id);
-  const tokenName = nonEmptyString(payload.token_name);
-  if (
-    !isAgentActionType(action) ||
-    !isApprovalUuid(targetApprovalId) ||
-    !reference ||
-    reference.length < 3 ||
-    reference.length > 255 ||
-    !proposalKey ||
-    !proposedByProfileId ||
-    !isApprovalUuid(proposedByTokenId) ||
-    !tokenName
-  ) {
-    return null;
+  if (!isAgentActionType(action)) return null;
+  const base = parseProposalPayloadBase(payload);
+  if (!base) return null;
+
+  switch (action) {
+    case "record_manual_message_sent": {
+      const targetApprovalId = payload.target_approval_id;
+      const reference = nonEmptyString(payload.reference);
+      if (
+        !isApprovalUuid(targetApprovalId) ||
+        !reference ||
+        reference.length < AGENT_ACTION_REFERENCE_MIN_LENGTH ||
+        reference.length > AGENT_ACTION_REFERENCE_MAX_LENGTH
+      ) {
+        return null;
+      }
+      return { action, targetApprovalId, reference, ...base };
+    }
+    case "propose_touchpoint_note": {
+      const accountId = payload.account_id;
+      const note = nonEmptyString(payload.note);
+      const occurredAt = normalizeAgentActionOccurredAt(payload.occurred_at);
+      if (
+        !isApprovalUuid(accountId) ||
+        !note ||
+        note.length > AGENT_ACTION_NOTE_MAX_LENGTH ||
+        !occurredAt
+      ) {
+        return null;
+      }
+      return { action, accountId, note, occurredAt, ...base };
+    }
   }
-  return {
-    action,
-    targetApprovalId,
-    reference,
-    proposalKey,
-    proposedByProfileId,
-    proposedByTokenId,
-    tokenName,
-  };
 }
 
 export function agentActionProposalSummary(
@@ -78,10 +118,13 @@ export function agentActionProposalSummary(
 ): AgentActionProposalSummary | null {
   const payload = parseAgentActionProposalPayload(approval.context_data);
   if (!payload) return null;
+  const isTouchpointNote = payload.action === "propose_touchpoint_note";
   return {
     id: approval.id,
     action: payload.action,
-    targetApprovalId: payload.targetApprovalId,
+    targetApprovalId: isTouchpointNote ? null : payload.targetApprovalId,
+    accountId: isTouchpointNote ? payload.accountId : null,
+    note: isTouchpointNote ? payload.note : null,
     status: approval.status,
     createdAt: approval.created_at,
     decidedAt: approval.decided_at,
@@ -149,6 +192,60 @@ export async function loadMessageSendTargetForUpdate(
     )
   ).rows[0];
   return { approval, handoff: handoff ?? null };
+}
+
+export type TouchpointTarget = {
+  accountId: string;
+  accountName: string;
+  /**
+   * The client-360 record that owns the touchpoint (`touchpoints.client_id`). The MCP surface
+   * exposes accounts, while touchpoints hang off the account's single linked client workspace.
+   */
+  clientId: string;
+};
+
+/**
+ * Why a target cannot be written. `account_missing` reads as a validation failure (the caller
+ * named an account that does not exist); the other two are conflicts with the current state.
+ */
+export type TouchpointTargetFailure =
+  | { kind: "account_missing" }
+  | { kind: "client_missing" }
+  | { kind: "client_ambiguous" };
+
+export type TouchpointTargetLookup =
+  | { kind: "ready"; target: TouchpointTarget }
+  | TouchpointTargetFailure;
+
+/**
+ * Resolve the insert target of a touchpoint proposal: the account the reviewer authorised plus
+ * the one client workspace that owns touchpoints.
+ *
+ * The account row is share-locked for the rest of the transaction so a concurrent delete cannot
+ * turn the check into a dangling insert. Anything other than exactly one linked client is
+ * reported instead of guessed — the executor fails closed on it.
+ */
+export async function loadTouchpointTarget(
+  db: Queryable,
+  accountId: string,
+): Promise<TouchpointTargetLookup> {
+  const account = (
+    await db.query<{ id: string; name: string }>(
+      "select id, name from accounts where id=$1 for share",
+      [accountId],
+    )
+  ).rows[0];
+  if (!account) return { kind: "account_missing" };
+  const clients = await db.query<{ id: string }>(
+    "select id from clients where account_id=$1 order by created_at asc, id asc",
+    [accountId],
+  );
+  if (clients.rows.length === 0) return { kind: "client_missing" };
+  if (clients.rows.length > 1) return { kind: "client_ambiguous" };
+  return {
+    kind: "ready",
+    target: { accountId: account.id, accountName: account.name, clientId: clients.rows[0].id },
+  };
 }
 
 /** The open proposal for one agent intent, used to collapse duplicate concurrent inserts. */

@@ -628,6 +628,31 @@ describe("Agent action proposals", () => {
       ...overrides,
     });
 
+  const TOUCHPOINT_ACCOUNT_ID = "44444444-4444-4444-8444-444444444444";
+  const TOUCHPOINT_NOTE = "Called the client about the renewal.";
+
+  const touchpointProposal = (overrides: Partial<ApprovalView> = {}) =>
+    approval({
+      id: "ap-agent-touchpoint",
+      approval_type: "agent_action",
+      requested_by: "profile-1",
+      requested_by_profile_id: "profile-1",
+      context_data: {
+        action: "propose_touchpoint_note",
+        account_id: TOUCHPOINT_ACCOUNT_ID,
+        note: TOUCHPOINT_NOTE,
+        occurred_at: "2026-11-12T09:30:00.000Z",
+        proposal_key: "token-1:key-2",
+        proposed_by_profile_id: "profile-1",
+        proposed_by_token_id: "token-1",
+        token_name: "Claude Code",
+      },
+      context_summary:
+        'Log a touchpoint note on account "Acme HK" proposed by MCP token "Claude Code": ' +
+        `"${TOUCHPOINT_NOTE}"`,
+      ...overrides,
+    });
+
   it("reads a proposal as a structured summary rather than a raw payload dump", async () => {
     renderInbox([agentProposal()]);
 
@@ -646,6 +671,23 @@ describe("Agent action proposals", () => {
     ).toBeTruthy();
     // The raw context JSON is not how a proposal is presented to a reviewer.
     expect(screen.queryByText(/"target_approval_id"/)).toBeNull();
+    expect(screen.queryByText("Payload")).toBeNull();
+  });
+
+  it("reads a touchpoint proposal with its account and note, never the raw payload", async () => {
+    renderInbox([touchpointProposal()]);
+
+    expect(await screen.findByText("Propose touchpoint note")).toBeTruthy();
+    expect(screen.getAllByText(TOUCHPOINT_ACCOUNT_ID).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(TOUCHPOINT_NOTE).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Claude Code").length).toBeGreaterThan(0);
+    // The consequence is the touchpoint insert, not the manual-send sentence.
+    expect(screen.getByText(/inserts one new touchpoint note/i)).toBeTruthy();
+    expect(screen.queryByText(/records the proposed manual send reference/i)).toBeNull();
+    // The message variant's rows do not appear, and the raw payload is never dumped.
+    expect(screen.queryByText("Target approval")).toBeNull();
+    expect(screen.queryByText("Reference")).toBeNull();
+    expect(screen.queryByText(/"account_id"/)).toBeNull();
     expect(screen.queryByText("Payload")).toBeNull();
   });
 
@@ -674,6 +716,9 @@ describe("Agent action proposals", () => {
   it("offers the normal decision, with its consequence, to another reviewer", async () => {
     renderInbox([agentProposal({ can_decide: true, can_request_changes: true })]);
 
+    // The consequence copy comes from the proposal payload, so the reviewer must be reading
+    // the loaded detail before deciding — the same order the workbench shows it in.
+    expect(await screen.findByText(/records the proposed manual send reference/i)).toBeTruthy();
     fireEvent.click(decisionButton(/^Approve$/));
 
     const dialog = await screen.findByRole("alertdialog");
@@ -681,6 +726,18 @@ describe("Agent action proposals", () => {
     expect(text).toMatch(/records the proposed manual send reference/i);
     expect(text).toMatch(/does not send the message/i);
     expect(text).not.toMatch(/proceeds immediately/i);
+  });
+
+  it("names the touchpoint insert when the reviewer decides a touchpoint proposal", async () => {
+    renderInbox([touchpointProposal({ can_decide: true, can_request_changes: true })]);
+
+    expect(await screen.findByText(/inserts one new touchpoint note/i)).toBeTruthy();
+    fireEvent.click(decisionButton(/^Approve$/));
+
+    const dialog = await screen.findByRole("alertdialog");
+    const text = dialog.textContent ?? "";
+    expect(text).toMatch(/inserts one new touchpoint note/i);
+    expect(text).not.toMatch(/records the proposed manual send reference/i);
   });
 });
 

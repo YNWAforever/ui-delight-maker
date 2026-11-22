@@ -105,7 +105,7 @@ agent-run and approval detail tools (subject-level redaction), writes, browser/C
    `agent_action` rows keep their decision semantics. It runs only when an operator verifies the
    platform duration and enables `CLIENTOPS_APPROVAL_SLA_*`.
 
-### B2. Write tools as proposals (first slice shipped in PR #185)
+### B2. Write tools as proposals (first slice shipped in PR #185; touchpoint slice open)
 
 Agents never write directly. A write tool validates the target, records a normal `human_approvals`
 row with `approval_type='agent_action'`, and a person with `approvals.decide` decides it on
@@ -115,14 +115,15 @@ is always "pending approval" with the approval id — never a silent success.
 
 - first action: `record_manual_message_sent` → existing `recordManualMessageSentCommand` (records
   a send reference on an approved message request; the platform sends nothing);
-- `tidy_touchpoint_note` was evaluated and rejected as the first action: note tidy is an
-  untethered AI text transform with no supervised write target and no note-update path. The next
-  candidate is `propose_touchpoint_note` (insert-only, approver's `engagements.create`);
+- second action: `propose_touchpoint_note` → existing insert-only `createTouchpoint` repository,
+  gated on the approver's `engagements.create` on the account. `tidy_touchpoint_note` stays
+  rejected as an action of its own: note tidy is an untethered AI text transform with no note
+  update path, so the approved effect is a new touchpoint, never an edit;
 - next: `propose_agent_dispatch` (`agents.run`), then `propose_approval_decision` only after an
   explicit requester ≠ decider rule exists;
 - tokens default to read-only; the Agent connector UI can mint "read + propose writes" tokens.
-  Write scope gates the tool, `approvals.view` on the target gates proposal creation, and execution
-  re-checks the approver's capability;
+  Write scope gates the tool, the action's capability on the target gates proposal creation, and
+  execution re-checks the approver's capability;
 - design, data model and threat model: [mcp-write-proposals.md](mcp-write-proposals.md).
 
 ### B3. In-product assistant on the same registry

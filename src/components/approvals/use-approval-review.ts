@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient, type QueryKey } from "@tanstack/react-query";
 import type { SerializableHumanApproval } from "@/lib/serializable";
-import { approvalProposedAction, approvalRejectionEffect } from "@/lib/approval-types";
+import {
+  agentActionFromContext,
+  approvalProposedAction,
+  approvalRejectionEffect,
+} from "@/lib/approval-types";
 import { AdminError, type AdminErrorCode } from "@/lib/admin/errors";
 import { toSafeErrorMessage } from "@/lib/errors";
 import { crmQueryKeys } from "@/lib/query-keys";
@@ -186,12 +190,13 @@ export function useApprovalReview(surface: ReviewSurface) {
           : quote
             ? "Reject this quote send?"
             : "Reject this request?";
+    const agentAction = agentActionFromContext(record.context_data);
     const description =
       decision === "escalated"
         ? "The request is marked Needs attention with your reviewer notes, and the agent run stays parked until a new approval is raised from the record itself."
         : decision === "approved"
-          ? approvalProposedAction(record.approval_type)
-          : approvalRejectionEffect(record.approval_type);
+          ? approvalProposedAction(record.approval_type, agentAction)
+          : approvalRejectionEffect(record.approval_type, agentAction);
     const label =
       decision === "escalated" ? "Request changes" : decision === "approved" ? "Approve" : "Reject";
     const confirm = async (): Promise<ReviewOutcome> => {
