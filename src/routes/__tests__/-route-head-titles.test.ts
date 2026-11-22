@@ -31,8 +31,13 @@ describe("route document titles", () => {
     expect(titleOf(Route)).toBe("Overview · Admin · Fimmick ClientOps");
   });
 
-  it("titles the landing page by what the session can reach", async () => {
+  it("gives Work overview a stable landing page title", async () => {
     const { Route } = await import("../index");
+    expect(titleOf(Route)).toBe("Work overview · FIMMICK ClientOps");
+  });
+
+  it("titles the Revenue Desk by what the session can reach", async () => {
+    const { Route } = await import("../revenue-desk");
     expect(titleOf(Route, { loaderData: { access: { leads: true } } })).toBe(
       "Revenue Desk - Fimmick ClientOps",
     );
