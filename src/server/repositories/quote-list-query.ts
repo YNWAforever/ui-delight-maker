@@ -1,6 +1,11 @@
 import { buildFilters } from "@/server/db/query-builders";
 import type { QuoteFilters } from "@/server/repositories/quotes";
 import { escapeLikePattern } from "@/lib/sql-like";
+import type { RequestAuthorization } from "@/server/auth/authorization.server";
+import {
+  buildVisibilityScope,
+  type VisibleResourceType,
+} from "@/server/auth/visibility-scope.server";
 
 /**
  * Whether this actor's CAPABILITY (not any single row's ownership) lets a search term match
@@ -69,8 +74,9 @@ export function buildQuoteListQuery(input: {
   filters: QuoteFilters;
   search?: string;
   searchScope: QuoteListSearchScope;
+  accountContext?: RequestAuthorization;
 }): QuoteListQueryParts {
-  const { filters, search, searchScope } = input;
+  const { filters, search, searchScope, accountContext } = input;
 
   // Qualified: `leads` also has a `status` column, so an unqualified name is ambiguous the
   // moment the join exists.
@@ -91,22 +97,38 @@ export function buildQuoteListQuery(input: {
   const joins = " left join clients c on c.id = q.client_id left join leads l on l.id = q.lead_id";
   const companyNameExpression = "coalesce(c.company_name, l.company_name)";
 
-  // Search stays capability-scoped (see QuoteListSearchScope's doc comment): an actor who may
-  // not see a record type AT ALL must not be able to use the search box to learn one exists.
-  const searchColumns = ["q.number"];
-  if (searchScope.clients) searchColumns.push("c.company_name");
-  if (searchScope.leads) searchColumns.push("l.company_name");
-
-  const values = [...base.values];
+  const values: unknown[] = [...base.values];
   let where = base.sql;
+  const visible =
+    filters.account_id && accountContext
+      ? (resource: VisibleResourceType, alias: string) => {
+          const predicate = buildVisibilityScope(accountContext, resource, alias);
+          const offset = values.length;
+          values.push(...predicate.values);
+          return predicate.sql.replace(
+            /\$(\d+)/g,
+            (_, index: string) => `$${offset + Number(index)}`,
+          );
+        }
+      : undefined;
 
   const pattern = normalizeSearch(search);
   if (pattern) {
-    const predicate = searchColumns
-      .map((column) => `coalesce(${column}, '') ilike $${base.nextIndex}`)
-      .join(" or ");
-    where += where ? ` and (${predicate})` : ` where (${predicate})`;
-    values.push(pattern);
+    const parameter = `$${values.push(pattern)}`;
+    const matches = [`coalesce(q.number, '') ilike ${parameter}`];
+    const companyMatch = (resource: "client" | "lead", alias: "c" | "l") => {
+      const match = `coalesce(${alias}.company_name, '') ilike ${parameter}`;
+      return visible ? `(${match} and ${visible(resource, alias)})` : match;
+    };
+    if (searchScope.clients) matches.push(companyMatch("client", "c"));
+    if (searchScope.leads) matches.push(companyMatch("lead", "l"));
+    where += `${where ? " and " : " where "}(${matches.join(" or ")})`;
+  }
+
+  if (visible) {
+    where += ` and ${visible("quote", "q")} and exists (
+      select 1 from accounts a where a.id = q.account_id and ${visible("account", "a")}
+    )`;
   }
 
   return { joins, companyNameExpression, where, values };

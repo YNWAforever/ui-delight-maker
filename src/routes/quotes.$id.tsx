@@ -1167,7 +1167,7 @@ function QuoteDetail() {
 
           <Card>
             <CardContent className="space-y-4 p-5">
-              <SectionHeader title="Quote details" />
+              <SectionHeader title="Quotation details" />
               <div className="space-y-3 text-sm">
                 <Row label="Status">
                   <StatusBadge domain="quotes" value={status} />

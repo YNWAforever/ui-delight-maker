@@ -10,14 +10,12 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  /* Keep in step with --font-sans in :root below, which is what body actually reads. */
-  --font-sans:
-    "Plus Jakarta Sans", "PingFang HK", "Noto Sans HK", "Microsoft JhengHei", ui-sans-serif,
-    system-ui, sans-serif;
+  --font-sans: var(--app-font-sans);
+  --radius-panel: var(--panel-radius, 0.75rem);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  --radius-xl: var(--panel-radius, calc(var(--radius) + 4px));
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -89,10 +87,11 @@
    * the Neon Auth bundle's system stack and Plus Jakarta Sans never rendered (UX-39, D-6).
    * (No braces in comments here: the token tests read this block up to its first closing one.)
    */
-  --font-sans:
+  --document-font-sans:
     "Plus Jakarta Sans", "PingFang HK", "Noto Sans HK", "Microsoft JhengHei", ui-sans-serif,
     system-ui, sans-serif;
-  /* 8 px panels, 6 px controls: quieter than the 10 px default (direction, "Radius"). */
+  --app-font-sans: var(--document-font-sans);
+  /* Keep inputs and buttons compact alongside larger panels. */
   --radius: 0.5rem;
   --background: oklch(0.985 0.004 250);
   --foreground: oklch(0.13 0.035 260);
@@ -193,6 +192,80 @@
   --sidebar-ring: oklch(0.7 0.18 266);
 }
 
+@font-face {
+  font-family: "ClientOps Roboto";
+  src: url("./assets/brand/roboto-latin.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ClientOps Noto Sans TC";
+  src: url("./assets/brand/noto-sans-tc-labels.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+5BC6, U+6A5F;
+}
+
+body:has([data-clientops-shell]) {
+  --app-font-sans:
+    "ClientOps Roboto", "ClientOps Noto Sans TC", "Noto Sans TC", "PingFang HK", "Noto Sans HK",
+    "Microsoft JhengHei", ui-sans-serif, system-ui, sans-serif;
+  --brand-magenta: #c4007a;
+  --brand-magenta-hover: #a8006a;
+  --brand-green: #8bc540;
+  --brand-ink: #000;
+  --brand-selection: #fde6f3;
+  --brand-success-tint: #eaf5dc;
+  --panel-radius: 1rem;
+  --radius: 0.5rem;
+  --background: #f5f5f4;
+  --foreground: #343434;
+  --card: #fff;
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --primary: var(--brand-magenta);
+  --primary-foreground: #fff;
+  --secondary: #f2f2f1;
+  --secondary-foreground: var(--foreground);
+  --muted: #f2f2f1;
+  --muted-foreground: #656563;
+  --accent: var(--brand-selection);
+  --accent-foreground: var(--brand-magenta-hover);
+  --border: #e6e6e4;
+  --ring: var(--brand-magenta);
+  --chart-1: var(--brand-magenta);
+  --chart-3: var(--brand-green);
+  --sidebar: var(--card);
+  --sidebar-foreground: var(--foreground);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: var(--accent);
+  --sidebar-accent-foreground: var(--accent-foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+}
+
+.dark body:has([data-clientops-shell]) {
+  --brand-ink: #fff;
+  --brand-selection: #4a253a;
+  --brand-success-tint: #344028;
+  --background: #202020;
+  --foreground: #f3f3f2;
+  --card: #2a2a29;
+  --primary: #f8a6d7;
+  --primary-foreground: #23141f;
+  --secondary: #353534;
+  --muted: #353534;
+  --muted-foreground: #cfcfcd;
+  --accent-foreground: var(--primary);
+  --border: #545453;
+  --ring: var(--primary);
+  --chart-1: var(--primary);
+}
+
 @layer base {
   html {
     color-scheme: light;
@@ -210,7 +283,7 @@
   body {
     background-color: var(--color-background);
     color: var(--color-foreground);
-    font-family: var(--font-sans);
+    font-family: var(--app-font-sans);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     overflow-x: hidden;

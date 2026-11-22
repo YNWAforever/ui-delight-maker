@@ -39,7 +39,7 @@ export function SalesContextPanel(props: SalesContextPanelProps) {
         aria-label={`${title} context`}
         className="hidden space-y-4 lg:sticky lg:top-20 lg:block lg:self-start"
       >
-        <div className="rounded-md border border-border bg-card p-4 shadow-sm">
+        <div className="rounded-panel border border-border bg-card p-4">
           <div className="mb-4">
             <h2 className="text-sm font-semibold">{title}</h2>
             {subtitle && <p className="mt-1 text-xs text-muted-foreground">{subtitle}</p>}

@@ -83,6 +83,7 @@ const quoteListSearchSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50).catch(50),
   status: z.string().default(ALL_STATUSES).catch(ALL_STATUSES),
   q: z.string().default("").catch(""),
+  account: z.uuid().optional().catch(undefined),
 });
 
 type QuoteListSearch = z.infer<typeof quoteListSearchSchema>;
@@ -106,6 +107,7 @@ function toPageFilters(search: QuoteListSearch) {
     status: status === ALL_STATUSES ? undefined : status,
     // Empty is "no search", not "match the empty string".
     search: search.q.trim() || undefined,
+    ...(search.account && { account: search.account }),
   };
 }
 
@@ -232,6 +234,8 @@ function QuotesIndex() {
   const quotePage = Route.useLoaderData();
   const search = Route.useSearch();
   const status = normalizeStatus(search.status);
+  const { capabilities = [] } = Route.useRouteContext();
+  const canCreateQuote = capabilities.includes("quotes.create");
   const navigate = useNavigate({ from: Route.fullPath });
   const router = useRouter();
   const queryClient = useQueryClient();
@@ -299,7 +303,7 @@ function QuotesIndex() {
 
   const clearFilters = () => {
     setSearchDraft("");
-    setSearchParams({ status: ALL_STATUSES, q: "", page: 1 });
+    setSearchParams({ status: ALL_STATUSES, q: "", page: 1, account: undefined });
   };
 
   /**
@@ -447,28 +451,39 @@ function QuotesIndex() {
    * search that matched nothing is a filtered empty, and its way out is Clear — which also
    * returns to page 1.
    */
-  const hasActiveFilter = status !== ALL_STATUSES || activeQuery !== "";
+  const hasActiveFilter = status !== ALL_STATUSES || activeQuery !== "" || Boolean(search.account);
   const isEmptyWorkspace = quotePage.total === 0 && !hasActiveFilter;
 
   return (
     <>
       <WorkspaceHeader
         context="Convert"
-        title="Quotes"
-        description={`${formatCount(quotePage.total)} quotes match this view, across draft, approval, sent and accepted states.`}
+        title="Quotations"
         primaryAction={
-          <Button size="sm" asChild>
-            <Link to="/quotes/new">
-              <Plus aria-hidden="true" className="mr-2 h-4 w-4" /> New quote
-            </Link>
-          </Button>
+          canCreateQuote && (
+            <Button size="sm" asChild>
+              <Link to="/quotes/new">
+                <Plus aria-hidden="true" /> New quotation
+              </Link>
+            </Button>
+          )
         }
       />
 
       <div className="space-y-6 px-4 py-6 md:px-6">
         <MetricStrip metrics={metrics} columns={4} />
 
-        <Card className="min-w-0 p-3">
+        <Card className="min-w-0 space-y-2 p-3 shadow-none">
+          {search.account && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => setSearchParams({ account: undefined, page: 1 })}
+            >
+              Clear account filter
+            </Button>
+          )}
           <FilterToolbar
             search={{
               value: searchDraft,
@@ -498,9 +513,11 @@ function QuotesIndex() {
               title="No quotes yet"
               description="A quote is created from an active lead or an existing client."
               action={
-                <Button size="sm" variant="outline" asChild>
-                  <Link to="/quotes/new">Create quote</Link>
-                </Button>
+                canCreateQuote && (
+                  <Button size="sm" variant="outline" asChild>
+                    <Link to="/quotes/new">New quotation</Link>
+                  </Button>
+                )
               }
             />
           ) : (
@@ -511,6 +528,7 @@ function QuotesIndex() {
                   ? null
                   : `Status: ${getStatusLabel("quotes", status).label}`,
                 activeQuery ? `Search: "${activeQuery}"` : null,
+                search.account ? "Selected account" : null,
               ]
                 .filter(Boolean)
                 .join(" · ")}

@@ -33,7 +33,7 @@ export function AuthenticatedAppShell({
     <SidebarProvider>
       <NavigationProgress />
       <RouteAnnouncer />
-      <div className="flex min-h-screen w-full bg-background">
+      <div data-clientops-shell className="flex min-h-screen w-full bg-background">
         <AppSidebar
           profile={profile}
           favorites={favorites}
@@ -54,7 +54,7 @@ export function AuthenticatedAppShell({
           }}
         />
         <div className="flex min-w-0 flex-1 flex-col">
-          <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-border bg-background/80 px-4 backdrop-blur">
+          <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-border bg-card/90 px-4 backdrop-blur max-[370px]:gap-0.5 max-[370px]:px-1.5">
             <SidebarTrigger />
             <img
               alt="FIMMICK"

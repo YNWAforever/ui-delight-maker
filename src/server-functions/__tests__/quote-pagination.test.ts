@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => {
     createServerFnChain,
     requireCapability: vi.fn(),
     requirePageAuthorization: vi.fn(),
+    loadRequestAuthorization: vi.fn(),
     rowsAllow: vi.fn(),
     requireSession: vi.fn(),
     listQuotesPage: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock("@tanstack/react-start", () => ({
 vi.mock("@/server/auth/authorization.server", () => ({
   requireCapability: mocks.requireCapability,
   requirePageAuthorization: mocks.requirePageAuthorization,
+  loadRequestAuthorization: mocks.loadRequestAuthorization,
 }));
 
 vi.mock("@/lib/auth/neon-auth.server", () => ({
@@ -122,6 +124,26 @@ describe("paginated quote server function", () => {
     // No page-level pair any more — an empty page has nothing to redact, so no row decision
     // is even attempted, and the response carries only what the repository returned.
     expect(result).toEqual({ items: [], total: 0, page: 2, limit: 25 });
+  });
+
+  it("uses one caller context for an account-filtered read", async () => {
+    const { getQuotesPage } = await import("../quotes");
+    const accountContext = { actor: { profileId: "sales-1" } };
+    const account_id = "8c9c1656-82b6-4a75-994d-fca440a94db4";
+    mocks.loadRequestAuthorization.mockResolvedValueOnce(accountContext);
+
+    await getQuotesPage({ data: { ...pageData, account: account_id } });
+
+    expect(mocks.requirePageAuthorization).toHaveBeenCalledWith(["quotes.view"], {
+      optional: ["leads.view", "accounts.view"],
+      context: accountContext,
+    });
+    expect(mocks.listQuotesPage).toHaveBeenCalledWith({
+      ...pageData,
+      account_id,
+      accountContext,
+      searchScope: { leads: true, clients: true },
+    });
   });
 
   it("resolves clients search scope from accounts.view and leaves leads out of scope when denied", async () => {

@@ -2,6 +2,7 @@ import { buildFilters, buildUpdate } from "@/server/db/query-builders";
 import { escapeLikePattern } from "@/lib/sql-like";
 import { BUSINESS_TIME_ZONE } from "@/lib/business-date";
 import { OperationError } from "@/lib/operations/errors";
+import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import type {
   Client,
   Lead,
@@ -163,12 +164,17 @@ type QuoteAggregateRow = {
 const CURRENCY = "coalesce(nullif(q.currency, ''), 'HKD')";
 
 export async function listQuotesPage(
-  filters: QuotePageFilters & { search?: string; searchScope: QuoteListSearchScope },
+  filters: QuotePageFilters & {
+    search?: string;
+    searchScope: QuoteListSearchScope;
+    accountContext?: RequestAuthorization;
+  },
 ): Promise<QuoteListPage> {
   const parts = buildQuoteListQuery({
     filters,
     search: filters.search,
     searchScope: filters.searchScope,
+    accountContext: filters.accountContext,
   });
   const { page, limit, offset } = normalizePagination(filters);
 

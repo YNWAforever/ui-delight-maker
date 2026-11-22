@@ -1,68 +1,9 @@
-@font-face {
-  font-family: ClientOps Roboto;
-  src: url("../../assets/brand/roboto-latin.woff2") format("woff2");
-  font-style: normal;
-  font-weight: 100 900;
-  font-display: swap;
-}
-@font-face {
-  font-family: "ClientOps Noto Sans TC";
-  src: url("../../assets/brand/noto-sans-tc-labels.ttf") format("truetype");
-  font-weight: 400;
-  font-display: swap;
-  unicode-range: U+5BC6, U+6A5F;
-}
-.work-overview,
-body:has(.wo-heading) [data-sidebar],
-body:has(.wo-heading) #main-content {
-  font-family:
-    "ClientOps Roboto", "ClientOps Noto Sans TC", "Noto Sans TC", "PingFang HK",
-    "Microsoft JhengHei", system-ui, sans-serif;
-}
-body:has(.wo-heading) {
-  --sidebar: #fff;
-  --sidebar-foreground: #343434;
-  --sidebar-accent: #fde6f3;
-  --sidebar-accent-foreground: #c4007a;
-  --sidebar-border: #e6e6e4;
-}
-body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
-  background: var(--sidebar-accent);
-  color: var(--sidebar-accent-foreground);
-}
 .work-overview {
-  --wo-bg: #f5f5f4;
-  --wo-card: white;
-  --wo-line: #e6e6e4;
-  --wo-ink: #343434;
-  --wo-title: #000;
-  --wo-muted: #6b6b6a;
-  --wo-link: #c4007a;
-  --wo-pink: #fde6f3;
-  --wo-green: #eaf5dc;
-  background: var(--wo-bg);
-  color: var(--wo-ink);
+  background: var(--background);
+  color: var(--foreground);
   padding: clamp(16px, 2.3vw, 36px);
   min-height: 100%;
   font-size: 14px;
-}
-.dark .work-overview {
-  --wo-bg: #202020;
-  --wo-card: #2a2a29;
-  --wo-line: #545453;
-  --wo-ink: #f3f3f2;
-  --wo-title: #fff;
-  --wo-muted: #cfcfcd;
-  --wo-link: #f8a6d7;
-  --wo-pink: #4a253a;
-  --wo-green: #344028;
-}
-.dark body:has(.wo-heading) {
-  --sidebar: #2a2a29;
-  --sidebar-foreground: white;
-  --sidebar-accent: #4a253a;
-  --sidebar-accent-foreground: #f8a6d7;
-  --sidebar-border: #545453;
 }
 .work-overview svg {
   width: 17px;
@@ -74,12 +15,12 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   cursor: pointer;
 }
 .work-overview :focus-visible {
-  outline: 2px solid var(--wo-link);
+  outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
 .work-overview small {
   font-size: 12px;
-  color: var(--wo-muted);
+  color: var(--muted-foreground);
 }
 .wo-heading,
 .wo-card-heading,
@@ -100,7 +41,7 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   margin-bottom: 22px;
 }
 .wo-heading h1 {
-  color: var(--wo-title);
+  color: var(--brand-ink);
   font-size: clamp(28px, 3vw, 42px);
   font-weight: 900;
   letter-spacing: -0.04em;
@@ -111,11 +52,11 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   align-items: center;
   gap: 7px;
   margin-top: 10px;
-  color: var(--wo-muted);
+  color: var(--muted-foreground);
   font-size: 13px;
 }
 .wo-primary {
-  background: #c4007a;
+  background: var(--brand-magenta);
   color: white;
   font-weight: 700;
   gap: 8px;
@@ -126,7 +67,7 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   text-decoration: none;
 }
 .wo-primary:hover {
-  background: #a8006a;
+  background: var(--brand-magenta-hover);
 }
 .wo-layout {
   display: grid;
@@ -140,9 +81,9 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   gap: 16px;
 }
 .wo-card {
-  background: var(--wo-card);
-  border: 1px solid var(--wo-line);
-  border-radius: 16px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--panel-radius);
   overflow: hidden;
 }
 .wo-card-heading {
@@ -157,20 +98,20 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   line-height: 1.2;
   font-weight: 700;
   letter-spacing: -0.025em;
-  color: var(--wo-title);
+  color: var(--brand-ink);
 }
 .wo-card-heading h2 span {
   display: inline-block;
   vertical-align: middle;
   font-size: 12px;
   letter-spacing: 0;
-  background: var(--wo-bg);
+  background: var(--background);
   padding: 3px 7px;
   border-radius: 6px;
 }
 .wo-card-heading button,
 .wo-links a {
-  color: var(--wo-link);
+  color: var(--primary);
   font-weight: 700;
   font-size: 13px;
 }
@@ -191,12 +132,12 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
 }
 .wo-metric:hover,
 .wo-metric[aria-pressed="true"] {
-  border-color: var(--wo-link);
+  border-color: var(--primary);
 }
 .wo-metric-icons {
   justify-content: space-between;
   width: 100%;
-  color: var(--wo-muted);
+  color: var(--muted-foreground);
 }
 .wo-metric-icons > svg {
   width: 13px;
@@ -209,16 +150,16 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   width: 32px;
   height: 32px;
   flex: none;
-  background: var(--wo-bg);
+  background: var(--background);
 }
 .wo-metric.approval i,
 .wo-pill.approval {
-  background: var(--wo-pink);
-  color: var(--wo-link);
+  background: var(--brand-selection);
+  color: var(--primary);
 }
 .wo-metric.job i,
 .wo-pill.job {
-  background: var(--wo-green);
+  background: var(--brand-success-tint);
 }
 .wo-metric b {
   line-height: 1.25;
@@ -227,7 +168,7 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   font-size: 34px;
   font-weight: 900;
   line-height: 1;
-  color: var(--wo-title);
+  color: var(--brand-ink);
 }
 .wo-metric small {
   overflow-wrap: anywhere;
@@ -246,8 +187,8 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
 }
 .wo-tabs [aria-pressed="true"],
 .wo-plot [aria-pressed="true"] small {
-  background: var(--wo-pink);
-  color: var(--wo-link);
+  background: var(--brand-selection);
+  color: var(--primary);
 }
 .wo-row,
 .wo-labels {
@@ -260,21 +201,21 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   width: 100%;
 }
 .wo-labels {
-  background: var(--wo-bg);
-  color: var(--wo-muted);
+  background: var(--background);
+  color: var(--muted-foreground);
   font-size: 12px;
   font-weight: 700;
 }
 .wo-row {
-  border-top: 1px solid var(--wo-line);
+  border-top: 1px solid var(--border);
   min-height: 62px;
 }
 .wo-row:hover {
-  background: var(--wo-bg);
+  background: var(--background);
 }
 .wo-row[aria-pressed="true"] {
-  background: var(--wo-pink);
-  box-shadow: inset 3px 0 var(--wo-link);
+  background: var(--brand-selection);
+  box-shadow: inset 3px 0 var(--primary);
 }
 .wo-name {
   display: flex;
@@ -304,7 +245,7 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   gap: 5px;
   justify-self: start;
   border-radius: 999px;
-  background: var(--wo-bg);
+  background: var(--background);
   padding: 3px 7px;
   font-size: 11px;
   font-weight: 700;
@@ -320,7 +261,7 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
 }
 .wo-pill.job:before,
 .wo-legend .jobs:before {
-  background: #8bc540;
+  background: var(--brand-green);
 }
 .wo-date {
   font-size: 12px;
@@ -328,14 +269,14 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
 .wo-queue footer {
   justify-content: space-between;
   padding: 9px 15px;
-  border-top: 1px solid var(--wo-line);
+  border-top: 1px solid var(--border);
 }
 .wo-queue footer div {
   display: flex;
   gap: 4px;
 }
 .wo-queue footer button {
-  border: 1px solid var(--wo-line);
+  border: 1px solid var(--border);
   border-radius: 7px;
   padding: 6px;
 }
@@ -345,7 +286,7 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
 }
 .wo-empty {
   padding: 25px 18px;
-  color: var(--wo-muted);
+  color: var(--muted-foreground);
 }
 .wo-chart {
   padding-bottom: 14px;
@@ -360,11 +301,11 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   display: flex;
   align-items: center;
   gap: 6px;
-  color: var(--wo-muted);
+  color: var(--muted-foreground);
   font-size: 12px;
 }
 .wo-legend span:before {
-  background: #c4007a;
+  background: var(--brand-magenta);
 }
 .wo-plot {
   display: grid;
@@ -378,13 +319,13 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   align-items: end;
   justify-content: center;
   gap: 2px;
-  border-bottom: 1px solid var(--wo-line);
+  border-bottom: 1px solid var(--border);
 }
 .wo-bars i {
   display: flex;
   justify-content: center;
   align-items: start;
-  background: #c4007a;
+  background: var(--brand-magenta);
   color: #fff;
   width: min(26%, 21px);
   border-radius: 4px 4px 0 0;
@@ -392,13 +333,13 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   min-height: 2px;
 }
 .wo-bars i.jobs {
-  background: #8bc540;
+  background: var(--brand-green);
   color: #343434;
 }
 .wo-bars b {
   position: absolute;
   bottom: 100%;
-  color: var(--wo-ink);
+  color: var(--foreground);
   font-size: 11px;
   font-style: normal;
 }
@@ -414,7 +355,7 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   position: relative;
   overflow: hidden;
   padding: 17px 18px;
-  border-bottom: 1px solid var(--wo-line);
+  border-bottom: 1px solid var(--border);
 }
 .wo-record > header:before {
   content: "";
@@ -424,14 +365,14 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   width: 91px;
   height: 91px;
   border-radius: 50%;
-  background: var(--wo-pink);
+  background: var(--brand-selection);
 }
 .wo-record > header:after {
   content: "";
   display: block;
   width: 35px;
   height: 4px;
-  background: #8bc540;
+  background: var(--brand-green);
   margin-top: 10px;
 }
 .wo-record > header h2 {
@@ -448,14 +389,14 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
 }
 .wo-value {
   padding: 12px;
-  background: var(--wo-bg);
+  background: var(--background);
   border-radius: 8px;
   margin: 17px 0;
 }
 .wo-value strong {
   display: block;
   font-size: 22px;
-  color: var(--wo-title);
+  color: var(--brand-ink);
   overflow-wrap: anywhere;
 }
 .wo-record dl {
@@ -466,7 +407,7 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   margin-bottom: 15px;
 }
 .wo-record dt {
-  color: var(--wo-muted);
+  color: var(--muted-foreground);
 }
 .wo-record dd {
   text-align: right;
@@ -474,9 +415,9 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   overflow-wrap: anywhere;
 }
 .wo-terms {
-  border-top: 1px solid var(--wo-line);
+  border-top: 1px solid var(--border);
   padding: 13px 0;
-  color: var(--wo-link);
+  color: var(--primary);
   font-weight: 700;
 }
 .wo-terms p {
@@ -485,12 +426,12 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
   max-height: 18rem;
   overflow: auto;
   font-weight: 400;
-  color: var(--wo-ink);
+  color: var(--foreground);
   margin-top: 6px;
 }
 .wo-terms strong {
   display: block;
-  color: var(--wo-ink);
+  color: var(--foreground);
   margin-top: 6px;
 }
 .wo-record .wo-primary {
@@ -498,7 +439,7 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
 }
 .wo-confidential {
   display: block;
-  border-top: 1px solid var(--wo-line);
+  border-top: 1px solid var(--border);
   padding-top: 10px;
   margin-top: 12px;
 }
@@ -611,10 +552,4 @@ body:has(.wo-heading) [data-sidebar="menu-button"][data-active="true"] {
 .wo-detail {
   position: sticky;
   top: 72px;
-}
-@media (max-width: 370px) {
-  body:has(.wo-heading) header:has(> img[alt="FIMMICK"]) {
-    padding-inline: 6px;
-    gap: 2px;
-  }
 }

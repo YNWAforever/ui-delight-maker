@@ -87,7 +87,7 @@ export function ResponsiveRecordList<T>({
         className,
       )}
     >
-      <div className={tableClass}>
+      <div className={cn("rounded-panel border border-border bg-card", tableClass)}>
         <DataTableShell {...shell} />
       </div>
 
@@ -104,8 +104,8 @@ export function ResponsiveRecordList<T>({
             <li
               key={key}
               className={cn(
-                "rounded-lg border border-border bg-card",
-                isCurrent && "border-primary",
+                "rounded-panel border border-border bg-card",
+                isCurrent && "border-primary bg-accent",
               )}
             >
               <div className="flex items-start gap-3 p-4">

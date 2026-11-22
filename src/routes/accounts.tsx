@@ -280,6 +280,8 @@ function AccountsIndex() {
    * Preview panel
    * ------------------------------------------------------------------------------ */
 
+  const { capabilities = [] } = Route.useRouteContext();
+  const canViewQuotes = capabilities.includes("quotes.view");
   const selectedAccountId = search.account ?? null;
   const selectedAccount = selectedAccountId
     ? (accounts.find((account) => account.id === selectedAccountId) ?? null)
@@ -494,11 +496,7 @@ function AccountsIndex() {
 
   return (
     <>
-      <WorkspaceHeader
-        context="Retain & Grow"
-        title="Accounts"
-        description={`${formatCount(pagination.total)} organisation records — prospects, clients, partners, vendors and event participants. Search, lifecycle and sort run on the server, so they narrow the whole workspace rather than this page.`}
-      />
+      <WorkspaceHeader context="Retain & Grow" title="Accounts" />
 
       <div className="space-y-6 px-4 py-6 md:px-6">
         <section className="space-y-3">
@@ -538,7 +536,7 @@ function AccountsIndex() {
             }
           />
 
-          <Card className="p-3">
+          <Card className="p-3 shadow-none">
             <FilterToolbar
               search={{
                 value: searchDraft,
@@ -623,6 +621,7 @@ function AccountsIndex() {
 
       <AccountPreviewPanel
         account={previewSummary}
+        canViewQuotes={canViewQuotes}
         open={Boolean(selectedAccount)}
         onOpenChange={(open) => {
           if (!open) closePreview();
