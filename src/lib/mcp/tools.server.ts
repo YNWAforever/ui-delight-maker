@@ -25,6 +25,7 @@ import {
 import { proposeAgentActionCommand } from "@/server/commands/agent-action-proposal.server";
 import { getAccount, listAccountsPage } from "@/server/repositories/accounts";
 import { listAgentActionProposalsForProfile } from "@/server/repositories/agent-action-proposals";
+import { getClient, listClientsPage } from "@/server/repositories/clients";
 import { getJobSheet, listJobSheetsPage } from "@/server/repositories/job-sheets";
 import { getLeadWithActivity, listLeadsPage } from "@/server/repositories/leads";
 import { getQuote } from "@/server/repositories/quotes";
@@ -304,6 +305,54 @@ const getAccountTool: McpTool = {
       context.authorization,
     );
     return getAccount(id);
+  },
+};
+
+const listClientsSchema = z.strictObject({
+  account_id: idSchema.optional(),
+  tier: z.string().trim().max(100).optional(),
+  health_min: z.number().int().min(0).max(100).optional(),
+  page: z.number().int().min(1).default(PAGE_DEFAULT),
+  limit: z.number().int().min(1).max(PAGE_LIMIT_MAX).default(PAGE_LIMIT_DEFAULT),
+});
+
+/**
+ * Clients are the touchpoint workspace, so a bot that may propose touchpoint notes needs to be
+ * able to discover client ids; without this pair the client-scoped proposal tool is unusable.
+ */
+const listClientsTool: McpTool = {
+  definition: {
+    name: "list_clients",
+    title: "List clients",
+    description:
+      "Read-only paged list of client workspaces with their account link and renewal risk, filtered like the /clients page.",
+  },
+  inputSchema: listClientsSchema,
+  async handler(context, args) {
+    const input = listClientsSchema.parse(args);
+    await requireCapability("accounts.view", {}, context.authorization);
+    return listClientsPage(input);
+  },
+};
+
+const getClientSchema = z.strictObject({ id: idSchema });
+
+const getClientTool: McpTool = {
+  definition: {
+    name: "get_client",
+    title: "Get client",
+    description:
+      "Read-only single client workspace by id, including its account link. Row-scoped: the capability target is checked on the client before the row is read.",
+  },
+  inputSchema: getClientSchema,
+  async handler(context, args) {
+    const { id } = getClientSchema.parse(args);
+    await requireCapability(
+      "accounts.view",
+      { resourceType: "client", resourceId: id },
+      context.authorization,
+    );
+    return getClient(id);
   },
 };
 
@@ -603,6 +652,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
   searchTool,
   listAccountsTool,
   getAccountTool,
+  listClientsTool,
+  getClientTool,
   listLeadsTool,
   getLeadTool,
   listJobSheetsTool,

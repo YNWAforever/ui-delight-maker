@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+﻿import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { AdminError } from "@/lib/admin/errors";
@@ -31,6 +31,8 @@ const mocks = vi.hoisted(() => ({
   searchWorkspace: vi.fn(),
   proposeAgentActionCommand: vi.fn(),
   listAgentActionProposalsForProfile: vi.fn(),
+  listClientsPage: vi.fn(),
+  getClient: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/neon-auth.server", () => ({
@@ -50,6 +52,10 @@ vi.mock("@/server/repositories/agent-action-proposals", () => ({
 vi.mock("@/server/repositories/accounts", () => ({
   listAccountsPage: mocks.listAccountsPage,
   getAccount: mocks.getAccount,
+}));
+vi.mock("@/server/repositories/clients", () => ({
+  listClientsPage: mocks.listClientsPage,
+  getClient: mocks.getClient,
 }));
 vi.mock("@/server/repositories/leads", () => ({
   listLeadsPage: mocks.listLeadsPage,
@@ -76,6 +82,8 @@ const EXPECTED_TOOL_NAMES = [
   "search",
   "list_accounts",
   "get_account",
+  "list_clients",
+  "get_client",
   "list_leads",
   "get_lead",
   "list_job_sheets",
@@ -241,7 +249,7 @@ describe("MCP tool registry", () => {
       "propose_manual_message_sent",
       "propose_touchpoint_note",
     ]);
-    expect(MCP_TOOLS.length).toBe(13);
+    expect(MCP_TOOLS.length).toBe(15);
 
     for (const tool of MCP_TOOLS) {
       expect(tool.definition.name).toMatch(/^[a-z][a-z0-9_]*$/);
