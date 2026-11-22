@@ -5,7 +5,7 @@ import type { Queryable } from "@/server/db/neon.server";
 import { createActivityLog } from "@/server/repositories/activity-logs";
 import {
   loadMessageSendTargetForUpdate,
-  loadTouchpointTarget,
+  loadTouchpointClientTargetForUpdate,
   parseAgentActionProposalPayload,
   type ProposeTouchpointNotePayload,
   type RecordManualMessageSentPayload,
@@ -108,12 +108,15 @@ async function applyProposedManualMessageSend(
 }
 
 /**
- * `propose_touchpoint_note`: insert exactly one new touchpoint, as the approver.
+ * `propose_touchpoint_note`: insert exactly one new client touchpoint, as the approver.
  *
- * The approver's `engagements.create` is the gate the UI applies in `createTouchpoint`, the
- * account must still resolve to its single client workspace, and the insert goes through the
- * shared repository inside this transaction. Nothing here updates or deletes a touchpoint: the
- * action is insert-only, so re-deciding an approval can only ever add rows the reviewer saw.
+ * The approver's `engagements.create` on the client is the gate the UI applies in
+ * `createTouchpoint` (src/server-functions/touchpoints.ts); `touchpoints` is client-scoped, so the
+ * client named by the proposal is the same id the insert uses and no account is resolved in
+ * between. The client row is re-loaded for update: if it disappeared since the proposal was made,
+ * the decision fails closed. The insert goes through the shared repository inside this
+ * transaction. Nothing here updates or deletes a touchpoint: the action is insert-only, so
+ * re-deciding an approval can only ever add rows the reviewer saw.
  */
 async function applyProposedTouchpointNote(
   payload: ProposeTouchpointNotePayload,
@@ -123,12 +126,12 @@ async function applyProposedTouchpointNote(
 ): Promise<void> {
   await requireCapability(
     "engagements.create",
-    { resourceType: "account", resourceId: payload.accountId },
+    { resourceType: "client", resourceId: payload.clientId },
     decisionContext,
   );
 
-  // Fail closed when the account or its client workspace changed since the proposal was made.
-  const lookup = await loadTouchpointTarget(db, payload.accountId);
+  // Fail closed when the client the reviewer authorised changed since the proposal was made.
+  const lookup = await loadTouchpointClientTargetForUpdate(db, payload.clientId);
   if (lookup.kind !== "ready") {
     throw new AdminError("CONFLICT", "The proposal target changed before the decision");
   }
@@ -144,7 +147,7 @@ async function applyProposedTouchpointNote(
     db,
   );
 
-  // Execution evidence: the proposal, the account the reviewer authorised, the outcome and the
+  // Execution evidence: the proposal, the client the reviewer authorised, the outcome and the
   // inserted row. The note itself lives on the touchpoint and in the proposal payload.
   await createActivityLog(
     {
@@ -155,7 +158,7 @@ async function applyProposedTouchpointNote(
       object_id: approval.id,
       diff_data: {
         proposal_id: approval.id,
-        account_id: payload.accountId,
+        client_id: lookup.target.clientId,
         action: payload.action,
         outcome: "touchpoint_logged",
         touchpoint_id: touchpoint.id,

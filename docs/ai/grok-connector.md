@@ -51,10 +51,11 @@ resolved from the token, never from tool arguments.
 
 `propose_manual_message_sent` validates the draft, checks the caller's capability on the target, and
 records a `human_approvals` row with `approval_type='agent_action'`. The tool returns
-`pending_approval` with the approval id — never a silent success. `propose_touchpoint_note` does the
-same for a bounded note on an account, gated on the caller's `engagements.create`; approval inserts
-one touchpoint and never edits an existing one. Rejection never executes; a failed execution rolls
-back the whole decision.
+`pending_approval` with the approval id — never a silent success. `propose_touchpoint_note` takes
+`{client_id, note, occurred_at, idempotency_key}`: `touchpoints` is client-scoped
+(`touchpoints.client_id`), so the proposal names the client directly and is gated on the caller's
+`engagements.create` **on that client**; approval inserts one touchpoint and never edits an existing
+one. Rejection never executes; a failed execution rolls back the whole decision.
 
 `list_my_proposals` lets the bot report status back without reading the approvals inbox.
 

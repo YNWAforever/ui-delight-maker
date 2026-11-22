@@ -81,8 +81,8 @@ export type RecordManualMessageSentProposalInput = AgentActionProposalEvidence &
 
 export type ProposeTouchpointNoteProposalInput = AgentActionProposalEvidence & {
   action: "propose_touchpoint_note";
-  /** uuid of the account the note belongs to. */
-  accountId: string;
+  /** uuid of the client the touchpoint belongs to; `touchpoints` is client-scoped. */
+  clientId: string;
   /** Trimmed, 1..2000, rendered as data in the approval queue and the touchpoint note. */
   note: string;
   /** ISO calendar date or ISO 8601 instant. */
@@ -107,8 +107,8 @@ export type AgentActionProposalSummary = {
   action: AgentActionType;
   /** Null when the action has no target approval (the touchpoint note variant). */
   targetApprovalId: string | null;
-  /** The account a touchpoint note would be logged against; null for the message variant. */
-  accountId: string | null;
+  /** The client a touchpoint note would be logged against; null for the message variant. */
+  clientId: string | null;
   /** The proposed note text, present only on the touchpoint note variant. */
   note: string | null;
   status: ApprovalStatus;

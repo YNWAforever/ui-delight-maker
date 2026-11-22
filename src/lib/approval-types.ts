@@ -76,7 +76,7 @@ const AGENT_ACTION_PROPOSED_ACTION: Record<AgentActionType, string> = {
   record_manual_message_sent:
     "Approving records the proposed manual send reference on the target approved draft and completes the handoff, then closes this proposal. ClientOps does not send the message and does not confirm delivery.",
   propose_touchpoint_note:
-    "Approving inserts one new touchpoint note on the account's client workspace and closes this proposal. No existing touchpoint is changed or deleted, and nothing is sent.",
+    "Approving inserts one new touchpoint note on the client and closes this proposal. No existing touchpoint is changed or deleted, and nothing is sent.",
 };
 
 /**

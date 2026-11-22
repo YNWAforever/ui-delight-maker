@@ -86,26 +86,26 @@ Key properties:
 
 ## Tools (v1, read-only)
 
-| Tool | Grants | Data |
-| --- | --- | --- |
-| `whoami` | signed-in profile | profile id/name/role, effective capabilities, token name/prefix/scopes |
-| `search` | any of accounts/contacts/leads/quotes/tasks view | global workspace search (min 3 chars, max 20) |
-| `list_accounts` | `accounts.view` | accounts page: query, owner, cs_owner, lifecycle_stage, page/limit |
-| `get_account` | `accounts.view` + row scope | one account |
-| `list_leads` | `leads.view` | leads page: status, source, assigned_to, account_id, page/limit |
-| `get_lead` | `leads.view` + row scope | one lead with latest activity |
-| `list_job_sheets` | `job_sheets.view` | visibility-scoped job sheet list |
-| `get_job_sheet` | `job_sheets.view` + row scope | one job sheet |
-| `list_tasks` | `tasks.view` | visibility-scoped task queue page |
-| `get_quote` | `quotes.view` + row scope | one quote |
+| Tool              | Grants                                           | Data                                                                   |
+| ----------------- | ------------------------------------------------ | ---------------------------------------------------------------------- |
+| `whoami`          | signed-in profile                                | profile id/name/role, effective capabilities, token name/prefix/scopes |
+| `search`          | any of accounts/contacts/leads/quotes/tasks view | global workspace search (min 3 chars, max 20)                          |
+| `list_accounts`   | `accounts.view`                                  | accounts page: query, owner, cs_owner, lifecycle_stage, page/limit     |
+| `get_account`     | `accounts.view` + row scope                      | one account                                                            |
+| `list_leads`      | `leads.view`                                     | leads page: status, source, assigned_to, account_id, page/limit        |
+| `get_lead`        | `leads.view` + row scope                         | one lead with latest activity                                          |
+| `list_job_sheets` | `job_sheets.view`                                | visibility-scoped job sheet list                                       |
+| `get_job_sheet`   | `job_sheets.view` + row scope                    | one job sheet                                                          |
+| `list_tasks`      | `tasks.view`                                     | visibility-scoped task queue page                                      |
+| `get_quote`       | `quotes.view` + row scope                        | one quote                                                              |
 
 ### v1.5 governed write proposals (write-scoped tokens)
 
-| Tool | Token scope | Grants | Effect |
-| --- | --- | --- | --- |
-| `propose_manual_message_sent` | `write` | `approvals.view` on the target approval | records a `pending` `agent_action` approval that records a manual send reference on an approved message request; the platform sends nothing |
-| `propose_touchpoint_note` | `write` | `engagements.create` on the account | records a `pending` `agent_action` approval that logs one new touchpoint note on the account's client workspace; insert-only, nothing is updated or sent |
-| `list_my_proposals` | `read` | own proposals only | the token owner's proposals with status, target approval (null for a touchpoint note), account and timestamps |
+| Tool                          | Token scope | Grants                                  | Effect                                                                                                                                             |
+| ----------------------------- | ----------- | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `propose_manual_message_sent` | `write`     | `approvals.view` on the target approval | records a `pending` `agent_action` approval that records a manual send reference on an approved message request; the platform sends nothing        |
+| `propose_touchpoint_note`     | `write`     | `engagements.create` on the client      | records a `pending` `agent_action` approval that logs one new touchpoint note on the client (`client_id`); insert-only, nothing is updated or sent |
+| `list_my_proposals`           | `read`      | own proposals only                      | the token owner's proposals with status, target approval (null for a touchpoint note), client and timestamps                                       |
 
 A write tool result is always `status: "pending_approval"` with the approval id; approval happens
 on `/approvals`, where the decision executes the underlying command. Rejection leaves the target
@@ -116,23 +116,23 @@ Deliberately not in v1: quote list (per-row linked-record redaction), agent-run/
 
 ## Security model
 
-| Concern | v1 mitigation |
-| --- | --- |
-| Token theft from DB | 256-bit random token, only SHA-256 stored; prefix stored for identification; raw value shown once |
-| Token leakage in logs | never logged; only token id/prefix; request bodies are not written to the audit table |
-| Stolen/leaked token | revoke in Account → Agent connector (immediate); "sign out everywhere" also ends every older token; expiry 30/90/365 days or never |
-| Over-broad access | token acts as its owner with the owner's current role and overrides; deactivation/role change applies next call |
-| Prompt injection making the agent exfiltrate data | read tools only read what the owner can see; no write/send/export tools; operator guidance to scope tokens per task; audit trail enables review |
-| Prompt injection making the agent write | write tools only create `pending` proposals; a human with `approvals.decide` decides; execution re-checks the approver's capability |
-| Self-approval by the proposer | `requested_by_profile_id` is server-recorded; the decision is hard-denied when the approver is the proposer (and the UI hides the action) |
-| Stale or spoofed proposal target | the target's type/status/handoff are validated at proposal time and re-validated inside the decision transaction; any change fails closed and rolls the decision back |
-| Double apply | `approval.decision` + `message.manual_send` receipts and handoff CAS; execution shares the decision transaction |
-| Proposal payload PII | only action name, ids, token name and the human-visible reference are stored; no drafts, notes or contact fields |
-| Token privilege drift | scopes are stored per token; write tools require the `write` scope and the token owner's current capabilities are re-evaluated on every call |
-| PII egress | only fields the user can already see in the product; the MCP audit stores tool name/status only, and the linked trace stores a SHA-256 argument digest plus key names — never raw arguments or results |
-| Cost/abuse | per-profile in-memory limit 60 req/min plus a per-client pre-auth guard (best-effort per serverless instance), max 20 active tokens per profile, bounded tool page sizes, and database audit for after-the-fact analysis |
-| Replay | bearer token is a long-lived credential by design; TLS only; rotate/revoke on suspicion |
-| Network | no CORS headers: browser-based MCP clients are phase 2 (OAuth) |
+| Concern                                           | v1 mitigation                                                                                                                                                                                                            |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Token theft from DB                               | 256-bit random token, only SHA-256 stored; prefix stored for identification; raw value shown once                                                                                                                        |
+| Token leakage in logs                             | never logged; only token id/prefix; request bodies are not written to the audit table                                                                                                                                    |
+| Stolen/leaked token                               | revoke in Account → Agent connector (immediate); "sign out everywhere" also ends every older token; expiry 30/90/365 days or never                                                                                       |
+| Over-broad access                                 | token acts as its owner with the owner's current role and overrides; deactivation/role change applies next call                                                                                                          |
+| Prompt injection making the agent exfiltrate data | read tools only read what the owner can see; no write/send/export tools; operator guidance to scope tokens per task; audit trail enables review                                                                          |
+| Prompt injection making the agent write           | write tools only create `pending` proposals; a human with `approvals.decide` decides; execution re-checks the approver's capability                                                                                      |
+| Self-approval by the proposer                     | `requested_by_profile_id` is server-recorded; the decision is hard-denied when the approver is the proposer (and the UI hides the action)                                                                                |
+| Stale or spoofed proposal target                  | the target's type/status/handoff are validated at proposal time and re-validated inside the decision transaction; any change fails closed and rolls the decision back                                                    |
+| Double apply                                      | `approval.decision` + `message.manual_send` receipts and handoff CAS; execution shares the decision transaction                                                                                                          |
+| Proposal payload PII                              | only action name, ids, token name and the human-visible reference are stored; no drafts, notes or contact fields                                                                                                         |
+| Token privilege drift                             | scopes are stored per token; write tools require the `write` scope and the token owner's current capabilities are re-evaluated on every call                                                                             |
+| PII egress                                        | only fields the user can already see in the product; the MCP audit stores tool name/status only, and the linked trace stores a SHA-256 argument digest plus key names — never raw arguments or results                   |
+| Cost/abuse                                        | per-profile in-memory limit 60 req/min plus a per-client pre-auth guard (best-effort per serverless instance), max 20 active tokens per profile, bounded tool page sizes, and database audit for after-the-fact analysis |
+| Replay                                            | bearer token is a long-lived credential by design; TLS only; rotate/revoke on suspicion                                                                                                                                  |
+| Network                                           | no CORS headers: browser-based MCP clients are phase 2 (OAuth)                                                                                                                                                           |
 
 Operational queries:
 

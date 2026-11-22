@@ -52,7 +52,6 @@ import { parseAgentActionProposalPayload } from "@/server/repositories/agent-act
 const tokenId = "11111111-1111-4111-8111-111111111111";
 const targetApprovalId = "22222222-2222-4222-8222-222222222222";
 const proposalId = "33333333-3333-4333-8333-333333333333";
-const accountId = "44444444-4444-4444-8444-444444444444";
 const clientId = "55555555-5555-4555-8555-555555555555";
 const touchpointId = "66666666-6666-4666-8666-666666666666";
 const idempotencyKey = "agent-key-0001";
@@ -117,7 +116,7 @@ function proposalPayload(overrides: Record<string, unknown> = {}): Record<string
 function touchpointPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     action: "propose_touchpoint_note",
-    account_id: accountId,
+    client_id: clientId,
     note: noteText,
     occurred_at: occurredAt,
     proposal_key: `${tokenId}:${idempotencyKey}`,
@@ -131,7 +130,7 @@ function touchpointPayload(overrides: Record<string, unknown> = {}): Record<stri
 function touchpointApprovalRow(overrides: Partial<HumanApproval> = {}): HumanApproval {
   return approvalRow({
     context_data: touchpointPayload(),
-    context_summary: 'Log a touchpoint note on account "Acme HK"',
+    context_summary: 'Log a touchpoint note on client "Acme HK"',
     ...overrides,
   });
 }
@@ -151,8 +150,7 @@ type FakeRows = {
   target?: HumanApproval | null;
   handoff?: { handoff_status: string; sent_reference?: string | null } | null;
   open?: HumanApproval | null;
-  account?: { id: string; name: string } | null;
-  clients?: Array<{ id: string }>;
+  client?: { id: string; company_name: string } | null;
 };
 
 function fakeDb(rows: FakeRows = {}): Queryable {
@@ -160,11 +158,8 @@ function fakeDb(rows: FakeRows = {}): Queryable {
   const db = {
     query: vi.fn(async (sql: string) => {
       if (sql.includes("from profiles p")) return { rows: [{ manager_profile_id: "manager-1" }] };
-      if (sql.includes("from accounts where id=$1")) {
-        return { rows: current.account ? [current.account] : [] };
-      }
-      if (sql.includes("from clients where account_id=$1")) {
-        return { rows: current.clients ?? [] };
+      if (sql.includes("from clients where id=$1 for update")) {
+        return { rows: current.client ? [current.client] : [] };
       }
       if (sql.includes("from human_approvals where id=$1 for update")) {
         return { rows: current.target ? [current.target] : [] };
@@ -189,8 +184,7 @@ function defaultRows(): FakeRows {
     target: targetApproval(),
     handoff: { handoff_status: "awaiting_manual_send", sent_reference: null },
     open: null,
-    account: { id: accountId, name: "Acme HK" },
-    clients: [{ id: clientId }],
+    client: { id: clientId, company_name: "Acme HK" },
   };
 }
 
@@ -213,7 +207,7 @@ function touchpointInput(
 ): ProposeTouchpointNoteProposalInput {
   return {
     action: "propose_touchpoint_note",
-    accountId,
+    clientId,
     note: noteText,
     occurredAt,
     idempotencyKey,
@@ -335,7 +329,7 @@ describe("proposeAgentActionCommand", () => {
     expect(mocks.createTouchpoint).not.toHaveBeenCalled();
   });
 
-  it("records a pending touchpoint approval gated on the account's engagements.create", async () => {
+  it("records a pending touchpoint approval gated on the client's engagements.create", async () => {
     const result = await proposeAgentActionCommand(proposer, touchpointInput());
 
     expect(result).toEqual({
@@ -347,8 +341,15 @@ describe("proposeAgentActionCommand", () => {
     });
     expect(mocks.requireCapability).toHaveBeenCalledWith(
       "engagements.create",
-      { resourceType: "account", resourceId: accountId },
+      { resourceType: "client", resourceId: clientId },
       proposer,
+    );
+    // The gate is the client-scoped capability the UI's touchpoint writer uses; the policy
+    // never grants engagements.create on an account, so an account target would always fail.
+    expect(mocks.requireCapability).not.toHaveBeenCalledWith(
+      "engagements.create",
+      expect.objectContaining({ resourceType: "account" }),
+      expect.anything(),
     );
     expect(mocks.requireCapability).not.toHaveBeenCalledWith(
       "approvals.view",
@@ -363,7 +364,7 @@ describe("proposeAgentActionCommand", () => {
         assigned_to: "manager-1",
         context_data: {
           action: "propose_touchpoint_note",
-          account_id: accountId,
+          client_id: clientId,
           note: noteText,
           occurred_at: occurredAt,
           proposal_key: `${tokenId}:${idempotencyKey}`,
@@ -387,7 +388,7 @@ describe("proposeAgentActionCommand", () => {
         object_type: "approval",
         object_id: proposalId,
         diff_data: expect.objectContaining({
-          account_id: accountId,
+          client_id: clientId,
           action: "propose_touchpoint_note",
           occurred_at: occurredAt,
         }),
@@ -420,7 +421,7 @@ describe("proposeAgentActionCommand", () => {
         idempotencyKey,
         payload: {
           action: "propose_touchpoint_note",
-          accountId,
+          clientId,
           note: noteText,
           occurredAt,
           tokenId,
@@ -479,33 +480,19 @@ describe("proposeAgentActionCommand", () => {
     );
     expect(mocks.requireCapability).toHaveBeenCalledWith(
       "engagements.create",
-      { resourceType: "account", resourceId: accountId },
+      { resourceType: "client", resourceId: clientId },
       proposer,
     );
     expect(mocks.createApproval).not.toHaveBeenCalled();
     expect(mocks.createActivityLog).not.toHaveBeenCalled();
   });
 
-  it("fails closed when the account or its client workspace cannot be resolved", async () => {
-    db = fakeDb({ ...defaultRows(), account: null });
+  it("fails closed when the client cannot be resolved", async () => {
+    db = fakeDb({ ...defaultRows(), client: null });
     await expectAdminError(
       proposeAgentActionCommand(proposer, touchpointInput()),
       "VALIDATION_FAILED",
-      "The account does not exist",
-    );
-
-    db = fakeDb({ ...defaultRows(), clients: [] });
-    await expectAdminError(
-      proposeAgentActionCommand(proposer, touchpointInput()),
-      "CONFLICT",
-      "The account has no client workspace to log a touchpoint against",
-    );
-
-    db = fakeDb({ ...defaultRows(), clients: [{ id: clientId }, { id: targetApprovalId }] });
-    await expectAdminError(
-      proposeAgentActionCommand(proposer, touchpointInput()),
-      "CONFLICT",
-      "The account has more than one client workspace",
+      "The client does not exist",
     );
     expect(mocks.createApproval).not.toHaveBeenCalled();
   });
@@ -526,7 +513,7 @@ describe("proposeAgentActionCommand", () => {
     }
 
     const invalidTouchpoint: Array<Partial<ProposeTouchpointNoteProposalInput>> = [
-      { accountId: "not-a-uuid" },
+      { clientId: "not-a-uuid" },
       { note: "   " },
       { note: "n".repeat(2001) },
       { occurredAt: "12/11/2026" },
@@ -629,7 +616,7 @@ describe("applyAgentActionDecisionInTransaction", () => {
     expect(mocks.requireCapability).toHaveBeenCalledTimes(1);
     expect(mocks.requireCapability).toHaveBeenCalledWith(
       "engagements.create",
-      { resourceType: "account", resourceId: accountId },
+      { resourceType: "client", resourceId: clientId },
       approver,
     );
     expect(mocks.createTouchpoint).toHaveBeenCalledTimes(1);
@@ -653,7 +640,7 @@ describe("applyAgentActionDecisionInTransaction", () => {
         object_id: proposalId,
         diff_data: {
           proposal_id: proposalId,
-          account_id: accountId,
+          client_id: clientId,
           action: "propose_touchpoint_note",
           outcome: "touchpoint_logged",
           touchpoint_id: touchpointId,
@@ -711,9 +698,9 @@ describe("applyAgentActionDecisionInTransaction", () => {
     for (const contextData of [
       touchpointPayload({ note: "" }),
       touchpointPayload({ note: "n".repeat(2001) }),
-      touchpointPayload({ account_id: "not-a-uuid" }),
+      touchpointPayload({ client_id: "not-a-uuid" }),
       touchpointPayload({ occurred_at: "yesterday" }),
-      { action: "propose_touchpoint_note", account_id: accountId, note: noteText },
+      { action: "propose_touchpoint_note", client_id: clientId, note: noteText },
     ]) {
       await expectAdminError(
         applyAgentActionDecisionInTransaction(
@@ -752,12 +739,8 @@ describe("applyAgentActionDecisionInTransaction", () => {
     expect(mocks.recordManualMessageSentCommand).not.toHaveBeenCalled();
   });
 
-  it("fails closed when the account changed before the decision", async () => {
-    for (const rows of [
-      { ...defaultRows(), account: null },
-      { ...defaultRows(), clients: [] },
-      { ...defaultRows(), clients: [{ id: clientId }, { id: targetApprovalId }] },
-    ]) {
+  it("fails closed when the client changed before the decision", async () => {
+    for (const rows of [{ ...defaultRows(), client: null }]) {
       db = fakeDb(rows);
       await expectAdminError(
         applyAgentActionDecisionInTransaction(
@@ -773,7 +756,7 @@ describe("applyAgentActionDecisionInTransaction", () => {
     expect(mocks.createActivityLog).not.toHaveBeenCalled();
   });
 
-  it("fails closed when the approver does not hold engagements.create", async () => {
+  it("denies a non-approver without engagements.create on the client", async () => {
     db = fakeDb(defaultRows());
     mocks.requireCapability.mockRejectedValue(
       new AdminError("FORBIDDEN", "You do not have this capability"),
@@ -786,6 +769,11 @@ describe("applyAgentActionDecisionInTransaction", () => {
         db,
       ),
       "FORBIDDEN",
+    );
+    expect(mocks.requireCapability).toHaveBeenCalledWith(
+      "engagements.create",
+      { resourceType: "client", resourceId: clientId },
+      approver,
     );
     expect(mocks.createTouchpoint).not.toHaveBeenCalled();
     expect(mocks.createActivityLog).not.toHaveBeenCalled();
@@ -832,7 +820,7 @@ describe("parseAgentActionProposalPayload", () => {
   it("reads a complete touchpoint payload and rejects drift per action", () => {
     expect(parseAgentActionProposalPayload(touchpointPayload())).toEqual({
       action: "propose_touchpoint_note",
-      accountId,
+      clientId,
       note: noteText,
       occurredAt,
       proposalKey: `${tokenId}:${idempotencyKey}`,
@@ -862,7 +850,7 @@ describe("parseAgentActionProposalPayload", () => {
     for (const overrides of [
       { note: "   " },
       { note: "n".repeat(2001) },
-      { account_id: "not-a-uuid" },
+      { client_id: "not-a-uuid" },
       { occurred_at: "12/11/2026" },
       { occurred_at: "2026-02-30" },
       { occurred_at: undefined },

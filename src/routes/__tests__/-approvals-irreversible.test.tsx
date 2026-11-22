@@ -628,7 +628,7 @@ describe("Agent action proposals", () => {
       ...overrides,
     });
 
-  const TOUCHPOINT_ACCOUNT_ID = "44444444-4444-4444-8444-444444444444";
+  const TOUCHPOINT_CLIENT_ID = "44444444-4444-4444-8444-444444444444";
   const TOUCHPOINT_NOTE = "Called the client about the renewal.";
 
   const touchpointProposal = (overrides: Partial<ApprovalView> = {}) =>
@@ -639,7 +639,7 @@ describe("Agent action proposals", () => {
       requested_by_profile_id: "profile-1",
       context_data: {
         action: "propose_touchpoint_note",
-        account_id: TOUCHPOINT_ACCOUNT_ID,
+        client_id: TOUCHPOINT_CLIENT_ID,
         note: TOUCHPOINT_NOTE,
         occurred_at: "2026-11-12T09:30:00.000Z",
         proposal_key: "token-1:key-2",
@@ -648,7 +648,7 @@ describe("Agent action proposals", () => {
         token_name: "Claude Code",
       },
       context_summary:
-        'Log a touchpoint note on account "Acme HK" proposed by MCP token "Claude Code": ' +
+        'Log a touchpoint note on client "Acme HK" proposed by MCP token "Claude Code": ' +
         `"${TOUCHPOINT_NOTE}"`,
       ...overrides,
     });
@@ -674,11 +674,14 @@ describe("Agent action proposals", () => {
     expect(screen.queryByText("Payload")).toBeNull();
   });
 
-  it("reads a touchpoint proposal with its account and note, never the raw payload", async () => {
+  it("reads a touchpoint proposal with its client and note, never the raw payload", async () => {
     renderInbox([touchpointProposal()]);
 
     expect(await screen.findByText("Propose touchpoint note")).toBeTruthy();
-    expect(screen.getAllByText(TOUCHPOINT_ACCOUNT_ID).length).toBeGreaterThan(0);
+    // The touchpoint is client-scoped, so the reviewer reads the client id, never an account.
+    expect(screen.getByText("Client")).toBeTruthy();
+    expect(screen.queryByText("Account")).toBeNull();
+    expect(screen.getAllByText(TOUCHPOINT_CLIENT_ID).length).toBeGreaterThan(0);
     expect(screen.getAllByText(TOUCHPOINT_NOTE).length).toBeGreaterThan(0);
     expect(screen.getAllByText("Claude Code").length).toBeGreaterThan(0);
     // The consequence is the touchpoint insert, not the manual-send sentence.
@@ -687,7 +690,7 @@ describe("Agent action proposals", () => {
     // The message variant's rows do not appear, and the raw payload is never dumped.
     expect(screen.queryByText("Target approval")).toBeNull();
     expect(screen.queryByText("Reference")).toBeNull();
-    expect(screen.queryByText(/"account_id"/)).toBeNull();
+    expect(screen.queryByText(/"client_id"/)).toBeNull();
     expect(screen.queryByText("Payload")).toBeNull();
   });
 

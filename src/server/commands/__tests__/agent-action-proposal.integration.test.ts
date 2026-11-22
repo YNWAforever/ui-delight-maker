@@ -55,7 +55,6 @@ const tokenId = randomUUID();
 
 const createdTargets: string[] = [];
 const createdProposals: string[] = [];
-const createdAccounts: string[] = [];
 const createdClients: string[] = [];
 const createdTouchpoints: string[] = [];
 const proposalKeys: string[] = [];
@@ -120,12 +119,12 @@ function messageSendInput(
 const touchpointNote = "Quarterly check-in call: renewal confirmed, Q1 dates agreed.";
 
 function touchpointInput(
-  accountId: string,
+  clientId: string,
   overrides: Partial<ProposeTouchpointNoteProposalInput> = {},
 ): ProposeTouchpointNoteProposalInput {
   return {
     action: "propose_touchpoint_note",
-    accountId,
+    clientId,
     note: touchpointNote,
     occurredAt: "2026-11-12T09:30:00.000Z",
     idempotencyKey: nextIdempotencyKey(),
@@ -136,27 +135,18 @@ function touchpointInput(
 }
 
 /**
- * A touchpoint proposal targets an account, and the touchpoint itself belongs to the account's
- * single linked client workspace ??the fixture creates both so the executor has a real target.
+ * A touchpoint proposal targets a client, because `touchpoints` is client-scoped
+ * (`touchpoints.client_id`). The fixture creates the client row the proposal and the executor
+ * both read, owned by the proposer so a manager scope would allow it too.
  */
-async function fixtureAccountClient(
-  label: string,
-): Promise<{ accountId: string; clientId: string }> {
-  const accountId = randomUUID();
+async function fixtureClient(label: string): Promise<string> {
   const clientId = randomUUID();
-  createdAccounts.push(accountId);
   createdClients.push(clientId);
-  await db().query("insert into accounts (id,name,account_owner) values ($1,$2,$3)", [
-    accountId,
-    `T20 Account ${label}`,
-    proposerId,
-  ]);
   await db().query(
-    `insert into clients (id,company_name,tier,account_owner,account_id)
-     values ($1,$2,'SME',$3,$4)`,
-    [clientId, `T20 Account ${label}`, proposerId, accountId],
+    "insert into clients (id,company_name,tier,account_owner) values ($1,$2,'SME',$3)",
+    [clientId, `T20 Client ${label}`, proposerId],
   );
-  return { accountId, clientId };
+  return clientId;
 }
 
 async function propose(
@@ -231,12 +221,11 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
         [createdTouchpoints, createdClients],
       );
     }
-    if (createdClients.length || createdAccounts.length) {
+    if (createdClients.length) {
       await db().query("delete from activity_logs where object_id = any($1::uuid[])", [
-        [...createdClients, ...createdAccounts],
+        createdClients,
       ]);
       await db().query("delete from clients where id = any($1::uuid[])", [createdClients]);
-      await db().query("delete from accounts where id = any($1::uuid[])", [createdAccounts]);
     }
     await db().query(
       `delete from command_receipts
@@ -466,10 +455,10 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
   it.runIf(hasDatabase)(
     "proposes a touchpoint note, then a different approver inserts exactly one touchpoint",
     async () => {
-      const { accountId, clientId } = await fixtureAccountClient("touchpoint-main");
+      const clientId = await fixtureClient("touchpoint-main");
       const { result, input } = await propose(
-        context(proposerId, "sales"),
-        touchpointInput(accountId),
+        context(proposerId, "client_success"),
+        touchpointInput(clientId),
       );
 
       expect(result).toMatchObject({
@@ -496,7 +485,7 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
       });
       expect(pending.context_data).toMatchObject({
         action: "propose_touchpoint_note",
-        account_id: accountId,
+        client_id: clientId,
         note: input.note,
         occurred_at: input.occurredAt,
         proposal_key: `${tokenId}:${input.idempotencyKey}`,
@@ -566,7 +555,7 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
         logs.rows.find((row) => row.action === "applied proposed touchpoint note")?.diff_data,
       ).toMatchObject({
         proposal_id: result.approvalId,
-        account_id: accountId,
+        client_id: clientId,
         action: "propose_touchpoint_note",
         outcome: "touchpoint_logged",
         touchpoint_id: touchpoints.rows[0].id,
@@ -575,16 +564,16 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
   );
 
   it.runIf(hasDatabase)("requires engagements.create to propose a touchpoint note", async () => {
-    const { accountId, clientId } = await fixtureAccountClient("touchpoint-denied");
+    const clientId = await fixtureClient("touchpoint-denied");
 
     await expect(
-      proposeAgentActionCommand(context(readOnlyId, "read_only"), touchpointInput(accountId)),
+      proposeAgentActionCommand(context(readOnlyId, "read_only"), touchpointInput(clientId)),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
 
     const approvals = await db().query<{ count: number }>(
       `select count(*)::int as count from human_approvals
-       where approval_type='agent_action' and context_data->>'account_id'=$1`,
-      [accountId],
+       where approval_type='agent_action' and context_data->>'client_id'=$1`,
+      [clientId],
     );
     expect(approvals.rows[0].count).toBe(0);
     const touchpoints = await db().query<{ count: number }>(
@@ -597,11 +586,8 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
   it.runIf(hasDatabase)(
     "never lets the proposer approve their own touchpoint proposal",
     async () => {
-      const { accountId, clientId } = await fixtureAccountClient("touchpoint-self");
-      const { result } = await propose(
-        context(selfProposerId, "admin"),
-        touchpointInput(accountId),
-      );
+      const clientId = await fixtureClient("touchpoint-self");
+      const { result } = await propose(context(selfProposerId, "admin"), touchpointInput(clientId));
 
       await expect(
         decideApprovalCommand(context(selfProposerId, "admin"), {
@@ -628,8 +614,11 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
   );
 
   it.runIf(hasDatabase)("a rejected touchpoint proposal never inserts", async () => {
-    const { accountId, clientId } = await fixtureAccountClient("touchpoint-rejected");
-    const { result } = await propose(context(proposerId, "sales"), touchpointInput(accountId));
+    const clientId = await fixtureClient("touchpoint-rejected");
+    const { result } = await propose(
+      context(proposerId, "client_success"),
+      touchpointInput(clientId),
+    );
 
     const decided = await decideApprovalCommand(context(approverId, "admin"), {
       id: result.approvalId,
@@ -653,11 +642,13 @@ describe("governed agent action proposals on isolated PostgreSQL", () => {
   });
 
   it.runIf(hasDatabase)(
-    "fails closed and rolls the decision back when the account target changed",
+    "fails closed and rolls the decision back when the client target changed",
     async () => {
-      const { accountId, clientId } = await fixtureAccountClient("touchpoint-drifted");
-      const { result } = await propose(context(proposerId, "sales"), touchpointInput(accountId));
-      await db().query("update accounts set account_owner=null where id=$1", [accountId]);
+      const clientId = await fixtureClient("touchpoint-drifted");
+      const { result } = await propose(
+        context(proposerId, "client_success"),
+        touchpointInput(clientId),
+      );
       await db().query("delete from clients where id=$1", [clientId]);
 
       await expect(

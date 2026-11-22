@@ -47,7 +47,7 @@ export type RecordManualMessageSentPayload = AgentActionProposalPayloadBase & {
 
 export type ProposeTouchpointNotePayload = AgentActionProposalPayloadBase & {
   action: "propose_touchpoint_note";
-  accountId: string;
+  clientId: string;
   note: string;
   occurredAt: string;
 };
@@ -97,18 +97,18 @@ export function parseAgentActionProposalPayload(value: unknown): AgentActionProp
       return { action, targetApprovalId, reference, ...base };
     }
     case "propose_touchpoint_note": {
-      const accountId = payload.account_id;
+      const clientId = payload.client_id;
       const note = nonEmptyString(payload.note);
       const occurredAt = normalizeAgentActionOccurredAt(payload.occurred_at);
       if (
-        !isApprovalUuid(accountId) ||
+        !isApprovalUuid(clientId) ||
         !note ||
         note.length > AGENT_ACTION_NOTE_MAX_LENGTH ||
         !occurredAt
       ) {
         return null;
       }
-      return { action, accountId, note, occurredAt, ...base };
+      return { action, clientId, note, occurredAt, ...base };
     }
   }
 }
@@ -123,7 +123,7 @@ export function agentActionProposalSummary(
     id: approval.id,
     action: payload.action,
     targetApprovalId: isTouchpointNote ? null : payload.targetApprovalId,
-    accountId: isTouchpointNote ? payload.accountId : null,
+    clientId: isTouchpointNote ? payload.clientId : null,
     note: isTouchpointNote ? payload.note : null,
     status: approval.status,
     createdAt: approval.created_at,
@@ -194,57 +194,45 @@ export async function loadMessageSendTargetForUpdate(
   return { approval, handoff: handoff ?? null };
 }
 
-export type TouchpointTarget = {
-  accountId: string;
-  accountName: string;
-  /**
-   * The client-360 record that owns the touchpoint (`touchpoints.client_id`). The MCP surface
-   * exposes accounts, while touchpoints hang off the account's single linked client workspace.
-   */
+export type TouchpointClientTarget = {
   clientId: string;
+  clientName: string;
 };
 
 /**
- * Why a target cannot be written. `account_missing` reads as a validation failure (the caller
- * named an account that does not exist); the other two are conflicts with the current state.
+ * Why a client target cannot be written. `client_invalid` is a value that is not a client id at
+ * all (a validation failure); `client_missing` is an id no client row resolves to, which reads as
+ * a conflict at execution time because the target existed when the proposal was made.
  */
-export type TouchpointTargetFailure =
-  | { kind: "account_missing" }
-  | { kind: "client_missing" }
-  | { kind: "client_ambiguous" };
+export type TouchpointClientTargetFailure = { kind: "client_invalid" } | { kind: "client_missing" };
 
-export type TouchpointTargetLookup =
-  | { kind: "ready"; target: TouchpointTarget }
-  | TouchpointTargetFailure;
+export type TouchpointClientTargetLookup =
+  | { kind: "ready"; target: TouchpointClientTarget }
+  | TouchpointClientTargetFailure;
 
 /**
- * Resolve the insert target of a touchpoint proposal: the account the reviewer authorised plus
- * the one client workspace that owns touchpoints.
+ * Load the insert target of a touchpoint proposal: the client row itself.
  *
- * The account row is share-locked for the rest of the transaction so a concurrent delete cannot
- * turn the check into a dangling insert. Anything other than exactly one linked client is
- * reported instead of guessed — the executor fails closed on it.
+ * `touchpoints.client_id` is the only scope a touchpoint has, so the proposal names the client
+ * directly and nothing is guessed from an account (an account may own zero, one or many client
+ * workspaces, and none of that is a touchpoint target). The row is locked for the rest of the
+ * transaction so a concurrent delete cannot turn the existence check into a dangling insert.
  */
-export async function loadTouchpointTarget(
+export async function loadTouchpointClientTargetForUpdate(
   db: Queryable,
-  accountId: string,
-): Promise<TouchpointTargetLookup> {
-  const account = (
-    await db.query<{ id: string; name: string }>(
-      "select id, name from accounts where id=$1 for share",
-      [accountId],
+  clientId: string,
+): Promise<TouchpointClientTargetLookup> {
+  if (!isApprovalUuid(clientId)) return { kind: "client_invalid" };
+  const client = (
+    await db.query<{ id: string; company_name: string }>(
+      "select id, company_name from clients where id=$1 for update",
+      [clientId],
     )
   ).rows[0];
-  if (!account) return { kind: "account_missing" };
-  const clients = await db.query<{ id: string }>(
-    "select id from clients where account_id=$1 order by created_at asc, id asc",
-    [accountId],
-  );
-  if (clients.rows.length === 0) return { kind: "client_missing" };
-  if (clients.rows.length > 1) return { kind: "client_ambiguous" };
+  if (!client) return { kind: "client_missing" };
   return {
     kind: "ready",
-    target: { accountId: account.id, accountName: account.name, clientId: clients.rows[0].id },
+    target: { clientId: client.id, clientName: client.company_name },
   };
 }
 

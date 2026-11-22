@@ -149,7 +149,7 @@ type AgentActionDetail = {
   actionLabel: string;
   targetApprovalId: string | null;
   reference: string | null;
-  accountId: string | null;
+  clientId: string | null;
   note: string | null;
   tokenName: string | null;
   proposerProfileId: string | null;
@@ -162,7 +162,7 @@ type AgentActionDetail = {
  * absence rather than an invented value; `action` is shown verbatim when it is not one of the
  * actions this build knows, because a new server action is still a truthful review target.
  * The fields are per action: the message variant carries a target approval and a reference, the
- * touchpoint variant carries an account and the note text.
+ * touchpoint variant carries a client and the note text.
  */
 function agentActionDetail(approval: Approval): AgentActionDetail | null {
   if (approval.approval_type !== "agent_action") return null;
@@ -182,7 +182,7 @@ function agentActionDetail(approval: Approval): AgentActionDetail | null {
           : action.replace(/_/g, " "),
     targetApprovalId: text(payload.target_approval_id),
     reference: text(payload.reference),
-    accountId: text(payload.account_id),
+    clientId: text(payload.client_id),
     note: text(payload.note),
     tokenName: text(payload.token_name),
     proposerProfileId:
@@ -201,16 +201,16 @@ function AgentActionProposalDetails({ approval }: { approval: Approval }) {
         <dt className={AGENT_ACTION_TERM_CLASS}>Action</dt>
         <dd className="mt-1">{detail.actionLabel}</dd>
       </div>
-      {detail.accountId ? (
+      {detail.clientId ? (
         <div>
-          <dt className={AGENT_ACTION_TERM_CLASS}>Account</dt>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Client</dt>
           <dd className="mt-1">
             <Link
-              to="/accounts/$id"
-              params={{ id: detail.accountId }}
+              to="/clients/$id"
+              params={{ id: detail.clientId }}
               className="font-mono text-xs underline-offset-2 hover:underline"
             >
-              {detail.accountId}
+              {detail.clientId}
             </Link>
           </dd>
         </div>

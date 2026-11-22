@@ -506,7 +506,7 @@ const proposeManualMessageSentTool: McpTool = {
 const occurredAtSchema = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 
 const proposeTouchpointNoteSchema = z.strictObject({
-  account_id: idSchema,
+  client_id: idSchema,
   note: z.string().trim().min(AGENT_ACTION_NOTE_MIN_LENGTH).max(AGENT_ACTION_NOTE_MAX_LENGTH),
   occurred_at: occurredAtSchema,
   idempotency_key: z
@@ -518,15 +518,16 @@ const proposeTouchpointNoteSchema = z.strictObject({
 
 /**
  * The second write-scoped tool, and the second allowlisted action: a proposal to log one
- * touchpoint note against an account. It writes nothing itself; approval inserts the touchpoint
- * as the approver, through the same `createTouchpoint` repository the UI uses.
+ * touchpoint note on a client. `touchpoints` is client-scoped, so the target is a `client_id`,
+ * not an account. It writes nothing itself; approval inserts the touchpoint as the approver,
+ * through the same `createTouchpoint` repository the UI uses.
  */
 const proposeTouchpointNoteTool: McpTool = {
   definition: {
     name: "propose_touchpoint_note",
     title: "Propose touchpoint note",
     description:
-      "Proposes logging a new touchpoint note on an account, with the date it happened. Requires the write scope: the proposal waits for a human approver and this tool never writes a touchpoint itself.",
+      "Proposes logging a new touchpoint note on a client, with the date it happened. Requires the write scope: the proposal waits for a human approver and this tool never writes a touchpoint itself.",
   },
   inputSchema: proposeTouchpointNoteSchema,
   requiredScope: "write",
@@ -534,7 +535,7 @@ const proposeTouchpointNoteTool: McpTool = {
     const input = proposeTouchpointNoteSchema.parse(args);
     const proposal: AgentActionProposalInput = {
       action: "propose_touchpoint_note",
-      accountId: input.account_id,
+      clientId: input.client_id,
       note: input.note,
       occurredAt: input.occurred_at,
       idempotencyKey: input.idempotency_key,
@@ -546,7 +547,7 @@ const proposeTouchpointNoteTool: McpTool = {
       status: result.status,
       approvalId: result.approvalId,
       action: proposal.action,
-      accountId: proposal.accountId,
+      clientId: proposal.clientId,
       requiresApproval: result.requiresApproval,
       message: result.message,
     };
@@ -580,7 +581,7 @@ const listMyProposalsTool: McpTool = {
       id: proposal.id,
       action: proposal.action,
       targetApprovalId: proposal.targetApprovalId,
-      accountId: proposal.accountId,
+      clientId: proposal.clientId,
       status: proposal.status,
       createdAt: proposal.createdAt,
       decidedAt: proposal.decidedAt,

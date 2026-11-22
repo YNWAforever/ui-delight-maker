@@ -69,7 +69,7 @@ vi.mock("@/server/repositories/workspace-search", () => ({
 
 const QUOTE_ID = "9f461e2c-5f3a-4d3f-9c2b-7a8e6d5c4b3a";
 const APPROVAL_ID = "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e6f";
-const ACCOUNT_ID = "b1a2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+const CLIENT_ID = "b1a2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 
 const EXPECTED_TOOL_NAMES = [
   "whoami",
@@ -679,7 +679,7 @@ describe("propose_manual_message_sent", () => {
 
 describe("propose_touchpoint_note", () => {
   const validArgs = {
-    account_id: ACCOUNT_ID,
+    client_id: CLIENT_ID,
     note: "Called the client about the renewal.",
     occurred_at: "2026-11-12T09:30:00Z",
     idempotency_key: "idem-key-0002",
@@ -698,7 +698,7 @@ describe("propose_touchpoint_note", () => {
     expect(mocks.proposeAgentActionCommand).toHaveBeenCalledTimes(1);
     expect(mocks.proposeAgentActionCommand).toHaveBeenCalledWith(context.authorization, {
       action: "propose_touchpoint_note",
-      accountId: ACCOUNT_ID,
+      clientId: CLIENT_ID,
       note: "Called the client about the renewal.",
       occurredAt: "2026-11-12T09:30:00Z",
       idempotencyKey: "idem-key-0002",
@@ -709,7 +709,7 @@ describe("propose_touchpoint_note", () => {
       status: "pending_approval",
       approvalId: "approval-proposal-1",
       action: "propose_touchpoint_note",
-      accountId: ACCOUNT_ID,
+      clientId: CLIENT_ID,
       requiresApproval: true,
       message: "Proposal recorded. It is waiting for a person with approval authority.",
     });
@@ -754,7 +754,7 @@ describe("propose_touchpoint_note", () => {
     const context = writeContext();
     const invalidArguments = [
       {},
-      { ...validArgs, account_id: "not-a-uuid" },
+      { ...validArgs, client_id: "not-a-uuid" },
       { ...validArgs, note: "   " },
       { ...validArgs, note: "n".repeat(2001) },
       { ...validArgs, occurred_at: "12/11/2026" },
@@ -792,7 +792,7 @@ describe("propose_touchpoint_note", () => {
 
   it("maps a changed target to the safe conflict message", async () => {
     mocks.proposeAgentActionCommand.mockRejectedValueOnce(
-      new AdminError("CONFLICT", "The account has no client workspace to log a touchpoint against"),
+      new AdminError("CONFLICT", "The client does not exist"),
     );
 
     const { result, errorCode } = await executeMcpTool(
@@ -803,7 +803,7 @@ describe("propose_touchpoint_note", () => {
 
     expect(errorCode).toBe("invalid_input");
     expect(result.content[0].text).toBe(MCP_TOOL_ERROR_MESSAGES.conflict);
-    expect(result.content[0].text).not.toMatch(/client workspace|account/i);
+    expect(result.content[0].text).not.toMatch(/client|does not exist/i);
   });
 });
 
@@ -812,7 +812,7 @@ describe("list_my_proposals", () => {
     id: "approval-proposal-1",
     action: "record_manual_message_sent" as const,
     targetApprovalId: APPROVAL_ID,
-    accountId: null,
+    clientId: null,
     note: null,
     status: "pending" as const,
     createdAt: "2026-11-12T10:00:00.000Z",
@@ -836,7 +836,7 @@ describe("list_my_proposals", () => {
         id: "approval-proposal-1",
         action: "record_manual_message_sent",
         targetApprovalId: APPROVAL_ID,
-        accountId: null,
+        clientId: null,
         status: "pending",
         createdAt: "2026-11-12T10:00:00.000Z",
         decidedAt: null,
@@ -846,13 +846,13 @@ describe("list_my_proposals", () => {
     expect(result.content[0].text).not.toContain("internal approval context summary");
   });
 
-  it("maps a touchpoint proposal with a null target approval and its account", async () => {
+  it("maps a touchpoint proposal with a null target approval and its client", async () => {
     mocks.listAgentActionProposalsForProfile.mockResolvedValue([
       {
         ...summary,
         action: "propose_touchpoint_note",
         targetApprovalId: null,
-        accountId: ACCOUNT_ID,
+        clientId: CLIENT_ID,
         note: "Called the client about the renewal.",
       },
     ]);
@@ -864,7 +864,7 @@ describe("list_my_proposals", () => {
         id: "approval-proposal-1",
         action: "propose_touchpoint_note",
         targetApprovalId: null,
-        accountId: ACCOUNT_ID,
+        clientId: CLIENT_ID,
         status: "pending",
         createdAt: "2026-11-12T10:00:00.000Z",
         decidedAt: null,

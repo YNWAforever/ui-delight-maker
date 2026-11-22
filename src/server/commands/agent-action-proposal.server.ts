@@ -23,13 +23,13 @@ import {
   isApprovalUuid,
   isUniqueViolation,
   loadMessageSendTargetForUpdate,
-  loadTouchpointTarget,
-  type TouchpointTargetFailure,
+  loadTouchpointClientTargetForUpdate,
+  type TouchpointClientTargetFailure,
 } from "@/server/repositories/agent-action-proposals";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 
-/** Longest account name / note quote kept in the queue summary; the full text is in the payload. */
-const SUMMARY_ACCOUNT_NAME_MAX_LENGTH = 80;
+/** Longest client name / note quote kept in the queue summary; the full text is in the payload. */
+const SUMMARY_CLIENT_NAME_MAX_LENGTH = 80;
 const SUMMARY_NOTE_MAX_LENGTH = 140;
 
 /** The verified credential evidence, common to every action. */
@@ -47,7 +47,7 @@ type ValidatedMessageSendProposal = ValidatedProposalEvidence & {
 
 type ValidatedTouchpointNoteProposal = ValidatedProposalEvidence & {
   action: "propose_touchpoint_note";
-  accountId: string;
+  clientId: string;
   note: string;
   occurredAt: string;
 };
@@ -101,9 +101,9 @@ function validateProposalInput(input: AgentActionProposalInput): ValidatedPropos
       return { action: input.action, targetApprovalId, reference, ...evidence };
     }
     case "propose_touchpoint_note": {
-      const accountId = input.accountId.trim();
-      if (!isApprovalUuid(accountId)) {
-        throw new AdminError("VALIDATION_FAILED", "A valid account is required");
+      const clientId = input.clientId.trim();
+      if (!isApprovalUuid(clientId)) {
+        throw new AdminError("VALIDATION_FAILED", "A valid client is required");
       }
       const note = input.note.trim();
       if (
@@ -116,7 +116,7 @@ function validateProposalInput(input: AgentActionProposalInput): ValidatedPropos
       if (!occurredAt) {
         throw new AdminError("VALIDATION_FAILED", "A valid occurred-at date is required");
       }
-      return { action: input.action, accountId, note, occurredAt, ...evidence };
+      return { action: input.action, clientId, note, occurredAt, ...evidence };
     }
   }
 }
@@ -200,18 +200,13 @@ async function insertProposalOrReturnOpen(
   }
 }
 
-/** The reason a touchpoint proposal cannot target an account, as an MCP-safe command error. */
-function touchpointTargetError(lookup: TouchpointTargetFailure): AdminError {
+/** The reason a touchpoint proposal cannot target a client, as an MCP-safe command error. */
+function touchpointClientTargetError(lookup: TouchpointClientTargetFailure): AdminError {
   switch (lookup.kind) {
-    case "account_missing":
-      return new AdminError("VALIDATION_FAILED", "The account does not exist");
+    case "client_invalid":
+      return new AdminError("VALIDATION_FAILED", "A valid client is required");
     case "client_missing":
-      return new AdminError(
-        "CONFLICT",
-        "The account has no client workspace to log a touchpoint against",
-      );
-    case "client_ambiguous":
-      return new AdminError("CONFLICT", "The account has more than one client workspace");
+      return new AdminError("VALIDATION_FAILED", "The client does not exist");
   }
 }
 
@@ -289,9 +284,12 @@ async function proposeManualMessageSend(
 /**
  * `propose_touchpoint_note`: a reviewer decides whether a new touchpoint is logged.
  *
- * The capability is `engagements.create` on the account, matching the UI's touchpoint logger,
- * and the account must resolve to exactly one client workspace because `touchpoints` is
- * client-scoped. Nothing is written here: the insert happens only on approval.
+ * The capability is `engagements.create` on the client, exactly the gate the UI's touchpoint
+ * logger applies in `createTouchpoint` (src/server-functions/touchpoints.ts): `touchpoints` is
+ * client-scoped (`touchpoints.client_id`), so the client is the target and no account stands in
+ * between. The client row must still exist and be locked for the rest of the transaction, so the
+ * proposal cannot point at a client deleted before the reviewer decides. Nothing is written here:
+ * the insert happens only on approval.
  */
 async function proposeTouchpointNote(
   context: RequestAuthorization,
@@ -300,12 +298,12 @@ async function proposeTouchpointNote(
 ): Promise<{ result: AgentActionProposalResult }> {
   await requireCapability(
     "engagements.create",
-    { resourceType: "account", resourceId: validated.accountId },
+    { resourceType: "client", resourceId: validated.clientId },
     context,
   );
 
-  const lookup = await loadTouchpointTarget(db, validated.accountId);
-  if (lookup.kind !== "ready") throw touchpointTargetError(lookup);
+  const lookup = await loadTouchpointClientTargetForUpdate(db, validated.clientId);
+  if (lookup.kind !== "ready") throw touchpointClientTargetError(lookup);
 
   const proposalKey = `${validated.tokenId}:${validated.idempotencyKey}`;
   const insertion = await insertProposalOrReturnOpen(db, {
@@ -313,7 +311,7 @@ async function proposeTouchpointNote(
     proposalKey,
     contextData: {
       action: validated.action,
-      account_id: lookup.target.accountId,
+      client_id: lookup.target.clientId,
       note: validated.note,
       occurred_at: validated.occurredAt,
       proposal_key: proposalKey,
@@ -322,7 +320,7 @@ async function proposeTouchpointNote(
       token_name: validated.tokenName,
     },
     contextSummary:
-      `Log a touchpoint note on account "${summarizeText(lookup.target.accountName, SUMMARY_ACCOUNT_NAME_MAX_LENGTH)}" ` +
+      `Log a touchpoint note on client "${summarizeText(lookup.target.clientName, SUMMARY_CLIENT_NAME_MAX_LENGTH)}" ` +
       `proposed by MCP token "${validated.tokenName}": ` +
       `"${summarizeText(validated.note, SUMMARY_NOTE_MAX_LENGTH)}"`,
   });
@@ -338,7 +336,7 @@ async function proposeTouchpointNote(
         object_id: insertion.approval.id,
         diff_data: {
           approval_id: insertion.approval.id,
-          account_id: lookup.target.accountId,
+          client_id: lookup.target.clientId,
           action: validated.action,
           occurred_at: validated.occurredAt,
           proposal_key: proposalKey,
@@ -381,7 +379,7 @@ export async function proposeAgentActionCommand(
             }
           : {
               action: validated.action,
-              accountId: validated.accountId,
+              clientId: validated.clientId,
               note: validated.note,
               occurredAt: validated.occurredAt,
               tokenId: validated.tokenId,
