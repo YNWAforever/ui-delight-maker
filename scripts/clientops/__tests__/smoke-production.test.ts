@@ -36,6 +36,9 @@ function makeIo(overrides: Partial<SmokeIo> = {}) {
         logins += 1;
         return loginResponse(`nonce-${logins}`);
       }
+      if (new URL(url).pathname.startsWith("/login")) {
+        return new Response("ok", { status: 200 });
+      }
       return redirectResponse("https://example.test/login?next=%2Fquotes");
     },
     log: () => {},
@@ -72,8 +75,11 @@ describe("production smoke", () => {
       "https://app.test/login/sign-in",
       "https://app.test/login/sign-in",
       "https://app.test/quotes",
+      "https://example.test/login?next=%2Fquotes",
       "https://app.test/job-sheets",
+      "https://example.test/login?next=%2Fquotes",
       "https://app.test/admin",
+      "https://example.test/login?next=%2Fquotes",
     ]);
   });
 
