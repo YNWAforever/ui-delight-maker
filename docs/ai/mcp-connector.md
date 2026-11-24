@@ -92,6 +92,8 @@ Key properties:
 | `search`          | any of accounts/contacts/leads/quotes/tasks view | global workspace search (min 3 chars, max 20)                          |
 | `list_accounts`   | `accounts.view`                                  | accounts page: query, owner, cs_owner, lifecycle_stage, page/limit     |
 | `get_account`     | `accounts.view` + row scope                      | one account                                                            |
+| `list_clients`    | `accounts.view`                                  | clients page: account_id, tier, health_min, page/limit                 |
+| `get_client`      | `accounts.view` + row scope                      | one client workspace, including its account link                       |
 | `list_leads`      | `leads.view`                                     | leads page: status, source, assigned_to, account_id, page/limit        |
 | `get_lead`        | `leads.view` + row scope                         | one lead with latest activity                                          |
 | `list_job_sheets` | `job_sheets.view`                                | visibility-scoped job sheet list                                       |
