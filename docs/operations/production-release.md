@@ -1,4 +1,4 @@
-# Production release procedure
+﻿# Production release procedure
 
 This is the repeatable form of the procedure that released `0e0074a` and `f75ab0a`. It replaces the
 manual "clear the hold, run `vercel redeploy`, poll `/api/build`, restore the hold" sequence, and it
@@ -8,8 +8,8 @@ can be rehearsed with `--dry-run` before it touches anything.
 
 - A clean checkout of the reviewed commit; the script refuses a dirty tree or a different `HEAD`.
 - An authenticated Vercel CLI with access to project `ui-delight-maker`, and the deployment id of
-  the canceled production build for that commit (`dpl_…`). The build must be Git-sourced so
-  `/api/build` reports the real commit — a local upload would report nothing.
+  the canceled production build for that commit (`dpl_?圳). The build must be Git-sourced so
+  `/api/build` reports the real commit ??a local upload would report nothing.
 - Database work finished and verified separately. This script never migrates or seeds.
 
 ## Release
@@ -62,3 +62,13 @@ separate approved operation.
   `vercel.json` overrides it with the source-only command, and the deployment record proves which
   one ran. Never release by removing `vercel.json`.
 - `CLIENTOPS_SEED_ON_DEPLOY` stays `0` for production.
+
+## UAT sync
+
+`.github/workflows/uat-sync.yml` deploys every push to `main` to the isolated UAT project, moves
+`clientops-uat-20260930.vercel.app`, and verifies `/api/build` against the pushed sha.
+
+It is inert until a `VERCEL_TOKEN` repository secret exists: without it the job prints a notice,
+skips every deploy step and exits green, so a merge is never blocked on a missing secret. Add a
+Vercel personal token with access to the `clientops-uat-20260930` project to enable it, then run the
+workflow once with **Run workflow** to confirm.

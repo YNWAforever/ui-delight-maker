@@ -1,0 +1,80 @@
+name: UAT sync
+
+# Deploys every merged commit to the isolated UAT project and moves the alias, so UAT tracks main
+# without a manual deploy. Disabled until a VERCEL_TOKEN repository secret exists: the first step
+# explains the skip instead of failing, and every later step is guarded by the same check.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: uat-sync
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: team_qvzlsFmfCsLkgItSypqHjw3z
+      VERCEL_PROJECT_ID: prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ
+      UAT_ALIAS: clientops-uat-20260930.vercel.app
+    steps:
+      - name: Explain the skip
+        if: env.VERCEL_TOKEN == ''
+        run: |
+          echo "::notice::UAT sync skipped: add a VERCEL_TOKEN repository secret to enable automatic UAT deploys."
+
+      - uses: actions/checkout@v4
+        if: env.VERCEL_TOKEN != ''
+
+      - uses: oven-sh/setup-bun@v2
+        if: env.VERCEL_TOKEN != ''
+        with:
+          bun-version: latest
+
+      - name: Install
+        if: env.VERCEL_TOKEN != ''
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        if: env.VERCEL_TOKEN != ''
+        run: bunx vite build
+        env:
+          VERCEL_GIT_COMMIT_SHA: ${{ github.sha }}
+          GITHUB_SHA: ${{ github.sha }}
+          CLIENTOPS_SEED_ON_DEPLOY: "0"
+
+      - name: Deploy and alias
+        if: env.VERCEL_TOKEN != ''
+        run: |
+          set -euo pipefail
+          deployment=$(bunx vercel deploy --prod --skip-domain --archive=tgz --yes \
+            --token "$VERCEL_TOKEN" \
+            --env VERCEL_GIT_COMMIT_SHA="$GITHUB_SHA" \
+            --env GITHUB_SHA="$GITHUB_SHA" \
+            --env CLIENTOPS_SEED_ON_DEPLOY=0 | tail -n 1)
+          echo "deployment: $deployment"
+          bunx vercel alias set "$deployment" "$UAT_ALIAS" --token "$VERCEL_TOKEN"
+
+      - name: Verify served commit
+        if: env.VERCEL_TOKEN != ''
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 12); do
+            served=$(curl -fsS "https://$UAT_ALIAS/api/build?verify=$(date +%s)" |
+              python3 -c 'import json,sys; print(json.load(sys.stdin).get("commitSha") or "")')
+            echo "attempt $attempt: $served"
+            if [ "$served" = "$GITHUB_SHA" ]; then
+              echo "UAT serves $GITHUB_SHA"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "UAT alias did not reach $GITHUB_SHA" >&2
+          exit 1
