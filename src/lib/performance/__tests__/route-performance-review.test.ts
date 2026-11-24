@@ -41,7 +41,17 @@ describe("route performance review regressions", () => {
         entry.initialPayloadBudgetExemptPaths ?? [],
       ]),
     ).toEqual([
-      ["auth", ["/login", "/login/$authPath", "/invite/$token", "/invite/$token/complete"], []],
+      [
+        "auth",
+        [
+          "/login",
+          "/login/$authPath",
+          "/auth/consent",
+          "/invite/$token",
+          "/invite/$token/complete",
+        ],
+        [],
+      ],
       ["shell", ["/__root"], []],
       ["dashboard", ["/", "/revenue-desk"], []],
       ["accounts", ["/accounts", "/accounts/$id"], []],
