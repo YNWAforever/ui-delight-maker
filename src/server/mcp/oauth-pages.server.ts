@@ -1,4 +1,4 @@
-import { readOAuthMcpConfig, type OAuthMcpConfig } from "@/server/mcp/oauth-access.server";
+﻿import { readOAuthMcpConfig, type OAuthMcpConfig } from "@/server/mcp/oauth-access.server";
 
 /**
  * Browser-facing OAuth page transitions.
@@ -69,6 +69,9 @@ export async function forwardOAuthPageAction(
     method: "POST",
     headers: {
       "content-type": "application/json",
+      // The authorization server answers MISSING_OR_NULL_ORIGIN to server-to-server calls that
+      // omit the page origin, so the bridge presents the app origin it is acting for.
+      origin: config?.baseUrl ?? "",
       ...(input.cookie ? { cookie: input.cookie } : {}),
     },
     body: JSON.stringify(body),
