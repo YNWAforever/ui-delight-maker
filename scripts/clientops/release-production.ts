@@ -128,6 +128,7 @@ export type ReleaseResult = {
   redeployed: boolean;
   servedSha: string | null;
   holdRestored: boolean;
+  smokePassed: boolean;
 };
 
 function setHold(io: ReleaseIo, command: string) {
@@ -166,13 +167,20 @@ export async function runRelease(io: ReleaseIo, config: ReleaseConfig): Promise<
     redeployed: false,
     servedSha: null,
     holdRestored: false,
+    smokePassed: false,
   };
 
   if (dryRun) {
     console.log(
       JSON.stringify({
         ...result,
-        plan: ["clear hold", "redeploy git source", "verify /api/build", "restore hold"],
+        plan: [
+          "clear hold",
+          "redeploy git source",
+          "verify /api/build",
+          "run smoke",
+          "restore hold",
+        ],
       }),
     );
     return result;
@@ -185,6 +193,11 @@ export async function runRelease(io: ReleaseIo, config: ReleaseConfig): Promise<
     io.exec(VERCEL, ["redeploy", deploymentId, "--target", "production", ...scopeArgs]);
     result.redeployed = true;
     result.servedSha = await waitForServedSha(io, sha);
+    // A release is not done when the hash matches: the strict headers, the rotating nonce and the
+    // signed-out guards must still hold. Failing here rolls the report back to "failed" and the
+    // hold is restored in `finally`, so a broken deployment is never left unguarded.
+    io.exec("bun", ["scripts/clientops/smoke-production.ts", "--expect", sha]);
+    result.smokePassed = true;
   } catch (error) {
     failure = error;
     throw error;
