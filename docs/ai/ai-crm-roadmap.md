@@ -24,7 +24,7 @@ governable:
 
 | Layer                      | What it is                                                                                 | State                              |
 | -------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------- |
-| A. Read tool surface       | stateless `/api/mcp` + per-user hashed tokens + 10 read tools reusing BFF authorization    | **shipped (PR #183)**              |
+| A. Read tool surface       | stateless `/api/mcp` + per-user hashed tokens + 12 read tools reusing BFF authorization    | **shipped (PR #183)**              |
 | B. Governed action surface | write tools as proposals or governed dispatches; in-product assistant on the same registry | next                               |
 | C. Intelligence core       | semantic search, evals, budgets, incidents, proactive triggers, tool-call traces           | after B, on top of roadmap Phase 2 |
 
@@ -64,8 +64,9 @@ Delivered:
 - per-user MCP tokens (`fmcp_…`), SHA-256 at rest, prefix-only display, revocable, expiring;
 - stateless `POST /api/mcp` (Streamable HTTP, JSON responses, no SSE/session) built on the
   official MCP TypeScript SDK;
-- 10 read tools: `whoami`, `search`, `list_accounts`, `get_account`, `list_leads`, `get_lead`,
-  `list_job_sheets`, `get_job_sheet`, `list_tasks`, `get_quote`;
+- 12 read tools: `whoami`, `search`, `list_accounts`, `get_account`, `list_clients`,
+  `get_client`, `list_leads`, `get_lead`, `list_job_sheets`, `get_job_sheet`, `list_tasks`,
+  `get_quote`;
 - same capability + ownership policy as the UI via `loadAuthorizationForProfile` and the existing
   `RequestAuthorization` context;
 - `mcp_tool_calls` audit (tool, status, duration, no arguments/results), a per-profile rate limit, and a bounded number of active tokens per profile.

@@ -9,7 +9,7 @@ prompting.
 
 | Kind                               | Tools                                                                                                                                       |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Read                               | `whoami`, `search`, `list_accounts`, `get_account`, `list_leads`, `get_lead`, `list_job_sheets`, `get_job_sheet`, `list_tasks`, `get_quote` |
+| Read                               | `whoami`, `search`, `list_accounts`, `get_account`, `list_clients`, `get_client`, `list_leads`, `get_lead`, `list_job_sheets`, `get_job_sheet`, `list_tasks`, `get_quote` |
 | Propose (write-scoped tokens only) | `propose_manual_message_sent`, `propose_touchpoint_note`                                                                                    |
 | Inspect its own proposals          | `list_my_proposals`                                                                                                                         |
 
