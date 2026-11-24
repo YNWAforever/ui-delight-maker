@@ -216,21 +216,34 @@ for this client", "What quotes are associated with the renewal I am looking at?"
 
 ## Phase 2: OAuth 2.1 via Neon Auth
 
-When web/desktop clients must not hold long-lived tokens (ChatGPT connectors, Claude web), add
-OAuth as a second verifier:
+When web/desktop clients must not hold long-lived tokens (MCP connectors, Claude web), add OAuth as
+a second verifier next to `fmcp_…` tokens.
 
-1. Configure the production branch's auth OAuth server:
-   `neon neon-auth config oauth-server update --enabled --login-page https://<app>/login --consent-page https://<app>/auth/consent --mcp-resource https://<app>/api/mcp`
-   (`--mcp-resource` enables CIMD so MCP clients identify themselves; leave dynamic registration off).
-2. Add `/auth/consent` (shows client name, redirect hosts, requested scope/resource) and treat
-   the existing login page as the OAuth login page; both must be trusted domains. Keep
-   `Content-Security-Policy: frame-ancestors 'none'`.
-3. Verify the access token at the MCP endpoint with `@neon/oauth` (`createMcpAuth` +
-   `honoMcp`-style guard or the `jose` JWKS path), checking `iss` (branch auth URL), `aud`
-   (exact MCP resource), signature, and using `sub` as the profile id — never a tool argument.
-4. Keep personal tokens as the CLI/automation path; users and agents pick one.
+Verified on a disposable project on 2026-11-25 (created, configured, deleted):
 
-Prerequisites to schedule before phase 2: custom SMTP (production checklist), Neon Auth trusted
+1. The `neon` CLI currently in the toolchain has **no** `config oauth-server` subcommand; configure
+   through the API. It refuses to enable until the login and consent origins are trusted domains,
+   so add them first: `neon neon-auth domain add https://<app>`.
+2. `PATCH https://console.neon.tech/api/v2/projects/{project}/branches/{branch}/auth/plugins/oauth-provider`
+   with `{"enabled": true, "login_page": "https://<app>/login", "consent_page": "https://<app>/auth/consent", "mcp": {"resource": "https://<app>/api/mcp"}}`.
+   The response confirms `client_id_metadata_documents: true` and `dynamic_registration: false`, so
+   clients onboard through CIMD and managed clients need no public registration.
+3. Discovery then answers 200 at `<issuer>/.well-known/oauth-authorization-server` and
+   `/.well-known/openid-configuration`. `issuer` equals the branch `base_url` exactly, and the
+   endpoints are `<issuer>/oauth2/authorize`, `<issuer>/oauth2/token`, `<issuer>/.well-known/jwks.json`.
+   Scopes are fixed: `openid profile email offline_access`.
+4. Host `/auth/consent`: read the `oauth_query` parameter, `POST <issuer>/oauth2/consent` with
+   `{accept, oauth_query}` and `credentials: "include"` so the user's session cookie is sent, then
+   navigate the browser to the returned `url`. The login page must resume the pending request when a
+   session exists (`oauth2/continue` on the Neon Auth client, or the same `oauth_query` round-trip).
+5. Resource-server duties at `/api/mcp`: serve RFC 9728 protected-resource metadata, answer an
+   unauthenticated request with `401` and `WWW-Authenticate: Bearer resource_metadata="…"`, and
+   verify access tokens as EdDSA JWTs against the issuer JWKS. Check `iss` **exactly** and `aud` by
+   membership — every branch of a project shares signing keys, so signature alone does not prove
+   which branch issued a token. Map `sub` to the profile id; never take identity from tool arguments.
+6. Keep personal tokens as the CLI/automation path; users and agents pick one.
+
+Prerequisites to schedule before enabling on production: custom SMTP (production checklist), trusted
 domains for every origin, and an end-to-end MCP Inspector run against a staging deployment.
 
 ## Phase 3: governed write tools (v1.5)
