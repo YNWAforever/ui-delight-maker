@@ -84,6 +84,10 @@ export type McpToolCallRecord = {
  */
 export type McpProtocolDeps = {
   resolveToken(rawToken: string): Promise<McpTokenContext | null>;
+  /** Second verifier for OAuth access tokens; leaving it out disables the OAuth path entirely. */
+  resolveOAuthToken?(rawToken: string): Promise<McpTokenContext | null>;
+  /** `WWW-Authenticate` challenge for unauthenticated requests when OAuth is configured. */
+  oauthChallenge?(): string | null;
   touchToken?(tokenId: string): Promise<unknown>;
   recordToolCall?(record: McpToolCallRecord): Promise<unknown>;
   /** Defaults to one module-level limiter, i.e. best-effort per serverless instance. */
@@ -204,9 +208,9 @@ function rpcError(
   return jsonResponse({ jsonrpc: "2.0", id, error: { code, message } }, status, headers);
 }
 
-function unauthorized(message: string): Response {
+function unauthorized(message: string, challenge?: string | null): Response {
   return rpcError(null, SERVER_ERROR_CODE, message, 401, {
-    "www-authenticate": 'Bearer realm="fimmick-clientops"',
+    "www-authenticate": challenge ?? 'Bearer realm="fimmick-clientops"',
   });
 }
 
@@ -352,20 +356,26 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   }
 
   const rawToken = readBearerToken(request);
-  if (!rawToken || !rawToken.startsWith(MCP_TOKEN_PREFIX)) {
-    return unauthorized("Authentication required");
-  }
+  if (!rawToken) return unauthorized("Authentication required", deps.oauthChallenge?.() ?? null);
 
   let tokenContext: McpTokenContext | null;
   try {
-    tokenContext = await deps.resolveToken(rawToken);
+    // Personal tokens keep their own verifier. Anything else is an OAuth access token, which is
+    // only attempted when the deployment configured OAuth; otherwise the challenge stays generic.
+    tokenContext = rawToken.startsWith(MCP_TOKEN_PREFIX)
+      ? await deps.resolveToken(rawToken)
+      : deps.resolveOAuthToken
+        ? await deps.resolveOAuthToken(rawToken)
+        : null;
   } catch (error) {
     console.error("[mcp] token resolution failed", {
       reason: error instanceof Error ? error.name : "unknown",
     });
     return rpcError(null, SERVER_ERROR_CODE, "Authentication is temporarily unavailable", 503);
   }
-  if (!tokenContext) return unauthorized("Invalid or expired token");
+  if (!tokenContext) {
+    return unauthorized("Invalid or expired token", deps.oauthChallenge?.() ?? null);
+  }
 
   // Quota is per profile, not per token: minting another token must not buy another 60 req/min.
   const rateLimiter = deps.rateLimiter ?? sharedRateLimiter;
