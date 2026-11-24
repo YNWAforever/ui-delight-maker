@@ -119,6 +119,7 @@ describe("release execution", () => {
       redeployed: true,
       servedSha: SHA,
       holdRestored: true,
+      smokePassed: true,
     });
     const redeploy = calls.find((call) => call.command === "vercel" && call.args[0] === "redeploy");
     expect(redeploy?.args).toEqual([
@@ -130,8 +131,34 @@ describe("release execution", () => {
       "ynwaforevers-projects",
       "--non-interactive",
     ]);
+    // The smoke check runs against the served commit before the release reports success.
+    const smoke = calls.find(
+      (call) => call.command === "bun" && call.args[0] === "scripts/clientops/smoke-production.ts",
+    );
+    expect(smoke?.args).toEqual(["scripts/clientops/smoke-production.ts", "--expect", SHA]);
     // two hold writes, both cleaned up
     expect(cleanupCalls).toHaveLength(2);
+  });
+
+  it("fails the release and restores the hold when the smoke check fails", async () => {
+    const { io, calls } = makeIo({
+      exec: (command, args) => {
+        if (command === "bun") throw new Error("smoke failed: CSP nonce did not rotate");
+        if (command === "git" && args[0] === "rev-parse") return SHA;
+        if (command === "git" && args[0] === "status") return "";
+        calls.push({ command, args });
+        return "";
+      },
+    });
+
+    await expect(
+      runRelease(io, { sha: SHA, deploymentId: DEPLOYMENT, dryRun: false }),
+    ).rejects.toThrow(/smoke failed/);
+
+    const holdWrites = calls.filter(
+      (call) => call.command === "vercel" && call.args.includes("--method"),
+    );
+    expect(holdWrites.length).toBeGreaterThanOrEqual(1);
   });
 
   it("restores the hold when the redeploy fails", async () => {
