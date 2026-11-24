@@ -40,6 +40,7 @@ import { Route as AgentsNameRouteImport } from './routes/agents.$name'
 import { Route as ApiBuildRouteImport } from './routes/api/build'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiMcpMetadataRouteImport } from './routes/api/mcp-metadata'
+import { Route as AuthConsentRouteImport } from './routes/auth.consent'
 import { Route as CampaignsIdRouteImport } from './routes/campaigns.$id'
 import { Route as ClientsIdRouteImport } from './routes/clients.$id'
 import { Route as ClientsImportRouteImport } from './routes/clients.import'
@@ -53,6 +54,8 @@ import { Route as QuotesNewRouteImport } from './routes/quotes.new'
 import { Route as AdminPeopleIdRouteImport } from './routes/admin.people.$id'
 import { Route as AdminTeamsIdRouteImport } from './routes/admin.teams.$id'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiOauthConsentRouteImport } from './routes/api/oauth/consent'
+import { Route as ApiOauthContinueRouteImport } from './routes/api/oauth/continue'
 import { Route as ApiWorkflowsApprovalSlaRouteImport } from './routes/api/workflows/approval-sla'
 import { Route as ApiWorkflowsDraftQuoteRouteImport } from './routes/api/workflows/draft-quote'
 import { Route as ApiWorkflowsDraftReplyRouteImport } from './routes/api/workflows/draft-reply'
@@ -221,6 +224,11 @@ const ApiMcpMetadataRoute = ApiMcpMetadataRouteImport.update({
   path: '/api/mcp-metadata',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AuthConsentRoute = AuthConsentRouteImport.update({
+  id: '/auth/consent',
+  path: '/auth/consent',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const CampaignsIdRoute = CampaignsIdRouteImport.update({
   id: '/$id',
   path: '/$id',
@@ -284,6 +292,16 @@ const AdminTeamsIdRoute = AdminTeamsIdRouteImport.update({
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   id: '/api/auth/$',
   path: '/api/auth/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiOauthConsentRoute = ApiOauthConsentRouteImport.update({
+  id: '/api/oauth/consent',
+  path: '/api/oauth/consent',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiOauthContinueRoute = ApiOauthContinueRouteImport.update({
+  id: '/api/oauth/continue',
+  path: '/api/oauth/continue',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiWorkflowsApprovalSlaRoute = ApiWorkflowsApprovalSlaRouteImport.update({
@@ -383,6 +401,7 @@ export interface FileRoutesByFullPath {
   '/api/build': typeof ApiBuildRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
   '/clients/import': typeof ClientsImportRoute
@@ -397,6 +416,8 @@ export interface FileRoutesByFullPath {
   '/admin/people/$id': typeof AdminPeopleIdRoute
   '/admin/teams/$id': typeof AdminTeamsIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/oauth/consent': typeof ApiOauthConsentRoute
+  '/api/oauth/continue': typeof ApiOauthContinueRoute
   '/api/workflows/approval-sla': typeof ApiWorkflowsApprovalSlaRoute
   '/api/workflows/draft-quote': typeof ApiWorkflowsDraftQuoteRoute
   '/api/workflows/draft-reply': typeof ApiWorkflowsDraftReplyRoute
@@ -440,6 +461,7 @@ export interface FileRoutesByTo {
   '/api/build': typeof ApiBuildRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
   '/clients/import': typeof ClientsImportRoute
@@ -454,6 +476,8 @@ export interface FileRoutesByTo {
   '/admin/people/$id': typeof AdminPeopleIdRoute
   '/admin/teams/$id': typeof AdminTeamsIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/oauth/consent': typeof ApiOauthConsentRoute
+  '/api/oauth/continue': typeof ApiOauthContinueRoute
   '/api/workflows/approval-sla': typeof ApiWorkflowsApprovalSlaRoute
   '/api/workflows/draft-quote': typeof ApiWorkflowsDraftQuoteRoute
   '/api/workflows/draft-reply': typeof ApiWorkflowsDraftReplyRoute
@@ -499,6 +523,7 @@ export interface FileRoutesById {
   '/api/build': typeof ApiBuildRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
   '/clients/import': typeof ClientsImportRoute
@@ -513,6 +538,8 @@ export interface FileRoutesById {
   '/admin/people/$id': typeof AdminPeopleIdRoute
   '/admin/teams/$id': typeof AdminTeamsIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/oauth/consent': typeof ApiOauthConsentRoute
+  '/api/oauth/continue': typeof ApiOauthContinueRoute
   '/api/workflows/approval-sla': typeof ApiWorkflowsApprovalSlaRoute
   '/api/workflows/draft-quote': typeof ApiWorkflowsDraftQuoteRoute
   '/api/workflows/draft-reply': typeof ApiWorkflowsDraftReplyRoute
@@ -559,6 +586,7 @@ export interface FileRouteTypes {
     | '/api/build'
     | '/api/mcp'
     | '/api/mcp-metadata'
+    | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
     | '/clients/import'
@@ -573,6 +601,8 @@ export interface FileRouteTypes {
     | '/admin/people/$id'
     | '/admin/teams/$id'
     | '/api/auth/$'
+    | '/api/oauth/consent'
+    | '/api/oauth/continue'
     | '/api/workflows/approval-sla'
     | '/api/workflows/draft-quote'
     | '/api/workflows/draft-reply'
@@ -616,6 +646,7 @@ export interface FileRouteTypes {
     | '/api/build'
     | '/api/mcp'
     | '/api/mcp-metadata'
+    | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
     | '/clients/import'
@@ -630,6 +661,8 @@ export interface FileRouteTypes {
     | '/admin/people/$id'
     | '/admin/teams/$id'
     | '/api/auth/$'
+    | '/api/oauth/consent'
+    | '/api/oauth/continue'
     | '/api/workflows/approval-sla'
     | '/api/workflows/draft-quote'
     | '/api/workflows/draft-reply'
@@ -674,6 +707,7 @@ export interface FileRouteTypes {
     | '/api/build'
     | '/api/mcp'
     | '/api/mcp-metadata'
+    | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
     | '/clients/import'
@@ -688,6 +722,8 @@ export interface FileRouteTypes {
     | '/admin/people/$id'
     | '/admin/teams/$id'
     | '/api/auth/$'
+    | '/api/oauth/consent'
+    | '/api/oauth/continue'
     | '/api/workflows/approval-sla'
     | '/api/workflows/draft-quote'
     | '/api/workflows/draft-reply'
@@ -726,8 +762,11 @@ export interface RootRouteChildren {
   ApiBuildRoute: typeof ApiBuildRoute
   ApiMcpRoute: typeof ApiMcpRoute
   ApiMcpMetadataRoute: typeof ApiMcpMetadataRoute
+  AuthConsentRoute: typeof AuthConsentRoute
   InviteTokenRoute: typeof InviteTokenRouteWithChildren
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiOauthConsentRoute: typeof ApiOauthConsentRoute
+  ApiOauthContinueRoute: typeof ApiOauthContinueRoute
   ApiWorkflowsApprovalSlaRoute: typeof ApiWorkflowsApprovalSlaRoute
   ApiWorkflowsDraftQuoteRoute: typeof ApiWorkflowsDraftQuoteRoute
   ApiWorkflowsDraftReplyRoute: typeof ApiWorkflowsDraftReplyRoute
@@ -959,6 +998,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiMcpMetadataRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/auth/consent': {
+      id: '/auth/consent'
+      path: '/auth/consent'
+      fullPath: '/auth/consent'
+      preLoaderRoute: typeof AuthConsentRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/campaigns/$id': {
       id: '/campaigns/$id'
       path: '/$id'
@@ -1048,6 +1094,20 @@ declare module '@tanstack/react-router' {
       path: '/api/auth/$'
       fullPath: '/api/auth/$'
       preLoaderRoute: typeof ApiAuthSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/oauth/consent': {
+      id: '/api/oauth/consent'
+      path: '/api/oauth/consent'
+      fullPath: '/api/oauth/consent'
+      preLoaderRoute: typeof ApiOauthConsentRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/oauth/continue': {
+      id: '/api/oauth/continue'
+      path: '/api/oauth/continue'
+      fullPath: '/api/oauth/continue'
+      preLoaderRoute: typeof ApiOauthContinueRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/workflows/approval-sla': {
@@ -1314,8 +1374,11 @@ const rootRouteChildren: RootRouteChildren = {
   ApiBuildRoute: ApiBuildRoute,
   ApiMcpRoute: ApiMcpRoute,
   ApiMcpMetadataRoute: ApiMcpMetadataRoute,
+  AuthConsentRoute: AuthConsentRoute,
   InviteTokenRoute: InviteTokenRouteWithChildren,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiOauthConsentRoute: ApiOauthConsentRoute,
+  ApiOauthContinueRoute: ApiOauthContinueRoute,
   ApiWorkflowsApprovalSlaRoute: ApiWorkflowsApprovalSlaRoute,
   ApiWorkflowsDraftQuoteRoute: ApiWorkflowsDraftQuoteRoute,
   ApiWorkflowsDraftReplyRoute: ApiWorkflowsDraftReplyRoute,
