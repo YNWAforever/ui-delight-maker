@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+﻿import { describe, expect, it } from "vitest";
 
 import { OAuthPageError, forwardOAuthPageAction } from "@/server/mcp/oauth-pages.server";
 
@@ -31,6 +31,7 @@ describe("OAuth page transitions", () => {
     expect(seen.url).toBe(`${CONFIG.issuer}/oauth2/continue`);
     expect(seen.body).toEqual({ selected: true, oauth_query: "client_id=a&state=b" });
     expect(new Headers(seen.headers).get("cookie")).toBe("session=abc");
+    expect(new Headers(seen.headers).get("origin")).toBe(CONFIG.baseUrl);
   });
 
   it("forwards an explicit denial for the consent decision", async () => {
