@@ -14,21 +14,22 @@ afterEach(() => {
 });
 
 describe("OAuth login hand-off", () => {
-  it("reads the signed request from the login URL", () => {
-    window.history.replaceState({}, "", "/login?oauth_query=client_id%3Da%26state%3Db");
-    expect(readOAuthQuery()).toBe("client_id=a&state=b");
+  it("treats the login page's whole query as the signed authorization request", () => {
+    const query = "response_type=code&client_id=abc&scope=openid&sig=xyz%3D";
+    window.history.replaceState({}, "", `/login?${query}`);
+    expect(readOAuthQuery()).toBe(query);
   });
 
-  it("returns null when there is no pending authorization", () => {
+  it("ignores an ordinary login link", () => {
+    window.history.replaceState({}, "", "/login?redirect=%2Fquotes");
+    expect(readOAuthQuery()).toBeNull();
     window.history.replaceState({}, "", "/login");
     expect(readOAuthQuery()).toBeNull();
     expect(oauthSignInBody(null)).toEqual({});
   });
 
   it("adds the query to the sign-in body unchanged", () => {
-    expect(oauthSignInBody("client_id=a&state=b")).toEqual({
-      oauth_query: "client_id=a&state=b",
-    });
+    expect(oauthSignInBody("client_id=a&sig=b")).toEqual({ oauth_query: "client_id=a&sig=b" });
   });
 
   it("trusts only a string url in the sign-in response", () => {
@@ -48,12 +49,12 @@ describe("OAuth login hand-off", () => {
       );
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(resumeOAuthAuthorization("client_id=a")).resolves.toBe(
+    await expect(resumeOAuthAuthorization("client_id=a&sig=b")).resolves.toBe(
       "https://client.test/cb?code=x",
     );
     const [path, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(path).toBe("/api/oauth/continue");
-    expect(JSON.parse(String(init.body))).toEqual({ oauth_query: "client_id=a" });
+    expect(JSON.parse(String(init.body))).toEqual({ oauth_query: "client_id=a&sig=b" });
   });
 
   it("reports no URL when the bridge rejects or fails", async () => {
