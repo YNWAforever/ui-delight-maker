@@ -16,6 +16,7 @@ import {
   type AuthNotice,
 } from "@/lib/auth/auth-navigation";
 import { AuthRequestError, authErrorText, postAuthRequest } from "@/lib/auth/auth-requests";
+import { authorizationUrlFrom, oauthSignInBody, readOAuthQuery } from "@/lib/auth/oauth-handoff";
 import { crmQueryKeys } from "@/lib/query-keys";
 
 /**
@@ -104,7 +105,19 @@ export function SignInForm({
         setSubmitting(true);
         setNotice(null);
         try {
-          await postAuthRequest("sign-in/email", { ...data, rememberMe: true });
+          const oauthQuery = readOAuthQuery();
+          const result = await postAuthRequest("sign-in/email", {
+            ...data,
+            rememberMe: true,
+            ...oauthSignInBody(oauthQuery),
+          });
+          // With an OAuth flow in progress the auth server answers with the client's URL; without
+          // one the response is empty and the usual post-sign-in navigation runs.
+          const authorizationUrl = authorizationUrlFrom(result);
+          if (authorizationUrl) {
+            window.location.assign(authorizationUrl);
+            return;
+          }
           completeSignIn();
         } catch (error) {
           if (

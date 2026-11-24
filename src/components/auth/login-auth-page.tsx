@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ClientOnly } from "@tanstack/react-router";
 import { Sparkles } from "lucide-react";
 import { LoginAuthForm } from "@/components/auth/login-auth-form";
@@ -6,6 +6,7 @@ import {
   WorkspaceAccessState,
   type WorkspaceAccessStateName,
 } from "@/components/auth/workspace-access-state";
+import { readOAuthQuery, resumeOAuthAuthorization } from "@/lib/auth/oauth-handoff";
 import { signOut } from "@/server-functions/auth";
 
 type LoginAuthPageProps = {
@@ -27,6 +28,22 @@ export function LoginAuthPage({
   accessEmail,
 }: LoginAuthPageProps) {
   const [signOutError, setSignOutError] = useState(false);
+
+  // An OAuth flow redirected here while the visitor already has a session: resume it without
+  // showing the form again. Without a pending query this is a no-op.
+  useEffect(() => {
+    if (accessState !== "active") return;
+    const query = readOAuthQuery();
+    if (!query) return;
+    let cancelled = false;
+    void resumeOAuthAuthorization(query).then((url) => {
+      if (!cancelled && url) window.location.assign(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessState]);
+
   const isSignUp = authPath === "sign-up" && redirectTo.startsWith("/invite/");
   const supportingCopy =
     description ??
