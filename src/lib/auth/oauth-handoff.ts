@@ -10,10 +10,19 @@
  *
  * The query is opaque here: it is read from the URL and handed back unchanged.
  */
+/**
+ * The authorization request is the login page's **whole** query string, not a single parameter:
+ * the provider redirects to `/login?response_type=code&client_id=…&sig=…`, and the documented
+ * hand-off passes `window.location.search.slice(1)` back as `oauth_query`. Only a query that looks
+ * like a signed authorization request is treated as one, so ordinary login links are untouched.
+ */
 export function readOAuthQuery(): string | null {
   if (typeof window === "undefined") return null;
-  const query = new URLSearchParams(window.location.search).get("oauth_query");
-  return query && query.trim().length > 0 ? query : null;
+  const search = window.location.search.replace(/^\?/, "");
+  if (!search) return null;
+  const params = new URLSearchParams(search);
+  const signed = params.has("sig") || params.has("ba_param") || params.has("ba_iat");
+  return params.has("client_id") && signed ? search : null;
 }
 
 export function oauthSignInBody(query: string | null): Record<string, string> {
