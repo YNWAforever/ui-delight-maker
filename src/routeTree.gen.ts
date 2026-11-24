@@ -39,6 +39,7 @@ import { Route as AdminTeamsRouteImport } from './routes/admin.teams'
 import { Route as AgentsNameRouteImport } from './routes/agents.$name'
 import { Route as ApiBuildRouteImport } from './routes/api/build'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
+import { Route as ApiMcpMetadataRouteImport } from './routes/api/mcp-metadata'
 import { Route as CampaignsIdRouteImport } from './routes/campaigns.$id'
 import { Route as ClientsIdRouteImport } from './routes/clients.$id'
 import { Route as ClientsImportRouteImport } from './routes/clients.import'
@@ -215,6 +216,11 @@ const ApiMcpRoute = ApiMcpRouteImport.update({
   path: '/api/mcp',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiMcpMetadataRoute = ApiMcpMetadataRouteImport.update({
+  id: '/api/mcp-metadata',
+  path: '/api/mcp-metadata',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const CampaignsIdRoute = CampaignsIdRouteImport.update({
   id: '/$id',
   path: '/$id',
@@ -376,6 +382,7 @@ export interface FileRoutesByFullPath {
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
   '/api/mcp': typeof ApiMcpRoute
+  '/api/mcp-metadata': typeof ApiMcpMetadataRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
   '/clients/import': typeof ClientsImportRoute
@@ -432,6 +439,7 @@ export interface FileRoutesByTo {
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
   '/api/mcp': typeof ApiMcpRoute
+  '/api/mcp-metadata': typeof ApiMcpMetadataRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
   '/clients/import': typeof ClientsImportRoute
@@ -490,6 +498,7 @@ export interface FileRoutesById {
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
   '/api/mcp': typeof ApiMcpRoute
+  '/api/mcp-metadata': typeof ApiMcpMetadataRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
   '/clients/import': typeof ClientsImportRoute
@@ -549,6 +558,7 @@ export interface FileRouteTypes {
     | '/agents/$name'
     | '/api/build'
     | '/api/mcp'
+    | '/api/mcp-metadata'
     | '/campaigns/$id'
     | '/clients/$id'
     | '/clients/import'
@@ -605,6 +615,7 @@ export interface FileRouteTypes {
     | '/agents/$name'
     | '/api/build'
     | '/api/mcp'
+    | '/api/mcp-metadata'
     | '/campaigns/$id'
     | '/clients/$id'
     | '/clients/import'
@@ -662,6 +673,7 @@ export interface FileRouteTypes {
     | '/agents/$name'
     | '/api/build'
     | '/api/mcp'
+    | '/api/mcp-metadata'
     | '/campaigns/$id'
     | '/clients/$id'
     | '/clients/import'
@@ -713,6 +725,7 @@ export interface RootRouteChildren {
   TasksRoute: typeof TasksRoute
   ApiBuildRoute: typeof ApiBuildRoute
   ApiMcpRoute: typeof ApiMcpRoute
+  ApiMcpMetadataRoute: typeof ApiMcpMetadataRoute
   InviteTokenRoute: typeof InviteTokenRouteWithChildren
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiWorkflowsApprovalSlaRoute: typeof ApiWorkflowsApprovalSlaRoute
@@ -937,6 +950,13 @@ declare module '@tanstack/react-router' {
       path: '/api/mcp'
       fullPath: '/api/mcp'
       preLoaderRoute: typeof ApiMcpRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/mcp-metadata': {
+      id: '/api/mcp-metadata'
+      path: '/api/mcp-metadata'
+      fullPath: '/api/mcp-metadata'
+      preLoaderRoute: typeof ApiMcpMetadataRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/campaigns/$id': {
@@ -1293,6 +1313,7 @@ const rootRouteChildren: RootRouteChildren = {
   TasksRoute: TasksRoute,
   ApiBuildRoute: ApiBuildRoute,
   ApiMcpRoute: ApiMcpRoute,
+  ApiMcpMetadataRoute: ApiMcpMetadataRoute,
   InviteTokenRoute: InviteTokenRouteWithChildren,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiWorkflowsApprovalSlaRoute: ApiWorkflowsApprovalSlaRoute,
