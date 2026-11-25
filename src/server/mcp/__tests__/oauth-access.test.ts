@@ -1,4 +1,4 @@
-﻿import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
   MCP_METADATA_PATH,
@@ -31,9 +31,15 @@ describe("OAuth MCP access", () => {
     expect(readOAuthMcpConfig({})).toBeNull();
     expect(readOAuthMcpConfig({ NEON_AUTH_URL: CONFIG.issuer })).toBeNull();
     expect(readOAuthMcpConfig({ APP_BASE_URL: CONFIG.baseUrl })).toBeNull();
+    // Both env values but no explicit opt-in: the path must stay inert on deployments that have
+    // not enabled the provider (production currently has both variables set).
+    expect(
+      readOAuthMcpConfig({ NEON_AUTH_URL: CONFIG.issuer, APP_BASE_URL: CONFIG.baseUrl }),
+    ).toBeNull();
     expect(
       readOAuthMcpConfig({
         NEON_AUTH_URL: `${CONFIG.issuer}/`,
+        CLIENTOPS_MCP_OAUTH: "true",
         APP_BASE_URL: `${CONFIG.baseUrl}/`,
       }),
     ).toEqual(CONFIG);
