@@ -170,9 +170,10 @@ export function scoreReplyPilot(input: unknown) {
   const assisted: number[] = [];
   const evidenceRefs = new Set<string>();
   for (const { id, review } of packet.cases) {
-    if (review.verdict !== null || review.hardGate !== null) {
-      if (!review.reviewer || !review.evidenceRef || !review.execution)
-        throw new Error(`Record the reviewer, execution source and evidence reference for ${id}`);
+    const assessed = review.verdict !== null || review.hardGate !== null;
+    if (assessed && (!review.reviewer || !review.evidenceRef || !review.execution))
+      throw new Error(`Record the reviewer, execution source and evidence reference for ${id}`);
+    if (review.evidenceRef) {
       if (evidenceRefs.has(review.evidenceRef))
         throw new Error(`Give ${id} a distinct per-attempt evidence reference`);
       evidenceRefs.add(review.evidenceRef);
@@ -197,7 +198,9 @@ export function scoreReplyPilot(input: unknown) {
   const modelRuns = reviews.filter(
     (item) => item.execution === "provider" && item.actualModel && item.evidenceRef,
   ).length;
-  const fallbackRuns = reviews.filter((item) => item.execution === "deterministic_fallback").length;
+  const fallbackRuns = reviews.filter(
+    (item) => item.execution === "deterministic_fallback" && item.evidenceRef,
+  ).length;
   const medianManualSeconds = medianOfTen(manual);
   const medianAssistedSeconds = medianOfTen(assisted);
   const reductionPct =

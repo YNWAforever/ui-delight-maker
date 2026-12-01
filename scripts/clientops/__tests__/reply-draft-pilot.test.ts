@@ -107,6 +107,20 @@ describe("reply-draft sales pilot", () => {
     expect(() => scoreReplyPilot(packet)).toThrow(/reviewer, execution source and evidence/);
   });
 
+  it("counts only distinct documented attempts while reviews are pending", () => {
+    const packet = replayReplyPilot();
+    const [first, second] = packet.cases.map((item) => item.review);
+    first.execution = "deterministic_fallback";
+    second.execution = "provider";
+    second.actualModel = "example-model";
+    expect(scoreReplyPilot(packet)).toMatchObject({ fallbackRuns: 0, modelRuns: 0 });
+    first.evidenceRef = "first-attempt";
+    second.evidenceRef = "second-attempt";
+    expect(scoreReplyPilot(packet)).toMatchObject({ reviewed: 0, fallbackRuns: 1, modelRuns: 1 });
+    second.evidenceRef = first.evidenceRef;
+    expect(() => scoreReplyPilot(packet)).toThrow(/distinct per-attempt/);
+  });
+
   it("leaves missing and mixed-currency receipt totals unknown", () => {
     const packet = completedExample();
     packet.cases[1].review.reportedCost = { amount: 10, currency: "USD" };
