@@ -9,7 +9,7 @@ Required n8n environment variables:
 - `APP_BASE_URL`
 - `N8N_WORKFLOW_TOKEN`
 - `OPENROUTER_API_KEY` optional
-- `OPENROUTER_MODEL` optional, defaults to `anthropic/claude-sonnet-4-6`
+- `OPENROUTER_MODEL` sets the shared model and defaults to `anthropic/claude-sonnet-4-6`. The human-approved sandbox `draft_reply` workflow selects `deepseek/deepseek-v4.1-flash-1017`.
 
 Every workflow follows:
 

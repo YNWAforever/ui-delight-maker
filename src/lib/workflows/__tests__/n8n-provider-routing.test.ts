@@ -49,12 +49,13 @@ function executeCode(
   input: Item,
   bindings: Record<string, Item>,
   apiKey: string | undefined,
+  configuredModel?: string,
 ): Item {
   if (!node.parameters.jsCode) throw new Error(`Missing code: ${node.name}`);
   const result: unknown = new Function("$input", "$", "$env", "$execution", node.parameters.jsCode)(
     { first: () => input },
     (name: string) => ({ first: () => bindings[name] }),
-    { OPENROUTER_API_KEY: apiKey },
+    { OPENROUTER_API_KEY: apiKey, OPENROUTER_MODEL: configuredModel },
     { id: "synthetic-worker-execution" },
   );
   if (!Array.isArray(result) || result.length !== 1 || !result[0]?.json) {
@@ -90,6 +91,67 @@ function pathToResolver(workflow: Workflow, start: string, prepared: Item): stri
   }
   return [...path, current];
 }
+
+describe("draft reply model selection", () => {
+  const flash = "deepseek/deepseek-v4.1-flash-1017";
+  const workflow = JSON.parse(
+    readFileSync(resolve(workflowDir, "clientops-draft-reply.json"), "utf8"),
+  ) as Workflow;
+  const prepare = workflow.nodes.find((node) => node.name === "Prepare Fallback / AI Request");
+  if (!prepare) throw new Error("Missing draft reply request builder");
+
+  it.each([
+    { governed: true, configuredModel: undefined, expected: flash },
+    { governed: true, configuredModel: "shared/model", expected: flash },
+    { governed: false, configuredModel: undefined, expected: "anthropic/claude-sonnet-4-6" },
+    { governed: false, configuredModel: "shared/model", expected: "shared/model" },
+  ])("selects $expected with governed=$governed and shared=$configuredModel", (test) => {
+    // A bound trigger by itself does not establish that ClientOps approved a proposal.
+    const bound = {
+      ...trigger,
+      workflow_type: "draft_reply",
+      attempt_id: context.agent_run.attempt_id,
+    };
+    const run = {
+      ...context.agent_run,
+      input_data: test.governed
+        ? { governed_reply_proposal_id: "25b00000-0000-4000-8000-000000000001" }
+        : {},
+    };
+    const prepared = executeCode(
+      prepare,
+      { json: { ...context, agent_run: run } },
+      { "Validate Trigger": { json: bound } },
+      "synthetic-unit-key",
+      test.configuredModel,
+    );
+    const request = prepared.json.openrouter_request;
+    expect(request).toMatchObject({ model: test.expected });
+    if (test.governed) {
+      expect(request).toMatchObject({
+        provider: { require_parameters: true },
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            strict: true,
+            schema: {
+              additionalProperties: false,
+              required: expect.arrayContaining(["confidence_score", "risk_notes"]),
+              properties: {
+                confidence_score: { type: "number", minimum: 0, maximum: 1 },
+                risk_notes: { type: "array", items: { type: "string" } },
+              },
+            },
+          },
+        },
+      });
+    } else {
+      expect(request).toMatchObject({ response_format: { type: "json_object" } });
+      expect(request).not.toHaveProperty("provider");
+    }
+    expect(pathToResolver(workflow, prepare.name, prepared)).toContain("OpenRouter Request");
+  });
+});
 
 describe.each(workflows)("%s provider routing", (name) => {
   const workflow = JSON.parse(
