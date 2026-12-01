@@ -66,7 +66,7 @@ describe("OAuth MCP access", () => {
 
     const context = await access!.resolveOAuthToken!("token");
     expect(context?.token).toEqual({
-      tokenId: "oauth:client-9",
+      credential: { kind: "oauth", clientId: "client-9" },
       tokenName: "OAuth client",
       profileId: "user-1",
       scopes: ["read"],

@@ -152,6 +152,8 @@ describe("verifyClientOpsDatabase", () => {
       "mcp_access_tokens.expires_at": { type: "timestamp with time zone", nullable: true },
       "mcp_access_tokens.revoked_at": { type: "timestamp with time zone", nullable: true },
       "mcp_tool_calls.token_id": { type: "uuid", nullable: true },
+      "mcp_tool_calls.credential_kind": { type: "text", nullable: false },
+      "mcp_tool_calls.oauth_client_id": { type: "text", nullable: true },
       "mcp_tool_calls.profile_id": { type: "text", nullable: true },
       "mcp_tool_calls.status": { type: "text", nullable: false },
       "mcp_tool_calls.duration_ms": { type: "integer", nullable: true },
@@ -162,6 +164,7 @@ describe("verifyClientOpsDatabase", () => {
         "mcp_access_tokens_token_hash_check",
         "mcp_access_tokens_expires_at_check",
         "mcp_tool_calls_status_check",
+        "mcp_tool_calls_credential_check",
       ]),
     );
     expect(CLIENTOPS_SCHEMA_CONTRACT.indexes).toEqual(

@@ -248,7 +248,7 @@ describe("MCP access token storage", () => {
     const rawToken = "fmcp_" + "a".repeat(64);
 
     await expect(resolveMcpAccessToken(rawToken)).resolves.toEqual({
-      tokenId: "token-1",
+      credential: { kind: "personal", tokenId: "token-1" },
       tokenName: "Claude Desktop",
       profileId: "profile-1",
       scopes: ["read"],
@@ -296,7 +296,7 @@ describe("MCP access token storage", () => {
 
     await expect(
       recordMcpToolCall({
-        tokenId: "token-1",
+        credential: { kind: "personal", tokenId: "token-1" },
         profileId: "profile-1",
         tool: "  crm_search  ",
         status: "ok",
@@ -307,7 +307,16 @@ describe("MCP access token storage", () => {
     const [sql, values] = queryOneMock.mock.calls[0] as [string, readonly unknown[]];
     expect(sql).toContain("insert into mcp_tool_calls");
     expect(sql).toContain("returning id");
-    expect(values).toEqual(["token-1", "profile-1", "crm_search", "ok", null, 42]);
+    expect(values).toEqual([
+      "personal",
+      "token-1",
+      null,
+      "profile-1",
+      "crm_search",
+      "ok",
+      null,
+      42,
+    ]);
   });
 
   it("never throws when the audit insert fails", async () => {
@@ -316,7 +325,7 @@ describe("MCP access token storage", () => {
 
     await expect(
       recordMcpToolCall({
-        tokenId: "token-1",
+        credential: { kind: "personal", tokenId: "token-1" },
         profileId: "profile-1",
         tool: "crm_search",
         status: "error",
@@ -329,7 +338,7 @@ describe("MCP access token storage", () => {
   it("skips an empty tool name instead of failing the column check", async () => {
     await expect(
       recordMcpToolCall({
-        tokenId: null,
+        credential: { kind: "oauth", clientId: null },
         profileId: null,
         tool: "   ",
         status: "ok",

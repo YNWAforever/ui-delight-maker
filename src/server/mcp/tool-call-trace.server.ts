@@ -16,7 +16,7 @@ import { recordMcpToolCall } from "./tokens.server";
  */
 export async function recordMcpToolCallTrace(record: McpToolCallRecord): Promise<void> {
   const mcpCall = await recordMcpToolCall({
-    tokenId: record.tokenId,
+    credential: record.credential,
     profileId: record.profileId,
     tool: record.tool,
     status: record.status,

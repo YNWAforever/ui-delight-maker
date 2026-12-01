@@ -18,7 +18,7 @@ const ACCOUNT_ID = "9f461e2c-5f3a-4d3f-9c2b-7a8e6d5c4b3a";
 
 function mcpRecord(overrides: Partial<McpToolCallRecord> = {}): McpToolCallRecord {
   return {
-    tokenId: "token-1",
+    credential: { kind: "personal", tokenId: "token-1" },
     profileId: "profile-1",
     tool: "get_account",
     status: "ok",
@@ -42,7 +42,7 @@ describe("recordMcpToolCallTrace", () => {
     await recordMcpToolCallTrace(mcpRecord({ status: "error", errorCode: "forbidden" }));
 
     expect(mocks.recordMcpToolCall).toHaveBeenCalledWith({
-      tokenId: "token-1",
+      credential: { kind: "personal", tokenId: "token-1" },
       profileId: "profile-1",
       tool: "get_account",
       status: "error",

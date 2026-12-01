@@ -155,7 +155,7 @@ function testContext(
   return {
     authorization,
     session,
-    tokenId: "token-1",
+    credential: { kind: "personal", tokenId: "token-1" },
     tokenName: "Claude Code",
     tokenPrefix: "fmcp_aaaaaaaa",
     scopes: ["read"],
@@ -399,6 +399,7 @@ describe("whoami", () => {
     expect(data.capabilities).toContain("accounts.view");
     expect(data.capabilities).toContain("job_sheets.accept");
     expect(data.token).toEqual({
+      kind: "personal",
       id: "token-1",
       name: "Claude Code",
       prefix: "fmcp_aaaaaaaa",

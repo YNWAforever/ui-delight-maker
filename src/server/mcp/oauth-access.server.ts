@@ -90,7 +90,7 @@ export function createOAuthMcpAccess(
       if (!profile || profile.status !== "active") return null;
 
       const token: McpTokenResolution = {
-        tokenId: `oauth:${claims.clientId ?? claims.profileId}`,
+        credential: { kind: "oauth", clientId: claims.clientId },
         tokenName: "OAuth client",
         profileId: profile.id,
         scopes: ["read"],

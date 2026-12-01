@@ -7,6 +7,7 @@ import {
   MCP_TOKEN_PREFIX_DISPLAY_LENGTH,
   normalizeMcpTokenScopes,
   type CreateMcpTokenInput,
+  type McpCredential,
   type McpErrorCode,
   type McpTokenCreated,
   type McpTokenResolution,
@@ -223,7 +224,7 @@ export async function resolveMcpAccessToken(rawToken: string): Promise<McpTokenR
   if (scopes.length === 0) return null;
 
   return {
-    tokenId: row.token_id,
+    credential: { kind: "personal", tokenId: row.token_id },
     tokenName: row.token_name,
     profileId: row.profile_id,
     scopes,
@@ -252,8 +253,7 @@ export async function touchMcpAccessToken(tokenId: string): Promise<void> {
 export type McpToolCallStatus = "ok" | "error";
 
 export type McpToolCallRecord = {
-  /** Null after the token row is deleted; the audit trail outlives the credential. */
-  tokenId: string | null;
+  credential: McpCredential;
   /** Null after the profile row is deleted; the audit trail outlives the user. */
   profileId: string | null;
   tool: string;
@@ -283,11 +283,21 @@ export async function recordMcpToolCall(input: McpToolCallRecord): Promise<{ id:
   try {
     const row = await queryOne<{ id: string }>(
       `
-        insert into mcp_tool_calls (token_id, profile_id, tool, status, error_code, duration_ms)
-        values ($1, $2, $3, $4, $5, $6)
+        insert into mcp_tool_calls
+          (credential_kind, token_id, oauth_client_id, profile_id, tool, status, error_code, duration_ms)
+        values ($1, $2, $3, $4, $5, $6, $7, $8)
         returning id
       `,
-      [input.tokenId, input.profileId, tool, input.status, input.errorCode ?? null, durationMs],
+      [
+        input.credential.kind,
+        input.credential.kind === "personal" ? input.credential.tokenId : null,
+        input.credential.kind === "oauth" ? input.credential.clientId : null,
+        input.profileId,
+        tool,
+        input.status,
+        input.errorCode ?? null,
+        durationMs,
+      ],
     );
     return row ?? null;
   } catch (error) {
