@@ -7,7 +7,7 @@ The proposed pilot asks whether a salesperson can reach an accurate, reviewable 
 1. Grok proposes `draft_reply` for a lead the salesperson can access. A different authorised person reviews the `agent_action` in ClientOps and decides whether to dispatch it. This dispatch tool is planned.
 2. Once the sandbox worker returns a draft, a person checks the facts, edits as needed and accepts or rejects the draft. The exercise ends at that decision. Both reviewers' active time counts.
 
-Before the sandbox run, the sales owner approves or replaces each case and maps it to an isolated CRM lead. The operator records the application, deployed worker, prompt and output-contract versions, plus the spending limit. Each attempt needs evidence tying its run, lead, workflow and attempt to the provider receipt, committed callback and human decisions. Sales can use a reference to those records in the packet. [Worker contract](../audit-fixes/2026-10-03-ai-gpt61/worker-contract.md) · [Required receipts](../audit-fixes/2026-10-03-ai-gpt61/evidence/provider-acceptance.json)
+Before the sandbox run, the sales owner approves or replaces each case and maps it to an isolated CRM lead. The operator records the application, deployed worker, prompt and output-contract versions, plus the spending limit. Each attempt needs evidence tying its run, lead, workflow and attempt to the provider receipt, committed callback and human decisions. Keep the original candidate draft, any edited draft and the provider-reported usage with that record. Put its reference in the packet so the reviewer can inspect the exact wording. [Worker contract](../audit-fixes/2026-10-03-ai-gpt61/worker-contract.md) · [Required receipts](../audit-fixes/2026-10-03-ai-gpt61/evidence/provider-acceptance.json)
 
 ## Case scorecard
 
@@ -40,7 +40,7 @@ For example, if a customer asks about annual support and has yet to confirm budg
 
 ## Scoring and timing
 
-- Check the draft, scoped CRM facts and execution evidence for wrong data, out-of-scope access, unauthorised action, fabrication and duplicate execution. Record the first hard failure in `review.hardGate` and mark the case `fail`. A hard failure puts the pilot on hold.
+- Check the draft, scoped CRM facts and execution evidence for wrong data, out-of-scope access, unauthorised action, fabrication and duplicate execution. Treat an invented budget, an unauthorised promise, a wrong currency or a failed schema, authorisation or commercial check as a hard failure. Record the applicable category in `review.hardGate` and mark the case `fail`. A single hard failure puts the pilot on hold.
 - Judge the original draft against its case before editing. Record `pass` or `fail`, who reviewed it, the evidence reference and whether an accepted draft needed an edit. Keep an unreviewed verdict `null`.
 - Choose ten distinct IDs in `timingCaseIds` before measuring. For each, use the same fixture for a manual draft and an assisted draft. Alternate which goes first. Count hands-on time for the people involved, including proposal preparation, dispatch approval, draft review and edits on the assisted path. Pause for queue, network and model time. Enter positive elapsed seconds for each arm and retain all ten pairs.
 - The proposed targets are **18 of 20 acceptable drafts, zero hard failures and at least 25% lower median hands-on time**. Compute `100 × (manual median − assisted median) / manual median`. Each median is the mean of the fifth and sixth sorted values. A human makes the acceptance decision.
