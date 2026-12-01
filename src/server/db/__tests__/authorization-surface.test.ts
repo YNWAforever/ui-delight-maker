@@ -245,7 +245,8 @@ import { describe, expect, it } from "vitest";
 // Quote template settings add two gates and their import. Invitation recovery adds one scope check.
 // Lead writes: +1 for the assignee check in leads.ts authorizeLeadLinks (assigned_to must be a
 // profile the caller may target); linked parents reuse authorizeDomainLinks.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 247;
+// Draft review evidence adds an approvals.view guard for reads outside the authorized claim path.
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 248;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {

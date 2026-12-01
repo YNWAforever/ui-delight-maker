@@ -31,6 +31,7 @@ const assignApprovalFnMock = vi.hoisted(() => vi.fn());
 const listAssignableProfilesFnMock = vi.hoisted(() => vi.fn());
 const resolveAssignableProfileFnMock = vi.hoisted(() => vi.fn());
 const getMessageHandoffFnMock = vi.hoisted(() => vi.fn());
+const getReplyDraftReviewFnMock = vi.hoisted(() => vi.fn());
 const claimApprovalFnMock = vi.hoisted(() => vi.fn());
 const recordManualMessageSentFnMock = vi.hoisted(() => vi.fn());
 
@@ -54,6 +55,7 @@ vi.mock("@/server-functions/approvals", () => ({
   decideApproval: decideApprovalMock,
   assignApprovalFn: assignApprovalFnMock,
   getMessageHandoffFn: getMessageHandoffFnMock,
+  getReplyDraftReviewFn: getReplyDraftReviewFnMock,
   claimApprovalFn: claimApprovalFnMock,
   recordManualMessageSentFn: recordManualMessageSentFnMock,
 }));
@@ -114,6 +116,44 @@ const quoteSend = (overrides: Partial<SerializableHumanApproval> = {}) =>
     context_summary: "Send QT-1042 to Northstar",
     ...overrides,
   });
+
+const REPLY_LEAD_ID = "33333333-3333-4333-8333-333333333333";
+const REPLY_PROPOSAL_ID = "44444444-4444-4444-8444-444444444444";
+const REPLY_ATTEMPT_ID = "55555555-5555-4555-8555-555555555555";
+const replyDraftReview = (overrides: Partial<ApprovalView> = {}) =>
+  approval({
+    id: "ap-reply",
+    approval_type: "reply_draft_review",
+    agent_run_id: "run-reply",
+    context_data: {
+      lead_id: REPLY_LEAD_ID,
+      draft_message: "Original agent reply",
+      confidence_score: 0.7,
+      risk_notes: ["Mentions a tight timeline"],
+      governed_reply_proposal_id: REPLY_PROPOSAL_ID,
+      attempt_id: REPLY_ATTEMPT_ID,
+    },
+    context_summary: "Review the governed reply before sending",
+    ...overrides,
+  });
+
+function replyEvidence(overrides: Record<string, unknown> = {}) {
+  return {
+    approvalId: "ap-reply",
+    agentRunId: "run-reply",
+    runStatus: "waiting_approval",
+    originalDraftMessage: "Original agent reply",
+    finalDraftMessage: null,
+    finalDraftEdited: null,
+    leadId: REPLY_LEAD_ID,
+    contextSummary: "Review the governed reply before sending",
+    confidenceScore: 0.7,
+    riskNotes: ["Mentions a tight timeline"],
+    governedReplyProposalId: REPLY_PROPOSAL_ID,
+    attemptId: REPLY_ATTEMPT_ID,
+    ...overrides,
+  };
+}
 
 function renderInbox(approvals: SerializableHumanApproval[]) {
   const toList = (record: SerializableHumanApproval) => {
@@ -211,6 +251,7 @@ beforeEach(() => {
     draftMessage: "Draft only",
     handoff: { handoff_status: "awaiting_manual_send", sent_reference: null },
   });
+  getReplyDraftReviewFnMock.mockReset().mockResolvedValue(replyEvidence());
   claimApprovalFnMock
     .mockReset()
     .mockResolvedValue(approval({ assigned_to: "profile-1", row_version: 1 }));
@@ -416,6 +457,88 @@ describe("Every approval decision is confirmed, and the confirmation names the c
     fireEvent.click(within(dialog).getByRole("button", { name: "Approve" }));
 
     expect(await screen.findByText(/This decision cannot be undone from ClientOps/i)).toBeTruthy();
+  });
+});
+
+describe("Governed reply draft review", () => {
+  it("reads the original draft and evidence with an editable final draft and no send path", async () => {
+    renderInbox([replyDraftReview()]);
+
+    expect((await screen.findAllByText("Reply draft review")).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("Original agent reply")).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(REPLY_PROPOSAL_ID)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(REPLY_ATTEMPT_ID)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(REPLY_LEAD_ID)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(/Mentions a tight timeline/)).length).toBeGreaterThan(0);
+
+    const editor = (await screen.findByRole("textbox", {
+      name: "Final reply draft",
+    })) as HTMLTextAreaElement;
+    await waitFor(() => expect(editor.value).toBe("Original agent reply"));
+
+    // A draft-only review: no manual-send controls, no handoff read, no raw payload dump.
+    expect(screen.queryByText("Manual send handoff")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Record manual send/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Copy approved draft/ })).toBeNull();
+    expect(screen.queryByText(/"draft_message"/)).toBeNull();
+    expect(getMessageHandoffFnMock).not.toHaveBeenCalled();
+  });
+
+  it("approves with the reviewer's edited final draft and never reads a handoff", async () => {
+    renderInbox([replyDraftReview()]);
+
+    const editor = (await screen.findByRole("textbox", {
+      name: "Final reply draft",
+    })) as HTMLTextAreaElement;
+    await waitFor(() => expect(editor.value).toBe("Original agent reply"));
+    fireEvent.change(editor, { target: { value: "Edited final reply text" } });
+
+    fireEvent.click(decisionButton(/^Approve$/));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent ?? "").toMatch(/records your final reply draft/i);
+    expect(dialog.textContent ?? "").not.toMatch(/manual handoff/i);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Approve" }));
+
+    await waitFor(() =>
+      expect(decideApprovalMock).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          id: "ap-reply",
+          decision: "approved",
+          finalDraftMessage: "Edited final reply text",
+        }),
+      }),
+    );
+    expect(getMessageHandoffFnMock).not.toHaveBeenCalled();
+    expect(recordManualMessageSentFnMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects without sending a final draft and keeps the original as evidence", async () => {
+    renderInbox([replyDraftReview()]);
+
+    fireEvent.click(decisionButton(/^Reject$/));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent ?? "").toMatch(/original draft stays on the closed review/i);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reject" }));
+
+    await waitFor(() =>
+      expect(decideApprovalMock).toHaveBeenCalledWith({
+        data: expect.not.objectContaining({ finalDraftMessage: expect.anything() }),
+      }),
+    );
+    expect(recordManualMessageSentFnMock).not.toHaveBeenCalled();
+  });
+
+  it("shows the recorded final draft after approval with no editor or send controls", async () => {
+    getReplyDraftReviewFnMock.mockResolvedValue(
+      replyEvidence({ finalDraftMessage: "Recorded final reply", finalDraftEdited: true }),
+    );
+    renderInbox([replyDraftReview({ status: "approved", decided_at: now })]);
+
+    expect((await screen.findAllByText("Recorded final reply")).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Edited by the reviewer/).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("textbox", { name: "Final reply draft" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Record manual send/ })).toBeNull();
+    expect(getMessageHandoffFnMock).not.toHaveBeenCalled();
   });
 });
 

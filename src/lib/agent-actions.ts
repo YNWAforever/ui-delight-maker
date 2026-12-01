@@ -15,6 +15,7 @@ import type { ApprovalStatus } from "@/lib/types";
 export const AGENT_ACTION_TYPES = [
   "record_manual_message_sent",
   "propose_touchpoint_note",
+  "propose_agent_dispatch",
 ] as const;
 
 export type AgentActionType = (typeof AGENT_ACTION_TYPES)[number];
@@ -22,6 +23,7 @@ export type AgentActionType = (typeof AGENT_ACTION_TYPES)[number];
 export const AGENT_ACTION_LABELS: Record<AgentActionType, string> = {
   record_manual_message_sent: "Record manual message sent",
   propose_touchpoint_note: "Propose touchpoint note",
+  propose_agent_dispatch: "Propose agent dispatch",
 };
 
 export function isAgentActionType(value: unknown): value is AgentActionType {
@@ -36,6 +38,17 @@ export const AGENT_ACTION_REFERENCE_MAX_LENGTH = 255;
 export const AGENT_ACTION_IDEMPOTENCY_KEY_MIN_LENGTH = 8;
 export const AGENT_ACTION_IDEMPOTENCY_KEY_MAX_LENGTH = 128;
 export const AGENT_ACTION_TOKEN_NAME_MAX_LENGTH = 80;
+
+/**
+ * The one workflow an agent dispatch proposal may start.
+ *
+ * `propose_agent_dispatch` is deliberately single-workflow: it is not a general "run any agent"
+ * switch, so the workflow literal is part of the persisted payload and is re-validated when the
+ * payload is read back at decision time.
+ */
+export const GOVERNED_REPLY_WORKFLOW_TYPE = "draft_reply" as const;
+
+export type GovernedReplyWorkflowType = typeof GOVERNED_REPLY_WORKFLOW_TYPE;
 
 const ISO_CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -89,9 +102,18 @@ export type ProposeTouchpointNoteProposalInput = AgentActionProposalEvidence & {
   occurredAt: string;
 };
 
+export type ProposeAgentDispatchProposalInput = AgentActionProposalEvidence & {
+  action: "propose_agent_dispatch";
+  /** uuid of the lead whose governed draft_reply run is being proposed. */
+  leadId: string;
+  /** Fixed to the only workflow this action may dispatch. */
+  workflowType: GovernedReplyWorkflowType;
+};
+
 export type AgentActionProposalInput =
   | RecordManualMessageSentProposalInput
-  | ProposeTouchpointNoteProposalInput;
+  | ProposeTouchpointNoteProposalInput
+  | ProposeAgentDispatchProposalInput;
 
 export type AgentActionProposalResult = {
   status: "pending_approval";
@@ -105,12 +127,16 @@ export type AgentActionProposalResult = {
 export type AgentActionProposalSummary = {
   id: string;
   action: AgentActionType;
-  /** Null when the action has no target approval (the touchpoint note variant). */
+  /** Null when the action has no target approval (the touchpoint and dispatch variants). */
   targetApprovalId: string | null;
-  /** The client a touchpoint note would be logged against; null for the message variant. */
+  /** The client a touchpoint note would be logged against; null for the other variants. */
   clientId: string | null;
   /** The proposed note text, present only on the touchpoint note variant. */
   note: string | null;
+  /** The lead a governed dispatch would start on; null for the other variants. */
+  leadId: string | null;
+  /** The workflow a dispatch would start, fixed to `draft_reply`; null for the other variants. */
+  workflowType: GovernedReplyWorkflowType | null;
   status: ApprovalStatus;
   createdAt: string;
   decidedAt: string | null;

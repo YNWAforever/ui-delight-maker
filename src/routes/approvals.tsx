@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -63,6 +63,7 @@ import {
   approvalProposedAction,
   approvalTypeLabel,
 } from "@/lib/approval-types";
+import { parseReplyDraftReviewContext, REPLY_DRAFT_MAX_LENGTH } from "@/lib/reply-draft-review";
 import { slaChip } from "@/lib/approval-sla";
 import { toSafeErrorMessage } from "@/lib/errors";
 import { cn } from "@/lib/utils";
@@ -75,6 +76,7 @@ import {
   getApprovalsPage,
   getApprovalDetailFn,
   getMessageHandoffFn,
+  getReplyDraftReviewFn,
   recordManualMessageSentFn,
 } from "@/server-functions/approvals";
 import type { SerializableHumanApproval } from "@/lib/serializable";
@@ -109,6 +111,7 @@ const APPROVAL_TYPE_FILTER_VALUES = [
   "forecast_review",
   "cs_risk_review",
   "agent_action",
+  "reply_draft_review",
 ] as const;
 
 type ApprovalTypeFilter = (typeof APPROVAL_TYPE_FILTER_VALUES)[number];
@@ -151,6 +154,8 @@ type AgentActionDetail = {
   reference: string | null;
   clientId: string | null;
   note: string | null;
+  leadId: string | null;
+  workflowType: string | null;
   tokenName: string | null;
   proposerProfileId: string | null;
 };
@@ -162,7 +167,8 @@ type AgentActionDetail = {
  * absence rather than an invented value; `action` is shown verbatim when it is not one of the
  * actions this build knows, because a new server action is still a truthful review target.
  * The fields are per action: the message variant carries a target approval and a reference, the
- * touchpoint variant carries a client and the note text.
+ * touchpoint variant carries a client and the note text, and the dispatch variant carries the
+ * lead and the single workflow an approval would start.
  */
 function agentActionDetail(approval: Approval): AgentActionDetail | null {
   if (approval.approval_type !== "agent_action") return null;
@@ -184,6 +190,8 @@ function agentActionDetail(approval: Approval): AgentActionDetail | null {
     reference: text(payload.reference),
     clientId: text(payload.client_id),
     note: text(payload.note),
+    leadId: text(payload.lead_id),
+    workflowType: text(payload.workflow_type),
     tokenName: text(payload.token_name),
     proposerProfileId:
       text(payload.proposed_by_profile_id) ?? text(approval.requested_by_profile_id) ?? null,
@@ -195,6 +203,8 @@ function AgentActionProposalDetails({ approval }: { approval: Approval }) {
   const detail = agentActionDetail(approval);
   if (!detail) return null;
   const isTouchpointNote = detail.action === "propose_touchpoint_note";
+  const isDispatch = detail.action === "propose_agent_dispatch";
+  const showsMessageTarget = !isTouchpointNote && !isDispatch;
   return (
     <dl className="space-y-3 text-sm">
       <div>
@@ -215,7 +225,27 @@ function AgentActionProposalDetails({ approval }: { approval: Approval }) {
           </dd>
         </div>
       ) : null}
-      {isTouchpointNote ? null : (
+      {detail.leadId ? (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Lead</dt>
+          <dd className="mt-1">
+            <Link
+              to="/leads/$id"
+              params={{ id: detail.leadId }}
+              className="font-mono text-xs underline-offset-2 hover:underline"
+            >
+              {detail.leadId}
+            </Link>
+          </dd>
+        </div>
+      ) : null}
+      {detail.workflowType ? (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Workflow</dt>
+          <dd className="mt-1">{detail.workflowType}</dd>
+        </div>
+      ) : null}
+      {showsMessageTarget ? (
         <div>
           <dt className={AGENT_ACTION_TERM_CLASS}>Target approval</dt>
           <dd className="mt-1">
@@ -232,21 +262,21 @@ function AgentActionProposalDetails({ approval }: { approval: Approval }) {
             )}
           </dd>
         </div>
-      )}
+      ) : null}
       {detail.note ? (
         <div>
           <dt className={AGENT_ACTION_TERM_CLASS}>Note</dt>
           <dd className="mt-1 whitespace-pre-wrap break-words">{detail.note}</dd>
         </div>
       ) : null}
-      {isTouchpointNote ? null : (
+      {showsMessageTarget ? (
         <div>
           <dt className={AGENT_ACTION_TERM_CLASS}>Reference</dt>
           <dd className="mt-1 whitespace-pre-wrap break-words">
             {detail.reference ?? "Not recorded"}
           </dd>
         </div>
-      )}
+      ) : null}
       <div>
         <dt className={AGENT_ACTION_TERM_CLASS}>Proposer</dt>
         <dd className="mt-1">
@@ -262,6 +292,143 @@ function AgentActionProposalDetails({ approval }: { approval: Approval }) {
         <dt className={AGENT_ACTION_TERM_CLASS}>Created</dt>
         <dd className="mt-1">{formatDateTime(approval.created_at)}</dd>
       </div>
+    </dl>
+  );
+}
+
+/**
+ * The governed reply-draft review surface.
+ *
+ * The agent's original text and evidence are read-only; the reviewer's final text is the only
+ * editable field and is recorded on the agent run when the review is approved. There is no send
+ * control, no manual-send handoff and no retry here — approving records a reviewed draft only.
+ */
+type ReplyDraftReviewView = {
+  originalDraftMessage: string | null;
+  finalDraftMessage: string | null;
+  finalDraftEdited: boolean | null;
+  confidenceScore: number | null;
+  riskNotes: string[];
+  leadId: string | null;
+  governedReplyProposalId: string | null;
+  attemptId: string | null;
+  agentRunId: string | null;
+  runStatus: string | null;
+};
+
+function ReplyDraftReviewDetails({
+  approval,
+  review,
+  finalDraft,
+  onFinalDraftChange,
+  disabled,
+}: {
+  approval: Approval;
+  review: ReplyDraftReviewView | null;
+  finalDraft: string;
+  onFinalDraftChange: (value: string) => void;
+  disabled: boolean;
+}) {
+  const context = parseReplyDraftReviewContext(approval.context_data);
+  const leadId = review?.leadId ?? context.leadId;
+  const originalDraft = review?.originalDraftMessage ?? context.originalDraftMessage;
+  const confidence = review?.confidenceScore ?? context.confidenceScore;
+  const riskNotes = review?.riskNotes ?? context.riskNotes;
+  const proposalId = review?.governedReplyProposalId ?? context.governedReplyProposalId;
+  const attemptId = review?.attemptId ?? context.attemptId;
+  const approved = approval.status === "approved";
+  const canEdit = isDecidable(approval) && approval.can_decide === true;
+  return (
+    <dl className="space-y-3 text-sm">
+      {leadId ? (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Lead</dt>
+          <dd className="mt-1">
+            <Link
+              to="/leads/$id"
+              params={{ id: leadId }}
+              className="font-mono text-xs underline-offset-2 hover:underline"
+            >
+              {leadId}
+            </Link>
+          </dd>
+        </div>
+      ) : null}
+      <div>
+        <dt className={AGENT_ACTION_TERM_CLASS}>Original agent draft</dt>
+        <dd className="mt-1 whitespace-pre-wrap break-words rounded-md bg-muted/50 p-3">
+          {originalDraft ?? "The original draft is unavailable."}
+        </dd>
+      </div>
+      {riskNotes.length > 0 ? (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Agent risk notes</dt>
+          <dd className="mt-1">
+            <ul className="list-disc space-y-1 pl-5 text-muted-foreground">
+              {riskNotes.map((note, index) => (
+                <li key={`${index}-${note.slice(0, 24)}`}>{note}</li>
+              ))}
+            </ul>
+          </dd>
+        </div>
+      ) : null}
+      {confidence !== null ? (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Draft confidence</dt>
+          <dd className="mt-1">{Math.round(confidence * 100)}%</dd>
+        </div>
+      ) : null}
+      <div>
+        <dt className={AGENT_ACTION_TERM_CLASS}>Governed proposal</dt>
+        <dd className="mt-1 font-mono text-xs">{proposalId ?? "Not recorded"}</dd>
+      </div>
+      <div>
+        <dt className={AGENT_ACTION_TERM_CLASS}>Attempt</dt>
+        <dd className="mt-1 font-mono text-xs">{attemptId ?? "Not recorded"}</dd>
+      </div>
+      {approved ? (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Final draft</dt>
+          <dd className="mt-1 whitespace-pre-wrap break-words rounded-md bg-muted/50 p-3">
+            {review?.finalDraftMessage ?? "No final draft was recorded."}
+          </dd>
+          <dd className="mt-1 text-xs text-muted-foreground">
+            {review?.finalDraftEdited === true
+              ? "Edited by the reviewer."
+              : review?.finalDraftEdited === false
+                ? "Accepted unchanged."
+                : "Recorded on the agent run."}
+          </dd>
+        </div>
+      ) : canEdit ? (
+        <div className="space-y-2">
+          <dt className={AGENT_ACTION_TERM_CLASS}>
+            <label htmlFor="final-reply-draft">Final reply draft</label>
+          </dt>
+          <dd>
+            <Textarea
+              id="final-reply-draft"
+              aria-label="Final reply draft"
+              value={finalDraft}
+              onChange={(event) => onFinalDraftChange(event.target.value)}
+              maxLength={REPLY_DRAFT_MAX_LENGTH}
+              disabled={disabled}
+              className="min-h-40 text-sm"
+            />
+            <p className="mt-2 text-xs text-muted-foreground">
+              Approving records this draft on the agent run. ClientOps does not send it and creates
+              no manual-send handoff.
+            </p>
+          </dd>
+        </div>
+      ) : (
+        <div>
+          <dt className={AGENT_ACTION_TERM_CLASS}>Final draft</dt>
+          <dd className="mt-1 text-sm text-muted-foreground">
+            A final draft is recorded only when this review is approved.
+          </dd>
+        </div>
+      )}
     </dl>
   );
 }
@@ -431,6 +598,7 @@ function ApprovalsInbox() {
   const historyListId = useId();
   const [reason, setReason] = useState("");
   const [manualReference, setManualReference] = useState("");
+  const [finalDraft, setFinalDraft] = useState("");
   const [bulk, setBulk] = useState<Set<string>>(new Set());
   const bulkOperation = useBulkOperation("clientops:bulk:approvals", async (result) => {
     setBulk((current) => new Set(remainingBulkSelection(Array.from(current), result)));
@@ -579,6 +747,27 @@ function ApprovalsInbox() {
     enabled: selected?.approval_type === "message_send" && selected.status === "approved",
   });
 
+  const replyDraftQuery = useQuery({
+    ...routeQueryOptions({
+      queryKey: [...crmQueryKeys.approvals.all(), "reply-draft-review", selected?.id],
+      queryFn: () => getReplyDraftReviewFn({ data: { id: selected!.id } }),
+    }),
+    enabled: selected?.approval_type === "reply_draft_review",
+  });
+  const replyDraftOriginal =
+    replyDraftQuery.data?.originalDraftMessage ??
+    parseReplyDraftReviewContext(selected?.context_data).originalDraftMessage ??
+    "";
+  // The editor starts from the agent's own text; loading the authorized evidence later replaces
+  // that fallback without overwriting nothing the reviewer has typed (same value, same state).
+  useEffect(() => {
+    if (selected?.approval_type !== "reply_draft_review") {
+      setFinalDraft("");
+      return;
+    }
+    setFinalDraft(replyDraftOriginal);
+  }, [selected?.id, selected?.approval_type, replyDraftOriginal]);
+
   /**
    * Selecting is separate from opening the sheet on purpose.
    *
@@ -591,6 +780,7 @@ function ApprovalsInbox() {
     setSelectedId(id);
     setReason("");
     setManualReference("");
+    setFinalDraft("");
   };
   const openApprovalPanel = (id: string) => {
     selectApproval(id);
@@ -648,6 +838,12 @@ function ApprovalsInbox() {
       record: approval,
       decision,
       notes: reason,
+      // Only an approval of a governed draft review carries the reviewer's final text; every
+      // other decision omits the field entirely so the command never sees it.
+      finalDraftMessage:
+        decision === "approved" && approval.approval_type === "reply_draft_review"
+          ? finalDraft
+          : undefined,
       availability: {
         blockedReason:
           (decision === "escalated" ? approval.can_request_changes : approval.can_decide) === true
@@ -676,9 +872,11 @@ function ApprovalsInbox() {
                   ? "Quote approved. Issuance is a separate step."
                   : approval.approval_type === "message_send"
                     ? "Draft approved; awaiting manual send"
-                    : approval.approval_type === "agent_action"
-                      ? "Proposal approved; execution recorded"
-                      : "Approval recorded"
+                    : approval.approval_type === "reply_draft_review"
+                      ? "Final draft recorded; nothing was sent"
+                      : approval.approval_type === "agent_action"
+                        ? "Proposal approved; execution recorded"
+                        : "Approval recorded"
                 : decision === "rejected"
                   ? "Approval rejected"
                   : "Changes requested",
@@ -920,7 +1118,8 @@ function ApprovalsInbox() {
         id: "summary",
         title: "What the agent proposes",
         content:
-          approval.approval_type === "agent_action" ? (
+          approval.approval_type === "agent_action" ||
+          approval.approval_type === "reply_draft_review" ? (
             <div className="space-y-2">
               <p className="text-sm">{approval.context_summary ?? "No summary provided"}</p>
               <p className="text-sm text-muted-foreground">
@@ -982,9 +1181,22 @@ function ApprovalsInbox() {
         : []),
       {
         id: "payload",
-        title: approval.approval_type === "agent_action" ? "Proposal details" : "Payload",
+        title:
+          approval.approval_type === "agent_action"
+            ? "Proposal details"
+            : approval.approval_type === "reply_draft_review"
+              ? "Draft review details"
+              : "Payload",
         content:
-          approval.approval_type === "agent_action" ? (
+          approval.approval_type === "reply_draft_review" ? (
+            <ReplyDraftReviewDetails
+              approval={approval}
+              review={replyDraftQuery.data ?? null}
+              finalDraft={finalDraft}
+              onFinalDraftChange={setFinalDraft}
+              disabled={isBusy}
+            />
+          ) : approval.approval_type === "agent_action" ? (
             approval.context_data ? (
               <AgentActionProposalDetails approval={approval} />
             ) : (

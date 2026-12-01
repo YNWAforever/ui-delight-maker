@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { QUOTATION_TERMS_MAX_LENGTH } from "@/lib/quote-business-units";
+import { REPLY_DRAFT_MAX_LENGTH } from "@/lib/reply-draft-review";
 
 export const UuidSchema = z.uuid();
 
@@ -71,6 +72,7 @@ export const ApprovalQueuePageSchema = z.strictObject({
       "forecast_review",
       "cs_risk_review",
       "agent_action",
+      "reply_draft_review",
     ])
     .optional(),
   cursor: z.string().max(2048).optional(),
@@ -196,6 +198,11 @@ export const ApprovalDecisionSchema = z.strictObject({
   id: UuidSchema,
   decision: z.enum(["approved", "rejected", "escalated"]),
   notes: NotesSchema.optional(),
+  /**
+   * The reviewer's edited reply draft. Only an approved `reply_draft_review` accepts it; the
+   * decision command rejects it for every other approval type and for a rejection.
+   */
+  finalDraftMessage: z.string().trim().min(1).max(REPLY_DRAFT_MAX_LENGTH).optional(),
   expectedVersion: z.number().int().nonnegative().optional(),
   idempotencyKey: UuidSchema.optional(),
 });

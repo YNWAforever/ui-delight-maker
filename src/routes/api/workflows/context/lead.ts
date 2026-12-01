@@ -21,6 +21,8 @@ export const Route = createFileRoute("/api/workflows/context/lead")({
           const context = await getLeadWorkflowContext({
             leadId: payload.lead_id,
             agentRunId: payload.agent_run_id,
+            ...(payload.attempt_id !== undefined ? { attemptId: payload.attempt_id } : {}),
+            ...(payload.workflow_type !== undefined ? { workflowType: payload.workflow_type } : {}),
           });
 
           return Response.json(context);

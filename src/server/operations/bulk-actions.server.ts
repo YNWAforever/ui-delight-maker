@@ -27,6 +27,13 @@ type VersionedRow = {
 };
 type PersonRow = { id: string; name: string | null; status: string };
 
+function requiresIndividualReview(row: VersionedRow) {
+  return (
+    row.approval_type === "reply_draft_review" ||
+    (row.approval_type === "agent_action" && row.context_data?.action === "propose_agent_dispatch")
+  );
+}
+
 function category(
   action: BulkAction,
 ): "task" | "lead" | "approval" | "team" | "job_sheet" | "job_sheet_portion" | null {
@@ -152,6 +159,9 @@ export const productionBulkHandler: BulkActionHandler = {
     } catch {
       return { eligible: false, summary: null, version: row.row_version, status: "forbidden" };
     }
+    if (action.type === "approval.decide" && requiresIndividualReview(row)) {
+      return { eligible: false, summary: null, version: row.row_version, status: "forbidden" };
+    }
     if (category(action) === "approval" && row.status !== "pending" && row.status !== "escalated") {
       return { eligible: false, summary: null, version: row.row_version, status: "stale" };
     }
@@ -224,6 +234,14 @@ export const productionBulkHandler: BulkActionHandler = {
       throw new BulkItemError("stale", "STALE", "Item changed since preview", false);
     }
     await assertAllowed(context, action, id);
+    if (action.type === "approval.decide" && requiresIndividualReview(row)) {
+      throw new BulkItemError(
+        "forbidden",
+        "INDIVIDUAL_REVIEW",
+        "Open this draft in Approvals for individual review",
+        false,
+      );
+    }
     if (action.type === "task.assign" || action.type === "lead.assign") {
       const active = await queryOne<{ id: string }>(
         "select id from profiles where id=$1 and status='active'",

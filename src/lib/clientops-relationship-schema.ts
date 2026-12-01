@@ -39,6 +39,7 @@ export const CLIENTOPS_MIGRATION_PATHS = [
   "neon/migrations/032_approval_sla_escalation.sql",
   "neon/migrations/033_commercial_document_fields.sql",
   "neon/migrations/034_mcp_credential_attribution.sql",
+  "neon/migrations/035_governed_reply_dispatch.sql",
 ] as const;
 
 export const CLIENTOPS_REQUIRED_TABLES = [
@@ -91,6 +92,7 @@ export const CLIENTOPS_REQUIRED_TABLES = [
   "admin_audit_logs",
   "command_receipts",
   "approval_message_handoffs",
+  "governed_reply_dispatches",
   "bulk_operations",
   "bulk_operation_items",
   "retention_sweeps",

@@ -7,6 +7,7 @@ import {
   AGENT_ACTION_REFERENCE_MAX_LENGTH,
   AGENT_ACTION_REFERENCE_MIN_LENGTH,
   AGENT_ACTION_TOKEN_NAME_MAX_LENGTH,
+  GOVERNED_REPLY_WORKFLOW_TYPE,
   isAgentActionType,
   normalizeAgentActionOccurredAt,
   type AgentActionProposalInput,
@@ -14,7 +15,11 @@ import {
 } from "@/lib/agent-actions";
 import { AdminError } from "@/lib/admin/errors";
 import type { HumanApproval } from "@/lib/types";
-import { requireCapability, type RequestAuthorization } from "@/server/auth/authorization.server";
+import {
+  requireCapability,
+  requireResolvedCapability,
+  type RequestAuthorization,
+} from "@/server/auth/authorization.server";
 import { transaction, type Queryable } from "@/server/db/neon.server";
 import { createActivityLog } from "@/server/repositories/activity-logs";
 import { createApproval } from "@/server/repositories/approvals";
@@ -22,14 +27,16 @@ import {
   findOpenAgentActionProposalByKey,
   isApprovalUuid,
   isUniqueViolation,
+  loadLeadDispatchTargetForUpdate,
   loadMessageSendTargetForUpdate,
   loadTouchpointClientTargetForUpdate,
   type TouchpointClientTargetFailure,
 } from "@/server/repositories/agent-action-proposals";
+import { isGovernedReplyEnabled } from "@/server/workflows/governed-reply-config.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 
-/** Longest client name / note quote kept in the queue summary; the full text is in the payload. */
-const SUMMARY_CLIENT_NAME_MAX_LENGTH = 80;
+/** Longest entity name / text quote kept in the queue summary; the full value is in the payload. */
+const SUMMARY_NAME_MAX_LENGTH = 80;
 const SUMMARY_NOTE_MAX_LENGTH = 140;
 
 /** The verified credential evidence, common to every action. */
@@ -52,7 +59,16 @@ type ValidatedTouchpointNoteProposal = ValidatedProposalEvidence & {
   occurredAt: string;
 };
 
-type ValidatedProposal = ValidatedMessageSendProposal | ValidatedTouchpointNoteProposal;
+type ValidatedAgentDispatchProposal = ValidatedProposalEvidence & {
+  action: "propose_agent_dispatch";
+  leadId: string;
+  workflowType: typeof GOVERNED_REPLY_WORKFLOW_TYPE;
+};
+
+type ValidatedProposal =
+  | ValidatedMessageSendProposal
+  | ValidatedTouchpointNoteProposal
+  | ValidatedAgentDispatchProposal;
 
 /**
  * Input validation is deliberately here, not only at the MCP schema: the command is the
@@ -117,6 +133,23 @@ function validateProposalInput(input: AgentActionProposalInput): ValidatedPropos
         throw new AdminError("VALIDATION_FAILED", "A valid occurred-at date is required");
       }
       return { action: input.action, clientId, note, occurredAt, ...evidence };
+    }
+    case "propose_agent_dispatch": {
+      const leadId = input.leadId.trim();
+      if (!isApprovalUuid(leadId)) {
+        throw new AdminError("VALIDATION_FAILED", "A valid lead is required");
+      }
+      // The action is single-workflow by construction: anything else is a bad caller, not a
+      // request to dispatch a different agent.
+      if (input.workflowType !== GOVERNED_REPLY_WORKFLOW_TYPE) {
+        throw new AdminError("VALIDATION_FAILED", "Unsupported governed workflow");
+      }
+      return {
+        action: input.action,
+        leadId,
+        workflowType: GOVERNED_REPLY_WORKFLOW_TYPE,
+        ...evidence,
+      };
     }
   }
 }
@@ -320,7 +353,7 @@ async function proposeTouchpointNote(
       token_name: validated.tokenName,
     },
     contextSummary:
-      `Log a touchpoint note on client "${summarizeText(lookup.target.clientName, SUMMARY_CLIENT_NAME_MAX_LENGTH)}" ` +
+      `Log a touchpoint note on client "${summarizeText(lookup.target.clientName, SUMMARY_NAME_MAX_LENGTH)}" ` +
       `proposed by MCP token "${validated.tokenName}": ` +
       `"${summarizeText(validated.note, SUMMARY_NOTE_MAX_LENGTH)}"`,
   });
@@ -350,6 +383,115 @@ async function proposeTouchpointNote(
 }
 
 /**
+ * `propose_agent_dispatch`: a different authorised person decides whether the governed
+ * `draft_reply` run may be dispatched for this lead.
+ *
+ * Creation is gated by the shared governed-reply switch and by the same `agents.run` capability
+ * the UI's reply-draft trigger applies (`requireCapability("agents.run", {resourceType:"lead"})`),
+ * so lead ownership follows the existing agents.run ownership policy and nothing here invents a
+ * second one. The lead row is re-read and locked so a deleted lead cannot be proposed. Nothing is
+ * dispatched in this command: the run starts only when a person approves, inside the decision
+ * transaction.
+ */
+async function proposeAgentDispatch(
+  context: RequestAuthorization,
+  db: Queryable,
+  validated: ValidatedAgentDispatchProposal,
+): Promise<{ result: AgentActionProposalResult }> {
+  if (!isGovernedReplyEnabled()) {
+    throw new AdminError("FORBIDDEN", "Governed reply dispatch is not enabled");
+  }
+
+  // The owner is read under the same row lock the proposal is built on. Authorizing against an
+  // unlocked lookup would let a lead reassigned in between be proposed by its previous owner;
+  // `requireResolvedCapability` evaluates the policy with this locked owner and spends no second
+  // ownership query. The lock is released with the transaction when anything below throws.
+  const lookup = await loadLeadDispatchTargetForUpdate(db, validated.leadId);
+  if (lookup.kind !== "ready") {
+    throw new AdminError("VALIDATION_FAILED", "The lead does not exist");
+  }
+  requireResolvedCapability(
+    context,
+    "agents.run",
+    lookup.target.assignedToProfileId
+      ? {
+          resourceType: "lead",
+          resourceId: lookup.target.leadId,
+          ownerProfileId: lookup.target.assignedToProfileId,
+        }
+      : { resourceType: "lead", resourceId: lookup.target.leadId },
+  );
+
+  const proposalKey = `${validated.tokenId}:${validated.idempotencyKey}`;
+  const insertion = await insertProposalOrReturnOpen(db, {
+    actorProfileId: context.actor.profileId,
+    proposalKey,
+    contextData: {
+      action: validated.action,
+      lead_id: lookup.target.leadId,
+      workflow_type: validated.workflowType,
+      proposal_key: proposalKey,
+      proposed_by_profile_id: context.actor.profileId,
+      proposed_by_token_id: validated.tokenId,
+      token_name: validated.tokenName,
+    },
+    contextSummary:
+      `Dispatch the draft_reply agent for lead "${summarizeText(lookup.target.companyName, SUMMARY_NAME_MAX_LENGTH)}" ` +
+      `proposed by MCP token "${validated.tokenName}"`,
+  });
+
+  if (!insertion.replayedOpenProposal) {
+    await createActivityLog(
+      {
+        actor_type: "agent",
+        actor_id: validated.tokenId,
+        actor_name: validated.tokenName,
+        action: "propose agent dispatch",
+        object_type: "approval",
+        object_id: insertion.approval.id,
+        diff_data: {
+          approval_id: insertion.approval.id,
+          lead_id: lookup.target.leadId,
+          workflow_type: validated.workflowType,
+          action: validated.action,
+          proposal_key: proposalKey,
+        },
+      },
+      db,
+    );
+  }
+
+  return { result: proposalResult(insertion.approval, null) };
+}
+
+/** The action-specific fields a replayed receipt must match, so two intents never share a key. */
+function proposalReceiptPayload(validated: ValidatedProposal): Record<string, unknown> {
+  switch (validated.action) {
+    case "record_manual_message_sent":
+      return {
+        action: validated.action,
+        targetApprovalId: validated.targetApprovalId,
+        reference: validated.reference,
+        tokenId: validated.tokenId,
+      };
+    case "propose_touchpoint_note":
+      return {
+        action: validated.action,
+        clientId: validated.clientId,
+        note: validated.note,
+        occurredAt: validated.occurredAt,
+        tokenId: validated.tokenId,
+      };
+    case "propose_agent_dispatch":
+      return {
+        action: validated.action,
+        leadId: validated.leadId,
+        workflowType: validated.workflowType,
+        tokenId: validated.tokenId,
+      };
+  }
+}
+/**
  * Create a pending human approval for one supervised agent action (docs/ai/mcp-write-proposals.md).
  *
  * One transaction: receipt, capability re-check, target validation, approval insert, audit. The
@@ -369,28 +511,16 @@ export async function proposeAgentActionCommand(
       scope: "agent.proposal",
       actorId: context.actor.profileId,
       idempotencyKey: validated.idempotencyKey,
-      payload:
-        validated.action === "record_manual_message_sent"
-          ? {
-              action: validated.action,
-              targetApprovalId: validated.targetApprovalId,
-              reference: validated.reference,
-              tokenId: validated.tokenId,
-            }
-          : {
-              action: validated.action,
-              clientId: validated.clientId,
-              note: validated.note,
-              occurredAt: validated.occurredAt,
-              tokenId: validated.tokenId,
-            },
+      payload: proposalReceiptPayload(validated),
     });
     if (claim.kind === "replay") return claim.result;
 
     const { result } =
       validated.action === "record_manual_message_sent"
         ? await proposeManualMessageSend(context, db, validated)
-        : await proposeTouchpointNote(context, db, validated);
+        : validated.action === "propose_touchpoint_note"
+          ? await proposeTouchpointNote(context, db, validated)
+          : await proposeAgentDispatch(context, db, validated);
 
     await completeCommandReceipt(db, claim.id, result);
     return result;

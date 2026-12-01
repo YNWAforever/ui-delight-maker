@@ -356,7 +356,8 @@ export async function createApproval(
       | "discount"
       | "qualification_review"
       | "cs_risk_review"
-      | "agent_action";
+      | "agent_action"
+      | "reply_draft_review";
     requested_by?: string | null;
     /** Server-recorded proposer profile for agent actions; unrelated to `requested_by`. */
     requested_by_profile_id?: string | null;
@@ -414,6 +415,12 @@ export type ApprovalDecisionWrite = {
   id: string;
   decision: "approved" | "rejected" | "escalated";
   notes?: string;
+  /**
+   * The reviewer's final reply draft for an approved `reply_draft_review`. The decision command
+   * rejects it for every other approval type or decision, so an old caller that never sends it
+   * keeps replaying exactly as before.
+   */
+  finalDraftMessage?: string;
   expectedVersion?: number;
 };
 

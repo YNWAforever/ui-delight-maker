@@ -1,4 +1,5 @@
 import { AdminError } from "@/lib/admin/errors";
+import { hasGovernedReplyMarker } from "@/lib/workflows/governed-reply";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { AgentRun, HumanApproval } from "@/lib/types";
 import { AGENT_RUN_STUCK_MINUTES } from "@/lib/agents";
@@ -213,6 +214,13 @@ export async function recoverAgentRunInTransaction(
   if (!run || (run.status !== "running" && run.status !== "waiting_approval")) {
     throw new AdminError("CONFLICT", "Agent run is no longer active");
   }
+  const governed = hasGovernedReplyMarker(run.input_data);
+  if (governed && input.action === "retry") {
+    throw new AdminError("CONFLICT", "A fresh sandbox draft requires a new proposal and approval");
+  }
+  if (governed && run.status === "waiting_approval" && !approval) {
+    throw new AdminError("CONFLICT", "The draft reached review during recovery. Refresh the run.");
+  }
   if (approval && run.status !== "waiting_approval") {
     throw new AdminError("CONFLICT", "Approval and agent run state disagree");
   }
@@ -249,6 +257,13 @@ export async function recoverAgentRunInTransaction(
     )
   ).rows[0];
   if (!updated) throw new AdminError("CONFLICT", "Agent run changed during recovery");
+  if (governed) {
+    await db.query(
+      `update governed_reply_dispatches set state='closed',updated_at=clock_timestamp()
+      where agent_run_id=$1 and state <> 'received'`,
+      [run.id],
+    );
+  }
   if (approval) {
     const closed = (
       await db.query<HumanApproval>(

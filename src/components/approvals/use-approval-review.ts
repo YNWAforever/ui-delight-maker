@@ -10,6 +10,11 @@ import { AdminError, type AdminErrorCode } from "@/lib/admin/errors";
 import { toSafeErrorMessage } from "@/lib/errors";
 import { crmQueryKeys } from "@/lib/query-keys";
 import { getOperationalMutationKeys } from "@/lib/operational-invalidation";
+import {
+  normalizeReplyDraft,
+  parseReplyDraftReviewContext,
+  REPLY_DRAFT_MAX_LENGTH,
+} from "@/lib/reply-draft-review";
 import { decideApproval, getApprovalDetailFn } from "@/server-functions/approvals";
 import { approveQuote, rejectQuote } from "@/server-functions/quotes";
 
@@ -25,6 +30,8 @@ export type ReviewIntent = {
   record: ApprovalReviewRecord;
   decision: "approved" | "rejected" | "escalated";
   notes?: string;
+  /** The reviewer's edited draft; only an approved `reply_draft_review` sends it. */
+  finalDraftMessage?: string;
   availability: { blockedReason: string | null };
 };
 export type ReviewOutcome =
@@ -166,10 +173,28 @@ export function useApprovalReview(surface: ReviewSurface) {
         kind: "blocked",
         reason: "This quote-send approval is missing a valid quote reference. Refresh the request.",
       };
+    // A governed reply draft is decided as a draft: approving needs the final text (the
+    // reviewer's edit, defaulting to an unchanged agent draft). Nothing is sent or handed off.
+    let finalDraftMessage: string | undefined;
+    if (record.approval_type === "reply_draft_review" && decision === "approved") {
+      const original = parseReplyDraftReviewContext(record.context_data).originalDraftMessage;
+      const requested = (intent.finalDraftMessage ?? original ?? "").trim();
+      if (requested.length === 0)
+        return { kind: "blocked", reason: "Enter the final reply draft before approving." };
+      if (requested.length > REPLY_DRAFT_MAX_LENGTH)
+        return {
+          kind: "blocked",
+          reason: `The final reply draft must be at most ${REPLY_DRAFT_MAX_LENGTH} characters.`,
+        };
+      finalDraftMessage = normalizeReplyDraft(requested) ?? undefined;
+      if (!finalDraftMessage)
+        return { kind: "blocked", reason: "The final reply draft is not usable." };
+    }
     const fingerprint = JSON.stringify({
       id: record.id,
       decision,
       notes,
+      finalDraftMessage: finalDraftMessage ?? null,
       expectedVersion: record.row_version,
       quoteId,
     });
@@ -320,6 +345,7 @@ export function useApprovalReview(surface: ReviewSurface) {
           expectedVersion: record.row_version,
           idempotencyKey: attempt.key,
           notes,
+          ...(finalDraftMessage ? { finalDraftMessage } : {}),
         };
         let value: ApprovalReviewRecord;
         if (quote && quoteId && decision !== "escalated") {

@@ -31,7 +31,9 @@ function isValidContextRequestPayload(value: unknown): value is WorkflowContextR
     typeof payload.lead_id === "string" &&
     payload.lead_id.length > 0 &&
     typeof payload.agent_run_id === "string" &&
-    payload.agent_run_id.length > 0
+    payload.agent_run_id.length > 0 &&
+    (payload.workflow_type === undefined || typeof payload.workflow_type === "string") &&
+    (payload.attempt_id === undefined || typeof payload.attempt_id === "string")
   );
 }
 
@@ -60,6 +62,9 @@ export function getWorkflowContextErrorResponse(error: unknown) {
     return new Response(error.message, { status: 404 });
   }
 
+  if (error.message === "Draft attempt is unavailable") {
+    return new Response(error.message, { status: 409 });
+  }
   if (error.message === "Agent run does not belong to lead") {
     return new Response(error.message, { status: 400 });
   }

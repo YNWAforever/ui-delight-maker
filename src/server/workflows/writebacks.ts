@@ -29,9 +29,13 @@ import {
   type AIExecutionProvenance,
 } from "@/lib/workflows/provenance";
 import type { AgentRun } from "@/lib/types";
+import { readGovernedReplyRunMarker } from "@/lib/reply-draft-review";
+import { hasGovernedReplyMarker } from "@/lib/workflows/governed-reply";
 import { AdminError } from "@/lib/admin/errors";
 import { transaction, type Queryable } from "@/server/db/neon.server";
 import { normalizeAIUsage } from "@/server/workflows/ai-invocation.server";
+import { isGovernedReplyEnabled } from "./governed-reply-config.server";
+import { acknowledgeGovernedReplyCallback } from "./governed-reply-dispatch.server";
 import { n8nTraceArguments, recordN8nTrace } from "./n8n-trace.server";
 import { loadAgentPolicies } from "@/server/repositories/agent-policy";
 import { createActivityLog } from "@/server/repositories/activity-logs";
@@ -125,6 +129,45 @@ function assertCallbackBinding(
   if (run.status === "failed") throw new CallbackBindingError("Agent run is no longer active");
 }
 
+/**
+ * Governed reply callbacks are bound harder than legacy ones.
+ *
+ * The run must have been created from a verified proposal, so its `governed_reply_proposal_id`
+ * must be a real UUID (a present-but-malformed marker fails closed instead of falling back to
+ * legacy handling), the callback must name `draft_reply` explicitly, and it must carry the exact
+ * DB-generated attempt. A callback that merely happens to know the run id cannot steer another
+ * attempt's draft into a review. Returns the proposal id for governed runs, null for legacy ones.
+ */
+function assertGovernedReplyCallback(
+  run: AgentRun,
+  workflow: AgentWorkflowType,
+  payload: { workflow_type?: string; attempt_id?: string },
+): { proposalId: string; attemptId: string } | null {
+  if (!hasGovernedReplyMarker(run.input_data)) return null;
+  const marker = readGovernedReplyRunMarker(run.input_data);
+  if (marker.kind !== "governed") {
+    throw new CallbackBindingError("Agent run has an invalid governed reply marker");
+  }
+  if (workflow !== "draft_reply") {
+    throw new CallbackBindingError("Agent run does not belong to this workflow");
+  }
+  if (payload.workflow_type === undefined) {
+    throw new CallbackBindingError("A governed callback must name its workflow");
+  }
+  const attemptId = typeof run.attempt_id === "string" ? run.attempt_id : "";
+  if (!payload.attempt_id || !attemptId || payload.attempt_id !== attemptId) {
+    throw new CallbackBindingError("Callback does not belong to this attempt");
+  }
+  // The sandbox switch alone governs whether this callback may consume work. When it is off
+  // (production or a disabled preview) the delivery stays outstanding for an operator instead
+  // of being acknowledged or turned into a review. A missing webhook URL later does not change
+  // that: an already-dispatched callback is still admissible while the sandbox remains enabled.
+  if (!isGovernedReplyEnabled()) {
+    throw new CallbackBindingError("Sandbox reply dispatch is unavailable");
+  }
+  return { proposalId: marker.proposalId, attemptId };
+}
+
 function writebackTelemetry(payload: {
   execution_metadata?: AIExecutionProvenance;
   usage?: import("@/lib/workflows/types").ProviderUsage;
@@ -168,6 +211,7 @@ async function withInvalidOutputReceipt<T>(
       if (!boundRun) throw new Error("Agent run not found");
       assertAgentRunSubject(boundRun, subject.type, subject.id);
       assertCallbackIdentity(boundRun, workflow, payload);
+      assertGovernedReplyCallback(boundRun, workflow, payload);
       traceArgs = n8nTraceArguments(workflow, boundRun.id, {
         [`${subject.type}_id`]: boundRun.subject_id,
         attempt_id: boundRun.attempt_id,
@@ -182,10 +226,17 @@ async function withInvalidOutputReceipt<T>(
         if (!run) throw new Error("Agent run not found");
         assertAgentRunSubject(run, subject.type, subject.id);
         assertCallbackIdentity(run, workflow, payload);
+        const governed = assertGovernedReplyCallback(run, workflow, payload);
         if (run.status === "failed" && run.outcome_code === "invalid_output")
           return { ok: false as const, error };
         if (run.status !== "running")
           throw new CallbackBindingError("Agent run is no longer active");
+        // A correctly bound invalid output is a terminal delivery for a governed run: mark the
+        // dispatch received in this same transaction so it cannot be re-delivered or closed as a
+        // silent failure. Legacy runs have no dispatch receipt to update.
+        if (governed) {
+          await acknowledgeGovernedReplyCallback(db, run.id, governed.attemptId);
+        }
         await updateAgentRunResult(
           run.id,
           {
@@ -430,6 +481,9 @@ export async function writeReplyDraftResult(payload: ReplyDraftWritebackPayload)
       await assertLeadExists(payload.lead_id, db);
       assertAgentRunSubject(agentRun, "lead", payload.lead_id);
       assertCallbackBinding(agentRun, "draft_reply", payload);
+      // A governed run keeps the stricter binding enforced by the callback wrapper; recomputing
+      // it here keeps this writer correct if it is ever called through another path.
+      const governed = assertGovernedReplyCallback(agentRun, "draft_reply", payload);
 
       if (agentRun.status === "waiting_approval" || agentRun.status === "completed") {
         const approvalId = getExistingApprovalId(agentRun.output_data);
@@ -439,26 +493,46 @@ export async function writeReplyDraftResult(payload: ReplyDraftWritebackPayload)
       }
 
       payload = parseAIOutput(replyDraftWritebackSchema, payload);
-      // This writeback has no condition of its own — a reply draft is never sent unreviewed —
-      // so the effective policy is the whole decision.
+      // A governed reply is always a human, draft-only review: policy may allow other draft
+      // replies to complete without review, but it can never bypass this one. Legacy
+      // `draft_reply` runs keep the policy gate and the manual-send representation.
       const policies = await loadAgentPolicies();
-      const approval = agentParksForApproval("draft_reply", policies)
+      const approval = governed
         ? await createApproval(
             {
               agent_run_id: payload.agent_run_id,
-              approval_type: "message_send",
+              approval_type: "reply_draft_review",
               requested_by: "Reply Draft Agent",
               context_data: {
                 lead_id: payload.lead_id,
                 draft_message: payload.draft_message,
                 confidence_score: payload.confidence_score,
                 risk_notes: payload.risk_notes ?? [],
+                governed_reply_proposal_id: governed.proposalId,
+                attempt_id: governed.attemptId,
+                context_summary: payload.context_summary,
               },
               context_summary: payload.context_summary,
             },
             db,
           )
-        : null;
+        : agentParksForApproval("draft_reply", policies)
+          ? await createApproval(
+              {
+                agent_run_id: payload.agent_run_id,
+                approval_type: "message_send",
+                requested_by: "Reply Draft Agent",
+                context_data: {
+                  lead_id: payload.lead_id,
+                  draft_message: payload.draft_message,
+                  confidence_score: payload.confidence_score,
+                  risk_notes: payload.risk_notes ?? [],
+                },
+                context_summary: payload.context_summary,
+              },
+              db,
+            )
+          : null;
 
       // Forwarded, not measured. No n8n workflow sends these yet, so they stay null - the
       // Duration and Tokens columns already render "-" for null, and nothing claims
@@ -471,6 +545,12 @@ export async function writeReplyDraftResult(payload: ReplyDraftWritebackPayload)
             approval_id: approval?.id ?? null,
             draft_message: payload.draft_message,
             risk_notes: payload.risk_notes ?? [],
+            ...(governed
+              ? {
+                  governed_reply_proposal_id: governed.proposalId,
+                  attempt_id: governed.attemptId,
+                }
+              : {}),
           },
           output_summary: payload.context_summary,
           confidence_score: payload.confidence_score,
@@ -488,10 +568,25 @@ export async function writeReplyDraftResult(payload: ReplyDraftWritebackPayload)
           action: approval ? "drafted reply for review" : "drafted reply",
           object_type: "lead",
           object_id: payload.lead_id,
-          diff_data: { approval_id: approval?.id ?? null },
+          diff_data: {
+            approval_id: approval?.id ?? null,
+            ...(governed
+              ? {
+                  governed_reply_proposal_id: governed.proposalId,
+                  attempt_id: governed.attemptId,
+                }
+              : {}),
+          },
         },
         db,
       );
+
+      // First committed result for a governed delivery: mark its dispatch received in this same
+      // transaction. Replays returned above never reach this, so an already committed review can
+      // never be re-acknowledged.
+      if (governed) {
+        await acknowledgeGovernedReplyCallback(db, agentRun.id, governed.attemptId);
+      }
 
       return approval?.id ?? null;
     },

@@ -2,7 +2,7 @@
 import { fireEvent, render, screen, cleanup } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getAgentRunDetailRead } from "@/server-functions/agent-runs";
+import { getAgentRunDetailRead, resumeQueuedReply } from "@/server-functions/agent-runs";
 import { crmQueryKeys } from "@/lib/query-keys";
 import type {
   AgentRunDetailInput,
@@ -10,7 +10,10 @@ import type {
   AgentTraceEvent,
 } from "@/lib/agent-run-detail";
 import { AgentRunDetails, AgentRunDetailPanel } from "../run-detail-panel";
-vi.mock("@/server-functions/agent-runs", () => ({ getAgentRunDetailRead: vi.fn() }));
+vi.mock("@/server-functions/agent-runs", () => ({
+  getAgentRunDetailRead: vi.fn(),
+  resumeQueuedReply: vi.fn(),
+}));
 const runId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const actorId = "reader";
 function event(id = "trace-one"): AgentTraceEvent {
@@ -77,6 +80,24 @@ describe("operator run evidence", () => {
     expect(screen.getByText("a".repeat(64))).toBeTruthy();
     expect(screen.getByText(/Callback rows count delivery attempts/)).toBeTruthy();
     expect(getAgentRunDetailRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("dispatches a queued approval from run evidence and then removes its action", async () => {
+    const proposalId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const queued = result();
+    const accepted = result();
+    Object.assign(queued.run, {
+      reply_dispatch_state: "queued",
+      resume_reply_proposal_id: proposalId,
+    });
+    accepted.run.reply_dispatch_state = "accepted";
+    vi.mocked(getAgentRunDetailRead).mockResolvedValueOnce(queued).mockResolvedValue(accepted);
+    vi.mocked(resumeQueuedReply).mockResolvedValue({ checked: true });
+    mount(<AgentRunDetailPanel runId={runId} actorId={actorId} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dispatch approved draft" }));
+    await screen.findByText("Worker accepted · awaiting callback");
+    expect(resumeQueuedReply).toHaveBeenCalledWith({ data: { proposalId } });
+    expect(screen.queryByRole("button", { name: "Dispatch approved draft" })).toBeNull();
   });
 
   it("preserves uncertain dispatch and legacy unknown outcomes", async () => {

@@ -25,6 +25,8 @@ const mocks = vi.hoisted(() => {
     createQuoteMock: vi.fn(),
     applyEngagementScoreMock: vi.fn(),
     upsertRelationshipSignalsMock: vi.fn(),
+    acknowledgeGovernedReplyCallbackMock: vi.fn(),
+    governedEnabledMock: vi.fn(),
   };
 });
 
@@ -66,6 +68,14 @@ vi.mock("@/server/repositories/accounts", () => ({
 
 vi.mock("@/server/repositories/relationship-signals", () => ({
   upsertRelationshipSignals: mocks.upsertRelationshipSignalsMock,
+}));
+
+vi.mock("@/server/workflows/governed-reply-config.server", () => ({
+  isGovernedReplyEnabled: mocks.governedEnabledMock,
+}));
+
+vi.mock("@/server/workflows/governed-reply-dispatch.server", () => ({
+  acknowledgeGovernedReplyCallback: mocks.acknowledgeGovernedReplyCallbackMock,
 }));
 
 import {
@@ -194,6 +204,181 @@ describe("workflow writebacks", () => {
       expect(mocks.updateAgentRunResultMock).not.toHaveBeenCalled();
     },
   );
+  const GOVERNED_PROPOSAL_ID = "25b00000-0000-4000-8000-000000000001";
+  const GOVERNED_ATTEMPT_ID = "25b00000-0000-4000-8000-000000000002";
+  function governedRun(overrides: Record<string, unknown> = {}) {
+    return {
+      id: "governed-run",
+      workflow_type: "draft_reply",
+      attempt_id: GOVERNED_ATTEMPT_ID,
+      subject_type: "lead",
+      subject_id: "governed-lead",
+      status: "running",
+      output_data: null,
+      input_data: {
+        lead_id: "governed-lead",
+        governed_reply_proposal_id: GOVERNED_PROPOSAL_ID,
+      },
+      ...overrides,
+    };
+  }
+  function governedPayload(overrides: Record<string, unknown> = {}) {
+    return {
+      lead_id: "governed-lead",
+      agent_run_id: "governed-run",
+      draft_message: "Synthetic governed draft",
+      context_summary: "Synthetic",
+      confidence_score: 0.8,
+      workflow_type: "draft_reply",
+      attempt_id: GOVERNED_ATTEMPT_ID,
+      ...overrides,
+    };
+  }
+
+  it("requires a governed reply callback to name its workflow explicitly", async () => {
+    mocks.getAgentRunForUpdateMock.mockResolvedValue(governedRun());
+
+    await expect(
+      writeReplyDraftResult(governedPayload({ workflow_type: undefined }) as never),
+    ).rejects.toThrow("workflow");
+    expect(mocks.createApprovalMock).not.toHaveBeenCalled();
+    expect(mocks.updateAgentRunResultMock).not.toHaveBeenCalled();
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a governed reply callback for another attempt", async () => {
+    mocks.getAgentRunForUpdateMock.mockResolvedValue(governedRun());
+
+    await expect(
+      writeReplyDraftResult(governedPayload({ attempt_id: "another-attempt" }) as never),
+    ).rejects.toThrow("attempt");
+    expect(mocks.createApprovalMock).not.toHaveBeenCalled();
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on a present but malformed governed marker", async () => {
+    mocks.getAgentRunForUpdateMock.mockResolvedValue(
+      governedRun({
+        input_data: {
+          lead_id: "governed-lead",
+          governed_reply_proposal_id: "not-a-uuid",
+        },
+      }),
+    );
+
+    await expect(writeReplyDraftResult(governedPayload() as never)).rejects.toThrow("marker");
+    expect(mocks.createApprovalMock).not.toHaveBeenCalled();
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a governed reply callback bound to another lead", async () => {
+    mocks.getAgentRunForUpdateMock.mockResolvedValue(governedRun());
+
+    await expect(
+      writeReplyDraftResult(governedPayload({ lead_id: "another-lead" }) as never),
+    ).rejects.toThrow("belong");
+    expect(mocks.createApprovalMock).not.toHaveBeenCalled();
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).not.toHaveBeenCalled();
+  });
+
+  it("always creates a reply draft review for a governed run and acknowledges once", async () => {
+    mocks.getAgentRunForUpdateMock.mockResolvedValue(governedRun());
+    mocks.createApprovalMock.mockResolvedValue({ id: "review-governed" });
+
+    await expect(writeReplyDraftResult(governedPayload() as never)).resolves.toBe(
+      "review-governed",
+    );
+
+    expect(mocks.createApprovalMock).toHaveBeenCalledTimes(1);
+    expect(mocks.createApprovalMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agent_run_id: "governed-run",
+        approval_type: "reply_draft_review",
+        requested_by: "Reply Draft Agent",
+        context_data: expect.objectContaining({
+          lead_id: "governed-lead",
+          draft_message: "Synthetic governed draft",
+          governed_reply_proposal_id: GOVERNED_PROPOSAL_ID,
+          attempt_id: GOVERNED_ATTEMPT_ID,
+        }),
+      }),
+      mocks.fakeDb,
+    );
+    expect(mocks.updateAgentRunResultMock).toHaveBeenCalledWith(
+      "governed-run",
+      expect.objectContaining({ status: "waiting_approval", human_review_required: true }),
+      mocks.fakeDb,
+    );
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).toHaveBeenCalledTimes(1);
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).toHaveBeenCalledWith(
+      mocks.fakeDb,
+      "governed-run",
+      GOVERNED_ATTEMPT_ID,
+    );
+    // No customer text in the activity evidence.
+    const log = mocks.createActivityLogMock.mock.calls.at(-1)?.[0] as { diff_data: unknown };
+    expect(JSON.stringify(log)).not.toContain("Synthetic governed draft");
+    expect(log.diff_data).toMatchObject({
+      approval_id: "review-governed",
+      governed_reply_proposal_id: GOVERNED_PROPOSAL_ID,
+      attempt_id: GOVERNED_ATTEMPT_ID,
+    });
+  });
+
+  it("refuses to consume a governed callback while the sandbox switch is off", async () => {
+    mocks.getAgentRunForUpdateMock.mockResolvedValue(governedRun());
+    mocks.governedEnabledMock.mockReturnValue(false);
+
+    await expect(writeReplyDraftResult(governedPayload() as never)).rejects.toThrow(/unavailable/);
+    expect(mocks.createApprovalMock).not.toHaveBeenCalled();
+    expect(mocks.updateAgentRunResultMock).not.toHaveBeenCalled();
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).not.toHaveBeenCalled();
+
+    // Invalid-output consumption has the same admission point: nothing is marked failed.
+    await expect(
+      writeReplyDraftResult(governedPayload({ draft_message: "" }) as never),
+    ).rejects.toThrow(/unavailable/);
+    expect(mocks.updateAgentRunResultMock).not.toHaveBeenCalled();
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).not.toHaveBeenCalled();
+  });
+
+  it("does not acknowledge a replayed governed review", async () => {
+    mocks.getAgentRunForUpdateMock.mockResolvedValue(
+      governedRun({ status: "waiting_approval", output_data: { approval_id: "review-existing" } }),
+    );
+
+    await expect(writeReplyDraftResult(governedPayload() as never)).resolves.toBe(
+      "review-existing",
+    );
+    expect(mocks.createApprovalMock).not.toHaveBeenCalled();
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).not.toHaveBeenCalled();
+  });
+
+  it("acknowledges a correctly bound invalid governed output without creating a review", async () => {
+    mocks.getAgentRunForUpdateMock.mockResolvedValue(governedRun());
+
+    await expect(
+      writeReplyDraftResult(governedPayload({ draft_message: "" }) as never),
+    ).rejects.toBeDefined();
+
+    expect(mocks.createApprovalMock).not.toHaveBeenCalled();
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).toHaveBeenCalledTimes(1);
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).toHaveBeenCalledWith(
+      mocks.fakeDb,
+      "governed-run",
+      GOVERNED_ATTEMPT_ID,
+    );
+    expect(mocks.updateAgentRunResultMock).toHaveBeenCalledWith(
+      "governed-run",
+      expect.objectContaining({
+        status: "failed",
+        outcome_code: "invalid_output",
+        human_review_required: true,
+      }),
+      mocks.fakeDb,
+    );
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.fakeDb.query.mockReset().mockResolvedValue({ rows: [{ currency: "HKD" }] });
@@ -210,6 +395,7 @@ describe("workflow writebacks", () => {
       renewal_risk: "medium",
     });
     mocks.upsertRelationshipSignalsMock.mockResolvedValue([]);
+    mocks.governedEnabledMock.mockReturnValue(true);
   });
 
   it("wraps qualification writebacks in one transaction client", async () => {
@@ -1024,6 +1210,7 @@ describe("workflow writebacks", () => {
         subject_id: "account-p7",
       });
       mocks.upsertRelationshipSignalsMock.mockResolvedValue([]);
+      mocks.governedEnabledMock.mockReturnValue(true);
 
       await expect(
         writeRelationshipIntelligenceResult({
@@ -1167,6 +1354,7 @@ describe("workflow writebacks", () => {
         subject_id: "account-tok-5",
       });
       mocks.upsertRelationshipSignalsMock.mockResolvedValue([]);
+      mocks.governedEnabledMock.mockReturnValue(true);
 
       await writeRelationshipIntelligenceResult({
         account_id: "account-tok-5",
@@ -1198,6 +1386,7 @@ describe("workflow writebacks", () => {
         subject_id: "account-usage",
       });
       mocks.upsertRelationshipSignalsMock.mockResolvedValue([]);
+      mocks.governedEnabledMock.mockReturnValue(true);
       await writeRelationshipIntelligenceResult({
         account_id: "account-usage",
         agent_run_id: "run-usage",

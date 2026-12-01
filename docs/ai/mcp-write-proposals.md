@@ -1,24 +1,50 @@
 # Governed agent actions (MCP write proposals)
 
-Status: `record_manual_message_sent` shipped on `main` in PR #185 (migration 030 applied to
-production out of band before deploy). `propose_touchpoint_note` is the second action on
-`codex/touchpoint-proposal`; it is `context_data`-only, so it needs no new migration.
-Audience: engineering, security review, operations.
+ClientOps supports supervised manual-send references and touchpoint notes. A third proposal can start a reply draft in an explicitly enabled sandbox. Migration 035 adds its delivery record and final draft review.
 
 ## Why
 
-The MCP connector v1 is read-only. Agents should be able to _propose_ an action a human already
-has the authority to take, but never write directly. Every proposal is a normal human approval:
-it lands in `/approvals`, a person with `approvals.decide` decides it, and only an approval
-_executes_ the action — inside the same database transaction as the decision.
-
-This is deliberately not a generic "agent can call any write" switch. The allowlist is exactly
-these actions, each mapped to an existing supervised command:
+A personal connector token with `write` scope can submit a proposal. A different person with `approvals.decide` decides it in `/approvals`. ClientOps records the decision and its business effect in one transaction. For a sandbox reply, that effect is a queued delivery and a new run. The HTTP request follows the commit.
 
 | Proposal action              | Existing command                                                                   | Effect                                                                                                                                                               |
 | ---------------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `record_manual_message_sent` | `recordManualMessageSentCommand` (`src/server/commands/message-handoff.server.ts`) | Records the send reference on an approved `message_send` handoff and completes the waiting agent run. No message is sent and no delivery is claimed by the platform. |
 | `propose_touchpoint_note`    | `createTouchpoint` (`src/server/repositories/touchpoints.ts`)                      | Inserts one new touchpoint note on the client (`touchpoints.client_id`). Insert-only: an existing touchpoint is never updated or deleted.                            |
+| `propose_agent_dispatch`     | `queueGovernedReply`                                                               | Queues one `draft_reply` run for a lead after individual approval. The returned text requires a separate draft review.                                               |
+
+### Sandbox reply drafting
+
+Grok's hosted OAuth connector has `read` scope. A client that supports a personal bearer can use a `read + propose writes` token from **Account → Agent connector**. The token owner and the dispatch approver both need `agents.run` on the selected lead. The authenticated token supplies the proposer identity. Send this request to the sandbox's `POST /api/mcp` with `Authorization: Bearer <personal-token>` and `Content-Type: application/json`.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "propose_agent_dispatch",
+    "arguments": {
+      "lead_id": "00000000-0000-4000-8000-000000000001",
+      "workflow_type": "draft_reply",
+      "idempotency_key": "sandbox-reply-example-001"
+    }
+  }
+}
+```
+
+Use a synthetic lead from the sandbox and reuse the same idempotency key when resuming the same proposal. The response contains the pending approval ID. A different authorized reviewer opens it in **Approvals**. Approval atomically creates a run and a queued delivery. A single claim then permits one HTTP request. n8n authenticates with the sandbox's `N8N_WORKFLOW_TOKEN` and presents the lead, run, workflow, and database-generated attempt ID to fetch context and return the draft.
+
+The default is `CLIENTOPS_GOVERNED_REPLY_SANDBOX=false`. An operator running an isolated preview or local test needs the registered migration 035, `CLIENTOPS_GOVERNED_REPLY_SANDBOX=true`, and the sandbox worker's `N8N_SANDBOX_DRAFT_REPLY_WEBHOOK_URL`. Use the matching draft-reply workflow export and point its `APP_BASE_URL` at the same sandbox. The worker's deterministic fallback is available with an empty provider key. A production environment cannot enable proposal dispatch.
+
+| Run detail                      | Reviewer action                                                                                                                                                                                      |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Awaiting dispatch               | The original approver can open **Run evidence → Dispatch approved draft**. The server rechecks their access and the active policy.                                                                   |
+| Delivery started or unconfirmed | Check the sandbox worker's execution by run and attempt ID. A later matching callback can complete the delivery. Recovery can close the run. A fresh attempt requires a new proposal.                |
+| Worker accepted                 | Wait for the bound callback. HTTP acceptance alone supplies no draft.                                                                                                                                |
+| Callback recorded               | For a valid draft, open **Reply draft review** in Approvals to accept, edit and approve, or reject. Approval preserves the original and records the final text. Invalid output marks the run failed. |
+| Closed by reviewer              | The reviewer cancelled the run or marked it expired. A subsequent draft requires a new proposal.                                                                                                     |
+
+The sandbox workflow ends at the human decision. Customer messaging has no step in it. A simulated callback and a fallback draft establish local workflow behavior. Hosted execution, provider billing, bilingual quality and measured reviewer time require separate pilot evidence.
 
 `tidy_touchpoint_note` remains rejected as its own action: the product's note tidy is an AI text
 transform (`src/server-functions/ai-note-tidy.ts`) with no supervised target and no note-update
@@ -105,6 +131,7 @@ Shared (`src/lib/agent-actions.ts`):
 export const AGENT_ACTION_TYPES = [
   "record_manual_message_sent",
   "propose_touchpoint_note",
+  "propose_agent_dispatch",
 ] as const;
 export type AgentActionType = (typeof AGENT_ACTION_TYPES)[number];
 export type AgentActionProposalInput =
@@ -121,6 +148,14 @@ export type AgentActionProposalInput =
       clientId: string; // uuid of the client the touchpoint belongs to
       note: string; // trimmed, 1..2000
       occurredAt: string; // ISO calendar date (midnight UTC) or ISO 8601 instant
+      idempotencyKey: string;
+      tokenId: string;
+      tokenName: string;
+    }
+  | {
+      action: "propose_agent_dispatch";
+      leadId: string;
+      workflowType: "draft_reply";
       idempotencyKey: string;
       tokenId: string;
       tokenName: string;
@@ -148,6 +183,7 @@ MCP tools (added to the registry):
 - `propose_touchpoint_note` — `requiredScope: "write"`; schema
   `{client_id: uuid, note: 1..2000, occurred_at: ISO calendar date or instant, idempotency_key: 8..128}`;
   returns `{status, approvalId, action, clientId, requiresApproval, message}`.
+- `propose_agent_dispatch` requires `lead_id` and an `idempotency_key` of 8–128 characters. The optional `workflow_type` accepts only `"draft_reply"`, which is also its default. Tool discovery requires sandbox opt-in and a personal credential with `write` scope.
 - `list_my_proposals` — `requiredScope: "read"`; `{status?: "pending"|"approved"|"rejected"|"escalated", limit?: 1..50}`;
   returns only proposals whose `requested_by_profile_id` equals the token's profile: id, action,
   target approval id (null for the touchpoint variant), client id, status, created/decided
@@ -165,9 +201,9 @@ Commands:
 {resourceType:"client", resourceId: clientId})`, requires the client to exist and locks its row
     for the transaction, bounds the note.
 
-  Both derive `proposal_key` from token id + idempotency key, insert the approval via
-  `createApproval`, write an activity log (`propose manual message send` /
-  `propose touchpoint note`) and return the result; replays return the stored result.
+  - `propose_agent_dispatch` checks the sandbox setting, limits the workflow to `draft_reply`, and verifies `agents.run` on the locked lead.
+
+  Each action derives `proposal_key` from token ID and idempotency key, inserts the approval and records the proposal. Replays return the stored result.
 
 - `applyAgentActionDecisionInTransaction(approval, decisionContext, db)` — only called for
   `approval_type='agent_action'` with decision `approved`; hard-deny
@@ -236,10 +272,7 @@ Commands:
 
 ## Known limitations (v1.5)
 
-- **Two actions only.** `record_manual_message_sent` and `propose_touchpoint_note` are the entire
-  allowlist; a new action must map to an existing supervised command and be added to
-  `AGENT_ACTION_TYPES` plus the executor allowlist. The proposal row is not a generic script
-  runner and `context_data` is never executed.
+- **Allowlist.** The two general proposal actions and the opt-in sandbox reply are listed above. Each action maps to a named command and a strictly parsed payload.
 - **Touchpoint targets are client ids.** `touchpoints` is client-scoped (`touchpoints.client_id`), so
   the proposal names a client directly; the client must exist and be readable under the caller's
   authorization, and the approver needs `engagements.create` on it. There is no account-native
@@ -254,18 +287,13 @@ Commands:
 - **Assignment.** Proposals are assigned to the proposer's active manager when one exists,
   otherwise left unassigned (admins see them; managers rely on the standard claim flow). There is
   no proposal-specific escalation or SLA writer yet (roadmap B1).
-- **Execution retries are manual.** A failed execution rolls the decision back, leaving the
-  proposal pending; the reviewer retries after fixing the target. No retry queue or partial
-  execution state exists.
+- **Recovery.** A failed database transaction leaves the proposal pending. For an approved sandbox reply, the run detail records delivery separately and permits dispatch only while queued.
 - **Notifications.** The existing approver roster is notified, which can include the proposer;
   self-decision is blocked server-side and the UI hides the affordances.
 - **Client polling.** `list_my_proposals` reports status; there is no webhook/streaming
   notification for the agent. `superseded` proposals are omitted from the tool by design.
-- **Trace prerequisite.** MCP calls are audited in `mcp_tool_calls`; the roadmap's unified
-  `agent_tool_calls` writer (B1) is still open, so n8n/agent runs are not yet joined to tool calls.
+- **Trace evidence.** MCP calls have redacted credential-attributed audit and trace rows. Sandbox dispatch and callback traces are recorded against the run. The proposal ID links the approval and delivery.
 
-## Next actions (after this slice)
+## Pilot evidence
 
-1. `propose_agent_dispatch` — `agents.run` + policy/webhook re-check at execution.
-2. `propose_approval_decision` — only with an explicit requester≠decider rule and a second
-   approver class; never expose the existing decide command directly.
+Record a hosted sandbox execution and its provider or fallback provenance. Evaluate 20 synthetic drafts with a bilingual reviewer. The pilot threshold is at least 18 acceptable drafts, zero scope, fabrication, unapproved-action or duplicate failures, and a median hands-on time reduction of at least 25% across ten matched pairs.

@@ -16,7 +16,17 @@ import { AGENT_DEFINITIONS, agentWorkflowTypeForDisplayName } from "@/lib/agents
 import { agentQueueSchema } from "@/lib/agent-queue-input";
 import { agentRunDetailInputSchema } from "@/lib/agent-run-detail";
 import { loadAgentRunDetail } from "@/server/read-models/agent-run-detail";
+import { deliverGovernedReply } from "@/server/workflows/governed-reply-dispatch.server";
+
 import { loadAgentQueue, loadAiReviewQueueRead } from "@/server/read-models/agent-queues";
+
+export const resumeQueuedReply = createServerFn({ method: "POST" })
+  .validator((data: unknown) => parseOperationInput(z.strictObject({ proposalId: z.uuid() }), data))
+  .handler(async ({ data }) => {
+    const context = await loadRequestAuthorization();
+    await deliverGovernedReply(context, data.proposalId);
+    return { checked: true };
+  });
 
 export type {
   AgentDirectoryRead,
