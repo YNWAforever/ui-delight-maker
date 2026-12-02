@@ -8,8 +8,11 @@ import {
   AGENT_ACTION_REFERENCE_MIN_LENGTH,
   GOVERNED_REPLY_WORKFLOW_TYPE,
   type AgentActionProposalInput,
+  type AgentActionProposalSummary,
+  type GovernedDraftReplyStatus,
 } from "@/lib/agent-actions";
 import { AdminError } from "@/lib/admin/errors";
+import { decideAgentSubjects } from "@/lib/agent-run-visibility";
 import type { AppSession } from "@/lib/auth/neon-auth.server";
 import {
   MCP_ERROR_CODES,
@@ -22,11 +25,17 @@ import {
   effectiveCapabilitiesWithContext,
   requireAnyCapability,
   requireCapability,
+  requirePageAuthorization,
   type RequestAuthorization,
+  type RowAuthorizer,
 } from "@/server/auth/authorization.server";
 import { proposeAgentActionCommand } from "@/server/commands/agent-action-proposal.server";
 import { getAccount, listAccountsPage } from "@/server/repositories/accounts";
-import { listAgentActionProposalsForProfile } from "@/server/repositories/agent-action-proposals";
+import {
+  listAgentActionProposalsForProfile,
+  getGovernedProposalStatusForProfile,
+  getOwnedGovernedProposalTarget,
+} from "@/server/repositories/agent-action-proposals";
 import { getClient, listClientsPage } from "@/server/repositories/clients";
 import { getJobSheet, listJobSheetsPage } from "@/server/repositories/job-sheets";
 import { getLeadWithActivity, listLeadsPage } from "@/server/repositories/leads";
@@ -665,7 +674,7 @@ const proposeAgentDispatchSchema = z.strictObject({
  * governed `draft_reply` agent run for a lead.
  *
  * The tool exists only while the governed-reply switch is on, resolves a personal write-scoped
- * token, and creates a pending approval — it never creates the run and never calls n8n. The
+ * token, and creates a pending approval ??it never creates the run and never calls n8n. The
  * approver's decision dispatches under the lead's existing `agents.run` ownership policy.
  */
 const proposeAgentDispatchTool: McpTool = {
@@ -705,36 +714,109 @@ const proposeAgentDispatchTool: McpTool = {
 const listMyProposalsSchema = z.strictObject({
   status: z.enum(["pending", "approved", "rejected", "escalated"]).optional(),
   limit: z.number().int().min(1).max(50).default(20),
+  /** Exact lookup of one governed dispatch proposal; `status` and `limit` do not apply then. */
+  proposal_id: idSchema.optional(),
 });
+
+/** The stable personal-list projection. The exact lookup adds only `draftReply` to it. */
+function projectAgentActionProposal(proposal: AgentActionProposalSummary) {
+  return {
+    id: proposal.id,
+    action: proposal.action,
+    targetApprovalId: proposal.targetApprovalId,
+    clientId: proposal.clientId,
+    status: proposal.status,
+    createdAt: proposal.createdAt,
+    decidedAt: proposal.decidedAt,
+    reviewerNotes: proposal.reviewerNotes,
+  };
+}
+
+/**
+ * The caller's current page-level `agents.view` and lead row scope, evaluated without throwing.
+ *
+ * `requirePageAuthorization` is the same gate the agent pages use, so the verdict cannot drift
+ * from them. A denial is data here: the exact lookup answers an unauthorized caller with an
+ * empty result rather than an error that would confirm the proposal exists. The lead's owner is
+ * resolved now, under this call, so a reassignment since the proposal was made is seen.
+ */
+async function governedDraftVisibleToCaller(
+  context: McpToolContext,
+  leadId: string,
+): Promise<boolean> {
+  let rows: RowAuthorizer;
+  try {
+    ({ rows } = await requirePageAuthorization(["agents.view"], {
+      context: context.authorization,
+      cacheRowOwners: true,
+    }));
+  } catch (error) {
+    if (
+      error instanceof AdminError &&
+      (error.code === "FORBIDDEN" || error.code === "OUTSIDE_SCOPE")
+    ) {
+      return false;
+    }
+    throw error;
+  }
+  const allowed = await decideAgentSubjects(rows, [{ subject_type: "lead", subject_id: leadId }]);
+  return allowed("lead", leadId);
+}
+
+/**
+ * The exact governed-proposal lookup.
+ *
+ * Ownership and the governed payload are resolved first (the proposal row itself is not
+ * returned), then the caller's current `agents.view` and the lead's current row scope decide
+ * whether any status metadata is read at all. A lost capability, a reassigned lead, another
+ * owner's proposal and a missing id are all the same empty answer.
+ */
+async function loadGovernedDraftStatusItem(
+  context: McpToolContext,
+  proposalId: string,
+): Promise<
+  (ReturnType<typeof projectAgentActionProposal> & { draftReply: GovernedDraftReplyStatus }) | null
+> {
+  const profileId = context.session.profile.id;
+  const target = await getOwnedGovernedProposalTarget(profileId, proposalId);
+  if (!target) return null;
+  if (!(await governedDraftVisibleToCaller(context, target.leadId))) return null;
+  const status = await getGovernedProposalStatusForProfile(
+    profileId,
+    target.proposalId,
+    target.leadId,
+  );
+  if (!status) return null;
+  return { ...projectAgentActionProposal(status.summary), draftReply: status.draftReply };
+}
 
 /**
  * Personal read tool: the profile id is the token owner's, so a token can never enumerate
  * another profile's proposals. The repository returns exactly the requested summary fields.
+ *
+ * `proposal_id` is the one exact lookup: it returns the caller's own governed dispatch proposal
+ * with the raw committed dispatch/run/review state, and nothing at all when the proposal is
+ * missing, foreign, not governed, or the caller has lost `agents.view` or the lead's row scope.
  */
 const listMyProposalsTool: McpTool = {
   definition: {
     name: "list_my_proposals",
     title: "List my proposals",
     description:
-      "Read-only list of this token owner's governed agent proposals, newest first. Only proposals proposed by the token's own profile are returned.",
+      "Read-only list of this token owner's governed agent proposals, newest first. Only proposals proposed by the token's own profile are returned. With proposal_id, returns exactly that governed draft-reply proposal with its raw dispatch/run/review state (null until each commits); an empty list means it is missing, another profile's, or no longer visible to this caller.",
   },
   inputSchema: listMyProposalsSchema,
   async handler(context, args) {
     const input = listMyProposalsSchema.parse(args);
+    if (input.proposal_id) {
+      const item = await loadGovernedDraftStatusItem(context, input.proposal_id);
+      return item ? [item] : [];
+    }
     const proposals = await listAgentActionProposalsForProfile(context.session.profile.id, {
       status: input.status,
       limit: input.limit,
     });
-    return proposals.map((proposal) => ({
-      id: proposal.id,
-      action: proposal.action,
-      targetApprovalId: proposal.targetApprovalId,
-      clientId: proposal.clientId,
-      status: proposal.status,
-      createdAt: proposal.createdAt,
-      decidedAt: proposal.decidedAt,
-      reviewerNotes: proposal.reviewerNotes,
-    }));
+    return proposals.map(projectAgentActionProposal);
   },
 };
 
@@ -743,7 +825,7 @@ const listMyProposalsTool: McpTool = {
  *
  * Adding a tool is one entry here: the MCP server registration, tools/list JSON Schema and the
  * protocol audit trail all read from this array. Read tools default to the `read` scope; the
- * write tools set `requiredScope: "write"` and only create a human approval — no tool writes a
+ * write tools set `requiredScope: "write"` and only create a human approval ??no tool writes a
  * CRM record directly.
  */
 export const MCP_TOOLS: readonly McpTool[] = [

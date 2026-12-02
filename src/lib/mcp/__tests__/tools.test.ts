@@ -32,9 +32,13 @@ const mocks = vi.hoisted(() => ({
   searchWorkspace: vi.fn(),
   proposeAgentActionCommand: vi.fn(),
   listAgentActionProposalsForProfile: vi.fn(),
+  getOwnedGovernedProposalTarget: vi.fn(),
+  getGovernedProposalStatusForProfile: vi.fn(),
   listClientsPage: vi.fn(),
   getClient: vi.fn(),
   isGovernedReplyEnabled: vi.fn(),
+  requirePageAuthorization: vi.fn(),
+  rowsAllow: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/neon-auth.server", () => ({
@@ -49,7 +53,16 @@ vi.mock("@/server/commands/agent-action-proposal.server", () => ({
 
 vi.mock("@/server/repositories/agent-action-proposals", () => ({
   listAgentActionProposalsForProfile: mocks.listAgentActionProposalsForProfile,
+  getOwnedGovernedProposalTarget: mocks.getOwnedGovernedProposalTarget,
+  getGovernedProposalStatusForProfile: mocks.getGovernedProposalStatusForProfile,
 }));
+
+// Keep the real capability evaluation (it is pure given a context) and stub only the page gate
+// the exact lookup uses, so the test controls both halves of the verdict deterministically.
+vi.mock("@/server/auth/authorization.server", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/auth/authorization.server")>();
+  return { ...actual, requirePageAuthorization: mocks.requirePageAuthorization };
+});
 
 vi.mock("@/server/repositories/accounts", () => ({
   listAccountsPage: mocks.listAccountsPage,
@@ -233,6 +246,11 @@ beforeEach(() => {
   });
   mocks.listAgentActionProposalsForProfile.mockResolvedValue([]);
   mocks.isGovernedReplyEnabled.mockReturnValue(true);
+  mocks.requirePageAuthorization.mockResolvedValue({
+    access: { "agents.view": true },
+    rows: { allow: mocks.rowsAllow },
+  });
+  mocks.rowsAllow.mockResolvedValue(new Map([[LEAD_ID, true]]));
 });
 
 describe("MCP token scope contracts", () => {
@@ -1056,6 +1074,7 @@ describe("list_my_proposals", () => {
       { status: "unknown" },
       { limit: 0 },
       { limit: 51 },
+      { proposal_id: "not-a-uuid" },
     ]) {
       const { errorCode } = await executeMcpTool(tool, testContext(), args);
       expect(errorCode).toBe("invalid_input");
@@ -1069,5 +1088,162 @@ describe("list_my_proposals", () => {
     expect(writeOnly.errorCode).toBe("forbidden");
     expect(writeOnly.result.content[0].text).toBe(MCP_TOOL_ERROR_MESSAGES.forbidden);
     expect(mocks.listAgentActionProposalsForProfile).not.toHaveBeenCalled();
+  });
+
+  const governedSummary = {
+    id: APPROVAL_ID,
+    action: "propose_agent_dispatch" as const,
+    targetApprovalId: null,
+    clientId: null,
+    note: null,
+    leadId: LEAD_ID,
+    workflowType: "draft_reply" as const,
+    status: "pending" as const,
+    createdAt: "2026-11-12T10:00:00.000Z",
+    decidedAt: null,
+    reviewerNotes: null,
+    summary: "internal dispatch context summary",
+  };
+
+  const exactProjection = {
+    id: APPROVAL_ID,
+    action: "propose_agent_dispatch",
+    targetApprovalId: null,
+    clientId: null,
+    status: "pending",
+    createdAt: "2026-11-12T10:00:00.000Z",
+    decidedAt: null,
+    reviewerNotes: null,
+  };
+
+  it("returns the exact governed proposal with explicit nulls before anything commits", async () => {
+    mocks.getOwnedGovernedProposalTarget.mockResolvedValue({
+      proposalId: APPROVAL_ID,
+      leadId: LEAD_ID,
+    });
+    mocks.getGovernedProposalStatusForProfile.mockResolvedValue({
+      summary: governedSummary,
+      draftReply: { dispatchState: null, runStatus: null, reviewStatus: null },
+    });
+
+    const { result, errorCode } = await run("list_my_proposals", { proposal_id: APPROVAL_ID });
+
+    expect(errorCode).toBeNull();
+    expect(result.isError).toBeFalsy();
+    expect(mocks.getOwnedGovernedProposalTarget).toHaveBeenCalledWith("profile-1", APPROVAL_ID);
+    // The current page gate is evaluated before any status metadata is read.
+    expect(mocks.requirePageAuthorization).toHaveBeenCalledWith(["agents.view"], {
+      context: expect.anything(),
+      cacheRowOwners: true,
+    });
+    expect(mocks.rowsAllow).toHaveBeenCalledWith("leads.view", "lead", [LEAD_ID]);
+    expect(mocks.getGovernedProposalStatusForProfile).toHaveBeenCalledWith(
+      "profile-1",
+      APPROVAL_ID,
+      LEAD_ID,
+    );
+    expect(mocks.listAgentActionProposalsForProfile).not.toHaveBeenCalled();
+    expect(textPayload(result)).toEqual([
+      {
+        ...exactProjection,
+        draftReply: { dispatchState: null, runStatus: null, reviewStatus: null },
+      },
+    ]);
+    expect(result.content[0].text).not.toContain("internal dispatch context summary");
+  });
+
+  it("returns the committed dispatch, run and review statuses verbatim", async () => {
+    mocks.getOwnedGovernedProposalTarget.mockResolvedValue({
+      proposalId: APPROVAL_ID,
+      leadId: LEAD_ID,
+    });
+    const approved = {
+      ...governedSummary,
+      status: "approved" as const,
+      decidedAt: "2026-11-12T11:00:00.000Z",
+    };
+
+    mocks.getGovernedProposalStatusForProfile.mockResolvedValue({
+      summary: approved,
+      draftReply: { dispatchState: "queued", runStatus: "running", reviewStatus: null },
+    });
+    const queued = (await run("list_my_proposals", { proposal_id: APPROVAL_ID })).result;
+    expect((textPayload(queued) as Array<{ draftReply: unknown }>)[0].draftReply).toEqual({
+      dispatchState: "queued",
+      runStatus: "running",
+      reviewStatus: null,
+    });
+
+    mocks.getGovernedProposalStatusForProfile.mockResolvedValue({
+      summary: approved,
+      draftReply: {
+        dispatchState: "received",
+        runStatus: "waiting_approval",
+        reviewStatus: "pending",
+      },
+    });
+    const received = (await run("list_my_proposals", { proposal_id: APPROVAL_ID })).result;
+    expect((textPayload(received) as Array<{ draftReply: unknown }>)[0].draftReply).toEqual({
+      dispatchState: "received",
+      runStatus: "waiting_approval",
+      reviewStatus: "pending",
+    });
+  });
+
+  it("returns an empty list when agents.view is lost even if the lead stays visible", async () => {
+    mocks.getOwnedGovernedProposalTarget.mockResolvedValue({
+      proposalId: APPROVAL_ID,
+      leadId: LEAD_ID,
+    });
+    mocks.requirePageAuthorization.mockRejectedValue(
+      new AdminError("FORBIDDEN", "You do not have this capability"),
+    );
+
+    const { result, errorCode } = await run("list_my_proposals", { proposal_id: APPROVAL_ID });
+
+    expect(errorCode).toBeNull();
+    expect(textPayload(result)).toEqual([]);
+    expect(mocks.rowsAllow).not.toHaveBeenCalled();
+    expect(mocks.getGovernedProposalStatusForProfile).not.toHaveBeenCalled();
+  });
+
+  it("returns an empty list when the lead leaves the caller's row scope", async () => {
+    mocks.getOwnedGovernedProposalTarget.mockResolvedValue({
+      proposalId: APPROVAL_ID,
+      leadId: LEAD_ID,
+    });
+    mocks.rowsAllow.mockResolvedValue(new Map([[LEAD_ID, false]]));
+
+    const { result } = await run("list_my_proposals", { proposal_id: APPROVAL_ID });
+
+    expect(mocks.requirePageAuthorization).toHaveBeenCalled();
+    expect(textPayload(result)).toEqual([]);
+    expect(mocks.getGovernedProposalStatusForProfile).not.toHaveBeenCalled();
+  });
+
+  it("returns an empty list for a missing, foreign or non-governed proposal", async () => {
+    mocks.getOwnedGovernedProposalTarget.mockResolvedValue(null);
+
+    const { result } = await run("list_my_proposals", { proposal_id: APPROVAL_ID });
+
+    expect(textPayload(result)).toEqual([]);
+    expect(mocks.requirePageAuthorization).not.toHaveBeenCalled();
+    expect(mocks.getGovernedProposalStatusForProfile).not.toHaveBeenCalled();
+    expect(mocks.listAgentActionProposalsForProfile).not.toHaveBeenCalled();
+  });
+
+  it("resolves the exact lookup from the token profile, never from arguments", async () => {
+    const context = testContext({ profile: { id: "profile-2" } });
+    mocks.getOwnedGovernedProposalTarget.mockResolvedValue(null);
+
+    await executeMcpTool(toolNamed("list_my_proposals"), context, { proposal_id: APPROVAL_ID });
+    expect(mocks.getOwnedGovernedProposalTarget).toHaveBeenCalledWith("profile-2", APPROVAL_ID);
+
+    const injected = await executeMcpTool(toolNamed("list_my_proposals"), context, {
+      proposal_id: APPROVAL_ID,
+      profile_id: "profile-9",
+    });
+    expect(injected.errorCode).toBe("invalid_input");
+    expect(mocks.getOwnedGovernedProposalTarget).toHaveBeenCalledTimes(1);
   });
 });
