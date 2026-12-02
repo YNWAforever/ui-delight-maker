@@ -44,7 +44,7 @@ The default is `CLIENTOPS_GOVERNED_REPLY_SANDBOX=false`. An operator running an 
 | Callback recorded               | For a valid draft, open **Reply draft review** in Approvals to accept, edit and approve, or reject. Approval preserves the original and records the final text. Invalid output marks the run failed. |
 | Closed by reviewer              | The reviewer cancelled the run or marked it expired. A subsequent draft requires a new proposal.                                                                                                     |
 
-The sandbox workflow ends at the human decision. Customer messaging has no step in it. A simulated callback and a fallback draft establish local workflow behavior. Hosted execution, provider billing, bilingual quality and measured reviewer time require separate pilot evidence.
+The sandbox workflow ends at the human decision. The proposer can check `list_my_proposals` with the returned `proposal_id` to see the dispatch, run and final review statuses recorded in ClientOps. Exact lookup requires current `agents.view` and access to the lead. Run `bun run test:native-reply` to exercise the published reply workflow with synthetic PostgreSQL records and check its execution IDs against the committed callbacks. Keep the receipt with the candidate revision. [Grok setup and hosted pilot](grok-connector.md#follow-one-sandbox-draft)
 
 `tidy_touchpoint_note` remains rejected as its own action: the product's note tidy is an AI text
 transform (`src/server-functions/ai-note-tidy.ts`) with no supervised target and no note-update

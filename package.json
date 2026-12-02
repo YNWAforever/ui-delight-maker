@@ -21,6 +21,7 @@
     "performance:routes:verify": "bun scripts/clientops/measure-runtime.ts --mode=verify",
     "performance:verify": "bun run performance:routes:verify && bun run performance:bundles",
     "test:database-contract": "bunx vitest run src/server/db/__tests__/clientops-schema.integration.test.ts",
+    "test:native-reply": "bun scripts/clientops/rehearse-native-reply.ts",
     "preview": "vite preview",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",

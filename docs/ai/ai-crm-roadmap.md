@@ -121,8 +121,7 @@ is always "pending approval" with the approval id — never a silent success.
   (`touchpoints` is client-scoped, so there is no account-native target). `tidy_touchpoint_note`
   stays rejected as an action of its own: note tidy is an untethered AI text transform with no note
   update path, so the approved effect is a new touchpoint, never an edit;
-- next: `propose_agent_dispatch` (`agents.run`), then `propose_approval_decision` only after an
-  explicit requester ≠ decider rule exists;
+- `propose_agent_dispatch` starts a sandbox `draft_reply` after a different authorized reviewer approves it. A second decision accepts, edits or rejects the draft. Grok can read the recorded milestones using `list_my_proposals` with `proposal_id`. The hosted pilot uses one synthetic case first. [Connector and rehearsal](grok-connector.md#follow-one-sandbox-draft)
 - tokens default to read-only; the Agent connector UI can mint "read + propose writes" tokens.
   Write scope gates the tool, the action's capability on the target gates proposal creation, and
   execution re-checks the approver's capability;
