@@ -50,6 +50,21 @@ export const GOVERNED_REPLY_WORKFLOW_TYPE = "draft_reply" as const;
 
 export type GovernedReplyWorkflowType = typeof GOVERNED_REPLY_WORKFLOW_TYPE;
 
+/**
+ * Raw committed state behind one governed reply proposal, for the exact proposal lookup.
+ *
+ * Each field is the database value verbatim and `null` until that row commits: a proposal no
+ * approver has decided has no dispatch row, a dispatch that has not created a run has no run
+ * status, and a run whose callback has not produced a review has no review status. Nothing here
+ * is derived, mapped to a label or guessed — an absent row is an explicit `null`, not an empty
+ * string or an invented state.
+ */
+export type GovernedDraftReplyStatus = {
+  dispatchState: string | null;
+  runStatus: string | null;
+  reviewStatus: string | null;
+};
+
 const ISO_CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 

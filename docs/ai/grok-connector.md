@@ -11,7 +11,8 @@ prompting.
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | Read                               | `whoami`, `search`, `list_accounts`, `get_account`, `list_clients`, `get_client`, `list_leads`, `get_lead`, `list_job_sheets`, `get_job_sheet`, `list_tasks`, `get_quote` |
 | Propose (write-scoped tokens only) | `propose_manual_message_sent`, `propose_touchpoint_note`                                                                                    |
-| Inspect its own proposals          | `list_my_proposals`                                                                                                                         |
+| Propose a sandbox reply draft      | `propose_agent_dispatch` with `workflow_type: "draft_reply"` on a synthetic lead                                                             |
+| Inspect its own proposals          | `list_my_proposals`, optionally with `proposal_id` for a single sandbox draft                                                               |
 
 There is **no** tool that approves, decides, or executes an approval. A proposal lands on
 `/approvals` for a person with `approvals.decide`; approval executes the existing command inside the
@@ -21,7 +22,7 @@ approval-deciding tool.
 
 ## Connect Grok Bot to the UAT sandbox
 
-Use Streamable HTTP with `https://clientops-uat-20260930.vercel.app/api/mcp` after the UAT operator has applied migration 034, deployed the audited writer and enabled OAuth on that target. Connect with an invited salesperson's account. The OAuth connector grants `read`. The two existing proposal tools require a personal connector token with `write`. [Grok Bot MCP setup](https://docs.grok.com/grok-bot/mcp.md)
+Use Streamable HTTP at the operator-confirmed sandbox `/api/mcp`. For an OAuth read check the target needs migration 034, the audited writer and OAuth enabled. Connect with an invited salesperson's account. ClientOps grants that connector `read`. Use a private personal bearer connector for the draft pilot below. [Grok Bot MCP setup](https://docs.grok.com/grok-bot/mcp.md)
 
 1. From the hosted Grok Bot, call `whoami`. Confirm that its profile matches the invited salesperson and that the token kind is `oauth`.
 2. Ask it to read a synthetic record assigned to that salesperson. Have the UAT operator compare the resulting audit row with the acting profile and verified client ID, when supplied. Follow `mcp_tool_call_id` to the redacted trace. Discovery through `tools/list` does not produce that receipt.
@@ -65,6 +66,31 @@ one. Rejection never executes; a failed execution rolls back the whole decision.
 
 `list_my_proposals` lets the bot report status back without reading the approvals inbox.
 
-## Roadmap position
+## Follow one sandbox draft
 
-The next pilot proposal is `propose_agent_dispatch` for a single `draft_reply` run. A different authorised person would approve dispatch in ClientOps, then a human would review the resulting draft. The planned `/assistant` will reuse the same tool registry. [AI CRM roadmap](ai-crm-roadmap.md)
+1. The operator confirms the sandbox URL and its `/api/build` revision, migration 035, and `CLIENTOPS_GOVERNED_REPLY_SANDBOX=true`. Import and publish the single `clientops-draft-reply` workflow. Copy its **registered production webhook URL** into `N8N_SANDBOX_DRAFT_REPLY_WEBHOOK_URL`. The registered path can include the instance's workflow ID and node name. Set the worker's `APP_BASE_URL` to this same ClientOps sandbox and configure the matching workflow token. [Sandbox dispatch settings](mcp-write-proposals.md#sandbox-reply-drafting)
+2. In Grok Bot, add a **private** Streamable HTTP connector for the sandbox `/api/mcp`. Select bearer authentication or set the `Authorization` header in the connector's secret settings. Use a salesperson's personal `read` + `write` token. Call `whoami` and check `token.kind` is `personal`, the scopes include both values, and `profile.id` matches the invited sandbox user. The salesperson needs `agents.run` on the fictional lead. [Grok Bot authentication](https://docs.grok.com/grok-bot/mcp.md)
+3. Ask Grok, “Propose a reply draft for synthetic lead `<lead UUID>` using the key `<unique case key>`. Give me the approval ID.” Grok calls `propose_agent_dispatch`. Reuse that key if the pending request needs to be retried. A different authorized person approves dispatch in ClientOps.
+4. Ask Grok, “Is proposal `<approval ID>` ready for draft review?” Its tool call is `list_my_proposals({"proposal_id":"<approval ID>"})`. The salesperson needs `agents.view` and current `leads.view` on the lead. A reviewer opens **Approvals → Reply draft review** and accepts, edits or rejects the original. Check the same proposal ID again for the recorded verdict.
+
+| Grok sees | What the salesperson can say |
+| --- | --- |
+| Proposal `pending`, all three `draftReply` fields `null` | Dispatch is awaiting approval. |
+| Proposal `rejected`, all three fields `null` | The reviewer declined to start the worker. |
+| Dispatch `queued` or `dispatching`, review `null` | The worker request is queued or in progress. |
+| Dispatch `accepted` or `unconfirmed`, review `null` | A draft is still outstanding. For `unconfirmed`, an operator can check the existing attempt in n8n. |
+| Dispatch `closed`, review `null` | The attempt is closed. A new attempt requires a fresh proposal. |
+| Dispatch `received`, run `waiting_approval`, review `pending` | The draft is in the ClientOps review queue. |
+| Run `completed`, review `approved` | The reviewer accepted the draft. The original and any final edits are available in ClientOps. |
+| Run `completed`, review `rejected` | The reviewer declined the draft. ClientOps retains the original and records the rejection. |
+| Empty result | This connector has no visible governed draft for that ID. |
+
+### Reproduce the local receipt
+
+With Bun and a local Linux Docker engine with Compose, run `bun run test:native-reply` from the checkout. The first run downloads the pinned images and installs locked dependencies. The command starts a private PostgreSQL database, n8n and an HTTP test client, runs synthetic cases, and removes its containers and volumes. It prints the path of a redacted JSON receipt. The worker has an empty provider key and uses the deterministic fallback. The receipt matches n8n's published workflow version and saved execution IDs to the committed application records for each review. A proposal rejected before dispatch has zero executions.
+
+### Record a hosted result
+
+Run one owner-approved synthetic case on the confirmed sandbox with an agreed OpenRouter spending ceiling. Keep a private Grok tool-call reference and its returned proposal ID. A personal bearer identifies the salesperson, so the Grok-side reference establishes which client initiated the proposal. Record the matching MCP audit and trace IDs, app revision, published workflow version and export hash, lead, proposal, run, attempt, native execution ID and final review ID. For a model-backed result, verify `source=provider`, the actual OpenRouter request ID and model `deepseek/deepseek-v4.1-flash-1017`, and the usage and charge OpenRouter reported. A missing charge stays unknown. Keep credentials and draft text out of the shared receipt.
+
+The sales owner can then approve the English and Hong Kong Cantonese case pack and ten matched timing pairs. The pilot target is 18 acceptable original drafts out of 20, zero hard failures and a 25% reduction in median hands-on time, including both approval steps. Attach the verified case receipt to the existing scorecard. [Bilingual pilot and scorer](https://github.com/YNWAforever/ui-delight-maker/pull/212)

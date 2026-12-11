@@ -1,4 +1,4 @@
-import type { AgentActionProposalSummary } from "@/lib/agent-actions";
+import type { AgentActionProposalSummary, GovernedDraftReplyStatus } from "@/lib/agent-actions";
 import {
   AGENT_ACTION_NOTE_MAX_LENGTH,
   AGENT_ACTION_REFERENCE_MAX_LENGTH,
@@ -32,7 +32,7 @@ export function isApprovalUuid(value: unknown): value is string {
  * `context_data` is the only store for a proposal's action and its target; it is read back at
  * decision time and re-validated there (fail closed on any drift). Keys are snake_case because
  * `context_data` is exposed to the existing approval surfaces untouched. A payload that does not
- * match one of these variants exactly is unavailable — never coerced into a guessed action.
+ * match one of these variants exactly is unavailable ??never coerced into a guessed action.
  */
 type AgentActionProposalPayloadBase = {
   proposalKey: string;
@@ -132,8 +132,20 @@ export function parseAgentActionProposalPayload(value: unknown): AgentActionProp
   }
 }
 
+/** The columns a proposal summary needs; status reads project exactly these. */
+export type AgentActionProposalRow = Pick<
+  HumanApproval,
+  | "id"
+  | "status"
+  | "created_at"
+  | "decided_at"
+  | "reviewer_notes"
+  | "context_summary"
+  | "context_data"
+>;
+
 export function agentActionProposalSummary(
-  approval: HumanApproval,
+  approval: AgentActionProposalRow,
 ): AgentActionProposalSummary | null {
   const payload = parseAgentActionProposalPayload(approval.context_data);
   if (!payload) return null;
@@ -183,6 +195,102 @@ export async function listAgentActionProposalsForProfile(
     const summary = agentActionProposalSummary(row);
     return summary ? [summary] : [];
   });
+}
+
+/**
+ * The caller-owned governed proposal an exact status lookup may read, resolved before any status
+ * metadata is queried.
+ *
+ * Only the fields the lookup needs are read, and the row must be the token owner's own
+ * `agent_action` proposal whose payload is a `draft_reply` dispatch. A missing id, another
+ * owner's proposal, a legacy action and a malformed payload all resolve to the same `null`.
+ */
+export type OwnedGovernedProposalTarget = { proposalId: string; leadId: string };
+
+export async function getOwnedGovernedProposalTarget(
+  profileId: string,
+  proposalId: string,
+): Promise<OwnedGovernedProposalTarget | null> {
+  if (!profileId || !isApprovalUuid(proposalId)) return null;
+  const row = (
+    await query<{ id: string; lead_id: string | null }>(
+      `select id, lower(context_data->>'lead_id') as lead_id
+         from human_approvals
+        where id=$1::uuid and requested_by_profile_id=$2::text
+          and approval_type='agent_action'
+          and context_data->>'action'='propose_agent_dispatch'
+          and context_data->>'workflow_type'=$3::text`,
+      [proposalId, profileId, GOVERNED_REPLY_WORKFLOW_TYPE],
+    )
+  )[0];
+  if (!row || !isApprovalUuid(row.lead_id)) return null;
+  return { proposalId: row.id, leadId: row.lead_id.toLowerCase() };
+}
+
+export type GovernedProposalStatus = {
+  summary: AgentActionProposalSummary;
+  draftReply: GovernedDraftReplyStatus;
+};
+
+/**
+ * Read the committed status rows behind one caller-owned governed proposal.
+ *
+ * The authorized lead id is bound into this query, so the two-step exact lookup cannot read
+ * metadata for a proposal whose payload changed after the caller was authorized: the payload's
+ * `lead_id`, the run's governed proposal marker, workflow, subject type and subject id must all
+ * agree with the same bound values. Every join is deliberately left: a proposal no approver has
+ * decided has no dispatch row, a queued dispatch has a running run, and a received callback has
+ * a review row. Each column is the raw database value and stays `null` while its row has not
+ * committed, and only the summary columns are projected — never `a.*`.
+ */
+export async function getGovernedProposalStatusForProfile(
+  profileId: string,
+  proposalId: string,
+  leadId: string,
+): Promise<GovernedProposalStatus | null> {
+  if (!profileId || !isApprovalUuid(proposalId) || !isApprovalUuid(leadId)) return null;
+  const row = (
+    await query<
+      AgentActionProposalRow & {
+        dispatch_state: string | null;
+        run_status: string | null;
+        review_status: string | null;
+      }
+    >(
+      `select a.id,a.status,a.context_data,a.context_summary,a.created_at,a.decided_at,
+              a.reviewer_notes,
+              d.state as dispatch_state,
+              r.status as run_status,
+              rv.status as review_status
+         from human_approvals a
+         left join governed_reply_dispatches d on d.proposal_id=a.id
+         left join agent_runs r
+           on r.id=d.agent_run_id
+          and r.workflow_type=$4::text
+          and r.subject_type='lead'
+          and r.subject_id=($3::text)::uuid
+          and r.input_data->>'governed_reply_proposal_id'=a.id::text
+         left join human_approvals rv
+           on rv.agent_run_id=r.id and rv.approval_type='reply_draft_review'
+        where a.id=$1::uuid and a.requested_by_profile_id=$2::text
+          and a.approval_type='agent_action'
+          and a.context_data->>'action'='propose_agent_dispatch'
+          and a.context_data->>'workflow_type'=$4::text
+          and lower(a.context_data->>'lead_id')=lower($3::text)`,
+      [proposalId, profileId, leadId, GOVERNED_REPLY_WORKFLOW_TYPE],
+    )
+  )[0];
+  if (!row) return null;
+  const summary = agentActionProposalSummary(row);
+  if (!summary || summary.action !== "propose_agent_dispatch") return null;
+  return {
+    summary,
+    draftReply: {
+      dispatchState: row.dispatch_state ?? null,
+      runStatus: row.run_status ?? null,
+      reviewStatus: row.review_status ?? null,
+    },
+  };
 }
 
 export type MessageSendTarget = {

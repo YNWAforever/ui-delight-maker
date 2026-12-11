@@ -1,0 +1,87 @@
+services:
+  database:
+    image: pgvector/pgvector:pg17@sha256:7d0a41464797aeb9862dfdc0bbf1526b82cfd324cdd8036df19e3545f4a9ccb8
+    network_mode: none
+    environment:
+      POSTGRES_USER: clientops
+      POSTGRES_PASSWORD: ${REPLY_TEST_SECRET:?run the Bun rehearsal command}
+      POSTGRES_DB: clientops_test
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "clientops", "-d", "clientops_test"]
+      interval: 1s
+      timeout: 3s
+      retries: 40
+
+  worker:
+    image: n8nio/n8n:2.49.9@sha256:ad0b4e4601b7bdc1bcf21aa19532001536e6db37410854a5bd8558351f08eeea
+    network_mode: service:database
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      N8N_LISTEN_ADDRESS: 127.0.0.1
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      APP_BASE_URL: http://127.0.0.1:4079
+      N8N_WORKFLOW_TOKEN: ${REPLY_WORKFLOW_TOKEN:?run the Bun rehearsal command}
+      OPENROUTER_API_KEY: ""
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: all
+    tmpfs:
+      - /home/node/.n8n:uid=1000,gid=1000,mode=0700,size=192m
+    volumes:
+      - ../../../n8n/workflows/clientops-draft-reply.json:/fixture/reply.json:ro
+      - ./:/rehearsal:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        node /rehearsal/import-reply.mjs
+        n8n import:workflow --input=/tmp/reply.json
+        n8n publish:workflow --id=clientopsSandboxReply
+        exec n8n start
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 3s
+      timeout: 6s
+      start_period: 120s
+      retries: 72
+
+  runner:
+    profiles: ["verify"]
+    image: clientops-native-reply-runner:node24-bun1.3.14
+    build:
+      context: ../../..
+      dockerfile: scripts/clientops/native-reply/Runner.Dockerfile
+    network_mode: service:database
+    environment:
+      DATABASE_TEST_URL: postgres://clientops:${REPLY_TEST_SECRET}@127.0.0.1:5432/clientops_test
+      CLIENTOPS_NATIVE_REPLY_REHEARSAL: "1"
+      CLIENTOPS_GOVERNED_REPLY_SANDBOX: "true"
+      VERCEL_ENV: preview
+      N8N_WORKFLOW_TOKEN: ${REPLY_WORKFLOW_TOKEN}
+      REHEARSAL_APP_PORT: "4079"
+      REHEARSAL_RECEIPT: /evidence/app.json
+    volumes:
+      - ../../../src:/workspace/src:ro
+      - ../../../scripts/clientops:/workspace/scripts/clientops:ro
+      - ../../../neon/migrations:/workspace/neon/migrations:ro
+      - ../../../n8n/workflows:/workspace/n8n/workflows:ro
+      - ../../../vitest.config.ts:/workspace/vitest.config.ts:ro
+      - ../../../vitest.reply-rehearsal.config.ts:/workspace/vitest.reply-rehearsal.config.ts:ro
+      - ../../../tsconfig.json:/workspace/tsconfig.json:ro
+      - ${REPLY_EVIDENCE_DIR:?run the Bun rehearsal command}:/evidence
+    command:
+      [
+        "node",
+        "node_modules/vitest/vitest.mjs",
+        "run",
+        "--config",
+        "vitest.reply-rehearsal.config.ts",
+      ]
