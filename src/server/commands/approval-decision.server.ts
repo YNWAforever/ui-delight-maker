@@ -13,6 +13,9 @@ import {
 import { syncQuoteApprovalDecisionInTransaction } from "./quote-lifecycle.server";
 import { createMessageHandoffInTransaction } from "./message-handoff.server";
 import { applyAgentActionDecisionInTransaction } from "./agent-action-execution.server";
+import { finalizeReplyDraftReviewInTransaction } from "./reply-draft-review.server";
+import { parseAgentActionProposalPayload } from "@/server/repositories/agent-action-proposals";
+import { deliverGovernedReply } from "@/server/workflows/governed-reply-dispatch.server";
 
 export type ApprovalDecisionCommandInput = ApprovalDecisionWrite & {
   idempotencyKey: string;
@@ -34,6 +37,9 @@ export async function decideApprovalCommand(
         decision: input.decision,
         notes: input.notes ?? null,
         expectedVersion: input.expectedVersion ?? null,
+        ...(input.finalDraftMessage !== undefined
+          ? { finalDraftMessage: input.finalDraftMessage }
+          : {}),
       },
     });
     if (claim.kind === "replay") return claim.result;
@@ -42,6 +48,7 @@ export async function decideApprovalCommand(
         await validateRiskReviewTargetInTransaction(current, context, db);
       }
     });
+    await finalizeReplyDraftReviewInTransaction(db, approval, context, input.finalDraftMessage);
     await syncQuoteApprovalDecisionInTransaction(db, context, approval);
     await applyRiskReviewDecisionInTransaction(approval, context, db);
     await createMessageHandoffInTransaction(db, approval);
@@ -53,5 +60,21 @@ export async function decideApprovalCommand(
     await completeCommandReceipt(db, claim.id, approval);
     return approval;
   };
-  return existingDb ? run(existingDb) : transaction(run);
+  if (existingDb) return run(existingDb);
+  const approval = await transaction(run);
+  if (
+    input.decision === "approved" &&
+    approval.approval_type === "agent_action" &&
+    parseAgentActionProposalPayload(approval.context_data)?.action === "propose_agent_dispatch"
+  ) {
+    try {
+      await deliverGovernedReply(context, approval.id);
+    } catch {
+      // The decision already committed. Its durable delivery state drives individual recovery.
+      console.warn("[sandbox-reply] Check delivery state for approved proposal", {
+        proposalId: approval.id,
+      });
+    }
+  }
+  return approval;
 }

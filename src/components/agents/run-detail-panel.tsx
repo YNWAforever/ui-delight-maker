@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { REPLY_DISPATCH_LABELS } from "@/lib/workflows/governed-reply";
 import { Button } from "@/components/ui/button";
 import { formatDateTime, formatCount } from "@/lib/format";
 import { crmQueryKeys } from "@/lib/query-keys";
 import { routeQueryOptions } from "@/lib/route-query";
 import type { AgentRunDetailRead, AgentTraceCursor, AgentTraceEvent } from "@/lib/agent-run-detail";
-import { getAgentRunDetailRead } from "@/server-functions/agent-runs";
+import { getAgentRunDetailRead, resumeQueuedReply } from "@/server-functions/agent-runs";
 
 type DetailProps = { runId: string; actorId: string };
 
@@ -51,6 +52,12 @@ export function AgentRunDetailPanel({ runId, actorId }: DetailProps) {
     data?.available === true && data.actorId === actorId
       ? (data as Extract<AgentRunDetailRead, { available: true }>)
       : null;
+  const resume = useMutation({
+    mutationFn: (proposalId: string) => resumeQueuedReply({ data: { proposalId } }),
+    onSuccess: () => {
+      void query.refetch();
+    },
+  });
   const refresh = () => {
     if (page === 0) void query.refetch();
     else {
@@ -93,6 +100,12 @@ export function AgentRunDetailPanel({ runId, actorId }: DetailProps) {
               {visible.run.status}
               {visible.run.outcome_code ? ` · ${visible.run.outcome_code}` : ""}
             </dd>
+            {visible.run.reply_dispatch_state && (
+              <>
+                <dt>Sandbox delivery</dt>
+                <dd>{REPLY_DISPATCH_LABELS[visible.run.reply_dispatch_state]}</dd>
+              </>
+            )}
             <dt>Workflow</dt>
             <dd>{visible.run.workflow_type}</dd>
             <dt>Started</dt>
@@ -108,6 +121,25 @@ export function AgentRunDetailPanel({ runId, actorId }: DetailProps) {
             <dt>Attempt ID</dt>
             <dd>{visible.run.attempt_id ?? "Unrecorded"}</dd>
           </dl>
+          {visible.run.resume_reply_proposal_id && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={resume.isPending}
+              onClick={() => {
+                if (visible.run.resume_reply_proposal_id)
+                  resume.mutate(visible.run.resume_reply_proposal_id);
+              }}
+            >
+              Dispatch approved draft
+            </Button>
+          )}
+          {resume.isError && (
+            <p role="alert" className="text-sm">
+              Dispatch is unavailable. Refresh the run to check its state.
+            </p>
+          )}
           <h4 className="text-sm font-medium">Tool-call trace</h4>
           {visible.events.length === 0 ? (
             <p className="text-sm text-muted-foreground">

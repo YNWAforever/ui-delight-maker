@@ -63,6 +63,7 @@ export async function findActiveRun(
   subjectId: string,
   workflowType: WorkflowType,
   subjectType: SubjectType = "lead",
+  db?: Queryable,
 ) {
   return queryOne<AgentRun>(
     `
@@ -76,6 +77,7 @@ export async function findActiveRun(
       limit 1
     `,
     [subjectType, subjectId, workflowType],
+    db,
   );
 }
 
@@ -145,7 +147,12 @@ export async function createAgentRun(
   if (run) {
     return { run, created: true as const };
   }
-  const activeRun = await findActiveRun(input.subject_id, input.workflow_type, subjectType);
+  const activeRun = await findActiveRun(
+    input.subject_id,
+    input.workflow_type,
+    subjectType,
+    existingDb,
+  );
   if (activeRun) {
     return { run: activeRun, created: false as const };
   }

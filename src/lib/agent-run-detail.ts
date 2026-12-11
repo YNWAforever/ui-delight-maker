@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ReplyDispatchState } from "./workflows/governed-reply";
 
 export const AGENT_TRACE_PAGE_SIZE = 50;
 export const agentTraceCursorSchema = z.strictObject({
@@ -24,6 +25,8 @@ export type AgentRunDetailMetadata = {
   model_used: string | null;
   outcome_code: string | null;
   attempt_id: string | null;
+  reply_dispatch_state?: ReplyDispatchState;
+  resume_reply_proposal_id?: string;
 };
 
 /** Explicit projection: legacy payload/error text and untyped target ids never cross the BFF. */

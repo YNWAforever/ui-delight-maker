@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentActionProposalInput,
+  ProposeAgentDispatchProposalInput,
   ProposeTouchpointNoteProposalInput,
   RecordManualMessageSentProposalInput,
 } from "@/lib/agent-actions";
+import { GOVERNED_REPLY_WORKFLOW_TYPE } from "@/lib/agent-actions";
 import { AdminError } from "@/lib/admin/errors";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import type { Queryable } from "@/server/db/neon.server";
@@ -12,6 +14,8 @@ import type { HumanApproval } from "@/lib/types";
 const mocks = vi.hoisted(() => ({
   transaction: vi.fn(),
   requireCapability: vi.fn(),
+  requireResolvedCapability: vi.fn(),
+  isGovernedReplyEnabled: vi.fn(),
   createApproval: vi.fn(),
   createActivityLog: vi.fn(),
   createTouchpoint: vi.fn(),
@@ -27,6 +31,10 @@ vi.mock("@/server/db/neon.server", () => ({
 }));
 vi.mock("@/server/auth/authorization.server", () => ({
   requireCapability: mocks.requireCapability,
+  requireResolvedCapability: mocks.requireResolvedCapability,
+}));
+vi.mock("@/server/workflows/governed-reply-config.server", () => ({
+  isGovernedReplyEnabled: mocks.isGovernedReplyEnabled,
 }));
 vi.mock("@/server/repositories/approvals", () => ({
   createApproval: mocks.createApproval,
@@ -47,16 +55,21 @@ vi.mock("@/server/commands/message-handoff.server", () => ({
 
 import { proposeAgentActionCommand } from "@/server/commands/agent-action-proposal.server";
 import { applyAgentActionDecisionInTransaction } from "@/server/commands/agent-action-execution.server";
-import { parseAgentActionProposalPayload } from "@/server/repositories/agent-action-proposals";
+import {
+  agentActionProposalSummary,
+  parseAgentActionProposalPayload,
+} from "@/server/repositories/agent-action-proposals";
 
 const tokenId = "11111111-1111-4111-8111-111111111111";
 const targetApprovalId = "22222222-2222-4222-8222-222222222222";
 const proposalId = "33333333-3333-4333-8333-333333333333";
+const leadId = "44444444-4444-4444-8444-444444444444";
 const clientId = "55555555-5555-4555-8555-555555555555";
 const touchpointId = "66666666-6666-4666-8666-666666666666";
 const idempotencyKey = "agent-key-0001";
 const noteText = "Called the client about the renewal and confirmed the Q1 dates.";
 const occurredAt = "2026-11-12T09:30:00.000Z";
+const leadName = "Synthetic Lead";
 
 function context(
   profileId: string,
@@ -135,6 +148,27 @@ function touchpointApprovalRow(overrides: Partial<HumanApproval> = {}): HumanApp
   });
 }
 
+function dispatchPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    action: "propose_agent_dispatch",
+    lead_id: leadId,
+    workflow_type: GOVERNED_REPLY_WORKFLOW_TYPE,
+    proposal_key: `${tokenId}:${idempotencyKey}`,
+    proposed_by_profile_id: "proposer-1",
+    proposed_by_token_id: tokenId,
+    token_name: "Ops token",
+    ...overrides,
+  };
+}
+
+function dispatchApprovalRow(overrides: Partial<HumanApproval> = {}): HumanApproval {
+  return approvalRow({
+    context_data: dispatchPayload(),
+    context_summary: `Dispatch the draft_reply agent for lead "${leadName}"`,
+    ...overrides,
+  });
+}
+
 function targetApproval(): HumanApproval {
   return {
     ...approvalRow(),
@@ -151,6 +185,7 @@ type FakeRows = {
   handoff?: { handoff_status: string; sent_reference?: string | null } | null;
   open?: HumanApproval | null;
   client?: { id: string; company_name: string } | null;
+  lead?: { id: string; company_name: string; assigned_to: string | null } | null;
 };
 
 function fakeDb(rows: FakeRows = {}): Queryable {
@@ -158,6 +193,9 @@ function fakeDb(rows: FakeRows = {}): Queryable {
   const db = {
     query: vi.fn(async (sql: string) => {
       if (sql.includes("from profiles p")) return { rows: [{ manager_profile_id: "manager-1" }] };
+      if (sql.includes("from leads where id=$1 for update")) {
+        return { rows: current.lead ? [current.lead] : [] };
+      }
       if (sql.includes("from clients where id=$1 for update")) {
         return { rows: current.client ? [current.client] : [] };
       }
@@ -185,6 +223,7 @@ function defaultRows(): FakeRows {
     handoff: { handoff_status: "awaiting_manual_send", sent_reference: null },
     open: null,
     client: { id: clientId, company_name: "Acme HK" },
+    lead: { id: leadId, company_name: leadName, assigned_to: "proposer-1" },
   };
 }
 
@@ -217,6 +256,20 @@ function touchpointInput(
   };
 }
 
+function dispatchInput(
+  overrides: Partial<ProposeAgentDispatchProposalInput> = {},
+): ProposeAgentDispatchProposalInput {
+  return {
+    action: "propose_agent_dispatch",
+    leadId,
+    workflowType: GOVERNED_REPLY_WORKFLOW_TYPE,
+    idempotencyKey,
+    tokenId,
+    tokenName: "Ops token",
+    ...overrides,
+  };
+}
+
 async function expectAdminError(promise: Promise<unknown>, code: string, message?: string) {
   const error = await promise.then(
     () => {
@@ -237,6 +290,8 @@ beforeEach(() => {
     work(db),
   );
   mocks.requireCapability.mockResolvedValue({});
+  mocks.requireResolvedCapability.mockImplementation(() => undefined);
+  mocks.isGovernedReplyEnabled.mockReturnValue(true);
   mocks.claimCommandReceipt.mockResolvedValue({ kind: "new", id: "receipt-1" });
   mocks.createApproval.mockImplementation(
     async (input: {
@@ -399,6 +454,155 @@ describe("proposeAgentActionCommand", () => {
     expect(mocks.createTouchpoint).not.toHaveBeenCalled();
   });
 
+  it("records a pending governed dispatch approval authorized on the locked lead owner", async () => {
+    const result = await proposeAgentActionCommand(proposer, dispatchInput());
+
+    expect(result).toEqual({
+      status: "pending_approval",
+      approvalId: proposalId,
+      targetApprovalId: null,
+      requiresApproval: true,
+      message: expect.any(String),
+    });
+    expect(mocks.isGovernedReplyEnabled).toHaveBeenCalled();
+    // The capability is evaluated once, against the owner read under the row lock, never via an
+    // unlocked ownership lookup.
+    expect(mocks.requireResolvedCapability).toHaveBeenCalledTimes(1);
+    expect(mocks.requireResolvedCapability).toHaveBeenCalledWith(proposer, "agents.run", {
+      resourceType: "lead",
+      resourceId: leadId,
+      ownerProfileId: "proposer-1",
+    });
+    expect(mocks.createApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        approval_type: "agent_action",
+        requested_by: "proposer-1",
+        requested_by_profile_id: "proposer-1",
+        assigned_to: "manager-1",
+        context_data: {
+          action: "propose_agent_dispatch",
+          lead_id: leadId,
+          workflow_type: "draft_reply",
+          proposal_key: `${tokenId}:${idempotencyKey}`,
+          proposed_by_profile_id: "proposer-1",
+          proposed_by_token_id: tokenId,
+          token_name: "Ops token",
+        },
+        context_summary: expect.stringContaining(leadName),
+      }),
+      db,
+    );
+    const inserted = mocks.createApproval.mock.calls[0][0] as { context_summary: string };
+    expect(inserted.context_summary).toContain("Ops token");
+    expect(inserted.context_summary).toContain("draft_reply");
+    expect(mocks.createActivityLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actor_type: "agent",
+        actor_id: tokenId,
+        actor_name: "Ops token",
+        action: "propose agent dispatch",
+        object_type: "approval",
+        object_id: proposalId,
+        diff_data: expect.objectContaining({
+          lead_id: leadId,
+          workflow_type: "draft_reply",
+          action: "propose_agent_dispatch",
+        }),
+      }),
+      db,
+    );
+    expect(mocks.claimCommandReceipt).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({
+        payload: {
+          action: "propose_agent_dispatch",
+          leadId,
+          workflowType: "draft_reply",
+          tokenId,
+        },
+      }),
+    );
+    expect(mocks.createTouchpoint).not.toHaveBeenCalled();
+  });
+
+  it("re-evaluates agents.run against the owner read under the lead row lock", async () => {
+    // A reassignment committed after an unlocked ownership lookup must not authorize the old
+    // owner: the lock is the fact the decision is made on.
+    db = fakeDb({
+      ...defaultRows(),
+      lead: { id: leadId, company_name: leadName, assigned_to: "someone-else" },
+    });
+
+    await proposeAgentActionCommand(proposer, dispatchInput());
+
+    expect(mocks.requireResolvedCapability).toHaveBeenCalledWith(proposer, "agents.run", {
+      resourceType: "lead",
+      resourceId: leadId,
+      ownerProfileId: "someone-else",
+    });
+  });
+
+  it("fails closed when the governed-reply switch is off", async () => {
+    mocks.isGovernedReplyEnabled.mockReturnValue(false);
+
+    await expectAdminError(
+      proposeAgentActionCommand(proposer, dispatchInput()),
+      "FORBIDDEN",
+      "Governed reply dispatch is not enabled",
+    );
+    expect(mocks.requireResolvedCapability).not.toHaveBeenCalled();
+    expect(mocks.createApproval).not.toHaveBeenCalled();
+    expect(mocks.createActivityLog).not.toHaveBeenCalled();
+  });
+
+  it("refuses a dispatch proposal when agents.run is denied for the lead", async () => {
+    mocks.requireResolvedCapability.mockImplementation(() => {
+      throw new AdminError("FORBIDDEN", "You do not have this capability");
+    });
+
+    await expectAdminError(proposeAgentActionCommand(proposer, dispatchInput()), "FORBIDDEN");
+    expect(mocks.createApproval).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the lead does not exist", async () => {
+    db = fakeDb({ ...defaultRows(), lead: null });
+
+    await expectAdminError(
+      proposeAgentActionCommand(proposer, dispatchInput()),
+      "VALIDATION_FAILED",
+      "The lead does not exist",
+    );
+    expect(mocks.createApproval).not.toHaveBeenCalled();
+  });
+
+  it("replays a stored dispatch result without inserting or authorizing again", async () => {
+    const stored = {
+      status: "pending_approval",
+      approvalId: proposalId,
+      targetApprovalId: null,
+      requiresApproval: true,
+      message: "stored",
+    };
+    mocks.claimCommandReceipt.mockResolvedValue({ kind: "replay", result: stored });
+
+    await expect(proposeAgentActionCommand(proposer, dispatchInput())).resolves.toEqual(stored);
+    expect(mocks.requireResolvedCapability).not.toHaveBeenCalled();
+    expect(mocks.createApproval).not.toHaveBeenCalled();
+    expect(mocks.createActivityLog).not.toHaveBeenCalled();
+  });
+
+  it("returns the already-open dispatch proposal when the unique index wins a race", async () => {
+    db = fakeDb({ ...defaultRows(), open: dispatchApprovalRow({ id: "existing-proposal" }) });
+    mocks.createApproval.mockRejectedValue(
+      Object.assign(new Error("duplicate"), { code: "23505" }),
+    );
+
+    const result = await proposeAgentActionCommand(proposer, dispatchInput());
+
+    expect(result.approvalId).toBe("existing-proposal");
+    expect(mocks.createActivityLog).not.toHaveBeenCalled();
+  });
+
   it("normalises an ISO calendar date to a UTC instant", async () => {
     await proposeAgentActionCommand(proposer, touchpointInput({ occurredAt: "2026-11-12" }));
 
@@ -527,6 +731,24 @@ describe("proposeAgentActionCommand", () => {
     for (const overrides of invalidTouchpoint) {
       await expectAdminError(
         proposeAgentActionCommand(proposer, touchpointInput(overrides)),
+        "VALIDATION_FAILED",
+      );
+    }
+
+    const invalidDispatch: Array<Partial<ProposeAgentDispatchProposalInput>> = [
+      { leadId: "not-a-uuid" },
+      { leadId: "   " },
+      {
+        workflowType:
+          "qualify_lead" as unknown as ProposeAgentDispatchProposalInput["workflowType"],
+      },
+      { idempotencyKey: "short" },
+      { tokenId: "not-a-uuid" },
+      { tokenName: "   " },
+    ];
+    for (const overrides of invalidDispatch) {
+      await expectAdminError(
+        proposeAgentActionCommand(proposer, dispatchInput(overrides)),
         "VALIDATION_FAILED",
       );
     }
@@ -865,6 +1087,40 @@ describe("parseAgentActionProposalPayload", () => {
     ]) {
       expect(parseAgentActionProposalPayload(touchpointPayload(overrides))).toBeNull();
       expect(parseAgentActionProposalPayload(proposalPayload(overrides))).toBeNull();
+      expect(parseAgentActionProposalPayload(dispatchPayload(overrides))).toBeNull();
     }
+  });
+
+  it("reads a dispatch payload and rejects drift in the workflow literal or lead id", () => {
+    expect(parseAgentActionProposalPayload(dispatchPayload())).toEqual({
+      action: "propose_agent_dispatch",
+      leadId,
+      workflowType: "draft_reply",
+      proposalKey: `${tokenId}:${idempotencyKey}`,
+      proposedByProfileId: "proposer-1",
+      proposedByTokenId: tokenId,
+      tokenName: "Ops token",
+    });
+
+    // One action, one workflow: any other literal is unavailable, never dispatched.
+    for (const overrides of [
+      { workflow_type: "qualify_lead" },
+      { workflow_type: undefined },
+      { lead_id: "not-a-uuid" },
+      { lead_id: "   " },
+    ]) {
+      expect(parseAgentActionProposalPayload(dispatchPayload(overrides))).toBeNull();
+    }
+  });
+
+  it("summarises a dispatch proposal with its lead and workflow, not a guessed target", () => {
+    expect(agentActionProposalSummary(dispatchApprovalRow())).toMatchObject({
+      action: "propose_agent_dispatch",
+      targetApprovalId: null,
+      clientId: null,
+      note: null,
+      leadId,
+      workflowType: "draft_reply",
+    });
   });
 });

@@ -86,6 +86,8 @@ const ACKNOWLEDGED_UNGUARDED: Record<string, string> = {
   "import-sessions.ts::getImportResultFn":
     "returns only this actor's receipt statuses and IDs, without raw CSV fields",
 
+  "agent-runs.ts::resumeQueuedReply":
+    "the delivery claim requires the original approver and rechecks approvals.decide on the proposal and agents.run on the locked lead",
   "agent-runs.ts::recoverAgentRunFn":
     "command checks agents.run and approvals.decide against the locked run and approval",
   "app-shell.ts::getAppShellRead":

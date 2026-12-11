@@ -44,7 +44,8 @@ export type ApprovalType =
   | "campaign_send"
   | "forecast_review"
   | "cs_risk_review"
-  | "agent_action";
+  | "agent_action"
+  | "reply_draft_review";
 export type AgentRunStatus = "running" | "completed" | "failed" | "waiting_approval";
 export type UserRole =
   | "super_admin"

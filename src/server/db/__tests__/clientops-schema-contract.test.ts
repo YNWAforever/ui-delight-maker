@@ -241,7 +241,14 @@ describe("verifyClientOpsDatabase", () => {
   });
 
   it("verifies the governed agent action approval extensions", () => {
+    expect(CLIENTOPS_SCHEMA_CONTRACT.relations).toContain("governed_reply_dispatches");
+    expect(CLIENTOPS_SCHEMA_CONTRACT.indexes).toContain(
+      "human_approvals_reply_draft_review_run_uidx",
+    );
     expect(CLIENTOPS_SCHEMA_CONTRACT.columns).toMatchObject({
+      "governed_reply_dispatches.proposal_id": { type: "uuid", nullable: false },
+      "governed_reply_dispatches.agent_run_id": { type: "uuid", nullable: false },
+      "governed_reply_dispatches.state": { type: "text", nullable: false },
       "human_approvals.requested_by_profile_id": { type: "text", nullable: true },
     });
     expect(CLIENTOPS_SCHEMA_CONTRACT.constraints).toEqual(

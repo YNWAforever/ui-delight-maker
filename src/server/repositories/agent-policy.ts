@@ -42,7 +42,9 @@ export type AgentPolicyVersionRow = {
  * `distinct on` takes the newest row per workflow in one pass, which keeps this to a
  * single query on a dispatch path that already loads an authorization context.
  */
-export async function loadAgentPolicies(): Promise<Map<AgentWorkflowType, AgentPolicy>> {
+export async function loadAgentPolicies(
+  db?: Queryable,
+): Promise<Map<AgentWorkflowType, AgentPolicy>> {
   const rows = await query<PolicyRow>(
     `
       select distinct on (workflow_type) workflow_type, status, human_approval
@@ -63,6 +65,8 @@ export async function loadAgentPolicies(): Promise<Map<AgentWorkflowType, AgentP
        -- that stands between a same-created_at tie and a silently stale policy.
        order by workflow_type, created_at desc, version_seq desc
     `,
+    [],
+    db,
   );
 
   const known = new Set<string>(AGENT_DEFINITIONS.map((a) => a.workflow_type));

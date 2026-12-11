@@ -26,6 +26,8 @@ export type WorkflowTrigger =
 export type WorkflowContextRequestPayload = {
   lead_id: string;
   agent_run_id: string;
+  workflow_type?: string;
+  attempt_id?: string;
 };
 
 export type WorkflowContextAgentRun = Pick<

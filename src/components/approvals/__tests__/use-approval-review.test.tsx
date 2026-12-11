@@ -292,6 +292,84 @@ describe("approval review public preparation and command contract", () => {
     expect(p.description).toContain("inserts one new touchpoint note on the client");
     expect(p.description).not.toMatch(/account/i);
   });
+
+  const replyDraftRecord = (patch: Partial<ApprovalReviewRecord> = {}) =>
+    record({
+      approval_type: "reply_draft_review",
+      context_data: { draft_message: "Original agent reply" },
+      ...patch,
+    });
+
+  it("blocks approving a reply draft review with no usable final draft", () => {
+    const h = mount();
+    const empty = h.result.current.prepare(
+      intent({ record: replyDraftRecord(), finalDraftMessage: "   " }),
+    );
+    expect(empty.kind).toBe("blocked");
+    if (empty.kind === "blocked") expect(empty.reason).toMatch(/final reply draft/i);
+
+    const missingOriginal = h.result.current.prepare(
+      intent({ record: record({ approval_type: "reply_draft_review" }) }),
+    );
+    expect(missingOriginal.kind).toBe("blocked");
+
+    const tooLong = h.result.current.prepare(
+      intent({ record: replyDraftRecord(), finalDraftMessage: "d".repeat(20_001) }),
+    );
+    expect(tooLong.kind).toBe("blocked");
+    expect(calls.decide).not.toHaveBeenCalled();
+  });
+
+  it("sends the reviewer's final draft only when approving a reply draft review", async () => {
+    const h = mount();
+    const p = ready(
+      h.result.current.prepare(
+        intent({ record: replyDraftRecord(), finalDraftMessage: "  Edited final reply  " }),
+      ),
+    );
+    expect(p.description).toContain("records your final reply draft");
+    expect(p.description).toContain("creates no manual-send handoff");
+    expect(p.description).not.toMatch(/awaits a person to send|clears the draft/i);
+
+    await act(async () => {
+      await p.confirm();
+    });
+    expect(calls.decide).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        id,
+        decision: "approved",
+        finalDraftMessage: "Edited final reply",
+      }),
+    });
+  });
+
+  it("accepts the unchanged agent draft and omits the draft on rejection", async () => {
+    const h = mount();
+    const accepted = ready(h.result.current.prepare(intent({ record: replyDraftRecord() })));
+    await act(async () => {
+      await accepted.confirm();
+    });
+    expect(calls.decide).toHaveBeenCalledWith({
+      data: expect.objectContaining({ finalDraftMessage: "Original agent reply" }),
+    });
+
+    calls.decide.mockClear();
+    const rejected = ready(
+      h.result.current.prepare(
+        intent({
+          record: replyDraftRecord({ id: "66666666-6666-4666-8666-666666666666" }),
+          decision: "rejected",
+          finalDraftMessage: "must never be sent on rejection",
+        }),
+      ),
+    );
+    await act(async () => {
+      await rejected.confirm();
+    });
+    expect(calls.decide).toHaveBeenCalledWith({
+      data: expect.not.objectContaining({ finalDraftMessage: expect.anything() }),
+    });
+  });
 });
 
 describe("adapter timing and safe cache aftermath", () => {

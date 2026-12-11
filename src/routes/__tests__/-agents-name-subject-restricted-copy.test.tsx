@@ -46,6 +46,7 @@ vi.mock("@tanstack/react-query", () => ({
     refetch: vi.fn(),
   }),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
+  useMutation: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
 }));
 
 const recoverAgentRunFnMock = vi.hoisted(() => vi.fn());

@@ -235,6 +235,16 @@ export async function resolveEffectiveCapabilities(): Promise<readonly Capabilit
   return effectiveCapabilitiesWithContext(context);
 }
 
+/** Evaluate a target whose current owner was already read under the command's row lock. */
+export function requireResolvedCapability(
+  context: RequestAuthorization,
+  capability: Capability,
+  target: AuthorizationTarget,
+): void {
+  const decision = evaluate(context, capability, target);
+  if (!decision.allowed) throw decisionError(decision);
+}
+
 export async function requireCapability(
   capability: Capability,
   target: AuthorizationTarget = {},
@@ -242,8 +252,7 @@ export async function requireCapability(
 ): Promise<AppSession> {
   const context = request ?? (await loadAuthorizationContext());
   const resolvedTarget = await resolveAuthorizationTarget(target);
-  const decision = evaluate(context, capability, resolvedTarget);
-  if (!decision.allowed) throw decisionError(decision);
+  requireResolvedCapability(context, capability, resolvedTarget);
   return context.session;
 }
 

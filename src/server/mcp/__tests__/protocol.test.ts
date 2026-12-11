@@ -21,6 +21,15 @@ import {
   type McpToolCallRecord,
 } from "../protocol.server";
 
+// The pilot switch is toggled per visibility test below. Read-only credentials keep the legacy
+// registry regardless, so the legacy list is the yardstick for compatible behaviour.
+const governedReplySwitch = vi.hoisted(() => ({ enabled: true }));
+vi.mock("@/server/workflows/governed-reply-config.server", () => ({
+  isGovernedReplyEnabled: () => governedReplySwitch.enabled,
+}));
+
+const LEGACY_TOOL_NAMES = MCP_TOOL_NAMES.filter((name) => name !== "propose_agent_dispatch");
+
 const TEST_TOKEN = `${MCP_TOKEN_PREFIX}${"a".repeat(64)}`;
 /** The safe display projection the endpoint derives: `fmcp_` plus the configured hex prefix. */
 const TEST_TOKEN_PREFIX = TEST_TOKEN.slice(0, MCP_TOKEN_PREFIX_DISPLAY_LENGTH);
@@ -131,6 +140,18 @@ async function readJson(response: Response): Promise<JsonRpcBody> {
   return (await response.json()) as JsonRpcBody;
 }
 
+/** Tool names a tools/list request returns for one credential. */
+async function toolsListNames(
+  overrides: Partial<McpProtocolDeps> = {},
+  token: string = TEST_TOKEN,
+): Promise<string[]> {
+  const { deps } = testDeps(overrides);
+  const response = await call(deps, jsonRpcRequest("tools/list", {}), { token });
+  const body = await readJson(response);
+  const result = body.result as { tools?: Array<{ name: string }> } | undefined;
+  return (result?.tools ?? []).map((tool) => tool.name);
+}
+
 async function call(
   deps: McpProtocolDeps,
   body: unknown,
@@ -230,7 +251,8 @@ describe("MCP protocol negotiation", () => {
 });
 
 describe("MCP endpoint transport behaviour", () => {
-  it("lists the read-only tool registry with JSON Schemas", async () => {
+  it("lists the compatible registry for a read-only token with JSON Schemas", async () => {
+    governedReplySwitch.enabled = true;
     const { deps } = testDeps();
     const response = await call(deps, jsonRpcRequest("tools/list", {}));
     const body = await readJson(response);
@@ -244,13 +266,71 @@ describe("MCP endpoint transport behaviour", () => {
     };
 
     expect(response.status).toBe(200);
-    expect(result.tools.map((tool) => tool.name)).toEqual([...MCP_TOOL_NAMES]);
+    // A read-only credential keeps the legacy list: the governed dispatch tool is scope-hidden,
+    // while the pre-existing write tools remain advertised exactly as before.
+    expect(result.tools.map((tool) => tool.name)).toEqual([...LEGACY_TOOL_NAMES]);
     for (const tool of result.tools) {
       expect(tool.inputSchema.type).toBe("object");
       expect(typeof tool.description).toBe("string");
     }
     const search = result.tools.find((tool) => tool.name === "search");
     expect(search?.inputSchema.properties?.query).toBeTruthy();
+  });
+
+  it("hides the governed dispatch tool by default while the pilot switch is off", async () => {
+    governedReplySwitch.enabled = false;
+    const names = await toolsListNames({
+      resolveToken: vi.fn(async () => ({
+        token: testToken({ scopes: ["read", "write"] }),
+        authorization: testAuthorization(),
+      })),
+    });
+
+    expect(names).toEqual([...LEGACY_TOOL_NAMES]);
+    expect(names).not.toContain("propose_agent_dispatch");
+  });
+
+  it("advertises the governed dispatch tool only to a personal write-scoped token", async () => {
+    governedReplySwitch.enabled = true;
+    const names = await toolsListNames({
+      resolveToken: vi.fn(async () => ({
+        token: testToken({ scopes: ["read", "write"] }),
+        authorization: testAuthorization(),
+      })),
+    });
+
+    expect(names).toEqual([...MCP_TOOL_NAMES]);
+    expect(names).toContain("propose_agent_dispatch");
+  });
+
+  it("keeps the governed dispatch tool invisible to a read-only personal token", async () => {
+    governedReplySwitch.enabled = true;
+    const names = await toolsListNames();
+
+    expect(names).toEqual([...LEGACY_TOOL_NAMES]);
+    expect(names).not.toContain("propose_agent_dispatch");
+    // Compatibility: the tools that existed before the pilot stay advertised.
+    expect(names).toContain("propose_manual_message_sent");
+    expect(names).toContain("propose_touchpoint_note");
+  });
+
+  it("keeps OAuth access read-only and never advertises the governed dispatch tool", async () => {
+    governedReplySwitch.enabled = true;
+    const names = await toolsListNames(
+      {
+        resolveOAuthToken: vi.fn(async () => ({
+          token: testToken({
+            credential: { kind: "oauth", clientId: "client-1" },
+            scopes: ["read"],
+          }),
+          authorization: testAuthorization(),
+        })),
+      },
+      "oauth-access-token",
+    );
+
+    expect(names).toEqual([...LEGACY_TOOL_NAMES]);
+    expect(names).not.toContain("propose_agent_dispatch");
   });
 
   it("runs whoami through the registry and audits the call", async () => {

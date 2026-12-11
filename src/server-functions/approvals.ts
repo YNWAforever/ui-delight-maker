@@ -15,6 +15,7 @@ import {
 import { serializeHumanApproval } from "@/lib/serializable";
 import { decideApprovalCommand } from "@/server/commands/approval-decision.server";
 import { claimApprovalCommand, canClaimApproval } from "@/server/commands/agent-recovery.server";
+import { loadReplyDraftReviewEvidence } from "@/server/commands/reply-draft-review.server";
 import {
   recordManualMessageSentCommand,
   type MessageHandoff,
@@ -176,6 +177,29 @@ export const getMessageHandoffFn = createServerFn({ method: "GET" })
       draftMessage: typeof payload?.draft_message === "string" ? payload.draft_message : null,
       handoff,
     };
+  });
+
+/** Governed reply-draft evidence and the reviewer's final draft, for the selected approval. */
+export const getReplyDraftReviewFn = createServerFn({ method: "GET" })
+  .validator((data: unknown) => parseOperationInput(IdSchema, data))
+  .handler(async ({ data }) => {
+    const context = await loadRequestAuthorization();
+    const approval = await getApproval(data.id);
+    // Same persisted-subject proof the detail read uses: an unassigned open review is readable
+    // by whoever can claim it, without inventing a second authorization path.
+    if (!(await canClaimApproval(context, approval))) {
+      await requireCapability(
+        "approvals.view",
+        {
+          resourceType: "human_approval",
+          resourceId: data.id,
+        },
+        context,
+      );
+    }
+    const evidence = await loadReplyDraftReviewEvidence(approval);
+    if (!evidence) throw new AdminError("CONFLICT", "Reply draft review is unavailable");
+    return evidence;
   });
 
 export const recordManualMessageSentFn = createServerFn({ method: "POST" })

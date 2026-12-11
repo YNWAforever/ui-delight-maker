@@ -4,11 +4,11 @@ import type { AgentActionType } from "@/lib/agent-actions";
 /**
  * What an approval request is, and what deciding it actually does.
  *
- * Both maps are keyed on `ApprovalType`, which is the eight values
- * `human_approvals.approval_type` is constrained to after
- * `neon/migrations/030_governed_agent_actions.sql` (the original seven live in
- * `neon/migrations/001_clientops_runtime.sql`). A new approval type is therefore a compile
- * error here rather than an unlabelled row with an invented description.
+ * Both maps are keyed on `ApprovalType`, which is the set of values
+ * `human_approvals.approval_type` is constrained to (the original seven live in
+ * `neon/migrations/001_clientops_runtime.sql`, `agent_action` in 030 and `reply_draft_review`
+ * in the governed reply migration). A new approval type is therefore a compile error here
+ * rather than an unlabelled row with an invented description.
  *
  * Both review surfaces use these shared labels and truthful effect descriptions.
  */
@@ -21,6 +21,7 @@ export const APPROVAL_TYPE_LABELS: Record<ApprovalType, string> = {
   forecast_review: "Forecast review",
   cs_risk_review: "Risk review",
   agent_action: "Agent action",
+  reply_draft_review: "Reply draft review",
 };
 
 export function approvalTypeLabel(type: string | null | undefined): string {
@@ -45,6 +46,9 @@ export function approvalTypeLabel(type: string | null | undefined): string {
  * - `agent_action` → `applyAgentActionDecisionInTransaction`
  *   (src/server/commands/agent-action-execution.server.ts): the effect depends on the proposed
  *   action, so it comes from `AGENT_ACTION_PROPOSED_ACTION` below rather than this map.
+ * - `reply_draft_review` → `finalizeReplyDraftReviewInTransaction`
+ *   (src/server/commands/reply-draft-review.server.ts): records the reviewer's final draft on the
+ *   agent run and closes the review. There is no send and no manual handoff.
  * - The remaining types have no writeback that creates them today and no handler that acts on
  *   them, so they say exactly that.
  */
@@ -65,18 +69,23 @@ export const APPROVAL_PROPOSED_ACTION: Record<ApprovalType, string> = {
     "Approving writes the health score, renewal risk and suggested next action onto the engagement, then closes this request.",
   agent_action:
     "Approving executes the single action recorded on this proposal and closes it. Nothing else is written and no message is sent.",
+  reply_draft_review:
+    "Approving records your final reply draft on the agent run and closes this review. ClientOps does not send the reply, creates no manual-send handoff, and cannot confirm delivery.",
 };
 
 /**
  * The per-action effect of approving an `agent_action` proposal. A proposal is only ever one of
  * the allowlisted actions, so the reviewer reads the effect of *that* action, not a generic
- * promise: the message variant records a send reference, the touchpoint variant inserts a row.
+ * promise: the message variant records a send reference, the touchpoint variant inserts a row,
+ * and the dispatch variant starts exactly one governed `draft_reply` run for the named lead.
  */
 const AGENT_ACTION_PROPOSED_ACTION: Record<AgentActionType, string> = {
   record_manual_message_sent:
     "Approving records the proposed manual send reference on the target approved draft and completes the handoff, then closes this proposal. ClientOps does not send the message and does not confirm delivery.",
   propose_touchpoint_note:
     "Approving inserts one new touchpoint note on the client and closes this proposal. No existing touchpoint is changed or deleted, and nothing is sent.",
+  propose_agent_dispatch:
+    "Approving dispatches one governed draft_reply agent run for the lead named on this proposal and closes it. Nothing is sent to the customer; the resulting draft is reviewed separately.",
 };
 
 /**
@@ -88,6 +97,8 @@ const AGENT_ACTION_REJECTION_EFFECT: Record<AgentActionType, string> = {
     "Rejecting closes this proposal without executing it. The target draft still waits for a person to record the manual send.",
   propose_touchpoint_note:
     "Rejecting closes this proposal without inserting the note. No touchpoint is created.",
+  propose_agent_dispatch:
+    "Rejecting closes this proposal without dispatching. No agent run is started.",
 };
 
 /** The action literal persisted in an approval's `context_data`, or null when absent. */
@@ -126,7 +137,8 @@ export function approvalProposedAction(
 
 /**
  * Rejecting is uniform apart from quote sends, which also mark the quote itself rejected
- * through `rejectQuote`, and agent actions, whose untouched target depends on the action.
+ * through `rejectQuote`, agent actions, whose untouched target depends on the action, and reply
+ * draft reviews, whose agent draft stays on the closed review as evidence.
  */
 export function approvalRejectionEffect(
   type: string | null | undefined,
@@ -134,6 +146,9 @@ export function approvalRejectionEffect(
 ): string {
   if (type === "quote_send") {
     return "Rejecting marks the quote rejected and closes this request. Reopening it means revising the quote and requesting approval again.";
+  }
+  if (type === "reply_draft_review") {
+    return "Rejecting closes this review without recording a final draft. The agent's original draft stays on the closed review as evidence, and nothing is sent.";
   }
   if (type === "agent_action") {
     const copy = agentActionCopy(AGENT_ACTION_REJECTION_EFFECT, agentAction);

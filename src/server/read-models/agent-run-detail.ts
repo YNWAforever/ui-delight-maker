@@ -1,4 +1,5 @@
 import { decideAgentSubjects } from "@/lib/agent-run-visibility";
+import { isGovernedReplyEnabled } from "@/server/workflows/governed-reply-config.server";
 import {
   AGENT_TRACE_PAGE_SIZE,
   type AgentRunDetailInput,
@@ -13,6 +14,7 @@ type RunRow = AgentRunDetailMetadata & {
   subject_type: string;
   subject_id: string;
   created_by: string | null;
+  proposal_id?: string;
 };
 
 /** Caller requires agents.view first. Every page rechecks the current subject/actor verdict. */
@@ -25,9 +27,10 @@ export async function loadAgentRunDetail(
   const unavailable = { available: false as const, actorId };
   if (context.actor.status !== "active") return unavailable;
   const run = await queryOne<RunRow>(
-    `select id,agent_name,workflow_type,status,trigger_type,created_at,updated_at,
-            duration_ms,model_used,outcome_code,attempt_id,subject_type,subject_id,created_by
-     from agent_runs where id=$1`,
+    `select r.id,r.agent_name,r.workflow_type,r.status,r.trigger_type,r.created_at,r.updated_at,
+            r.duration_ms,r.model_used,r.outcome_code,r.attempt_id,r.subject_type,r.subject_id,r.created_by,
+            d.state as reply_dispatch_state,d.proposal_id
+     from agent_runs r left join governed_reply_dispatches d on d.agent_run_id=r.id where r.id=$1`,
     [input.runId],
   );
   if (!run) return unavailable;
@@ -64,6 +67,20 @@ export async function loadAgentRunDetail(
   );
   const last = events.at(-1);
   // Strip all ownership inputs rather than spreading a database row into the response.
+  let resumeProposalId: string | undefined;
+  if (
+    run.reply_dispatch_state === "queued" &&
+    run.proposal_id &&
+    run.created_by === actorId &&
+    isGovernedReplyEnabled()
+  ) {
+    const [canDecide, canRun] = await Promise.all([
+      rows.allow("approvals.decide", "human_approval", [run.proposal_id]),
+      rows.allow("agents.run", "lead", [run.subject_id]),
+    ]);
+    if (canDecide.get(run.proposal_id) && canRun.get(run.subject_id))
+      resumeProposalId = run.proposal_id;
+  }
   const metadata: AgentRunDetailMetadata = {
     id: run.id,
     agent_name: run.agent_name,
@@ -76,6 +93,8 @@ export async function loadAgentRunDetail(
     model_used: run.model_used,
     outcome_code: run.outcome_code,
     attempt_id: run.attempt_id,
+    ...(run.reply_dispatch_state ? { reply_dispatch_state: run.reply_dispatch_state } : {}),
+    ...(resumeProposalId ? { resume_reply_proposal_id: resumeProposalId } : {}),
   };
   return {
     available: true,

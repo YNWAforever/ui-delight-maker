@@ -19,6 +19,7 @@ import { toolArgumentDigest } from "@/lib/tool-call-digest";
 import {
   executeMcpTool,
   MCP_TOOLS,
+  mcpToolsForContext,
   toolErrorCodeFromResult,
   type McpToolContext,
 } from "@/lib/mcp/tools.server";
@@ -44,9 +45,8 @@ export const MCP_MAX_REQUEST_BYTES = 1_000_000;
  */
 export const MCP_SERVER_INSTRUCTIONS =
   "Fimmick ClientOps CRM. Read tools are scoped to the token owner's capabilities and row visibility. " +
-  "Tokens with the write scope can call propose_manual_message_sent (record a manual message-send " +
-  "reference) or propose_touchpoint_note (log a new touchpoint note) to propose an action for human " +
-  "approval; a proposal only creates a pending request and never writes or executes anything itself. " +
+  "Use tools/list to discover available tools. A personal token with write scope can use proposal " +
+  "tools to create a pending request for a different human approver in ClientOps. " +
   "list_my_proposals shows the token owner's proposal status. " +
   "Every action takes effect only after a human approver decides it.";
 
@@ -234,7 +234,7 @@ export function createMcpServer(context: McpToolContext): McpServer {
     { instructions: MCP_SERVER_INSTRUCTIONS },
   );
 
-  for (const tool of MCP_TOOLS) {
+  for (const tool of mcpToolsForContext(context)) {
     server.registerTool(
       tool.definition.name,
       {

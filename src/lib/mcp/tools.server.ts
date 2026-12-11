@@ -6,6 +6,7 @@ import {
   AGENT_ACTION_NOTE_MIN_LENGTH,
   AGENT_ACTION_REFERENCE_MAX_LENGTH,
   AGENT_ACTION_REFERENCE_MIN_LENGTH,
+  GOVERNED_REPLY_WORKFLOW_TYPE,
   type AgentActionProposalInput,
 } from "@/lib/agent-actions";
 import { AdminError } from "@/lib/admin/errors";
@@ -32,6 +33,7 @@ import { getLeadWithActivity, listLeadsPage } from "@/server/repositories/leads"
 import { getQuote } from "@/server/repositories/quotes";
 import { listTaskQueuePage } from "@/server/repositories/tasks";
 import { searchWorkspace } from "@/server/repositories/workspace-search";
+import { isGovernedReplyEnabled } from "@/server/workflows/governed-reply-config.server";
 
 /** Capability set the UI's global search requires; holding any one of them enables search. */
 const SEARCH_CAPABILITIES = [
@@ -108,9 +110,43 @@ export const MCP_TOOL_ERROR_MESSAGES = {
   internal: "The tool failed unexpectedly. Please try again.",
 } as const;
 
+/** The only tool whose availability depends on a feature switch rather than the token alone. */
+const PROPOSE_AGENT_DISPATCH_TOOL_NAME = "propose_agent_dispatch";
+
+/**
+ * Tools currently exposed by tools/list.
+ *
+ * The governed dispatch tool only exists while the governed-reply switch is on: a disabled pilot
+ * must not advertise a tool whose proposals the command would refuse. The tool handler re-checks
+ * the same switch, so a client that calls it anyway is refused safely.
+ */
+export function availableMcpTools(): readonly McpTool[] {
+  return MCP_TOOLS.filter(
+    (tool) => tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || isGovernedReplyEnabled(),
+  );
+}
+
+/**
+ * Tools advertised to one verified credential.
+ *
+ * Read-only and OAuth credentials keep the legacy registry unchanged for compatibility; only the
+ * governed dispatch tool is additionally hidden from anything that could not call it, so
+ * tools/list never advertises a write the call would refuse. It needs the pilot switch
+ * (`availableMcpTools`) and a personal token's write scope.
+ */
+export function mcpToolsForContext(
+  context: Pick<McpToolContext, "credential" | "scopes">,
+): readonly McpTool[] {
+  const canProposeDispatch =
+    context.credential.kind === "personal" && context.scopes.includes("write");
+  return availableMcpTools().filter(
+    (tool) => tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || canProposeDispatch,
+  );
+}
+
 /** JSON Schema for tools/list, generated from the same zod schema the handler parses. */
 export function mcpToolDefinitions(): McpToolDefinition[] {
-  return MCP_TOOLS.map(({ definition, inputSchema }) => ({
+  return availableMcpTools().map(({ definition, inputSchema }) => ({
     ...definition,
     inputSchema: { ...z.toJSONSchema(inputSchema) } as Record<string, unknown>,
   }));
@@ -613,6 +649,59 @@ const proposeTouchpointNoteTool: McpTool = {
   },
 };
 
+const proposeAgentDispatchSchema = z.strictObject({
+  lead_id: idSchema,
+  /** Optional because the action is single-workflow; anything but `draft_reply` is invalid. */
+  workflow_type: z.literal(GOVERNED_REPLY_WORKFLOW_TYPE).optional(),
+  idempotency_key: z
+    .string()
+    .trim()
+    .min(AGENT_ACTION_IDEMPOTENCY_KEY_MIN_LENGTH)
+    .max(AGENT_ACTION_IDEMPOTENCY_KEY_MAX_LENGTH),
+});
+
+/**
+ * The third write-scoped tool, and the third allowlisted action: a proposal to dispatch one
+ * governed `draft_reply` agent run for a lead.
+ *
+ * The tool exists only while the governed-reply switch is on, resolves a personal write-scoped
+ * token, and creates a pending approval — it never creates the run and never calls n8n. The
+ * approver's decision dispatches under the lead's existing `agents.run` ownership policy.
+ */
+const proposeAgentDispatchTool: McpTool = {
+  definition: {
+    name: PROPOSE_AGENT_DISPATCH_TOOL_NAME,
+    title: "Propose agent dispatch",
+    description:
+      "Proposes dispatching one draft_reply agent run for a lead. Requires the write scope: the proposal waits for a different authorised approver and this tool never dispatches, writes or sends anything.",
+  },
+  inputSchema: proposeAgentDispatchSchema,
+  requiredScope: "write",
+  async handler(context, args) {
+    const input = proposeAgentDispatchSchema.parse(args);
+    if (!isGovernedReplyEnabled()) {
+      throw new AdminError("FORBIDDEN", "Governed reply dispatch is not enabled");
+    }
+    const proposal: AgentActionProposalInput = {
+      action: "propose_agent_dispatch",
+      leadId: input.lead_id,
+      workflowType: GOVERNED_REPLY_WORKFLOW_TYPE,
+      idempotencyKey: input.idempotency_key,
+      ...proposalToken(context),
+    };
+    const result = await proposeAgentActionCommand(context.authorization, proposal);
+    return {
+      status: result.status,
+      approvalId: result.approvalId,
+      action: proposal.action,
+      leadId: proposal.leadId,
+      workflowType: proposal.workflowType,
+      requiresApproval: result.requiresApproval,
+      message: result.message,
+    };
+  },
+};
+
 const listMyProposalsSchema = z.strictObject({
   status: z.enum(["pending", "approved", "rejected", "escalated"]).optional(),
   limit: z.number().int().min(1).max(50).default(20),
@@ -672,6 +761,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
   getQuoteTool,
   proposeManualMessageSentTool,
   proposeTouchpointNoteTool,
+  proposeAgentDispatchTool,
   listMyProposalsTool,
 ];
 

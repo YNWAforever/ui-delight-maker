@@ -1,4 +1,4 @@
-﻿import { readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { AdminError } from "@/lib/admin/errors";
@@ -6,6 +6,7 @@ import type { PermissionOverride } from "@/lib/admin/types";
 import type { AppSession } from "@/lib/auth/neon-auth.server";
 import { MCP_TOKEN_SCOPE_LABELS, mcpTokenScopeLabel } from "@/lib/mcp/types";
 import {
+  availableMcpTools,
   executeMcpTool,
   mcpToolScopeAllows,
   mcpToolDefinitions,
@@ -33,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   listAgentActionProposalsForProfile: vi.fn(),
   listClientsPage: vi.fn(),
   getClient: vi.fn(),
+  isGovernedReplyEnabled: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/neon-auth.server", () => ({
@@ -72,10 +74,14 @@ vi.mock("@/server/repositories/tasks", () => ({
 vi.mock("@/server/repositories/workspace-search", () => ({
   searchWorkspace: mocks.searchWorkspace,
 }));
+vi.mock("@/server/workflows/governed-reply-config.server", () => ({
+  isGovernedReplyEnabled: mocks.isGovernedReplyEnabled,
+}));
 
 const QUOTE_ID = "9f461e2c-5f3a-4d3f-9c2b-7a8e6d5c4b3a";
 const APPROVAL_ID = "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e6f";
 const CLIENT_ID = "b1a2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+const LEAD_ID = "d2b3c4d5-e6f7-4a8b-9c0d-1e2f3a4b5c6d";
 
 const EXPECTED_TOOL_NAMES = [
   "whoami",
@@ -92,6 +98,7 @@ const EXPECTED_TOOL_NAMES = [
   "get_quote",
   "propose_manual_message_sent",
   "propose_touchpoint_note",
+  "propose_agent_dispatch",
   "list_my_proposals",
 ];
 
@@ -225,6 +232,7 @@ beforeEach(() => {
     message: "Proposal recorded. It is waiting for a person with approval authority.",
   });
   mocks.listAgentActionProposalsForProfile.mockResolvedValue([]);
+  mocks.isGovernedReplyEnabled.mockReturnValue(true);
 });
 
 describe("MCP token scope contracts", () => {
@@ -248,8 +256,9 @@ describe("MCP tool registry", () => {
     expect(writeTools.map((tool) => tool.definition.name)).toEqual([
       "propose_manual_message_sent",
       "propose_touchpoint_note",
+      "propose_agent_dispatch",
     ]);
-    expect(MCP_TOOLS.length).toBe(15);
+    expect(MCP_TOOLS.length).toBe(16);
 
     for (const tool of MCP_TOOLS) {
       expect(tool.definition.name).toMatch(/^[a-z][a-z0-9_]*$/);
@@ -813,6 +822,126 @@ describe("propose_touchpoint_note", () => {
     expect(errorCode).toBe("invalid_input");
     expect(result.content[0].text).toBe(MCP_TOOL_ERROR_MESSAGES.conflict);
     expect(result.content[0].text).not.toMatch(/client|does not exist/i);
+  });
+});
+
+describe("propose_agent_dispatch", () => {
+  const validArgs = {
+    lead_id: LEAD_ID,
+    idempotency_key: "idem-key-0003",
+  };
+
+  it("proposes a draft_reply dispatch with the verified token evidence", async () => {
+    const context = writeContext();
+    const { result, errorCode } = await executeMcpTool(
+      toolNamed("propose_agent_dispatch"),
+      context,
+      validArgs,
+    );
+
+    expect(errorCode).toBeNull();
+    expect(result.isError).toBeFalsy();
+    expect(mocks.proposeAgentActionCommand).toHaveBeenCalledTimes(1);
+    expect(mocks.proposeAgentActionCommand).toHaveBeenCalledWith(context.authorization, {
+      action: "propose_agent_dispatch",
+      leadId: LEAD_ID,
+      workflowType: "draft_reply",
+      idempotencyKey: "idem-key-0003",
+      tokenId: "token-1",
+      tokenName: "Claude Code",
+    });
+    expect(textPayload(result)).toEqual({
+      status: "pending_approval",
+      approvalId: "approval-proposal-1",
+      action: "propose_agent_dispatch",
+      leadId: LEAD_ID,
+      workflowType: "draft_reply",
+      requiresApproval: true,
+      message: "Proposal recorded. It is waiting for a person with approval authority.",
+    });
+  });
+
+  it("accepts the explicit workflow literal, trims args and refuses any other workflow", async () => {
+    const context = writeContext();
+    await executeMcpTool(toolNamed("propose_agent_dispatch"), context, {
+      ...validArgs,
+      workflow_type: "draft_reply",
+      idempotency_key: "   idem-trimmed   ",
+    });
+
+    expect(mocks.proposeAgentActionCommand).toHaveBeenCalledWith(
+      context.authorization,
+      expect.objectContaining({ workflowType: "draft_reply", idempotencyKey: "idem-trimmed" }),
+    );
+
+    mocks.proposeAgentActionCommand.mockClear();
+    const { errorCode } = await executeMcpTool(toolNamed("propose_agent_dispatch"), context, {
+      ...validArgs,
+      workflow_type: "qualify_lead",
+    });
+    expect(errorCode).toBe("invalid_input");
+    expect(mocks.proposeAgentActionCommand).not.toHaveBeenCalled();
+  });
+
+  it("rejects missing, malformed and injected arguments without calling the command", async () => {
+    const context = writeContext();
+    const invalidArguments = [
+      {},
+      { lead_id: "not-a-uuid", idempotency_key: "idem-key-0003" },
+      { ...validArgs, idempotency_key: "short" },
+      { ...validArgs, idempotency_key: "i".repeat(129) },
+      { ...validArgs, lead_id: undefined },
+      { ...validArgs, tokenId: "token-other" },
+      { ...validArgs, profileId: "profile-2" },
+    ];
+
+    for (const args of invalidArguments) {
+      const { errorCode } = await executeMcpTool(
+        toolNamed("propose_agent_dispatch"),
+        context,
+        args,
+      );
+      expect(errorCode).toBe("invalid_input");
+    }
+    expect(mocks.proposeAgentActionCommand).not.toHaveBeenCalled();
+  });
+
+  it("refuses a read-only token and an OAuth credential", async () => {
+    const readOnly = await executeMcpTool(
+      toolNamed("propose_agent_dispatch"),
+      testContext(),
+      validArgs,
+    );
+    expect(readOnly.errorCode).toBe("forbidden");
+
+    const oauth: McpToolContext = {
+      ...writeContext(),
+      credential: { kind: "oauth", clientId: "client-1" },
+    };
+    const viaOauth = await executeMcpTool(toolNamed("propose_agent_dispatch"), oauth, validArgs);
+    expect(viaOauth.errorCode).toBe("forbidden");
+    expect(viaOauth.result.content[0].text).toBe(MCP_TOOL_ERROR_MESSAGES.forbidden);
+    expect(mocks.proposeAgentActionCommand).not.toHaveBeenCalled();
+  });
+
+  it("is absent from tools/list and refused when the governed-reply switch is off", async () => {
+    mocks.isGovernedReplyEnabled.mockReturnValue(false);
+
+    expect(availableMcpTools().map((tool) => tool.definition.name)).not.toContain(
+      "propose_agent_dispatch",
+    );
+    expect(mcpToolDefinitions().map((definition) => definition.name)).not.toContain(
+      "propose_agent_dispatch",
+    );
+
+    const { result, errorCode } = await executeMcpTool(
+      toolNamed("propose_agent_dispatch"),
+      writeContext(),
+      validArgs,
+    );
+    expect(errorCode).toBe("forbidden");
+    expect(result.content[0].text).toBe(MCP_TOOL_ERROR_MESSAGES.forbidden);
+    expect(mocks.proposeAgentActionCommand).not.toHaveBeenCalled();
   });
 });
 

@@ -31,6 +31,8 @@ const mocks = vi.hoisted(() => {
     createApprovalMock: vi.fn(),
     createQuoteMock: vi.fn(),
     applyEngagementScoreMock: vi.fn(),
+    acknowledgeGovernedReplyCallbackMock: vi.fn(),
+    governedEnabledMock: vi.fn(),
   };
 });
 
@@ -86,6 +88,14 @@ vi.mock("@/server/repositories/relationship-signals", () => ({
   upsertRelationshipSignals: vi.fn(),
 }));
 
+vi.mock("@/server/workflows/governed-reply-config.server", () => ({
+  isGovernedReplyEnabled: mocks.governedEnabledMock,
+}));
+
+vi.mock("@/server/workflows/governed-reply-dispatch.server", () => ({
+  acknowledgeGovernedReplyCallback: mocks.acknowledgeGovernedReplyCallbackMock,
+}));
+
 import {
   writeQuoteDraftResult,
   writeReplyDraftResult,
@@ -112,6 +122,7 @@ describe("human_approval decides whether a writeback parks a run", () => {
     mocks.fakeDb.query.mockReset().mockResolvedValue({ rows: [{ currency: "HKD" }] });
     mocks.createApprovalMock.mockResolvedValue({ id: "approval-x" });
     mocks.createQuoteMock.mockResolvedValue({ id: "quote-x" });
+    mocks.governedEnabledMock.mockReturnValue(true);
   });
 
   it("completes a reply draft instead of parking it when the flag says no approval", async () => {
@@ -141,6 +152,53 @@ describe("human_approval decides whether a writeback parks a run", () => {
       "run-f1",
       expect.objectContaining({ status: "completed", human_review_required: false }),
       mocks.fakeDb,
+    );
+  });
+
+  it("still reviews a governed reply draft when the flag says no approval", async () => {
+    mocks.getAgentRunForUpdateMock.mockResolvedValue({
+      id: "run-gov",
+      workflow_type: "draft_reply",
+      status: "running",
+      output_data: null,
+      subject_type: "lead",
+      subject_id: "lead-gov",
+      attempt_id: "attempt-gov",
+      input_data: {
+        lead_id: "lead-gov",
+        governed_reply_proposal_id: "25b00000-0000-4000-8000-000000000001",
+      },
+    });
+    mocks.createApprovalMock.mockResolvedValue({ id: "review-gov" });
+
+    const approvalId = await writeReplyDraftResult({
+      lead_id: "lead-gov",
+      agent_run_id: "run-gov",
+      draft_message: "Governed draft",
+      context_summary: "Review before sending",
+      confidence_score: 0.61,
+      workflow_type: "draft_reply",
+      attempt_id: "attempt-gov",
+    });
+
+    expect(approvalId).toBe("review-gov");
+    expect(mocks.createApprovalMock).toHaveBeenCalledWith(
+      expect.objectContaining({ approval_type: "reply_draft_review" }),
+      mocks.fakeDb,
+    );
+    expect(mocks.createApprovalMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ approval_type: "message_send" }),
+      expect.anything(),
+    );
+    expect(mocks.updateAgentRunResultMock).toHaveBeenCalledWith(
+      "run-gov",
+      expect.objectContaining({ status: "waiting_approval", human_review_required: true }),
+      mocks.fakeDb,
+    );
+    expect(mocks.acknowledgeGovernedReplyCallbackMock).toHaveBeenCalledWith(
+      mocks.fakeDb,
+      "run-gov",
+      "attempt-gov",
     );
   });
 

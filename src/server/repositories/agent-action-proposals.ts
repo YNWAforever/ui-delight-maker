@@ -3,8 +3,10 @@ import {
   AGENT_ACTION_NOTE_MAX_LENGTH,
   AGENT_ACTION_REFERENCE_MAX_LENGTH,
   AGENT_ACTION_REFERENCE_MIN_LENGTH,
+  GOVERNED_REPLY_WORKFLOW_TYPE,
   isAgentActionType,
   normalizeAgentActionOccurredAt,
+  type GovernedReplyWorkflowType,
 } from "@/lib/agent-actions";
 import { AdminError } from "@/lib/admin/errors";
 import type { ApprovalStatus, HumanApproval } from "@/lib/types";
@@ -52,9 +54,16 @@ export type ProposeTouchpointNotePayload = AgentActionProposalPayloadBase & {
   occurredAt: string;
 };
 
+export type ProposeAgentDispatchPayload = AgentActionProposalPayloadBase & {
+  action: "propose_agent_dispatch";
+  leadId: string;
+  workflowType: GovernedReplyWorkflowType;
+};
+
 export type AgentActionProposalPayload =
   | RecordManualMessageSentPayload
-  | ProposeTouchpointNotePayload;
+  | ProposeTouchpointNotePayload
+  | ProposeAgentDispatchPayload;
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -110,6 +119,16 @@ export function parseAgentActionProposalPayload(value: unknown): AgentActionProp
       }
       return { action, clientId, note, occurredAt, ...base };
     }
+    case "propose_agent_dispatch": {
+      const leadId = payload.lead_id;
+      const workflowType = payload.workflow_type;
+      // One action, one workflow: the literal is part of the payload and re-validated here, so a
+      // tampered row can never turn the proposal into a dispatch of a different agent.
+      if (!isApprovalUuid(leadId) || workflowType !== GOVERNED_REPLY_WORKFLOW_TYPE) {
+        return null;
+      }
+      return { action, leadId, workflowType: GOVERNED_REPLY_WORKFLOW_TYPE, ...base };
+    }
   }
 }
 
@@ -119,12 +138,16 @@ export function agentActionProposalSummary(
   const payload = parseAgentActionProposalPayload(approval.context_data);
   if (!payload) return null;
   const isTouchpointNote = payload.action === "propose_touchpoint_note";
+  const isDispatch = payload.action === "propose_agent_dispatch";
   return {
     id: approval.id,
     action: payload.action,
-    targetApprovalId: isTouchpointNote ? null : payload.targetApprovalId,
+    targetApprovalId:
+      payload.action === "record_manual_message_sent" ? payload.targetApprovalId : null,
     clientId: isTouchpointNote ? payload.clientId : null,
     note: isTouchpointNote ? payload.note : null,
+    leadId: isDispatch ? payload.leadId : null,
+    workflowType: isDispatch ? payload.workflowType : null,
     status: approval.status,
     createdAt: approval.created_at,
     decidedAt: approval.decided_at,
@@ -233,6 +256,52 @@ export async function loadTouchpointClientTargetForUpdate(
   return {
     kind: "ready",
     target: { clientId: client.id, clientName: client.company_name },
+  };
+}
+
+export type LeadDispatchTarget = {
+  leadId: string;
+  companyName: string;
+  /** Owner as read under this row lock; the caller re-evaluates `agents.run` against it. */
+  assignedToProfileId: string | null;
+};
+
+/**
+ * Why a lead dispatch target cannot be proposed. `lead_missing` is an id no lead row resolves to;
+ * the caller reports it as a validation failure because the proposal named something that does
+ * not exist.
+ */
+export type LeadDispatchTargetLookup =
+  | { kind: "ready"; target: LeadDispatchTarget }
+  | { kind: "lead_missing" };
+
+/**
+ * Load the target of an agent dispatch proposal: the lead row, locked for the rest of the
+ * transaction.
+ *
+ * Ownership is enforced by the caller's `agents.run` capability check on this same lead id (the
+ * policy resolves the lead's owner), so this loader only proves the row still exists and gives
+ * the queue summary its human name. The lock keeps a concurrent delete from turning the
+ * existence check into a proposal for a lead that is gone.
+ */
+export async function loadLeadDispatchTargetForUpdate(
+  db: Queryable,
+  leadId: string,
+): Promise<LeadDispatchTargetLookup> {
+  const lead = (
+    await db.query<{ id: string; company_name: string; assigned_to: string | null }>(
+      "select id, company_name, assigned_to from leads where id=$1 for update",
+      [leadId],
+    )
+  ).rows[0];
+  if (!lead) return { kind: "lead_missing" };
+  return {
+    kind: "ready",
+    target: {
+      leadId: lead.id,
+      companyName: lead.company_name,
+      assignedToProfileId: lead.assigned_to ?? null,
+    },
   };
 }
 

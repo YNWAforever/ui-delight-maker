@@ -12,6 +12,7 @@ import {
 } from "@/server/repositories/agent-action-proposals";
 import { createTouchpoint } from "@/server/repositories/touchpoints";
 import { recordManualMessageSentCommand } from "./message-handoff.server";
+import { queueGovernedReply } from "@/server/workflows/governed-reply-dispatch.server";
 
 /**
  * Execute an approved agent action, inside the approval decision's own transaction.
@@ -49,6 +50,8 @@ export async function applyAgentActionDecisionInTransaction(
       return applyProposedManualMessageSend(payload, approval, decisionContext, db);
     case "propose_touchpoint_note":
       return applyProposedTouchpointNote(payload, approval, decisionContext, db);
+    case "propose_agent_dispatch":
+      return queueGovernedReply(db, decisionContext, approval.id, payload.leadId);
   }
 }
 
