@@ -749,7 +749,7 @@ function ApprovalsInbox() {
 
   const replyDraftQuery = useQuery({
     ...routeQueryOptions({
-      queryKey: [...crmQueryKeys.approvals.all(), "reply-draft-review", selected?.id],
+      queryKey: crmQueryKeys.approvals.section(selected?.id ?? "", "reply-draft-review"),
       queryFn: () => getReplyDraftReviewFn({ data: { id: selected!.id } }),
     }),
     enabled: selected?.approval_type === "reply_draft_review",
@@ -780,7 +780,6 @@ function ApprovalsInbox() {
     setSelectedId(id);
     setReason("");
     setManualReference("");
-    setFinalDraft("");
   };
   const openApprovalPanel = (id: string) => {
     selectApproval(id);

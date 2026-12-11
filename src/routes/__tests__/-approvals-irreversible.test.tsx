@@ -484,7 +484,21 @@ describe("Governed reply draft review", () => {
     expect(getMessageHandoffFnMock).not.toHaveBeenCalled();
   });
 
-  it("approves with the reviewer's edited final draft and never reads a handoff", async () => {
+  it("preserves the edited draft when reselecting the same approval", async () => {
+    renderInbox([replyDraftReview()]);
+    const editor = (await screen.findByRole("textbox", {
+      name: "Final reply draft",
+    })) as HTMLTextAreaElement;
+    await waitFor(() => expect(editor.value).toBe("Original agent reply"));
+    fireEvent.change(editor, { target: { value: "Still editing this reply" } });
+
+    const table = screen.getByRole("table", { name: "Approvals waiting on a human decision" });
+    fireEvent.click(within(table).getByRole("button", { name: /Review the governed reply/ }));
+
+    expect(editor.value).toBe("Still editing this reply");
+  });
+
+  it("approves an edited reply and shows the recorded final draft without a handoff", async () => {
     renderInbox([replyDraftReview()]);
 
     const editor = (await screen.findByRole("textbox", {
@@ -492,6 +506,9 @@ describe("Governed reply draft review", () => {
     })) as HTMLTextAreaElement;
     await waitFor(() => expect(editor.value).toBe("Original agent reply"));
     fireEvent.change(editor, { target: { value: "Edited final reply text" } });
+    getReplyDraftReviewFnMock.mockResolvedValue(
+      replyEvidence({ finalDraftMessage: "Edited final reply text", finalDraftEdited: true }),
+    );
 
     fireEvent.click(decisionButton(/^Approve$/));
     const dialog = await screen.findByRole("alertdialog");
@@ -508,6 +525,7 @@ describe("Governed reply draft review", () => {
         }),
       }),
     );
+    expect(await screen.findByText("Edited final reply text", { selector: "dd" })).toBeTruthy();
     expect(getMessageHandoffFnMock).not.toHaveBeenCalled();
     expect(recordManualMessageSentFnMock).not.toHaveBeenCalled();
   });

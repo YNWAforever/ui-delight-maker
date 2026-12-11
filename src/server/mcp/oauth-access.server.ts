@@ -8,7 +8,7 @@ import {
 import type { McpProtocolDeps, McpTokenContext } from "@/server/mcp/protocol.server";
 
 /**
- * OAuth 2.1 access for the MCP endpoint, as a second verifier next to `fmcp_…` personal tokens.
+ * OAuth 2.1 access for the MCP endpoint, as a second verifier next to `fmcp_?圳 personal tokens.
  *
  * The access token identifies a user (`sub` is the profile id); it never carries a scope that lets
  * a hosted client propose governed writes, so OAuth sessions are read-only in v1. Personal tokens
@@ -25,6 +25,9 @@ export const MCP_METADATA_PATH = "/api/mcp-metadata";
 export function readOAuthMcpConfig(
   env: Record<string, string | undefined> = process.env,
 ): OAuthMcpConfig | null {
+  // Fail closed: the OAuth path stays inert until an operator opts in, so a deployment that merely
+  // has the auth URL and base URL configured cannot advertise an issuer it has not enabled.
+  if ((env.CLIENTOPS_MCP_OAUTH ?? "").trim().toLowerCase() !== "true") return null;
   const issuer = (env.NEON_AUTH_URL ?? "").trim().replace(/\/+$/, "");
   const baseUrl = (env.APP_BASE_URL ?? "").trim().replace(/\/+$/, "");
   if (!issuer || !baseUrl) return null;
