@@ -38,6 +38,7 @@ export const CLIENTOPS_MIGRATION_PATHS = [
   "neon/migrations/031_agent_tool_call_trace.sql",
   "neon/migrations/032_approval_sla_escalation.sql",
   "neon/migrations/033_commercial_document_fields.sql",
+  "neon/migrations/034_mcp_credential_attribution.sql",
 ] as const;
 
 export const CLIENTOPS_REQUIRED_TABLES = [
@@ -193,6 +194,8 @@ export const CLIENTOPS_REQUIRED_COLUMNS = [
   "mcp_access_tokens.expires_at",
   "mcp_access_tokens.revoked_at",
   "mcp_tool_calls.token_id",
+  "mcp_tool_calls.credential_kind",
+  "mcp_tool_calls.oauth_client_id",
   "mcp_tool_calls.profile_id",
   "human_approvals.requested_by_profile_id",
   "human_approvals.sla_escalated_at",

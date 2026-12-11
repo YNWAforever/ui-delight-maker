@@ -77,7 +77,7 @@ describe("MCP route dependencies", () => {
 
   it("resolves a token, re-reads its active profile and builds the authorization context", async () => {
     mocks.resolveMcpAccessToken.mockResolvedValue({
-      tokenId: "token-1",
+      credential: { kind: "personal", tokenId: "token-1" },
       tokenName: "Claude Code",
       profileId: "profile-1",
       scopes: ["read"],
@@ -87,14 +87,14 @@ describe("MCP route dependencies", () => {
 
     const deps = await mcpDeps();
     await expect(deps.resolveToken("fmcp_token")).resolves.toMatchObject({
-      token: { tokenId: "token-1" },
+      token: { credential: { kind: "personal", tokenId: "token-1" } },
       authorization: { actor: { profileId: "profile-1" } },
     });
   });
 
   it("refuses an inactive profile before building authorization", async () => {
     mocks.resolveMcpAccessToken.mockResolvedValue({
-      tokenId: "token-1",
+      credential: { kind: "personal", tokenId: "token-1" },
       tokenName: "Claude Code",
       profileId: "profile-1",
       scopes: ["read"],

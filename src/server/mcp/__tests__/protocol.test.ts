@@ -95,7 +95,7 @@ function testAuthorization(session: AppSession = testSession()): RequestAuthoriz
 
 function testToken(overrides: Partial<McpTokenResolution> = {}): McpTokenResolution {
   return {
-    tokenId: "token-1",
+    credential: { kind: "personal", tokenId: "token-1" },
     tokenName: "Claude Code",
     profileId: "profile-1",
     scopes: ["read"],
@@ -280,7 +280,7 @@ describe("MCP endpoint transport behaviour", () => {
     expect(touched).toEqual(["token-1"]);
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
-      tokenId: "token-1",
+      credential: { kind: "personal", tokenId: "token-1" },
       profileId: "profile-1",
       tool: "whoami",
       status: "ok",
@@ -526,7 +526,7 @@ describe("MCP endpoint transport behaviour", () => {
           ? { token: testToken(), authorization: testAuthorization() }
           : rawToken === `fmcp_${"b".repeat(64)}`
             ? {
-                token: testToken({ tokenId: "token-2" }),
+                token: testToken({ credential: { kind: "personal", tokenId: "token-2" } }),
                 authorization: testAuthorization(),
               }
             : null,
@@ -554,7 +554,10 @@ describe("MCP endpoint transport behaviour", () => {
           ? { token: testToken(), authorization: testAuthorization() }
           : rawToken === `fmcp_${"b".repeat(64)}`
             ? {
-                token: testToken({ tokenId: "token-2", profileId: "profile-2" }),
+                token: testToken({
+                  credential: { kind: "personal", tokenId: "token-2" },
+                  profileId: "profile-2",
+                }),
                 authorization: otherAuthorization,
               }
             : null,

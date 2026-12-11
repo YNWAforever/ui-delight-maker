@@ -12,6 +12,7 @@ import { AdminError } from "@/lib/admin/errors";
 import type { AppSession } from "@/lib/auth/neon-auth.server";
 import {
   MCP_ERROR_CODES,
+  type McpCredential,
   type McpErrorCode,
   type McpTokenScope,
   type McpToolDefinition,
@@ -56,7 +57,7 @@ const idSchema = z.string().uuid();
 export type McpToolContext = {
   authorization: RequestAuthorization;
   session: AppSession;
-  tokenId: string;
+  credential: McpCredential;
   tokenName: string;
   /** Safe display projection (`fmcp_` + 8 hex characters), never the raw token. */
   tokenPrefix?: string;
@@ -234,7 +235,11 @@ const whoamiTool: McpTool = {
       },
       capabilities: effectiveCapabilitiesWithContext(context.authorization),
       token: {
-        id: context.tokenId,
+        kind: context.credential.kind,
+        id:
+          context.credential.kind === "personal"
+            ? context.credential.tokenId
+            : `oauth:${context.credential.clientId ?? context.session.profile.id}`,
         name: context.tokenName,
         prefix: context.tokenPrefix ?? null,
         scopes: context.scopes,
@@ -513,6 +518,13 @@ const proposeManualMessageSentSchema = z.strictObject({
     .max(AGENT_ACTION_IDEMPOTENCY_KEY_MAX_LENGTH),
 });
 
+function proposalToken(context: McpToolContext) {
+  if (context.credential.kind !== "personal") {
+    throw new AdminError("FORBIDDEN", "A personal connector token is required for proposals");
+  }
+  return { tokenId: context.credential.tokenId, tokenName: context.tokenName };
+}
+
 /**
  * A write-scoped tool: it records a `human_approvals` proposal through the supervised command.
  * The token evidence comes from the server-verified MCP context, never from the tool arguments,
@@ -534,8 +546,7 @@ const proposeManualMessageSentTool: McpTool = {
       targetApprovalId: input.approval_id,
       reference: input.reference,
       idempotencyKey: input.idempotency_key,
-      tokenId: context.tokenId,
-      tokenName: context.tokenName,
+      ...proposalToken(context),
     };
     const result = await proposeAgentActionCommand(context.authorization, proposal);
     return {
@@ -588,8 +599,7 @@ const proposeTouchpointNoteTool: McpTool = {
       note: input.note,
       occurredAt: input.occurred_at,
       idempotencyKey: input.idempotency_key,
-      tokenId: context.tokenId,
-      tokenName: context.tokenName,
+      ...proposalToken(context),
     };
     const result = await proposeAgentActionCommand(context.authorization, proposal);
     return {

@@ -10,6 +10,7 @@ import {
   MCP_SERVER_VERSION,
   MCP_TOKEN_PREFIX,
   MCP_TOKEN_PREFIX_DISPLAY_LENGTH,
+  type McpCredential,
   type McpErrorCode,
   type McpProtocolVersion,
   type McpTokenResolution,
@@ -60,7 +61,7 @@ export type McpTokenContext = {
 
 /** Audit record for one tools/call; safe fields only, never arguments or results. */
 export type McpToolCallRecord = {
-  tokenId: string;
+  credential: McpCredential;
   profileId: string;
   tool: string;
   status: "ok" | "error";
@@ -297,17 +298,19 @@ async function recordToolCall(
   else if ("error" in response) errorCode = MCP_ERROR_CODES.invalidInput;
   else if ("result" in response) errorCode = toolErrorCodeFromResult(response.result);
 
-  try {
-    await deps.touchToken?.(token.tokenId);
-  } catch (error) {
-    console.error("[mcp] token touch failed", {
-      reason: error instanceof Error ? error.name : "unknown",
-    });
+  if (token.credential.kind === "personal") {
+    try {
+      await deps.touchToken?.(token.credential.tokenId);
+    } catch (error) {
+      console.error("[mcp] token touch failed", {
+        reason: error instanceof Error ? error.name : "unknown",
+      });
+    }
   }
 
   try {
     await deps.recordToolCall?.({
-      tokenId: token.tokenId,
+      credential: token.credential,
       profileId: token.profileId,
       tool,
       status: errorCode ? "error" : "ok",
@@ -446,9 +449,12 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   const context: McpToolContext = {
     authorization: tokenContext.authorization,
     session: tokenContext.authorization.session,
-    tokenId: tokenContext.token.tokenId,
+    credential: tokenContext.token.credential,
     tokenName: tokenContext.token.tokenName,
-    tokenPrefix: rawToken.slice(0, MCP_TOKEN_PREFIX_DISPLAY_LENGTH),
+    tokenPrefix:
+      tokenContext.token.credential.kind === "personal"
+        ? rawToken.slice(0, MCP_TOKEN_PREFIX_DISPLAY_LENGTH)
+        : undefined,
     scopes: tokenContext.token.scopes,
   };
 

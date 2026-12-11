@@ -65,6 +65,7 @@ describe("getClientOpsSchemaMigrationDecision", () => {
       "neon/migrations/031_agent_tool_call_trace.sql",
       "neon/migrations/032_approval_sla_escalation.sql",
       "neon/migrations/033_commercial_document_fields.sql",
+      "neon/migrations/034_mcp_credential_attribution.sql",
     ]);
   });
 

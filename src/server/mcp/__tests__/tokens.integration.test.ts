@@ -103,7 +103,7 @@ describe("MCP access tokens on isolated PostgreSQL", () => {
       expect(stored.expires_at).toBeTruthy();
 
       await expect(resolveMcpAccessToken(created.token)).resolves.toMatchObject({
-        tokenId: created.id,
+        credential: { kind: "personal", tokenId: created.id },
         profileId: OWNER,
         scopes: ["read"],
       });
@@ -127,14 +127,14 @@ describe("MCP access tokens on isolated PostgreSQL", () => {
       expect(secondUse).toEqual(firstUse);
 
       const okCall = await recordMcpToolCall({
-        tokenId: created.id,
+        credential: { kind: "personal", tokenId: created.id },
         profileId: OWNER,
         tool: "crm_search",
         status: "ok",
         durationMs: 12,
       });
       const errorCall = await recordMcpToolCall({
-        tokenId: created.id,
+        credential: { kind: "personal", tokenId: created.id },
         profileId: OWNER,
         tool: "crm_search",
         status: "error",

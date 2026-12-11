@@ -28,6 +28,10 @@ This is the B1 half of the governed-action tranche: the evidence layer behind
 This is deliberately not a claim that every LLM/tool step inside n8n is audited; it is not. The
 roadmap and this document say so.
 
+### MCP credential attribution
+
+Migration 034 records the credential kind on each MCP audit row. A personal call references its UUID in `mcp_access_tokens`. An OAuth call records the acting profile and the verified `client_id` claim when present. An absent claim leaves `oauth_client_id` null. Both paths link the redacted trace through `mcp_tool_call_id`. Deleting a personal credential clears its foreign key and preserves its audit history.
+
 ### Fields added to `agent_tool_calls` (migration 031)
 
 - `mcp_tool_call_id` — FK to the authoritative MCP audit row (`on delete set null`).

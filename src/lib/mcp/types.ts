@@ -115,9 +115,13 @@ export type CreateMcpTokenInput = {
   scopes?: readonly McpTokenScope[];
 };
 
+export type McpCredential =
+  | { kind: "personal"; tokenId: string }
+  | { kind: "oauth"; clientId: string | null };
+
 /** Result of resolving a bearer token to the acting profile. */
 export type McpTokenResolution = {
-  tokenId: string;
+  credential: McpCredential;
   tokenName: string;
   profileId: string;
   scopes: readonly McpTokenScope[];
