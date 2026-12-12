@@ -1,0 +1,43 @@
+import { z } from "zod";
+export const assistantType = z.enum(["campaign", "handoff"]);
+export type AssistantType = z.infer<typeof assistantType>;
+export const assistantInput = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("list"), kind: assistantType }),
+  z.strictObject({
+    action: z.literal("campaign"),
+    campaignId: z.uuid(),
+    sessionId: z.uuid().optional(),
+  }),
+  z.strictObject({ action: z.literal("handoff"), quoteId: z.uuid() }),
+]);
+export type Choice = { id: string; name: string; sessionId?: string; detail: string };
+export type CampaignStep = {
+  purpose: "outreach" | "invitation" | "logistics" | "thanks" | "recording";
+  title: string;
+  timing: string;
+  subject: string;
+  body: string;
+  message: string;
+  email: number;
+  whatsapp: number;
+  excluded: number;
+};
+export type CampaignPlan = {
+  kind: "campaign";
+  name: string;
+  href: string;
+  session: string | null;
+  timing: string | null;
+  note: string;
+  steps: CampaignStep[];
+};
+export type Check = { label: string; ok: boolean; detail: string };
+export type HandoffPlan = {
+  kind: "handoff";
+  title: string;
+  number: string;
+  next: string;
+  href: string;
+  checks: Check[];
+  sheet: string | null;
+};

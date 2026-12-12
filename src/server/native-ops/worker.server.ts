@@ -50,7 +50,7 @@ async function claim(id: string, now: number) {
     const time = new Date(now);
     const job = await queryOne<Job>(
       `select * from native_ops_jobs where id=$1 and
- ((state in ('queued','retry') and due_at<=$2) or (state='running' and lease_until<=$2))
+ ((state in ('queued','retry') and due_at<=greatest($2,clock_timestamp())) or (state='running' and lease_until<=$2))
  for update skip locked`,
       [id, time],
       db,

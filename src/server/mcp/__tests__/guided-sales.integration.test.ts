@@ -32,8 +32,9 @@ vi.mock("@/server/db/neon.server", () => ({
   transaction: async <T>(work: (db: Queryable) => Promise<T>): Promise<T> => {
     const client = await holder.pool!.connect();
     try {
-      await client.query("begin");
+      // Observe the connection before BEGIN so a read-only snapshot can set its isolation level.
       holder.connectionPids.add((await client.query("select pg_backend_pid() as pid")).rows[0].pid);
+      await client.query("begin");
       const result = await work(client as unknown as Queryable);
       await client.query("commit");
       return result;
@@ -330,6 +331,14 @@ describe.runIf(hasDatabase)("guided sales", () => {
       receiptId: randomUUID(),
     });
     await issue(revision.id);
+    vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+    vi.stubEnv("VERCEL_ENV", "production");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+    vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+    const { checkHandoff } = await import("@/server/native-ops/workforce.server");
+    expect((await checkHandoff(sales, original.id)).title).toBe("Superseded quote");
+    vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "false");
     await expect(
       acceptQuoteCommand(accounting, {
         id: original.id,
@@ -563,4 +572,207 @@ describe.runIf(hasDatabase)("guided sales", () => {
       }),
     ).rejects.toThrow();
   });
+  it("plans separate verified audiences without exposing a roster, exporting or sending", async () => {
+    vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+    vi.stubEnv("VERCEL_ENV", "production");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+    vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+    const { workChoices, planCampaign } = await import("@/server/native-ops/workforce.server");
+    const input = { campaignId, sessionId };
+    const outsider = context(otherId, "sales");
+    const choices = await workChoices(sales, "campaign");
+    expect(choices.some((x) => x.id === campaignId)).toBe(true);
+    const restricted = {
+      ...sales,
+      overrides: [
+        {
+          profileId: salesId,
+          capability: "agents.run" as const,
+          effect: "deny" as const,
+          resourceType: "campaign",
+          resourceId: campaignId,
+        },
+      ],
+    };
+    expect.soft(await workChoices(restricted, "campaign")).toEqual([]);
+    await expect(planCampaign(restricted, input)).rejects.toThrow();
+    expect((await workChoices(outsider, "campaign")).some((x) => x.id === campaignId)).toBe(false);
+    await expect(planCampaign(outsider, input)).rejects.toThrow();
+    await expect(planCampaign(sales, { ...input, sessionId: randomUUID() })).rejects.toThrow();
+    await expect(planCampaign(sales, { campaignId })).rejects.toThrow();
+    const open = await planCampaign(sales, input);
+    expect(open.steps.some((s) => s.purpose === "recording")).toBe(false);
+    const email = memberId + "@example.invalid";
+    await db().query(
+      "insert into campaign_channel_permissions(endpoint,channel,purpose,permitted,source) values($1,'email','thanks',true,'Test')",
+      [email],
+    );
+    await db().query("update campaign_sessions set finalized_at=now() where id=$1", [sessionId]);
+    try {
+      const noMember = {
+        ...sales,
+        overrides: [
+          {
+            profileId: salesId,
+            capability: "campaigns.view" as const,
+            effect: "deny" as const,
+            resourceType: "campaign_member",
+            resourceId: memberId,
+          },
+        ],
+      };
+      await expect.soft(planCampaign(noMember, input)).rejects.toThrow();
+      const plan = await planCampaign(sales, input);
+      expect(plan.steps.map((s) => s.purpose)).toEqual(["thanks", "recording"]);
+      expect(plan.steps[0].email).toBe(1);
+      expect(plan.steps[0].whatsapp).toBe(0);
+      expect(plan.steps[1].email).toBe(0);
+      expect(plan.steps[0].subject).toContain("Launch");
+      expect(JSON.stringify(plan)).not.toContain(email);
+      expect(JSON.stringify(plan)).not.toContain(memberId);
+      await db().query(
+        "update campaign_channel_permissions set permitted=false where endpoint=$1",
+        [email],
+      );
+      expect((await planCampaign(sales, input)).steps[0].email).toBe(0);
+      await db().query(
+        "update campaign_pilot_access set expires_at=now()-interval '1 day' where profile_id=$1",
+        [salesId],
+      );
+      await expect(planCampaign(sales, input)).rejects.toThrow();
+      expect(
+        (
+          await db().query("select * from campaign_outreach_drafts where campaign_id=$1", [
+            campaignId,
+          ])
+        ).rowCount,
+      ).toBe(0);
+      expect(
+        (
+          await db().query("select * from campaign_reviewed_recipients where campaign_id=$1", [
+            campaignId,
+          ])
+        ).rowCount,
+      ).toBe(0);
+    } finally {
+      await db().query(
+        "update campaign_pilot_access set expires_at=now()+interval '1 day' where profile_id=$1",
+        [salesId],
+      );
+      await db().query("delete from campaign_channel_permissions where endpoint=$1", [email]);
+      await db().query("update campaign_sessions set finalized_at=null where id=$1", [sessionId]);
+    }
+  });
+  it("checks the exact issued and accepted versions, current owner, PO and billing before accounting", async () => {
+    vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+    vi.stubEnv("VERCEL_ENV", "production");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+    vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+    const { workChoices, checkHandoff } = await import("@/server/native-ops/workforce.server");
+    const input = await proposal();
+    const original = await saveSalesQuote(sales, input);
+    const id = original.id;
+    const get = () => checkHandoff(sales, id);
+    expect((await workChoices(sales, "handoff")).some((row) => row.id === id)).toBe(true);
+    const restricted = {
+      ...sales,
+      overrides: [
+        {
+          profileId: salesId,
+          capability: "agents.run" as const,
+          effect: "deny" as const,
+          resourceType: "quote",
+          resourceId: id,
+        },
+      ],
+    };
+    expect.soft((await workChoices(restricted, "handoff")).some((x) => x.id === id)).toBe(false);
+    await expect(checkHandoff(restricted, id)).rejects.toThrow();
+    expect((await get()).title).toBe("Manager approval needed");
+    await expect(checkHandoff(context(otherId, "sales"), id)).rejects.toThrow();
+    await issue(id);
+    expect((await get()).title).toBe("Client acceptance needed");
+    const acceptance = await acceptQuoteCommand(accounting, {
+      id,
+      acceptanceEvidence: { reference: "Private decision reference" },
+    });
+    const sheet = acceptance.jobSheet.id;
+    const pending = await get();
+    expect(pending.href).toBe("/job-sheets/" + sheet);
+    expect(pending.checks.find((c) => c.label === "Acceptance evidence")?.ok).toBe(true);
+    expect(pending.checks.find((c) => c.label === "PO or exception")?.ok).toBe(false);
+    expect(JSON.stringify(pending)).not.toContain("Private decision reference");
+    await db().query(
+      "update job_sheets set accounting_owner=$1,po_number='PO-A',special_billing_instructions='Invoice on completion' where id=$2",
+      [accountingId, sheet],
+    );
+    await db().query(
+      "update job_sheet_portions set target_invoice_date=current_date+7 where job_sheet_id=$1",
+      [sheet],
+    );
+    expect((await get()).title).toBe("Ready for Accounting review");
+    const portion = (
+      await db().query("select id from job_sheet_portions where job_sheet_id=$1 limit 1", [sheet])
+    ).rows[0].id;
+    await expect
+      .soft(
+        checkHandoff(
+          {
+            ...sales,
+            overrides: [
+              {
+                profileId: salesId,
+                capability: "job_sheets.view",
+                effect: "deny",
+                resourceType: "job_sheet_portion",
+                resourceId: portion,
+              },
+            ],
+          },
+          id,
+        ),
+      )
+      .rejects.toThrow();
+    const { matchesCommercialSnapshot, sheetStage } =
+      await import("@/server/native-ops/handoff.server");
+    const originalQuote = (await db().query("select * from quotes where id=$1", [id])).rows[0];
+    const issued = (
+      await db().query("select snapshot from quote_versions where id=$1", [
+        originalQuote.issued_version_id,
+      ])
+    ).rows[0].snapshot;
+    expect(matchesCommercialSnapshot(originalQuote, issued)).toBe(true);
+    for (const delta of [
+      { currency: "USD" },
+      { total_value: 11 },
+      { lead_id: randomUUID() },
+      { line_items: [] },
+    ]) {
+      expect(matchesCommercialSnapshot(originalQuote, { ...issued, ...delta })).toBe(false);
+    }
+    expect(sheetStage(originalQuote, { ...acceptance.jobSheet, status: "draft" })).toBe(
+      "Draft job sheet",
+    );
+    expect(
+      sheetStage(originalQuote, { ...acceptance.jobSheet, locked_at: new Date().toISOString() }),
+    ).toBe("Job sheet locked");
+    expect(sheetStage(originalQuote, { ...acceptance.jobSheet, client_id: randomUUID() })).toBe(
+      "Job sheet mismatch",
+    );
+    await db().query("update job_sheet_portions set amount=amount+1 where job_sheet_id=$1", [
+      sheet,
+    ]);
+    expect((await get()).checks.find((c) => c.label === "Billing allocation")?.ok).toBe(false);
+    await db().query("update job_sheets set sales_owner=$1 where id=$2", [otherId, sheet]);
+    expect(JSON.stringify(await get())).not.toContain(sheet);
+    const lead = (await db().query("select lead_id from quotes where id=$1", [id])).rows[0].lead_id;
+    await db().query("update leads set assigned_to=$1 where id=$2", [otherId, lead]);
+    await expect(get()).rejects.toThrow();
+    expect((await workChoices(sales, "handoff")).some((row) => row.id === id)).toBe(false);
+    expect((await db().query("select id from job_sheets where quote_id=$1", [id])).rowCount).toBe(
+      1,
+    );
+  }, 30000);
 });

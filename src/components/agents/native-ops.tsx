@@ -1,3 +1,4 @@
+import { WorkforceAssistant } from "./workforce-assistant";
 import { type ReactNode, useState, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -531,6 +532,12 @@ export function NativeOps({
               </div>
             ))}
           </div>
+          {view.cutover && view.canRun && (
+            <div className="flex flex-wrap items-center gap-2">
+              <WorkforceAssistant actorId={actorId} kind="campaign" />
+              <WorkforceAssistant actorId={actorId} kind="handoff" />
+            </div>
+          )}
           {recent && missing.length > 0 && (
             <p className="text-sm text-muted-foreground">
               Checks incomplete · {missing.map(nameOf).join(", ")}
@@ -581,6 +588,8 @@ export function NativeOps({
                     const role = checkRole.safeParse(r.key).data;
                     const p = policies.find((x) => x.role_key === role);
                     const last = latest.find((j) => j.role_key === role);
+                    const assistant =
+                      view.cutover && (r.key === "handoff" || r.key === "campaign") ? r.key : null;
                     const location = view.cutover ? locations[r.key] : undefined;
                     const support =
                       r.key === "audit"
@@ -616,7 +625,11 @@ export function NativeOps({
                             {!role
                               ? location
                                 ? "Local preview"
-                                : (support ?? "Planned")
+                                : assistant
+                                  ? view.canRun
+                                    ? "On demand"
+                                    : "Restricted"
+                                  : (support ?? "Planned")
                               : p?.paused
                                 ? "Paused"
                                 : view.explain
@@ -651,6 +664,9 @@ export function NativeOps({
                             </>
                           )}
                         </div>
+                        {assistant && view.canRun && (
+                          <WorkforceAssistant actorId={actorId} kind={assistant} />
+                        )}
                         {location && view.canRun && (
                           <a
                             className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"

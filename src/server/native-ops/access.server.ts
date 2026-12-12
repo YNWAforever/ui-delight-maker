@@ -36,6 +36,19 @@ export function isOperator(ctx: RequestAuthorization) {
     (ctx.actor.role === "admin" || ctx.actor.role === "super_admin") && can(ctx, "agents.configure")
   );
 }
+export function canPreview(ctx: RequestAuthorization, type: "campaign" | "quote", id: string) {
+  const owner = ctx.actor.profileId;
+  return (
+    permitted(ctx, type, id, owner) &&
+    evaluateAuthorization({
+      actor: ctx.actor,
+      capability: "agents.run",
+      target: { resourceType: type, resourceId: id, ownerProfileId: owner },
+      overrides: ctx.overrides,
+      now: ctx.now,
+    }).allowed
+  );
+}
 import {
   buildSubjectVisibility,
   buildVisibilityScope,
