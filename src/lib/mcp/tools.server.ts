@@ -715,6 +715,13 @@ const proposeAgentDispatchTool: McpTool = {
   },
 };
 
+// Zod refinements validate calls. Publish the same mode rules in the JSON Schema Grok discovers.
+const proposalQueryModes = [
+  { required: [], absent: ["view", "stage", "cursor", "run_id"] },
+  { required: ["view"], absent: ["status", "proposal_id", "run_id"] },
+  { required: ["view", "run_id"], absent: ["status", "proposal_id", "stage", "cursor"] },
+] as const;
+
 const listMyProposalsSchema = z
   .strictObject({
     status: z.enum(["pending", "approved", "rejected", "escalated"]).optional(),
@@ -735,11 +742,19 @@ const listMyProposalsSchema = z
   })
   .refine(
     (input) =>
-      input.view === "reply_drafts"
-        ? !input.status && !input.proposal_id && !(input.run_id && (input.stage || input.cursor))
-        : !input.stage && !input.cursor && !input.run_id,
+      proposalQueryModes.some(
+        (mode) =>
+          mode.required.every((key) => input[key] !== undefined) &&
+          mode.absent.every((key) => input[key] === undefined),
+      ),
     "Choose either the proposal list, proposal_id, or the reply_drafts view with compatible filters",
-  );
+  )
+  .meta({
+    oneOf: proposalQueryModes.map(({ required, absent }) => ({
+      ...(required.length ? { required } : {}),
+      properties: Object.fromEntries(absent.map((key) => [key, false])),
+    })),
+  });
 
 /** The stable personal-list projection. The exact lookup adds only `draftReply` to it. */
 function projectAgentActionProposal(proposal: AgentActionProposalSummary) {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { AdminError } from "@/lib/admin/errors";
-import { GOVERNED_REPLY_PROPOSAL_INPUT_KEY } from "@/lib/reply-draft-review";
+import { GOVERNED_REPLY_PROPOSAL_INPUT_KEY, normalizeReplyDraft } from "@/lib/reply-draft-review";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { buildVisibilityScope } from "@/server/auth/visibility-scope.server";
 import { query } from "@/server/db/neon.server";
@@ -42,6 +42,26 @@ function readCursor(token: string, signature: string) {
   throw new AdminError("VALIDATION_FAILED", "Invalid reply draft cursor");
 }
 
+type CopyEvidence =
+  | string
+  | { runOriginal: unknown; reviewOriginal: unknown; final: unknown; edited: unknown };
+
+function verifiedCopy(evidence: CopyEvidence | null | undefined): string | null {
+  // The SQL has already matched a manual handoff and its immutable snapshot.
+  if (typeof evidence === "string") return evidence.trim() ? evidence : null;
+  if (
+    !evidence ||
+    typeof evidence.runOriginal !== "string" ||
+    typeof evidence.reviewOriginal !== "string"
+  )
+    return null;
+  const original = evidence.reviewOriginal.trim();
+  const saved = normalizeReplyDraft(evidence.final);
+  if (!original || original !== evidence.runOriginal.trim() || !saved || saved !== evidence.final)
+    return null;
+  return evidence.edited === (saved !== original) ? saved : null;
+}
+
 type DraftRow = {
   requestId: string;
   source: Source;
@@ -50,7 +70,7 @@ type DraftRow = {
   companyName: string;
   runId: string | null;
   stage: Stage;
-  finalDraftMessage?: string | null;
+  copyEvidence?: CopyEvidence | null;
 };
 
 const nextActor: Record<Stage, "reviewer" | "worker" | "operator" | null> = {
@@ -66,14 +86,20 @@ const nextActor: Record<Stage, "reviewer" | "worker" | "operator" | null> = {
   status_unavailable: null,
 };
 
+const hasLinkedReview = `exists (select 1 from human_approvals h where h.agent_run_id=r.id
+                                 and h.approval_type in ('message_send','reply_draft_review'))`;
+
 // The same classification drives both the displayed stage and filtering before pagination.
 const classify = `case
   when q.source='proposal' and q.run_id is null and q.proposal_status in ('pending','escalated') then 'awaiting_dispatch_approval'
   when q.source='proposal' and q.run_id is null and q.proposal_status='rejected' then 'request_declined'
   when q.source='proposal' and q.run_id is null and q.proposal_status='superseded' then 'stopped'
   when r.id is null or (q.source='proposal' and q.proposal_status<>'approved') then 'status_unavailable'
-  when r.status='running' and r.output_data->>'approval_id' is not null then 'status_unavailable'
-  when r.status='failed' and (r.output_data->>'approval_id' is null or rv.status='superseded') then 'stopped'
+  when r.status='running' and (r.output_data->>'approval_id' is not null or ${hasLinkedReview}) then 'status_unavailable'
+  when r.status='failed' and ((r.output_data->>'approval_id' is null and not ${hasLinkedReview})
+    or rv.status='superseded'
+    or (rv.status='rejected' and r.outcome_code in ('cancelled','expired') and rv.recovery_outcome_code=r.outcome_code))
+    then 'stopped'
   when r.status='running' and q.delivery='unconfirmed' then 'delivery_unconfirmed'
   when r.status='running' and (q.source='manual' or q.delivery in ('queued','dispatching','accepted')) then 'draft_in_progress'
   when q.source='proposal' and q.delivery is distinct from 'received' then 'status_unavailable'
@@ -84,8 +110,7 @@ const classify = `case
   when q.source='manual' and r.status='completed' and r.output_data->>'approval_id' is null
     and jsonb_typeof(r.output_data->'draft_message')='string'
     and nullif(btrim(r.output_data->>'draft_message'),'') is not null and not r.human_review_required
-    and not exists (select 1 from human_approvals h where h.agent_run_id=r.id
-                    and h.approval_type in ('message_send','reply_draft_review')) then 'completed_without_review'
+    and not ${hasLinkedReview} then 'completed_without_review'
   else 'status_unavailable' end`;
 
 /** Only exact reads select text. The approval page's row permission also applies to its saved copy. */
@@ -99,15 +124,16 @@ function copyProjection(context: RequestAuthorization, values: unknown[]) {
       when q.source='proposal' and r.output_data->>'reply_draft_approval_id'=rv.id::text
         and nullif(r.output_data->>'finalized_by','') is not null
         and nullif(r.output_data->>'finalized_at','') is not null
-        and jsonb_typeof(r.output_data->'final_draft_message')='string'
-        and r.output_data->>'final_draft_message' ~ '[^[:space:]]'
-        then r.output_data->>'final_draft_message'
-      when q.source='manual' and exists (select 1 from approval_message_handoffs h where h.approval_id=rv.id)
+        then jsonb_build_object('runOriginal',r.output_data->'draft_message',
+              'reviewOriginal',rv.context_data->'draft_message','final',r.output_data->'final_draft_message',
+              'edited',r.output_data->'final_draft_edited')
+      when q.source='manual' and exists (select 1 from approval_message_handoffs h where h.approval_id=rv.id
+          and h.handoff_status=r.outcome_code and h.handoff_status=r.output_data->>'handoff_status')
         and jsonb_typeof(rv.context_data->'draft_message')='string'
-        and rv.context_data->>'draft_message' ~ '[^[:space:]]'
-        then rv.context_data->>'draft_message'
+        and rv.context_data->'draft_message'=r.output_data->'draft_message'
+        then rv.context_data->'draft_message'
     end
-  end as "finalDraftMessage"`;
+  end as "copyEvidence"`;
 }
 
 export async function listRequestedReplyDrafts(context: RequestAuthorization, input: TrackerInput) {
@@ -179,10 +205,16 @@ export async function listRequestedReplyDrafts(context: RequestAuthorization, in
   const page = rows.slice(0, input.limit);
   const last = page.at(-1);
   return {
-    items: page.map(({ requestId, ...row }) => ({
-      ...row,
-      proposalId: row.source === "proposal" ? requestId : null,
+    items: page.map((row) => ({
+      source: row.source,
+      leadId: row.leadId,
+      companyName: row.companyName,
+      requestedAt: row.requestedAt,
+      proposalId: row.source === "proposal" ? row.requestId : null,
+      runId: row.runId,
+      stage: row.stage,
       nextActor: nextActor[row.stage],
+      ...(input.runId ? { finalDraftMessage: verifiedCopy(row.copyEvidence) } : {}),
     })),
     nextCursor:
       rows.length > input.limit && last

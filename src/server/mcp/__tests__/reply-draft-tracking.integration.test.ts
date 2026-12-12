@@ -84,8 +84,9 @@ async function seed(options: Fixture = {}) {
       ...(proposalId ? { governed_reply_proposal_id: proposalId } : {}),
     };
     const output = {
-      draft_message: original,
+      draft_message: manual ? final : original,
       approval_id: reviewId,
+      ...(manual && reviewStatus === "approved" ? { handoff_status: "awaiting_manual_send" } : {}),
       ...(proposalId ? { governed_reply_proposal_id: proposalId, attempt_id: attemptId } : {}),
       ...(proposalId && reviewStatus === "approved"
         ? {
@@ -99,8 +100,8 @@ async function seed(options: Fixture = {}) {
     };
     await client.query(
       `insert into agent_runs(id,agent_name,workflow_type,subject_type,subject_id,created_by,trigger_type,
-           status,attempt_id,input_data,output_data,created_at)
-       values ($1,'Reply','draft_reply','lead',$2,$3,$4,$5,$6,$7,$8,$9)`,
+           status,attempt_id,input_data,output_data,created_at,outcome_code)
+       values ($1,'Reply','draft_reply','lead',$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
       [
         runId,
         leadId,
@@ -111,6 +112,7 @@ async function seed(options: Fixture = {}) {
         input,
         output,
         time,
+        manual && reviewStatus === "approved" ? "awaiting_manual_send" : null,
       ],
     );
     if (proposalId) {
@@ -348,6 +350,38 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
       }
     });
 
+    it.each([
+      { draft_message: "different original" },
+      { draft_message: null },
+      { final_draft_edited: false },
+      { final_draft_edited: "true" },
+      { final_draft_edited: null },
+      { final_draft_message: original, final_draft_edited: true },
+    ])("withholds governed copy when finalization evidence disagrees: %j", async (patch) => {
+      const draft = await seed();
+      await db.client!.query(
+        "update agent_runs set output_data=output_data || $2::jsonb where id=$1",
+        [draft.runId, JSON.stringify(patch)],
+      );
+      expect((await track({ run_id: draft.runId })).items[0].finalDraftMessage).toBeNull();
+    });
+
+    it.each([
+      { draft_message: "different direct draft" },
+      { handoff_status: "manual_send_recorded" },
+      { handoff_status: null },
+    ])(
+      "withholds manual copy when the approved snapshot or handoff disagrees: %j",
+      async (patch) => {
+        const draft = await seed({ manual: true });
+        await db.client!.query(
+          "update agent_runs set output_data=output_data || $2::jsonb where id=$1",
+          [draft.runId, JSON.stringify(patch)],
+        );
+        expect((await track({ run_id: draft.runId })).items[0].finalDraftMessage).toBeNull();
+      },
+    );
+
     it("applies current lead and final approval permissions before revealing content", async () => {
       const draft = await seed();
       expect(
@@ -398,6 +432,34 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
       });
       const closed = await seed({ run: "failed", review: null, delivery: "closed" });
       expect((await track({ run_id: closed.runId })).items[0].stage).toBe("stopped");
+    });
+
+    it.each([
+      [true, "expired"],
+      [false, "cancelled"],
+    ] as const)(
+      "tracks recovered open reviews as stopped (manual=%s, %s)",
+      async (manual, outcome) => {
+        const draft = await seed({ manual, run: "waiting_approval", review: "pending" });
+        await db.client!.query(
+          "update agent_runs set status='failed',outcome_code=$2,human_review_required=false where id=$1",
+          [draft.runId, outcome],
+        );
+        await db.client!.query(
+          "update human_approvals set status='rejected',recovery_outcome_code=$2,decided_at=now() where id=$1",
+          [draft.reviewId, outcome],
+        );
+        expect((await track({ stage: "stopped" })).items.map((row) => row.runId)).toEqual([
+          draft.runId,
+        ]);
+        expect((await track({ run_id: draft.runId })).items[0].finalDraftMessage).toBeNull();
+      },
+    );
+
+    it("reports a partially committed historical manual review as unavailable", async () => {
+      const draft = await seed({ manual: true, run: "running", review: "pending" });
+      await db.client!.query("update agent_runs set output_data=null where id=$1", [draft.runId]);
+      expect((await track({ run_id: draft.runId })).items[0].stage).toBe("status_unavailable");
     });
 
     it("filters before keyset pagination and preserves tied timestamps and microseconds", async () => {

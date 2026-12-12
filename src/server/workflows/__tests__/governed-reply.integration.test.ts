@@ -39,6 +39,8 @@ import {
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
 import { recoverAgentRunCommand } from "@/server/commands/agent-recovery.server";
+import { recordManualMessageSentCommand } from "@/server/commands/message-handoff.server";
+import { createAgentRun } from "@/server/repositories/agent-runs";
 import { decideApprovalCommand } from "@/server/commands/approval-decision.server";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import { transaction } from "@/server/db/neon.server";
@@ -537,6 +539,75 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
       expect((await delivery(id)).output_data).toMatchObject({
         final_draft_message: "Synthetic draft for review",
         final_draft_edited: false,
+      });
+    });
+
+    it("reports a cancelled governed review as stopped through the requesting salesperson's connector", async () => {
+      behavior = "callback-first";
+      const id = await propose(await makeLead());
+      await decideApprovalCommand(reviewer, decide(id));
+      const run = await delivery(id);
+      expect((await readTrackedDraft(run.run_id)).stage).toBe("awaiting_draft_review");
+      await recoverAgentRunCommand(reviewer, {
+        runId: run.run_id,
+        action: "cancel",
+        reason: "Closing the synthetic review",
+        idempotencyKey: randomUUID(),
+      });
+      expect(await readTrackedDraft(run.run_id)).toMatchObject({
+        stage: "stopped",
+        finalDraftMessage: null,
+      });
+    });
+
+    it("tracks a direct request and copies its approved snapshot before and after a manual handoff", async () => {
+      await db().query(
+        "insert into agent_policy_versions(workflow_type,status,human_approval,changed_by) values('draft_reply','active',true,$1)",
+        [reviewer.actor.profileId],
+      );
+      const leadId = await makeLead();
+      const { run } = await createAgentRun({
+        agent_name: "Reply Draft Agent",
+        workflow_type: "draft_reply",
+        subject_id: leadId,
+        input_data: { lead_id: leadId },
+        created_by: author.actor.profileId,
+      });
+      const draft = "多謝查詢！\n\nThis is the exact direct reply.";
+      const response = await callback({
+        lead_id: leadId,
+        agent_run_id: run.id,
+        workflow_type: "draft_reply",
+        attempt_id: run.attempt_id,
+        draft_message: draft,
+        confidence_score: 0.7,
+        context_summary: "Direct synthetic reply",
+      });
+      expect(response.status).toBe(200);
+      const {
+        rows: [review],
+      } = await db().query(
+        "select id from human_approvals where agent_run_id=$1 and approval_type='message_send'",
+        [run.id],
+      );
+      expect(await readTrackedDraft(run.id)).toMatchObject({
+        source: "manual",
+        stage: "awaiting_draft_review",
+        finalDraftMessage: null,
+      });
+      await decideApprovalCommand(reviewer, decide(review.id));
+      expect(await readTrackedDraft(run.id)).toMatchObject({
+        stage: "draft_approved",
+        finalDraftMessage: draft,
+      });
+      await recordManualMessageSentCommand(reviewer, {
+        approvalId: review.id,
+        reference: "synthetic handoff receipt",
+        idempotencyKey: randomUUID(),
+      });
+      expect(await readTrackedDraft(run.id)).toMatchObject({
+        stage: "draft_approved",
+        finalDraftMessage: draft,
       });
     });
 
