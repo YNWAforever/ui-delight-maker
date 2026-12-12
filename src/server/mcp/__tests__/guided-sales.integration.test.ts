@@ -1,3 +1,6 @@
+import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
+import { assertCopySource } from "@/server/commands/sales-guard.server";
+import { createInbound } from "@/server/commands/sales-brief.server";
 import { availableMcpTools, executeMcpTool } from "@/lib/mcp/tools.server";
 import {
   saveSalesQuote,
@@ -240,10 +243,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
       receiptId: randomUUID(),
     };
   }
+  async function displayed(id: string) {
+    return { id, assignedTo: managerId, expectedDigest: (await getSalesReview(sales, id))!.digest };
+  }
   async function route(id: string, decision: "approved" | "rejected" = "approved") {
-    const review = await requestQuoteApprovalCommand(sales, { id });
+    const review = await requestQuoteApprovalCommand(sales, await displayed(id));
     expect(review.assigned_to).toBe(managerId);
-    expect((await requestQuoteApprovalCommand(sales, { id })).id).toBe(review.id);
+    expect((await requestQuoteApprovalCommand(sales, await displayed(id))).id).toBe(review.id);
     return decideQuoteSendCommand(manager, {
       id,
       decision,
@@ -289,7 +295,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
   it("blocks stale scope at review, allows rejection and creates a linked replacement", async () => {
     const input = await proposal();
     const d = await saveSalesQuote(sales, input);
-    const a = await requestQuoteApprovalCommand(sales, { id: d.id });
+    const a = await requestQuoteApprovalCommand(sales, await displayed(d.id));
     await saveBrief(sales, {
       briefId: input.briefId,
       version: 1,
@@ -466,6 +472,95 @@ describe.runIf(hasDatabase)("guided sales", () => {
     const request = { ...p, prices: [{ ...p.prices[0], unitPrice: 2500 }] };
     await expect(saveSalesQuote(sales, request)).rejects.toThrow();
     const saved = await saveSalesQuote(sales, { ...request, overBudget: true });
+    await requestQuoteApprovalCommand(sales, await displayed(saved.id));
     expect((await getSalesReview(manager, saved.id))?.over_budget).toBe(true);
+  });
+  it("requires a fresh reviewed digest and reviewer and protects pending receipts", async () => {
+    const input = await proposal();
+    const q = await saveSalesQuote(sales, input);
+    await expect(getSalesReview(manager, q.id)).rejects.toThrow();
+    const old = await displayed(q.id);
+    await saveSalesQuote(sales, {
+      ...input,
+      receiptId: randomUUID(),
+      previousId: q.id,
+      previousDigest: old.expectedDigest,
+      paymentTerms: "45 days",
+    });
+    await expect(requestQuoteApprovalCommand(sales, old)).rejects.toThrow();
+    await expect(requestQuoteApprovalCommand(sales, { id: q.id })).rejects.toThrow();
+    const live = await displayed(q.id);
+    await requestQuoteApprovalCommand(sales, live);
+    await expect(requestQuoteApprovalCommand(context(otherId, "sales"), live)).rejects.toThrow();
+    await expect(getSalesReview(issuer, q.id)).rejects.toThrow();
+    expect((await getSalesReview(manager, q.id))?.reviewer?.id).toBe(managerId);
+  });
+  it("persists currency on a guided edit and freezes the reviewed customer", async () => {
+    const p = await proposal();
+    const q = await saveSalesQuote(sales, p);
+    const digest = (await displayed(q.id)).expectedDigest;
+    await saveBrief(sales, {
+      briefId: p.briefId,
+      version: 1,
+      scope: { ...scope, currency: "USD" },
+      receiptId: randomUUID(),
+    });
+    await saveSalesQuote(sales, {
+      ...p,
+      previousId: q.id,
+      previousDigest: digest,
+      receiptId: randomUUID(),
+      version: 2,
+    });
+    const issued = await issue(q.id);
+    expect(issued.quote.currency).toBe("USD");
+    await db().query("update leads set company_name='New legal name' where id=$1", [
+      issued.quote.lead_id,
+    ]);
+    expect(readQuotePdfSnapshot(issued.version.snapshot)?.quote).toMatchObject({
+      customer_name: "Similar Studio",
+    });
+    await expect(assertCopySource(sales, q.id)).rejects.toThrow();
+  });
+  it("rechecks quote permissions on receipt replay", async () => {
+    const input = await proposal();
+    const q = await saveSalesQuote(sales, input);
+    await db().query("update quotes set created_by=$2 where id=$1", [q.id, otherId]);
+    await expect(saveSalesQuote(sales, input)).rejects.toThrow();
+  });
+  it("assigns inbound leads to the caller, deduplicates retries and rejects mismatched contacts", async () => {
+    const input = {
+      company_name: "Another Company",
+      contact_name: "Example",
+      contact_email: "example@test.invalid",
+      source: "email" as const,
+    };
+    const key = randomUUID();
+    const a = await createInbound(sales, input, key);
+    expect(a.assigned_to).toBe(salesId);
+    expect((await createInbound(sales, input, key)).id).toBe(a.id);
+    await expect(createInbound(sales, input, randomUUID())).rejects.toThrow();
+    const id = randomUUID();
+    await db().query(
+      "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+      [id, campaignId, salesId],
+    );
+    await db().query(
+      "insert into campaign_private_people values($1,$2,'different@test.invalid','Different')",
+      [id, campaignId],
+    );
+    await db().query(
+      "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)values($1,$2,$3,'registered','attended',true)",
+      [sessionId, campaignId, id],
+    );
+    await expect(
+      qualifyConsultation(sales, {
+        sessionId,
+        memberId: id,
+        company: input.company_name,
+        enquiry: "New",
+        existingLeadId: a.id,
+      }),
+    ).rejects.toThrow();
   });
 });

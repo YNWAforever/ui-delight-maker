@@ -70,6 +70,7 @@ type CreateQuoteInput = Pick<Quote, "lead_id" | "currency"> &
 
 const editableQuoteUpdateColumns: Array<keyof Partial<Quote> & string> = [
   "quote_template_id",
+  "currency",
   "business_unit",
   "document_sections",
   "cover_text",

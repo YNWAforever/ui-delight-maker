@@ -62,7 +62,7 @@ export async function resolveSubject(
     (lead
       ? "select id,company_name as name,assigned_to as owner,status as stage from leads where id=$1 and assigned_to=$2"
       : "select id,company_name as name,account_owner as owner,'client' as stage from clients where id=$1 and account_owner=$2") +
-      (db ? " for update" : ""),
+      (db && edit ? " for update" : ""),
     [lead ?? client, actor],
     db,
   );
@@ -118,7 +118,7 @@ export async function saveBrief(ctx: RequestAuthorization, raw: z.infer<typeof b
     if (!result) throw new Error("Brief changed. Refresh first.");
     await db.query(
       "insert into sales_brief_versions(brief_id,version,scope,created_by) values($1,$2,$3::jsonb,$4)",
-      [id, result.version, JSON.stringify(input.scope), actor],
+      [id, result.version, JSON.stringify({ ...input.scope, customer_name: subject.name }), actor],
     );
     await completeCommandReceipt(db, ticket.id, result);
     return result;
@@ -128,8 +128,13 @@ export async function consultationCandidates(ctx: RequestAuthorization, id: stri
   if (!salesEnabled()) return [];
   requireResolvedCapability(ctx, "leads.create", {});
   const session = await readSession(ctx, id, undefined, true);
-  const rows = await query<{ id: string; label: string; linked: string | null }>(
-    `select p.member_id id,coalesce(nullif(identity.display_name,''),identity.email,'Participant '||left(p.member_id::text,8)) label,link.lead_id linked
+  const rows = await query<{
+    id: string;
+    label: string;
+    linked: string | null;
+    matches: { id: string; name: string; contact: string | null }[];
+  }>(
+    `select p.member_id id,coalesce(nullif(identity.display_name,''),identity.email,'Participant '||left(p.member_id::text,8)) label,link.lead_id linked,coalesce((select jsonb_agg(jsonb_build_object('id',match.id,'name',match.company_name,'contact',match.contact_name)) from leads match where match.assigned_to=$2 and lower(trim(match.contact_email))=lower(trim(identity.email))),'[]'::jsonb) matches
  from campaign_participation p join campaign_private_people identity on identity.member_id=p.member_id
  join campaign_members m on m.id=p.member_id
  left join sales_consultation_leads link on link.member_id=m.id
@@ -139,6 +144,13 @@ export async function consultationCandidates(ctx: RequestAuthorization, id: stri
  order by m.id`,
     [session.id, ctx.actor.profileId],
   );
+  for (const row of rows)
+    for (const match of row.matches)
+      requireResolvedCapability(ctx, "leads.view", {
+        resourceType: "lead",
+        resourceId: match.id,
+        ownerProfileId: ctx.actor.profileId,
+      });
   for (const row of rows)
     if (row.linked)
       requireResolvedCapability(ctx, "leads.view", {
@@ -151,7 +163,7 @@ export async function consultationCandidates(ctx: RequestAuthorization, id: stri
 export async function getSalesWorkspace(ctx: RequestAuthorization, target: Target) {
   const subject = await resolveSubject(ctx, target);
   const briefs = await query<BriefRow>(
-    "select b.id,b.version,v.scope from sales_briefs b join sales_brief_versions v on v.brief_id=b.id and v.version=b.version where b.lead_id=$1 or b.client_id=$2 order by v.created_at desc",
+    "select b.id,b.version,v.scope-'customer_name' as scope from sales_briefs b join sales_brief_versions v on v.brief_id=b.id and v.version=b.version where b.lead_id=$1 or b.client_id=$2 order by v.created_at desc",
     [subject.leadId, subject.clientId],
   );
   const brief = target.briefId
@@ -178,6 +190,15 @@ export async function qualifyConsultation(
   requireResolvedCapability(ctx, "leads.create", {});
   return transaction(async (db) => {
     const s = await readSession(ctx, input.sessionId, db, true);
+    for (const [resourceType, resourceId] of [
+      ["campaign", s.campaign_id],
+      ["campaign_member", input.memberId],
+    ])
+      requireResolvedCapability(ctx, "leads.create", {
+        resourceType,
+        resourceId,
+        ownerProfileId: actor,
+      });
     const person = await queryOne<{ display_name: string | null; email: string | null }>(
       `select r.display_name,r.email from campaign_participation p join campaign_private_people r on r.member_id=p.member_id join campaign_members m on m.id=p.member_id where p.session_id=$1 and p.member_id=$2 and p.consultation and not p.unresolved and p.registration<>'cancelled' and coalesce(m.follow_up_owner,$3)=$3 for update of m`,
       [s.id, input.memberId, actor],
@@ -205,14 +226,22 @@ export async function qualifyConsultation(
       campaign_member_id: input.memberId,
     });
     await db.query("select pg_advisory_xact_lock(hashtext($1))", [actor + ":sales-intake"]);
-    const matches = await query<{ id: string }>(
-      `select id from leads where assigned_to=$1 and (lower(trim(company_name))=lower($2) or lower(contact_email)=lower($3))`,
+    const matches = await query<{ id: string; contact_email: string | null }>(
+      `select id,contact_email from leads where assigned_to=$1 and (lower(trim(company_name))=lower($2) or lower(contact_email)=lower($3)) order by id for update`,
       [actor, data.company_name, person.email],
       db,
     );
     let id = input.existingLeadId;
     if (id) {
-      if (!matches.some((m) => m.id === id)) return denied();
+      if (
+        !matches.some(
+          (m) =>
+            m.id === id &&
+            person.email &&
+            m.contact_email?.trim().toLowerCase() === person.email.trim().toLowerCase(),
+        )
+      )
+        return denied();
       await resolveSubject(ctx, { leadId: id }, db, true);
     } else {
       if (matches.length) throw new Error("Review matching leads first");
@@ -226,5 +255,50 @@ export async function qualifyConsultation(
       input.memberId,
     ]);
     return { id };
+  });
+}
+export async function createInbound(
+  ctx: RequestAuthorization,
+  raw: z.input<typeof CreateLeadSchema>,
+  receiptId: string,
+) {
+  requirePilot();
+  const data = CreateLeadSchema.parse(raw);
+  const actor = ctx.actor.profileId;
+  if (
+    (data.assigned_to && data.assigned_to !== actor) ||
+    data.campaign_member_id ||
+    data.source_campaign_id
+  )
+    return denied();
+  requireResolvedCapability(ctx, "leads.create", { ownerProfileId: actor });
+  return transaction(async (db) => {
+    const ticket = await claimCommandReceipt<{ id: string }>(db, {
+      actorId: actor,
+      scope: "sales.inbound",
+      idempotencyKey: receiptId,
+      payload: data,
+    });
+    if (ticket.kind === "replay") {
+      await resolveSubject(ctx, { leadId: ticket.result.id }, db);
+      const lead = await queryOne<import("@/lib/types").Lead>(
+        "select * from leads where id=$1 and assigned_to=$2",
+        [ticket.result.id, actor],
+        db,
+      );
+      return lead ?? denied();
+    }
+    await db.query("select pg_advisory_xact_lock(hashtext($1))", [actor + ":sales-intake"]);
+    if (
+      await queryOne(
+        "select id from leads where assigned_to=$1 and (lower(trim(company_name))=lower(trim($2)) or lower(trim(contact_email))=lower(trim($3))) limit 1",
+        [actor, data.company_name, data.contact_email ?? null],
+        db,
+      )
+    )
+      throw new Error("Review matching leads before creating a new one");
+    const lead = await createLead({ ...data, source: data.source ?? null, assigned_to: actor }, db);
+    await completeCommandReceipt(db, ticket.id, { id: lead.id });
+    return lead;
   });
 }

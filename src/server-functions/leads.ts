@@ -1,3 +1,4 @@
+import { createInbound, salesEnabled } from "@/server/commands/sales-brief.server";
 import { resolveDispatchableAgent } from "@/lib/agents";
 import {
   loadRequestAuthorization,
@@ -139,7 +140,17 @@ export const createLead = createServerFn({ method: "POST" })
     const context = await loadRequestAuthorization();
     await requireCapability("leads.create", {}, context);
     await authorizeLeadLinks("leads.create", data, context);
-    return createLeadInNeon({ ...data, source: data.source ?? null });
+    const { intakeKey, ...input } = data;
+    if (
+      salesEnabled() &&
+      context.actor.role === "sales" &&
+      !data.source_campaign_id &&
+      !data.campaign_member_id
+    ) {
+      if (!intakeKey) throw new Error("Reload the lead form before saving.");
+      return createInbound(context, input, intakeKey);
+    }
+    return createLeadInNeon({ ...input, source: data.source ?? null });
   });
 
 export const updateLead = createServerFn({ method: "POST" })

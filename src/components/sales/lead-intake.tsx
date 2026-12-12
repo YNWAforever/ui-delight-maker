@@ -90,13 +90,31 @@ export function LeadIntake({ sessionId }: { sessionId: string }) {
               Enquiry
               <Input value={enquiry} onChange={(e) => note(e.target.value)} />
             </label>
-            <label className="block">
-              Existing lead ID, if matched
-              <Input value={existing} onChange={(e) => setExisting(e.target.value.trim())} />
-            </label>
+            {selected.matches.length > 0 && (
+              <label className="block">
+                Matching leads
+                <select
+                  className="block w-full rounded border p-2"
+                  value={existing}
+                  onChange={(e) => {
+                    setExisting(e.target.value);
+                    name(selected.matches.find((m) => m.id === e.target.value)?.name ?? "");
+                  }}
+                >
+                  <option value="">Choose a confirmed email match</option>
+                  {selected.matches.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} · {m.contact ?? "No name"} · {m.id.slice(0, 8)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <Button
               type="button"
-              disabled={!company.trim() || !enquiry.trim()}
+              disabled={
+                !company.trim() || !enquiry.trim() || (!!selected.matches.length && !existing)
+              }
               onClick={() => void save()}
             >
               {existing ? "Review link" : "Review new lead"}

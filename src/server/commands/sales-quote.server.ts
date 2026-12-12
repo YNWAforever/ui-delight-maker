@@ -49,7 +49,18 @@ export async function saveSalesQuote(ctx: RequestAuthorization, raw: SalesDraft)
       idempotencyKey: input.receiptId,
       payload: input,
     });
-    if (ticket.kind === "replay") return ticket.result;
+    if (ticket.kind === "replay") {
+      const current = await lockQuoteAndAuthorize(db, ctx, ticket.result.id, ["quotes.view"]);
+      if (current.created_by !== actor || current.sales_brief_id !== input.briefId) return denied();
+      if (input.previousId && input.previousId !== current.id) {
+        const source = await lockQuoteAndAuthorize(db, ctx, input.previousId, [
+          "quotes.view",
+          "quotes.update",
+        ]);
+        if (source.created_by !== actor || source.sales_brief_id !== input.briefId) return denied();
+      }
+      return ticket.result;
+    }
     const previous = input.previousId
       ? await lockQuoteAndAuthorize(db, ctx, input.previousId, ["quotes.view", "quotes.update"])
       : null;
@@ -87,6 +98,8 @@ export async function saveSalesQuote(ctx: RequestAuthorization, raw: SalesDraft)
     )
       pilotError("This quote changed. Review the latest draft before editing.");
     const { scope } = family;
+    if ((scope as Scope & { customer_name: string }).customer_name !== subject.name)
+      pilotError("Customer name changed. Save a new brief before pricing.");
     if (missingScope(scope).length) pilotError("Complete the brief first");
     const { rates } = await salesCatalog(ctx, db);
     const offer = calculateSalesOffer(scope, input.prices, rates);
@@ -199,12 +212,22 @@ export async function getSalesReview(ctx: RequestAuthorization, quoteId: string)
         resourceId: quote.id,
         ownerProfileId: row.owner,
       });
+      const approval = await queryOne<{ id: string }>(
+        "select id from human_approvals where approval_type='quote_send' and context_data->>'quote_id'=$1 and context_data->>'sales_digest'=$2 and assigned_to=$3 and requested_by=$4 order by created_at desc limit 1",
+        [quote.id, row.digest, ctx.actor.profileId, row.owner],
+        db,
+      );
       if (
-        reviewer?.id !== ctx.actor.profileId &&
-        ctx.actor.role !== "admin" &&
-        ctx.actor.role !== "super_admin"
+        !approval ||
+        reviewer?.id !== ctx.actor.profileId ||
+        row.digest !== (await salesDigest(db, quoteId))
       )
         return denied();
+      requireResolvedCapability(ctx, "approvals.view", {
+        resourceType: "human_approval",
+        resourceId: approval.id,
+        ownerProfileId: ctx.actor.profileId,
+      });
     }
     return {
       ...row,

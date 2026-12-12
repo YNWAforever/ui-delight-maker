@@ -152,6 +152,7 @@ function LeadsPage() {
   const applyToSelected = (action: BulkAction) =>
     bulkOperation.prepare(action, Array.from(selectedWritable));
 
+  const intakeKeys = useRef(new Map<string, string>());
   const handleCreateLead = async (formData: {
     company_name: string;
     enquiry_text?: string;
@@ -160,7 +161,11 @@ function LeadsPage() {
     contact_email?: string;
   }) => {
     if (!canCreate) return;
-    await createLead({ data: formData });
+    const fingerprint = JSON.stringify(formData);
+    const intakeKey = intakeKeys.current.get(fingerprint) ?? crypto.randomUUID();
+    intakeKeys.current.set(fingerprint, intakeKey);
+    await createLead({ data: { ...formData, intakeKey } });
+    intakeKeys.current.delete(fingerprint);
     await queryClient.invalidateQueries({ queryKey: crmQueryKeys.leads.lists() });
     await router.invalidate({ filter: (match) => match.routeId === "/leads" });
     setNewOpen(false);

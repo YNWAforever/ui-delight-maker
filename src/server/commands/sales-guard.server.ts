@@ -1,3 +1,5 @@
+import { queryOne } from "@/server/db/neon.server";
+import { requireResolvedCapability } from "@/server/auth/authorization.server";
 import type { Quote, HumanApproval } from "@/lib/types";
 import { OperationError } from "@/lib/operations/errors";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
@@ -32,6 +34,9 @@ export async function salesDigest(db: Queryable, id: string) {
   return record.digest;
 }
 type Family = {
+  customer_name: string;
+  name_ok: boolean;
+  currency_ok: boolean;
   version: number;
   brief_version: number;
   issued_quote_id: string | null;
@@ -45,10 +50,11 @@ async function lockFamily(db: Queryable, q: GuidedQuote) {
   const b = (
     await db.query<Family>(
       `select b.version,r.brief_version,b.issued_quote_id,b.accepted_quote_id,r.digest,r.replaces_id,
+ v.scope->>'customer_name' as customer_name,coalesce(l.company_name,c.company_name)=v.scope->>'customer_name' as name_ok,q.currency=v.scope->>'currency' as currency_ok,
  (q.valid_until>=current_date) current_date_valid,
  (case when b.lead_id is not null then b.lead_id=q.lead_id and l.assigned_to=q.created_by else b.client_id=q.client_id and c.account_owner=q.created_by end) owned
  from sales_briefs b join sales_quote_reviews r on r.brief_id=b.id join quotes q on q.id=r.quote_id and q.sales_brief_id=b.id
- left join leads l on l.id=b.lead_id left join clients c on c.id=b.client_id where b.id=$1 and q.id=$2 for update of b`,
+ join sales_brief_versions v on v.brief_id=b.id and v.version=r.brief_version left join leads l on l.id=b.lead_id left join clients c on c.id=b.client_id where b.id=$1 and q.id=$2 for update of b`,
       [q.sales_brief_id, q.id],
     )
   ).rows[0];
@@ -56,6 +62,7 @@ async function lockFamily(db: Queryable, q: GuidedQuote) {
     pilotError("The responsible salesperson has changed. Reconcile ownership before proceeding.");
   if (b.accepted_quote_id)
     pilotError("Already accepted. Refer the new scope for change order review.");
+  if (!b.currency_ok) pilotError("Quote currency differs from the sales brief");
   if (!b.current_date_valid) pilotError("Check the validity date before proceeding");
   if ((await salesDigest(db, q.id)) !== b.digest)
     pilotError("Quote differs from the reviewed scope. Prepare a fresh draft.");
@@ -63,6 +70,7 @@ async function lockFamily(db: Queryable, q: GuidedQuote) {
 }
 async function ready(db: Queryable, q: GuidedQuote) {
   const family = await lockFamily(db, q);
+  if (!family.name_ok) pilotError("Customer name changed. Refresh the brief and review again.");
   if (family.version !== family.brief_version || family.replaces_id !== family.issued_quote_id)
     pilotError("The brief or active quote changed. Refresh and submit a new review.");
   return family;
@@ -72,14 +80,17 @@ export async function reviewSubmission(
   ctx: RequestAuthorization,
   q: GuidedQuote,
   assignedTo?: string | null,
+  expectedDigest?: string,
 ) {
   if (!q.sales_brief_id) return null;
   if (!q.created_by || q.created_by !== ctx.actor.profileId)
     pilotError("Only the salesperson who owns this quote can submit it");
   const family = await ready(db, q);
   const reviewer = await eligibleReviewer(db, q.created_by, q.id);
-  if (!reviewer || (assignedTo && assignedTo !== reviewer.id))
+  if (!reviewer || assignedTo !== reviewer.id)
     pilotError("No eligible assigned manager. Ask an administrator to check the reporting line.");
+  if (!expectedDigest || expectedDigest !== family.digest)
+    pilotError("Review the current quote before submitting");
   return { reviewer: reviewer.id, digest: family.digest };
 }
 export async function validateSalesDecision(
@@ -92,6 +103,11 @@ export async function validateSalesDecision(
   if (approval.requested_by === ctx.actor.profileId || approval.assigned_to !== ctx.actor.profileId)
     pilotError("The assigned independent reviewer must decide");
   if (approval.status === "approved") {
+    if (
+      !q.created_by ||
+      (await eligibleReviewer(db, q.created_by, q.id))?.id !== ctx.actor.profileId
+    )
+      pilotError("The assigned manager has changed");
     const family = await ready(db, q);
     if ((approval.context_data as Record<string, unknown>).sales_digest !== family.digest)
       pilotError("Review no longer matches this version");
@@ -109,6 +125,7 @@ export async function registerIssue(db: Queryable, q: GuidedQuote) {
     q.id,
     q.sales_brief_id,
   ]);
+  return family.customer_name;
 }
 export async function registerAcceptance(db: Queryable, q: GuidedQuote) {
   if (!q.sales_brief_id) return;
@@ -119,4 +136,40 @@ export async function registerAcceptance(db: Queryable, q: GuidedQuote) {
     q.id,
     q.sales_brief_id,
   ]);
+}
+export async function assertCopySource(ctx: RequestAuthorization, id: string, db?: Queryable) {
+  const row = await queryOne<{ created_by: string | null; sales_brief_id: string | null }>(
+    "select created_by,sales_brief_id from quotes where id=$1",
+    [id],
+    db,
+  );
+  if (!row || row.sales_brief_id)
+    pilotError("Use the sales brief for revisions of a guided quote.");
+  requireResolvedCapability(ctx, "quotes.view", {
+    resourceType: "quote",
+    resourceId: id,
+    ownerProfileId: row.created_by ?? undefined,
+  });
+}
+export function authorizePending(
+  ctx: RequestAuthorization,
+  q: GuidedQuote,
+  a: HumanApproval,
+  expectedDigest?: string,
+  assignedTo?: string | null,
+) {
+  if (!q.sales_brief_id) return;
+  if (
+    q.created_by !== ctx.actor.profileId ||
+    a.requested_by !== ctx.actor.profileId ||
+    !expectedDigest ||
+    assignedTo !== a.assigned_to ||
+    expectedDigest !== (a.context_data as Record<string, unknown>)?.sales_digest
+  )
+    pilotError("Reopen the submitted quote to check its status");
+  requireResolvedCapability(ctx, "approvals.view", {
+    resourceType: "human_approval",
+    resourceId: a.id,
+    ownerProfileId: a.assigned_to ?? undefined,
+  });
 }

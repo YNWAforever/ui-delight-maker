@@ -1,3 +1,4 @@
+import { assertCopySource } from "./sales-guard.server";
 import type { Quote, QuoteVersion } from "@/lib/types";
 import type { QuoteCommercialPatchInput, QuoteRevisionInput } from "@/lib/operations/input-schemas";
 import { OperationError } from "@/lib/operations/errors";
@@ -105,6 +106,8 @@ export async function updateQuoteCommercial(
     if (current.status !== "draft" && current.status !== "revised") {
       throw new OperationError("INVALID_STATE", "Quote commercial content is locked");
     }
+    if (input.patch.parent_quote_id)
+      await assertCopySource(context, input.patch.parent_quote_id, db);
     const patch: Partial<Quote> = { ...input.patch };
     if (
       patch.quote_template_id !== undefined &&

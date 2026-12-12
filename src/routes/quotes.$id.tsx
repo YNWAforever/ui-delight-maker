@@ -1,3 +1,4 @@
+import { fetchSalesReview } from "@/server-functions/sales";
 import { InternalReview } from "@/components/sales/internal-review";
 import { lazy, Suspense, useRef, useState, type SetStateAction } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -378,6 +379,13 @@ function QuoteDetail() {
     detailQuery.data.capabilities?.includes(capability) === true;
   const isEditableStatus = status === "draft" || status === "revised";
   const guided = Boolean((quote as { sales_brief_id?: string }).sales_brief_id);
+  const guidedReview = useQuery({
+    queryKey: ["sales-review-panel", quote.id],
+    queryFn: () => fetchSalesReview({ data: quote.id }),
+    enabled: guided && (status === "draft" || status === "revised"),
+    staleTime: 0,
+    retry: false,
+  });
   const isEditMode = !guided && isEditableStatus && canRun("quotes.update");
   const locked =
     guided && isEditableStatus
@@ -535,7 +543,27 @@ function QuoteDetail() {
       // control from transitioning a quote whose commercials were just changed and never
       // saved — the silent-discard trap of having two buttons for one transition.
       if (isEditMode) await saveEditableQuoteFields();
-      await requestQuoteApproval({ data: { id: quote.id } });
+      if (guided) {
+        const r = guidedReview.data;
+        if (!r?.isOwner || r.stale || !r.reviewer || guidedReview.isFetching) {
+          toast.error("Review the current brief and manager before submitting.");
+          return;
+        }
+        if (
+          !window.confirm(
+            [
+              "Request approval from " + r.reviewer.name + "?",
+              r.scope.title + " · v" + r.brief_version,
+              formatCurrencyAmount(quote.total_value, quote.currency),
+              ...r.pricing.filter((p) => p.exception).map((p) => p.service + " · " + p.reason),
+            ].join("\n"),
+          )
+        )
+          return;
+        await requestQuoteApproval({
+          data: { id: quote.id, assignedTo: r.reviewer.id, expectedDigest: r.digest },
+        });
+      } else await requestQuoteApproval({ data: { id: quote.id } });
       await invalidateQuoteMutation(queryClient, quote, "approval");
       toast.success("Quote submitted for approval");
     } catch (err) {
@@ -649,9 +677,22 @@ function QuoteDetail() {
    * that is not a draft says so, rather than being told to add a line item it cannot add.
    */
   const extraBlockedReasons: Partial<Record<LifecycleActionKey, string>> =
-    isEditMode && editItems.length === 0
-      ? { request_approval: "Add at least one line item before submitting this quote." }
-      : {};
+    guided &&
+    isEditableStatus &&
+    (!guidedReview.data?.isOwner ||
+      !guidedReview.data?.reviewer ||
+      guidedReview.data.stale ||
+      guidedReview.isFetching)
+      ? {
+          request_approval: guidedReview.isFetching
+            ? "Checking reviewer…"
+            : guidedReview.data?.stale
+              ? "Review the updated project brief."
+              : "An eligible assigned manager is required.",
+        }
+      : isEditMode && editItems.length === 0
+        ? { request_approval: "Add at least one line item before submitting this quote." }
+        : {};
 
   const blockedReasonFor = (action: LifecycleAction) =>
     lifecycleBlockedReason(action, status, canRun) ?? extraBlockedReasons[action.key] ?? null;

@@ -1,7 +1,7 @@
 import type { JsonValue, Quote, QuoteLineItem, QuoteVersion } from "@/lib/types";
 import { readQuoteBusinessUnit } from "@/lib/quote-business-units";
 
-export type QuotePdfQuote = Pick<
+export type QuotePdfQuote = { customer_name?: string } & Pick<
   Quote,
   | "number"
   | "currency"
@@ -105,6 +105,9 @@ export function readQuotePdfSnapshot(snapshot: JsonValue): QuotePdfSnapshotData 
 
   return {
     quote: {
+      ...(typeof snapshot.customer_name === "string" && snapshot.sales_brief_id
+        ? { customer_name: snapshot.customer_name }
+        : {}),
       number: typeof snapshot.number === "string" ? snapshot.number : null,
       currency: typeof snapshot.currency === "string" ? snapshot.currency : "HKD",
       total_value: snapshot.total_value,

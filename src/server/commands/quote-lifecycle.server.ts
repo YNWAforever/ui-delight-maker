@@ -2,6 +2,7 @@ import {
   reviewSubmission,
   validateSalesDecision,
   registerIssue,
+  authorizePending,
   registerAcceptance,
 } from "./sales-guard.server";
 import type { HumanApproval, Quote, QuoteVersion } from "@/lib/types";
@@ -26,6 +27,7 @@ import { lockQuoteAndAuthorize } from "./quote-revision.server";
 export type RequestQuoteApprovalInput = {
   id: string;
   assignedTo?: string | null;
+  expectedDigest?: string;
 };
 
 /** Quote row, open approval, notifications and lifecycle state commit together. */
@@ -40,6 +42,7 @@ export async function requestQuoteApprovalInTransaction(
     if (quote.status !== "pending_approval") {
       throw new OperationError("INVALID_STATE", "Open approval and quote state disagree");
     }
+    authorizePending(context, quote, existing, input.expectedDigest, input.assignedTo);
     return existing;
   }
   if (quote.status !== "draft" && quote.status !== "revised") {
@@ -52,7 +55,7 @@ export async function requestQuoteApprovalInTransaction(
     throw new OperationError("INVALID_STATE", "Choose a business unit template before submitting.");
   }
 
-  const pilot = await reviewSubmission(db, context, quote, input.assignedTo);
+  const pilot = await reviewSubmission(db, context, quote, input.assignedTo, input.expectedDigest);
   if (input.assignedTo) {
     const assignee = (
       await db.query<{ id: string }>("select id from profiles where id=$1 and status='active'", [
@@ -199,7 +202,7 @@ export async function issueQuoteInTransaction(
     if (approvals.length !== 1) {
       throw new OperationError("INVALID_STATE", "Approved quote history needs reconciliation");
     }
-    await registerIssue(db, quote);
+    const customerName = await registerIssue(db, quote);
     const priorIssued = (
       await db.query<{ id: string }>(
         "select id from quote_versions where quote_id=$1 and reason='issued' limit 1",
@@ -213,7 +216,12 @@ export async function issueQuoteInTransaction(
     if (quote.total_value === null || !Number.isFinite(total) || total < 0) {
       throw new OperationError("INVALID_STATE", "Quote total is unavailable");
     }
-    const snapshot = toJsonValue({ ...quote, total_value: total, line_items: quote.line_items });
+    const snapshot = toJsonValue({
+      ...quote,
+      ...(customerName ? { customer_name: customerName } : {}),
+      total_value: total,
+      line_items: quote.line_items,
+    });
     if (!readQuotePdfSnapshot(snapshot)) {
       throw new OperationError("INVALID_STATE", "Quote commercial snapshot is malformed");
     }

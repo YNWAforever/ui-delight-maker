@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Button } from "@/components/ui/button";
@@ -312,6 +312,7 @@ function Pricing({ data, refresh }: { data: Workspace; refresh: Refresh }) {
     staleTime: 0,
   });
   const lines = scope.deliverables.filter((d) => d.kind === "priced");
+  const pending = useRef<{ key: string; id: string } | null>(null);
   const [prices, setPrices] = useState<SalesDraft["prices"]>(() =>
     lines.map(() => ({ unitPrice: null, rateId: null, discount: 0, reason: "" })),
   );
@@ -366,6 +367,17 @@ function Pricing({ data, refresh }: { data: Workspace; refresh: Refresh }) {
       return;
     saving(true);
     try {
+      const key = JSON.stringify([
+        b.id,
+        b.version,
+        templateId,
+        previous?.id,
+        review.data?.digest,
+        prices,
+        paymentTerms,
+        validUntil,
+      ]);
+      if (pending.current?.key !== key) pending.current = { key, id: crypto.randomUUID() };
       const q = await confirmSalesDraft({
         data: {
           briefId: b.id,
@@ -377,9 +389,10 @@ function Pricing({ data, refresh }: { data: Workspace; refresh: Refresh }) {
           paymentTerms,
           validUntil,
           overBudget: offer.aboveBudget,
-          receiptId: crypto.randomUUID(),
+          receiptId: pending.current.id,
         },
       });
+      pending.current = null;
       await refresh();
       if (previous) await review.refetch({ throwOnError: false });
       message("Saved " + q.number);

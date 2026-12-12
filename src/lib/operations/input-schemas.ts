@@ -144,6 +144,7 @@ const quoteCommercialFields = {
   deal_id: UuidSchema.nullable(),
 };
 export const QuoteCreateSchema = z.strictObject({
+  duplicate_source_id: UuidSchema.optional(),
   lead_id: UuidSchema.nullable(),
   currency: CurrencySchema,
   client_id: optionalId,
@@ -303,6 +304,10 @@ export const EventImportCommitSchema = EventImportRowsSchema.extend({
 export const IdSchema = z.strictObject({ id: UuidSchema });
 export const LeadIdSchema = z.strictObject({ leadId: UuidSchema });
 export const RequestQuoteApprovalSchema = IdSchema.extend({
+  expectedDigest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   assignedTo: ProfileIdSchema.nullable().optional(),
 });
 export const ApproveQuoteSchema = IdSchema.extend({
@@ -350,6 +355,7 @@ const optionalLeadText = (max: number) =>
     .transform((value) => (value ? value : null));
 
 export const CreateLeadSchema = z.strictObject({
+  intakeKey: UuidSchema.optional(),
   company_name: z.string().trim().min(1).max(255),
   source: z.enum(LEAD_SOURCES).nullish(),
   enquiry_text: optionalLeadText(10_000),
