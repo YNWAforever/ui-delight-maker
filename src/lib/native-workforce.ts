@@ -34,6 +34,8 @@ export type CampaignPlan = {
 export type Check = { label: string; ok: boolean; detail: string };
 export type HandoffPlan = {
   kind: "handoff";
+  quoteStatus: string;
+  sheetStatus: string | null;
   title: string;
   number: string;
   next: string;

@@ -1,3 +1,4 @@
+import { availableWorkforceTools } from "@/server/mcp/native-workforce.server";
 import { availableSalesTools } from "@/server/mcp/sales-workspace.server";
 import { availableCampaignTools } from "@/server/mcp/campaigns.server";
 import { z } from "zod";
@@ -92,6 +93,8 @@ export type McpTool = {
   inputSchema: z.ZodObject<z.ZodRawShape>;
   /** Token scope required to run this tool; defaults to `read` when unspecified. */
   requiredScope?: McpTokenScope;
+  /** AI Ops is enabled for verified OAuth reads only. */
+  oauthReadOnly?: boolean;
   handler: (context: McpToolContext, args: Record<string, unknown>) => Promise<unknown>;
 };
 
@@ -135,7 +138,12 @@ const PROPOSE_AGENT_DISPATCH_TOOL_NAME = "propose_agent_dispatch";
  * the same switch, so a client that calls it anyway is refused safely.
  */
 export function availableMcpTools(): readonly McpTool[] {
-  const enabled = [...MCP_TOOLS, ...availableCampaignTools(), ...availableSalesTools()];
+  const enabled = [
+    ...MCP_TOOLS,
+    ...availableCampaignTools(),
+    ...availableSalesTools(),
+    ...availableWorkforceTools(),
+  ];
   return enabled.filter(
     (tool) => tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || isGovernedReplyEnabled(),
   );
@@ -154,8 +162,10 @@ export function mcpToolsForContext(
 ): readonly McpTool[] {
   const canProposeDispatch =
     context.credential.kind === "personal" && context.scopes.includes("write");
-  return availableMcpTools().filter(
-    (tool) => tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || canProposeDispatch,
+  return availableMcpTools().filter((tool) =>
+    tool.oauthReadOnly
+      ? context.credential.kind === "oauth" && context.scopes.includes("read")
+      : tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || canProposeDispatch,
   );
 }
 

@@ -240,6 +240,16 @@ export function createMcpServer(context: McpToolContext): McpServer {
       {
         title: tool.definition.title,
         description: tool.definition.description,
+        ...(tool.oauthReadOnly
+          ? {
+              annotations: {
+                readOnlyHint: true,
+                destructiveHint: false,
+                idempotentHint: true,
+                openWorldHint: false,
+              },
+            }
+          : {}),
         // The registry keeps the concrete zod type; the SDK's compat union does not accept
         // `ZodObject<ZodRawShape>` nominally, but structurally it is the object schema it wants.
         inputSchema: tool.inputSchema as unknown as AnySchema,

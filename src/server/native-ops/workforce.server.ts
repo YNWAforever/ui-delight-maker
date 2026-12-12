@@ -4,7 +4,7 @@ import {
   requireResolvedCapability,
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
-import { query, transaction } from "@/server/db/neon.server";
+import { query, transaction, type Queryable } from "@/server/db/neon.server";
 import { campaignPilotEnabled, unavailable } from "@/server/repositories/campaign-sessions";
 import { salesEnabled } from "@/server/commands/sales-brief.server";
 import { canPreview } from "./access.server";
@@ -27,11 +27,12 @@ function authorize(ctx: RequestAuthorization, kind: AssistantType) {
 export async function workChoices(
   ctx: RequestAuthorization,
   kind: AssistantType,
+  db?: Queryable,
 ): Promise<Choice[]> {
   authorize(ctx, kind);
   const owner = ctx.actor.profileId;
   if (kind === "handoff") {
-    const rows = await ownedQuotes(ctx);
+    const rows = await ownedQuotes(ctx, undefined, db);
     return rows.map((q) => ({
       id: q.id,
       name: q.number || "Quote " + q.id.slice(0, 8),
@@ -53,6 +54,7 @@ export async function workChoices(
  left join campaign_sessions s on s.campaign_id=c.id
  where c.owner=$1 order by c.name,c.id,s.starts_at desc,s.id`,
     [owner],
+    db,
   );
   return rows
     .filter((r) => canPreview(ctx, "campaign", r.id))
@@ -78,20 +80,24 @@ export async function workChoices(
     }));
 }
 
+// Resolve chat labels and read the exact authorized result from a single snapshot.
+export async function withWorkSnapshot<T>(
+  ctx: RequestAuthorization,
+  kind: AssistantType,
+  read: (db: Queryable) => Promise<T>,
+) {
+  authorize(ctx, kind);
+  return transaction(async (db) => {
+    await db.query("set transaction isolation level repeatable read, read only");
+    return read(db);
+  });
+}
 export async function planCampaign(
   ctx: RequestAuthorization,
   input: { campaignId: string; sessionId?: string },
 ) {
-  authorize(ctx, "campaign");
-  return transaction(async (db) => {
-    await db.query("set transaction isolation level repeatable read, read only");
-    return campaignPlan(ctx, input, db);
-  });
+  return withWorkSnapshot(ctx, "campaign", (db) => campaignPlan(ctx, input, db));
 }
 export async function checkHandoff(ctx: RequestAuthorization, quoteId: string) {
-  authorize(ctx, "handoff");
-  return transaction(async (db) => {
-    await db.query("set transaction isolation level repeatable read, read only");
-    return handoffPlan(ctx, quoteId, db);
-  });
+  return withWorkSnapshot(ctx, "handoff", (db) => handoffPlan(ctx, quoteId, db));
 }

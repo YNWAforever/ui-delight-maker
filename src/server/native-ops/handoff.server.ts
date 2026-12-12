@@ -179,6 +179,8 @@ export async function handoffPlan(
   const checks: Check[] = [];
   const result = (title: string, next: string, sheet?: Sheet): HandoffPlan => ({
     kind: "handoff",
+    quoteStatus: q.status,
+    sheetStatus: sheet?.status ?? null,
     number: q.number || "Quote " + q.id.slice(0, 8),
     title,
     next,
