@@ -1,3 +1,4 @@
+import { legacyWorkflowsRetired } from "@/lib/native-cutover";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { type Rule, nativeOpsEnabled, rules } from "@/lib/native-ops";
@@ -14,6 +15,7 @@ export function explanationConfig(env: Record<string, string | undefined>) {
   const budget = Number(env.CLIENTOPS_OPS_DAILY_MICROS);
   const key = env.DEEPSEEK_API_KEY?.trim();
   if (
+    legacyWorkflowsRetired(env) ||
     !nativeOpsEnabled(env) ||
     simulationEnabled(env) ||
     env.CLIENTOPS_OPS_EXPLAIN !== "true" ||
