@@ -1,3 +1,10 @@
+import {
+  reviewSubmission,
+  validateSalesDecision,
+  registerIssue,
+  authorizePending,
+  registerAcceptance,
+} from "./sales-guard.server";
 import type { HumanApproval, Quote, QuoteVersion } from "@/lib/types";
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
 import { toJsonValue } from "@/lib/serializable";
@@ -20,6 +27,7 @@ import { lockQuoteAndAuthorize } from "./quote-revision.server";
 export type RequestQuoteApprovalInput = {
   id: string;
   assignedTo?: string | null;
+  expectedDigest?: string;
 };
 
 /** Quote row, open approval, notifications and lifecycle state commit together. */
@@ -34,6 +42,7 @@ export async function requestQuoteApprovalInTransaction(
     if (quote.status !== "pending_approval") {
       throw new OperationError("INVALID_STATE", "Open approval and quote state disagree");
     }
+    authorizePending(context, quote, existing, input.expectedDigest, input.assignedTo);
     return existing;
   }
   if (quote.status !== "draft" && quote.status !== "revised") {
@@ -46,6 +55,7 @@ export async function requestQuoteApprovalInTransaction(
     throw new OperationError("INVALID_STATE", "Choose a business unit template before submitting.");
   }
 
+  const pilot = await reviewSubmission(db, context, quote, input.assignedTo, input.expectedDigest);
   if (input.assignedTo) {
     const assignee = (
       await db.query<{ id: string }>("select id from profiles where id=$1 and status='active'", [
@@ -58,9 +68,10 @@ export async function requestQuoteApprovalInTransaction(
     {
       approval_type: "quote_send",
       requested_by: context.actor.profileId,
-      assigned_to: input.assignedTo ?? null,
+      assigned_to: pilot?.reviewer ?? input.assignedTo ?? null,
       context_summary: `Quote ${quote.number ?? quote.id} for approval`,
       context_data: {
+        ...(pilot ? { sales_digest: pilot.digest } : {}),
         quote_id: quote.id,
         quote_number: quote.number,
         total_value: quote.total_value,
@@ -104,6 +115,7 @@ export async function syncQuoteApprovalDecisionInTransaction(
   if (quote.status !== "pending_approval") {
     throw new OperationError("INVALID_STATE", "Quote is no longer pending this approval");
   }
+  await validateSalesDecision(db, context, quote, approval);
   const submitted = approval.context_data as Record<string, unknown>;
   if (
     submitted.quote_number !== quote.number ||
@@ -190,6 +202,7 @@ export async function issueQuoteInTransaction(
     if (approvals.length !== 1) {
       throw new OperationError("INVALID_STATE", "Approved quote history needs reconciliation");
     }
+    const customerName = await registerIssue(db, quote);
     const priorIssued = (
       await db.query<{ id: string }>(
         "select id from quote_versions where quote_id=$1 and reason='issued' limit 1",
@@ -203,7 +216,12 @@ export async function issueQuoteInTransaction(
     if (quote.total_value === null || !Number.isFinite(total) || total < 0) {
       throw new OperationError("INVALID_STATE", "Quote total is unavailable");
     }
-    const snapshot = toJsonValue({ ...quote, total_value: total, line_items: quote.line_items });
+    const snapshot = toJsonValue({
+      ...quote,
+      ...(customerName ? { customer_name: customerName } : {}),
+      total_value: total,
+      line_items: quote.line_items,
+    });
     if (!readQuotePdfSnapshot(snapshot)) {
       throw new OperationError("INVALID_STATE", "Quote commercial snapshot is malformed");
     }
@@ -405,6 +423,7 @@ export async function acceptQuoteInTransaction(
     if (quote.status !== "sent" && quote.status !== "viewed") {
       throw new OperationError("INVALID_STATE", "Only an issued quote can be accepted");
     }
+    await registerAcceptance(db, quote);
     const priorAccepted = (
       await db.query<{ id: string }>(
         "select id from quote_versions where quote_id=$1 and reason='accepted' limit 1",

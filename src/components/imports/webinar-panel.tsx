@@ -1,3 +1,4 @@
+import { LeadIntake } from "@/components/sales/lead-intake";
 import { confirmCorrections } from "@/server-functions/webinars";
 import { ConsultationPanel } from "./consultation-panel";
 import { useState } from "react";
@@ -219,6 +220,7 @@ export function WebinarPanel({ campaignId }: { campaignId: string }) {
               reportVersion={data.reportVersion}
             />
           )}
+          {canEdit && id && data && <LeadIntake key={id + data.reportVersion} sessionId={id} />}
         </CardContent>
       </Card>
       {id && canEdit && (
