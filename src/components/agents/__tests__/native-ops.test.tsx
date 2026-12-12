@@ -69,7 +69,8 @@ it("separates all roles from the three enabled checks and exposes the legacy dir
   );
   fireEvent.click(screen.getByRole("tab", { name: "Agent Workforce" }));
   for (const r of nativeRoles) expect(screen.getByText(r.name)).toBeTruthy();
-  expect(screen.getAllByText("Planned")).toHaveLength(9);
+  expect(screen.getAllByText("Planned")).toHaveLength(7);
+  expect(screen.getByText("Operator only")).toBeTruthy();
   const triggers = screen.getAllByRole("button", { name: /Run now/ });
   expect(triggers).toHaveLength(3);
   fireEvent.click(triggers[0]);
@@ -111,4 +112,44 @@ it("links to the intended approval even outside the first page", async () => {
   expect(screen.getByRole("link", { name: "Review record" }).getAttribute("href")).toBe(
     "/approvals?reviewId=exact-id",
   );
+});
+it("labels local explanations, schedule delivery and maintenance access for Sales", async () => {
+  api.getNativeOps.mockResolvedValue({
+    ...fixture,
+    simulation: true,
+    schedule: true,
+    maintenance: {
+      latest: fixture.jobs,
+      schedule: [{ role: "health", last: null, status: "Awaiting first run", next: null }],
+      reports: null,
+      audit: { withheld: 0, unknown: 0 },
+    },
+  });
+  api.explainNativeFinding.mockResolvedValue({ text: "Simulated DeepSeek · A manager is needed." });
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Preview simulated explanation" }));
+  await screen.findByText(/Simulated DeepSeek · A manager/);
+  expect(api.explainNativeFinding).toHaveBeenCalledWith({
+    data: { id: "1", version: 1, mode: "simulate" },
+  });
+  fireEvent.click(screen.getByRole("tab", { name: "System Health" }));
+  expect(screen.getByText(/Awaiting first run/)).toBeTruthy();
+  expect(screen.getByText(/Simulation only/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Copy for OpenCode Go/ })).toBeNull();
+});
+it("offers the pre-redacted brief only to operators", async () => {
+  api.getNativeOps.mockResolvedValue({
+    ...fixture,
+    canConfigure: true,
+    maintenance: {
+      latest: fixture.jobs,
+      schedule: [],
+      reports: ["Case 003. Read-only review."],
+      audit: { withheld: 1, unknown: 0 },
+    },
+  });
+  await mount();
+  fireEvent.click(screen.getByRole("tab", { name: "System Health" }));
+  expect(screen.getByText(/Case 003/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Copy for OpenCode Go" })).toBeTruthy();
 });

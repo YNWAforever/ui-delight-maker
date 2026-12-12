@@ -15,6 +15,7 @@ export function explanationConfig(env: Record<string, string | undefined>) {
   const key = env.DEEPSEEK_API_KEY?.trim();
   if (
     !nativeOpsEnabled(env) ||
+    simulationEnabled(env) ||
     env.CLIENTOPS_OPS_EXPLAIN !== "true" ||
     env.CLIENTOPS_OPS_DATA_APPROVED !== "rules-only" ||
     !key ||
@@ -91,7 +92,10 @@ export async function callDeepSeek(
     estimated: input !== null && tokens !== null ? Math.ceil(input * 0.3 + tokens * 1.2) : null,
   });
   if (data.model !== model) throw new Error("Unexpected model");
-  const answer = output.parse(JSON.parse(data.choices[0].message.content));
+  return validateExplanation(rule, data.choices[0].message.content);
+}
+function validateExplanation(rule: Rule, content: string) {
+  const answer = output.parse(JSON.parse(content));
   if (
     answer.rule !== rule ||
     /ignore|override|approve|delete|execute|send|deploy|https|password|secret/i.test(
@@ -101,17 +105,49 @@ export async function callDeepSeek(
     throw new Error("Unverified explanation");
   return { text: answer.explanation };
 }
+const samples: Record<Rule, string> = {
+  paused_import: "The import stopped before all rows could be processed.",
+  stalled: "The previous worker has no confirmed outcome and needs investigation.",
+  report_issue: "Conflicting evidence prevents the attendance report from being reliable.",
+  repeated_join: "A participant joined more than once, which can distort attendance totals.",
+  shared_address: "A shared address can make separate registrations look like duplicates.",
+  no_manager: "The quote cannot enter review until an eligible manager is assigned.",
+  overdue: "The review has passed its decision window and still needs a human decision.",
+  changes: "The reviewer requested a revision before the work can proceed.",
+  missing_owner: "Unassigned work may be missed until an active owner takes responsibility.",
+};
+export function simulationEnabled(env: Record<string, string | undefined>) {
+  return nativeOpsEnabled(env) && env.CLIENTOPS_OPS_SIMULATE === "true";
+}
+export function simulatedExplanation(rule: Rule) {
+  const answer = validateExplanation(rule, JSON.stringify({ rule, explanation: samples[rule] }));
+  return "Simulated DeepSeek · " + answer.text;
+}
 export async function explainFinding(
   ctx: RequestAuthorization,
   findingId: string,
   version: number,
+  mode: "simulate" | "billable",
 ) {
   guard(ctx, "agents.run");
   const config = explanationConfig(process.env);
-  if (!config) return { reason: "Provider disabled" } as const;
+  const simulate = simulationEnabled(process.env);
+  // Never turn a preview from a stale browser into a paid request.
+  if (mode !== (simulate ? "simulate" : "billable"))
+    return { reason: "Refresh before requesting an explanation" } as const;
+  if (!config && !simulate) return { reason: "Provider disabled" } as const;
   const item = (await visibleFindings(ctx, undefined, findingId))[0];
   if (!item || item.version !== version || item.changed)
     return { reason: "Refresh the finding" } as const;
+  if (simulate) {
+    const p = await queryOne<{ paused: boolean }>(
+      "select paused from native_ops_policies where role_key=$1 order by version desc limit 1",
+      [item.role],
+    );
+    if (p?.paused) return { reason: "Role paused" } as const;
+    return { text: simulatedExplanation(item.rule) } as const;
+  }
+  if (!config) return { reason: "Provider disabled" } as const;
   const id = randomUUID();
   const allowed = await transaction(async (db) => {
     await db.query("select pg_advisory_xact_lock(hashtext('native-ops-budget'))");

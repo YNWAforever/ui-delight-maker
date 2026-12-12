@@ -89,7 +89,9 @@ function Evidence({
   async function explain() {
     setBusy(true);
     try {
-      const result = await explainNativeFinding({ data: { id: f.id, version: f.version } });
+      const result = await explainNativeFinding({
+        data: { id: f.id, version: f.version, mode: view.simulation ? "simulate" : "billable" },
+      });
       say(result.text ?? result.reason ?? "Explanation unavailable");
     } catch {
       say("Explanation unavailable. Check the original evidence.");
@@ -146,11 +148,13 @@ function Evidence({
                 )}
               </>
             )}
-            {view.explain && !action && (
-              <Button variant="outline" size="sm" disabled={busy} onClick={() => void explain()}>
-                Explain with DeepSeek
-              </Button>
-            )}
+            {(view.explain || view.simulation) &&
+              !action &&
+              !view.policies.find((p) => p.role_key === f.role)?.paused && (
+                <Button variant="outline" size="sm" disabled={busy} onClick={() => void explain()}>
+                  {view.simulation ? "Preview simulated explanation" : "Explain with DeepSeek"}
+                </Button>
+              )}
             {action && (
               <div className="w-full space-y-2">
                 <label className="block text-sm">
@@ -186,6 +190,104 @@ function Evidence({
     </li>
   );
 }
+function MaintenanceStatus({ view }: { view: View }) {
+  const [copied, setCopied] = useState("");
+  const snapshot = view.maintenance;
+  if (!snapshot) return null;
+  const { schedule, reports, audit } = snapshot;
+  const busy = new Set(view.policies.filter((p) => p.paused).map((p) => p.role_key));
+  async function copy(report: string) {
+    try {
+      await navigator.clipboard.writeText(report);
+      setCopied("Copied the redacted case.");
+    } catch {
+      setCopied("Select the case text and copy it manually.");
+    }
+  }
+  return (
+    <>
+      {schedule.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="text-base font-semibold">Automatic checks</h2>
+          <ul className="divide-y rounded-xl border bg-card text-sm">
+            {schedule.map(({ role, status, last, next, success }) => {
+              const Icon = icons[role];
+              const paused = busy.has(role);
+              return (
+                <li key={role} className="flex flex-wrap items-center justify-between gap-3 p-4">
+                  <div className="flex items-center gap-3">
+                    <span className={"rounded-lg p-2 " + tint[role]}>
+                      <Icon aria-hidden className="size-4" />
+                    </span>
+                    <div>
+                      <h3 className="font-medium">{nameOf(role)}</h3>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {role === "quality" ? "Daily at 00:00 UTC" : "Every 15 minutes"}
+                        {last ? " · Scheduled " + formatDateTime(last) : ""}
+                        {success ? " · Last success " + formatDateTime(success) : ""}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="sm:text-right">
+                    <p
+                      className={
+                        ["Overdue", "Stalled", "Blocked", "Failed"].includes(status) && !paused
+                          ? "font-medium text-tone-warning-fg"
+                          : "font-medium"
+                      }
+                    >
+                      {paused ? "Paused" : status}
+                    </p>
+                    {!paused && next && (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Next window · {formatDateTime(next)}
+                      </p>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+      <section className="space-y-2 rounded-xl border bg-card p-4">
+        <h2 className="font-semibold">AI Quality Auditor</h2>
+        <p className="text-sm text-muted-foreground">
+          Checks explanations before display. Your last 24 hours · {audit?.withheld ?? 0} withheld ·{" "}
+          {audit?.unknown ?? 0} with unknown cost
+        </p>
+        {view.simulation && (
+          <p className="text-sm">Simulated examples are excluded from provider totals.</p>
+        )}
+      </section>
+      {view.canConfigure && reports && (
+        <section className="space-y-3 rounded-xl border bg-card p-4">
+          <h2 className="font-semibold">Technical Maintenance</h2>
+          <p className="text-sm text-muted-foreground">
+            OpenCode Go reviews start with a developer. Copying a case sends nothing.
+          </p>
+          {!reports.length && <p className="text-sm">No current worker incidents in the pilot.</p>}
+          {reports.map((report) => (
+            <div key={report} className="space-y-3 border-t pt-3">
+              <pre className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-xs leading-relaxed">
+                {report}
+              </pre>
+              <Button size="sm" variant="outline" onClick={() => void copy(report)}>
+                Copy for OpenCode Go
+              </Button>
+            </div>
+          ))}
+          {copied && (
+            <p role="status" className="text-sm">
+              {copied}
+            </p>
+          )}
+        </section>
+      )}
+    </>
+  );
+}
+
 export function NativeOps({
   actorId,
   legacy,
@@ -256,8 +358,16 @@ export function NativeOps({
   const issues = active.filter((f) => f.role === "health");
   const next = active.filter((f) => !waiting.includes(f) && f.role !== "health");
   const recent = jobs[0];
+  const latest = view.maintenance?.latest ?? jobs;
   const complete = (...keys: CheckRole[]) =>
-    keys.every((k) => jobs.find((j) => j.role_key === k)?.state === "completed");
+    keys.every(
+      (k) =>
+        latest.find((j) => j.role_key === k)?.state === "completed" &&
+        !policies.some((p) => p.role_key === k && p.paused) &&
+        !view.maintenance?.schedule.some(
+          (s) => s.role === k && ["Overdue", "Stalled", "Blocked", "Failed"].includes(s.status),
+        ),
+    );
   const coverage = (label: string) =>
     label === "System issues"
       ? complete("health")
@@ -412,6 +522,11 @@ export function NativeOps({
                 Latest check · {nameOf(recent.role_key)} · {recent.state} ·{" "}
                 {formatDateTime(recent.created_at)}
               </p>
+              {view.simulation && (
+                <p className="text-xs text-muted-foreground">
+                  DeepSeek previews use simulated responses. No data leaves ClientOps.
+                </p>
+              )}
               {group("My next actions", next, "No open findings from your recorded checks.")}
               <div className="grid gap-5 xl:grid-cols-2">
                 {group("Waiting on others", waiting, "No outstanding reviews found.")}
@@ -436,7 +551,15 @@ export function NativeOps({
                   .map((r) => {
                     const role = checkRole.safeParse(r.key).data;
                     const p = policies.find((x) => x.role_key === role);
-                    const last = jobs.find((j) => j.role_key === role);
+                    const last = latest.find((j) => j.role_key === role);
+                    const support =
+                      r.key === "audit"
+                        ? "Validation active"
+                        : r.key === "maintenance"
+                          ? view.maintenance?.reports
+                            ? "Developer review"
+                            : "Operator only"
+                          : null;
                     const Icon = role ? icons[role] : Users;
                     return (
                       <article
@@ -461,12 +584,14 @@ export function NativeOps({
                             }
                           >
                             {!role
-                              ? "Planned"
+                              ? (support ?? "Planned")
                               : p?.paused
                                 ? "Paused"
                                 : view.explain
-                                  ? "Ready"
-                                  : "Rules only"}
+                                  ? "On request"
+                                  : view.simulation
+                                    ? "Simulation"
+                                    : "Rules only"}
                           </span>
                         </div>
                         <div className="flex-1">
@@ -492,6 +617,11 @@ export function NativeOps({
                             </>
                           )}
                         </div>
+                        {support && (r.key === "audit" || view.maintenance?.reports) && (
+                          <Button size="sm" variant="outline" onClick={() => setTab("health")}>
+                            View system health
+                          </Button>
+                        )}
                         {role && (view.canRun || view.canConfigure) && (
                           <div className="flex gap-2">
                             {view.canRun && !p?.paused && (
@@ -578,6 +708,7 @@ export function NativeOps({
           </a>
         </TabsContent>
         <TabsContent value="health" className="space-y-5">
+          <MaintenanceStatus view={view} />
           <dl className="divide-y rounded-xl border bg-card text-sm">
             {[
               ["Worker", recent ? "Last check " + recent.state : "No checks recorded"],
@@ -590,7 +721,15 @@ export function NativeOps({
                     : "Awaiting scheduler"
                   : "Disabled",
               ],
-              ["DeepSeek", view.explain ? "Configured · on request" : "Disabled · rules only"],
+              [
+                "DeepSeek",
+                view.simulation
+                  ? "Simulation only · no paid calls"
+                  : view.explain
+                    ? "Configured · on request"
+                    : "Disabled · rules only",
+              ],
+              ["OpenCode Go", "Developer review only"],
               ["External dispatch", "None for native checks"],
             ].map(([k, v]) => (
               <div className="flex flex-wrap justify-between gap-3 p-4" key={k}>

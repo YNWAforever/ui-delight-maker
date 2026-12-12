@@ -9,6 +9,7 @@
  * Docs: https://vercel.com/docs/build-output-api/v3
  */
 
+import { nativeCrons } from "./native-ops-cron.mjs";
 import { mkdirSync, cpSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -248,6 +249,7 @@ writeFileSync(
     {
       runtime: "nodejs22.x",
       handler: "handler.js",
+      ...(nativeCrons(process.env).length ? { maxDuration: 60 } : {}),
       launcherType: "Nodejs",
     },
     null,
@@ -272,6 +274,7 @@ writeFileSync(
   JSON.stringify(
     {
       version: 3,
+      crons: nativeCrons(process.env),
       routes: [
         {
           src: "/assets/(.+)",

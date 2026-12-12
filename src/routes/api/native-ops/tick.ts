@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { runDueJobs, scheduleReady } from "@/server/native-ops/worker.server";
 export async function tick(request: Request) {
   if (!scheduleReady()) return new Response(null, { status: 404 });
-  const expected = Buffer.from("Bearer " + process.env.CLIENTOPS_OPS_TICK_SECRET);
+  const expected = Buffer.from("Bearer " + process.env.CRON_SECRET);
   const got = Buffer.from(request.headers.get("authorization") ?? "");
   if (got.length !== expected.length || !timingSafeEqual(got, expected))
     return new Response(null, { status: 401 });
