@@ -1,3 +1,4 @@
+import { SalesWorkspacePanel } from "@/components/sales/sales-workspace-panel";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { Bot, Mail, Phone, Star } from "lucide-react";
@@ -430,6 +431,9 @@ function ClientDetail() {
                 </TabsContent>
 
                 <TabsContent value="quotes" className="mt-4">
+                  {!restricted.quotes && (
+                    <SalesWorkspacePanel key={clientId} target={{ clientId }} />
+                  )}
                   <SectionGuard
                     restricted={restricted.quotes}
                     what="this client's quotes"

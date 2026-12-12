@@ -1,3 +1,4 @@
+import { InternalReview } from "@/components/sales/internal-review";
 import { lazy, Suspense, useRef, useState, type SetStateAction } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
@@ -376,11 +377,14 @@ function QuoteDetail() {
   const canRun = (capability: Capability) =>
     detailQuery.data.capabilities?.includes(capability) === true;
   const isEditableStatus = status === "draft" || status === "revised";
-  const isEditMode = isEditableStatus && canRun("quotes.update");
+  const guided = Boolean((quote as { sales_brief_id?: string }).sales_brief_id);
+  const isEditMode = !guided && isEditableStatus && canRun("quotes.update");
   const locked =
-    isEditableStatus && !canRun("quotes.update")
-      ? "You do not have permission to edit this quote."
-      : lockReason(status);
+    guided && isEditableStatus
+      ? "Edit this quote in the project brief under Quotes on the lead or client."
+      : isEditableStatus && !canRun("quotes.update")
+        ? "You do not have permission to edit this quote."
+        : lockReason(status);
 
   const navigate = useNavigate({ from: Route.fullPath });
   const [editorDrafts, setEditorDrafts] = useState<Record<string, QuoteLineItem[]>>(() => ({
@@ -714,7 +718,8 @@ function QuoteDetail() {
               <Download aria-hidden="true" className="mr-2 h-4 w-4" /> Print view
             </Link>
           </Button>,
-          ...(["sent", "viewed", "accepted"].includes(status) &&
+          ...(!guided &&
+          ["sent", "viewed", "accepted"].includes(status) &&
           canRun("quotes.create") &&
           canRun("quotes.update")
             ? [
@@ -768,6 +773,7 @@ function QuoteDetail() {
 
       <div className="grid grid-cols-1 gap-6 px-4 py-6 md:px-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
+          {guided && <InternalReview key={quote.id + status} quoteId={quote.id} />}
           {isEditMode && (
             <Card>
               <CardContent className="space-y-4 p-5">

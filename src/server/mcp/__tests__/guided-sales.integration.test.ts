@@ -1,3 +1,4 @@
+import { availableMcpTools, executeMcpTool } from "@/lib/mcp/tools.server";
 import {
   saveSalesQuote,
   getSalesReview,
@@ -11,7 +12,7 @@ import {
 } from "@/server/commands/quote-lifecycle.server";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { Pool, type PoolClient, types as pgTypes } from "pg";
+import { Pool, types as pgTypes } from "pg";
 import type { Queryable } from "@/server/db/neon.server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -366,5 +367,105 @@ describe.runIf(hasDatabase)("guided sales", () => {
         ])
       ).rows[0].n,
     ).toBe(1);
+  });
+  it("serializes racing acceptance and issue with one winning transaction", async () => {
+    const input = await proposal();
+    const original = await saveSalesQuote(sales, input);
+    await issue(original.id);
+    const revision = await saveSalesQuote(sales, {
+      ...input,
+      previousId: original.id,
+      receiptId: randomUUID(),
+    });
+    await route(revision.id);
+    const results = await Promise.allSettled([
+      issueQuoteCommand(issuer, { id: revision.id }),
+      acceptQuoteCommand(accounting, {
+        id: original.id,
+        acceptanceEvidence: { reference: "Signed v1" },
+      }),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const b = (
+      await db().query("select issued_quote_id,accepted_quote_id from sales_briefs where id=$1", [
+        input.briefId,
+      ])
+    ).rows[0];
+    expect(
+      b.issued_quote_id === revision.id
+        ? b.accepted_quote_id === null
+        : b.accepted_quote_id === original.id,
+    ).toBe(true);
+  });
+  it("advertises only safe guided sales reads under the isolated pilot switch", async () => {
+    const tools = availableMcpTools().filter((t) => t.definition.name.startsWith("get_sales_"));
+    expect(tools.map((t) => t.definition.name)).toEqual([
+      "get_sales_workspace",
+      "get_sales_catalog",
+      "get_sales_review",
+      "get_sales_handoff",
+    ]);
+    const input = await proposal();
+    const draft = await saveSalesQuote(sales, input);
+    const call = (i: number, args: Record<string, unknown>, auth = sales) =>
+      executeMcpTool(
+        tools[i],
+        {
+          authorization: auth,
+          session: auth.session,
+          credential: { kind: "oauth", clientId: "grok" },
+          tokenName: "test",
+          scopes: ["read"],
+        },
+        args,
+      );
+    expect((await call(0, { brief_id: input.briefId })).result.content[0].text).toContain(draft.id);
+    expect(
+      (await call(0, { brief_id: input.briefId }, context(otherId, "sales"))).result.isError,
+    ).toBe(true);
+    expect((await call(0, { actor_id: salesId })).result.isError).toBe(true);
+    expect((await call(1, {})).result.content[0].text).toContain(input.templateId);
+    expect((await call(2, { quote_id: draft.id })).result.content[0].text).toContain(
+      "Pilot package",
+    );
+    expect((await call(3, { quote_id: draft.id })).result.content[0].text).toContain(
+      "Manager approval",
+    );
+    vi.stubEnv("CLIENTOPS_SALES_PILOT", "false");
+    expect(availableMcpTools().some((t) => t.definition.name.startsWith("get_sales_"))).toBe(false);
+    vi.stubEnv("CLIENTOPS_SALES_PILOT", "true");
+  });
+  it("rejects a stale draft edit and a rate change between preview and save", async () => {
+    const input = await proposal();
+    const draft = await saveSalesQuote(sales, input);
+    const review = await getSalesReview(sales, draft.id);
+    const edit = {
+      ...input,
+      previousId: draft.id,
+      previousDigest: review!.digest,
+      receiptId: randomUUID(),
+      paymentTerms: "60 days",
+    };
+    await saveSalesQuote(sales, edit);
+    await expect(saveSalesQuote(sales, { ...edit, receiptId: randomUUID() })).rejects.toThrow();
+    const fresh = await proposal();
+    const rate = (
+      await db().query(
+        "insert into pricing_templates(service,currency,unit_price)values('Creative','HKD',700) returning id",
+      )
+    ).rows[0];
+    await expect(
+      saveSalesQuote(sales, {
+        ...fresh,
+        prices: [{ rateId: rate.id, expectedRate: 600, unitPrice: null, reason: "", discount: 0 }],
+      }),
+    ).rejects.toThrow();
+  });
+  it("rejects an unreviewed budget overrun and displays the confirmed exception", async () => {
+    const p = await proposal();
+    const request = { ...p, prices: [{ ...p.prices[0], unitPrice: 2500 }] };
+    await expect(saveSalesQuote(sales, request)).rejects.toThrow();
+    const saved = await saveSalesQuote(sales, { ...request, overBudget: true });
+    expect((await getSalesReview(manager, saved.id))?.over_budget).toBe(true);
   });
 });

@@ -248,7 +248,8 @@ import { describe, expect, it } from "vitest";
 // Draft review evidence adds an approvals.view guard for reads outside the authorized claim path.
 // Campaign Planner adds seven webinar guards and five outreach guards, plus one
 // import in each module. Resource-specific authorization still runs in the services.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 262;
+// Guided sales adds seven guarded handlers plus the capability helper import.
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 270;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {

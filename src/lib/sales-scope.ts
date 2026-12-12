@@ -56,6 +56,7 @@ export function missingScope(s: Scope) {
 }
 export const salesPrice = z.strictObject({
   rateId: z.uuid().nullable(),
+  expectedRate: money.nullable().optional(),
   unitPrice: money.nullable(),
   discount: z.number().min(0).max(100).multipleOf(0.01),
   reason: z.string().trim().max(500),
@@ -65,6 +66,7 @@ export const draftInput = z.strictObject({
   version: z.int().positive(),
   templateId: z.uuid(),
   previousId: z.uuid().optional(),
+  previousDigest: z.string().length(64).optional(),
   prices: z.array(salesPrice).min(1).max(40),
   paymentTerms: z.string().trim().min(1).max(800),
   validUntil: z.iso.date(),
@@ -88,6 +90,8 @@ export function calculateSalesOffer(scope: Scope, prices: SalesDraft["prices"], 
     )
       throw new Error("Select an active rate for the matching service and currency");
     const standard = rate?.unit_price == null ? null : Number(rate.unit_price);
+    if (rate && p.expectedRate !== standard)
+      throw new Error("The standard rate changed. Review the current price.");
     const gross = p.unitPrice ?? standard;
     if (gross === null) throw new Error("Enter a price or choose a standard rate");
     const exception = standard === null || p.discount !== 0 || gross !== standard;

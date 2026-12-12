@@ -124,6 +124,30 @@ export async function saveBrief(ctx: RequestAuthorization, raw: z.infer<typeof b
     return result;
   });
 }
+export async function consultationCandidates(ctx: RequestAuthorization, id: string) {
+  if (!salesEnabled()) return [];
+  requireResolvedCapability(ctx, "leads.create", {});
+  const session = await readSession(ctx, id, undefined, true);
+  const rows = await query<{ id: string; label: string; linked: string | null }>(
+    `select p.member_id id,coalesce(nullif(identity.display_name,''),identity.email,'Participant '||left(p.member_id::text,8)) label,link.lead_id linked
+ from campaign_participation p join campaign_private_people identity on identity.member_id=p.member_id
+ join campaign_members m on m.id=p.member_id
+ left join sales_consultation_leads link on link.member_id=m.id
+ left join leads l on l.id=link.lead_id
+ where p.session_id=$1 and p.consultation and not p.unresolved and p.registration<>'cancelled'
+ and coalesce(m.follow_up_owner,$2)=$2 and (link.lead_id is null or l.assigned_to=$2)
+ order by m.id`,
+    [session.id, ctx.actor.profileId],
+  );
+  for (const row of rows)
+    if (row.linked)
+      requireResolvedCapability(ctx, "leads.view", {
+        resourceType: "lead",
+        resourceId: row.linked,
+        ownerProfileId: ctx.actor.profileId,
+      });
+  return rows;
+}
 export async function getSalesWorkspace(ctx: RequestAuthorization, target: Target) {
   const subject = await resolveSubject(ctx, target);
   const briefs = await query<BriefRow>(

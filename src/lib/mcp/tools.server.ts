@@ -1,3 +1,4 @@
+import { availableSalesTools } from "@/server/mcp/sales-workspace.server";
 import { availableCampaignTools } from "@/server/mcp/campaigns.server";
 import { z } from "zod";
 import {
@@ -134,7 +135,7 @@ const PROPOSE_AGENT_DISPATCH_TOOL_NAME = "propose_agent_dispatch";
  * the same switch, so a client that calls it anyway is refused safely.
  */
 export function availableMcpTools(): readonly McpTool[] {
-  const enabled = [...MCP_TOOLS, ...availableCampaignTools()];
+  const enabled = [...MCP_TOOLS, ...availableCampaignTools(), ...availableSalesTools()];
   return enabled.filter(
     (tool) => tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || isGovernedReplyEnabled(),
   );

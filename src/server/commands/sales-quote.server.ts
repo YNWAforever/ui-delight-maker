@@ -80,6 +80,12 @@ export async function saveSalesQuote(ctx: RequestAuthorization, raw: SalesDraft)
       !["draft", "revised", "rejected", "sent", "viewed", "expired"].includes(previous.status)
     )
       pilotError("Wait for the current review or ask the manager to withdraw the approval");
+    if (
+      previous &&
+      ["draft", "revised"].includes(previous.status) &&
+      input.previousDigest !== (await salesDigest(db, previous.id))
+    )
+      pilotError("This quote changed. Review the latest draft before editing.");
     const { scope } = family;
     if (missingScope(scope).length) pilotError("Complete the brief first");
     const { rates } = await salesCatalog(ctx, db);
