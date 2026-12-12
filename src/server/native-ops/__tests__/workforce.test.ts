@@ -36,5 +36,10 @@ it("blocks missing invoice dates, inactive owners, cancelled portions and mixed 
   expect(incomplete({})).toEqual(["Accounting owner", "Invoice dates"]);
   expect(incomplete({ currency: "USD" })).toContain("Billing allocation");
   expect(incomplete({ status: "cancelled" })).toContain("Billing allocation");
+  expect(
+    billingChecks(sheet, [part, { ...part, status: "cancelled", amount: 20 }]).find(
+      (c) => c.label === "Billing allocation",
+    )?.ok,
+  ).toBe(false);
   expect(incomplete({ amount: 199.99 })).toContain("Billing allocation");
 });

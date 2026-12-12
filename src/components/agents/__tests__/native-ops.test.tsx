@@ -247,6 +247,7 @@ it("previews both follow-up groups without a roster, save or send controls", asy
   fireEvent.change(screen.getByLabelText("Campaign or webinar"), { target: { value: "lost" } });
   await screen.findByRole("alert");
   expect(screen.queryByText("Recording copy")).toBeNull();
+  expect(screen.queryByLabelText("Campaign or webinar")).toBeNull();
 });
 it("opens a quote-specific checklist and retains human control of acceptance", async () => {
   api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true });

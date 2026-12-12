@@ -610,6 +610,19 @@ describe.runIf(hasDatabase)("guided sales", () => {
     );
     await db().query("update campaign_sessions set finalized_at=now() where id=$1", [sessionId]);
     try {
+      const noMember = {
+        ...sales,
+        overrides: [
+          {
+            profileId: salesId,
+            capability: "campaigns.view" as const,
+            effect: "deny" as const,
+            resourceType: "campaign_member",
+            resourceId: memberId,
+          },
+        ],
+      };
+      await expect.soft(planCampaign(noMember, input)).rejects.toThrow();
       const plan = await planCampaign(sales, input);
       expect(plan.steps.map((s) => s.purpose)).toEqual(["thanks", "recording"]);
       expect(plan.steps[0].email).toBe(1);
@@ -700,6 +713,54 @@ describe.runIf(hasDatabase)("guided sales", () => {
       [sheet],
     );
     expect((await get()).title).toBe("Ready for Accounting review");
+    const portion = (
+      await db().query("select id from job_sheet_portions where job_sheet_id=$1 limit 1", [sheet])
+    ).rows[0].id;
+    await expect
+      .soft(
+        checkHandoff(
+          {
+            ...sales,
+            overrides: [
+              {
+                profileId: salesId,
+                capability: "job_sheets.view",
+                effect: "deny",
+                resourceType: "job_sheet_portion",
+                resourceId: portion,
+              },
+            ],
+          },
+          id,
+        ),
+      )
+      .rejects.toThrow();
+    const { matchesCommercialSnapshot, sheetStage } =
+      await import("@/server/native-ops/handoff.server");
+    const originalQuote = (await db().query("select * from quotes where id=$1", [id])).rows[0];
+    const issued = (
+      await db().query("select snapshot from quote_versions where id=$1", [
+        originalQuote.issued_version_id,
+      ])
+    ).rows[0].snapshot;
+    expect(matchesCommercialSnapshot(originalQuote, issued)).toBe(true);
+    for (const delta of [
+      { currency: "USD" },
+      { total_value: 11 },
+      { lead_id: randomUUID() },
+      { line_items: [] },
+    ]) {
+      expect(matchesCommercialSnapshot(originalQuote, { ...issued, ...delta })).toBe(false);
+    }
+    expect(sheetStage(originalQuote, { ...acceptance.jobSheet, status: "draft" })).toBe(
+      "Draft job sheet",
+    );
+    expect(
+      sheetStage(originalQuote, { ...acceptance.jobSheet, locked_at: new Date().toISOString() }),
+    ).toBe("Job sheet locked");
+    expect(sheetStage(originalQuote, { ...acceptance.jobSheet, client_id: randomUUID() })).toBe(
+      "Job sheet mismatch",
+    );
     await db().query("update job_sheet_portions set amount=amount+1 where job_sheet_id=$1", [
       sheet,
     ]);

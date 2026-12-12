@@ -1,3 +1,6 @@
+import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
+import type { JsonValue } from "@/lib/types";
+import { isDeepStrictEqual } from "node:util";
 import { canAcceptJobSheet } from "@/lib/quote-to-cash";
 import type { HandoffPlan, Check } from "@/lib/native-workforce";
 import {
@@ -16,6 +19,8 @@ type Candidate = {
   lead_id: string | null;
   client_id: string | null;
   account_id: string | null;
+  contact_id: string | null;
+  line_items: JsonValue;
   issued_version_id: string | null;
   accepted_version_id: string | null;
   issued_quote_id: string | null;
@@ -27,7 +32,7 @@ type Candidate = {
 export async function ownedQuotes(ctx: RequestAuthorization, id?: string, db?: Queryable) {
   const owner = ctx.actor.profileId;
   const rows = await query<Candidate>(
-    `select q.id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.total_value,q.currency,
+    `select q.id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
  q.issued_version_id,q.accepted_version_id,b.issued_quote_id,b.accepted_quote_id,q.sales_brief_id is not null guided
  from quotes q join profiles p on p.id=q.created_by and p.status='active'
  left join sales_briefs b on b.id=q.sales_brief_id
@@ -77,6 +82,7 @@ export function billingChecks(sheet: Sheet, portions: Portion[]): Check[] {
     requirePoNumber: false,
   });
   const valid =
+    active.length === portions.length &&
     active.length > 0 &&
     active.every(
       (p) =>
@@ -115,6 +121,48 @@ export function billingChecks(sheet: Sheet, portions: Portion[]): Check[] {
       detail: complete ? "All active portions have dates." : "Confirm each target invoice date.",
     },
   ];
+}
+export function matchesCommercialSnapshot(q: Candidate, raw: JsonValue | null) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || !readQuotePdfSnapshot(raw))
+    return false;
+  return (
+    raw.id === q.id &&
+    raw.number === q.number &&
+    raw.currency === q.currency &&
+    raw.total_value === Number(q.total_value) &&
+    raw.client_id === q.client_id &&
+    raw.lead_id === q.lead_id &&
+    raw.account_id === q.account_id &&
+    raw.contact_id === q.contact_id &&
+    isDeepStrictEqual(raw.line_items, q.line_items)
+  );
+}
+type LinkedSheet = Pick<
+  Sheet,
+  "status" | "accepted_quote_version_id" | "total_amount" | "currency"
+> & {
+  locked_at: string | null;
+  account_id: string | null;
+  contact_id: string | null;
+  client_id: string | null;
+};
+export function sheetStage(q: Candidate, sheet: LinkedSheet) {
+  if (
+    sheet.accepted_quote_version_id !== q.accepted_version_id ||
+    q.currency !== sheet.currency ||
+    Number(q.total_value) !== Number(sheet.total_amount) ||
+    sheet.client_id !== q.client_id ||
+    sheet.account_id !== q.account_id ||
+    sheet.contact_id !== q.contact_id
+  )
+    return "Job sheet mismatch";
+  if (sheet.status === "draft") return "Draft job sheet";
+  if (sheet.status === "cancelled") return "Job sheet cancelled";
+  if (sheet.status === "accepted")
+    return sheet.locked_at ? "Accounting accepted" : "Verify Accounting status";
+  if (sheet.locked_at) return "Job sheet locked";
+  if (sheet.status === "change_required") return "Changes requested";
+  return sheet.status === "accounting_review" ? null : "Verify Accounting status";
 }
 export async function handoffPlan(
   ctx: RequestAuthorization,
@@ -175,17 +223,27 @@ export async function handoffPlan(
       "Authorized issuance needed",
       "An authorized person must issue the approved quote before acceptance.",
     );
-  const evidence = await queryOne<{ issued: boolean; accepted: boolean }>(
-    `select
- exists(select 1 from quote_versions i where i.quote_id=q.id and i.id=q.issued_version_id and i.reason='issued' and i.snapshot->>'id'=q.id::text) issued,
- exists(select 1 from quote_versions a where a.id=q.accepted_version_id and a.quote_id=q.id and a.reason='accepted'
- and a.snapshot->>'id'=q.id::text and a.snapshot->>'issued_version_id'=q.issued_version_id::text
- and nullif(btrim(a.snapshot#>>'{acceptance_evidence,reference}'),'') is not null
- and q.accepted_at is not null and q.accepted_by is not null and a.snapshot->>'currency'=q.currency
- and a.snapshot->'total_value'=to_jsonb(q.total_value)) accepted from quotes q where q.id=$1`,
+  const versions = await queryOne<{
+    issued: JsonValue | null;
+    accepted: JsonValue | null;
+    proof: boolean;
+  }>(
+    `
+  select i.snapshot issued,a.snapshot accepted,coalesce(
+   a.snapshot->>'issued_version_id'=q.issued_version_id::text
+   and jsonb_typeof(a.snapshot#>'{acceptance_evidence,reference}')='string'
+   and nullif(btrim(a.snapshot#>>'{acceptance_evidence,reference}'),'') is not null
+   and q.accepted_at is not null and q.accepted_by is not null and a.snapshot->>'accepted_by'=q.accepted_by,false) proof
+  from quotes q left join quote_versions i on i.id=q.issued_version_id and i.quote_id=q.id and i.reason='issued'
+  left join quote_versions a on a.id=q.accepted_version_id and a.quote_id=q.id and a.reason='accepted'
+  where q.id=$1`,
     [q.id],
     db,
   );
+  const evidence = {
+    issued: !!versions && matchesCommercialSnapshot(q, versions.issued),
+    accepted: !!versions?.proof && matchesCommercialSnapshot(q, versions.accepted),
+  };
   checks.push({
     label: "Issued version",
     ok: !!evidence?.issued,
@@ -212,11 +270,11 @@ export async function handoffPlan(
       "Acceptance review needed",
       "Ask the authorized owner to reconcile the accepted quote.",
     );
-  const sheets = await query<Sheet>(
-    `select j.id,coalesce(j.job_number,j.number) as number,j.status,j.accepted_quote_version_id,j.currency,j.total_amount,j.po_number,j.no_po_reason,
+  const sheets = await query<Sheet & LinkedSheet>(
+    `select j.id,j.account_id,j.contact_id,j.client_id,j.locked_at,coalesce(j.job_number,j.number) as number,j.status,j.accepted_quote_version_id,j.currency,j.total_amount,j.po_number,j.no_po_reason,
  nullif(btrim(j.special_billing_instructions),'') is not null instructions,
  exists(select 1 from profiles p where p.id=j.accounting_owner and p.status='active' and p.role in ('accounting','admin','super_admin')) owner_active
- from job_sheets j where j.quote_id=$1 and j.sales_owner=$2`,
+ from job_sheets j where j.quote_id=$1 and j.sales_owner=$2 and (select count(*) from job_sheets where quote_id=$1)=1`,
     [q.id, ctx.actor.profileId],
     db,
   );
@@ -231,35 +289,33 @@ export async function handoffPlan(
     resourceId: sheet.id,
     ownerProfileId: ctx.actor.profileId,
   });
-  if (
-    sheet.accepted_quote_version_id !== q.accepted_version_id ||
-    q.currency !== sheet.currency ||
-    Number(q.total_value) !== Number(sheet.total_amount)
-  )
-    return result(
-      "Job sheet mismatch",
-      "Reconcile the accepted version, currency and amount with Accounting.",
-    );
-  if (sheet.status === "cancelled")
-    return result(
-      "Job sheet cancelled",
-      "Check the cancellation with Accounting before continuing.",
-      sheet,
-    );
-  const portions = await query<Portion>(
-    "select amount,currency,target_invoice_date,status from job_sheet_portions where job_sheet_id=$1",
+  const stage = sheetStage(q, sheet);
+  if (stage === "Job sheet mismatch")
+    return result(stage, "Reconcile the customer, version, currency and amount with Accounting.");
+  if (stage === "Job sheet cancelled")
+    return result(stage, "Check the cancellation with Accounting before continuing.", sheet);
+  const portions = await query<Portion & { id: string }>(
+    "select id,amount,currency,target_invoice_date,status from job_sheet_portions where job_sheet_id=$1",
     [sheet.id],
     db,
   );
+  for (const p of portions)
+    requireResolvedCapability(ctx, "job_sheets.view", {
+      resourceType: "job_sheet_portion",
+      resourceId: p.id,
+      ownerProfileId: ctx.actor.profileId,
+    });
   checks.push(...billingChecks(sheet, portions));
-  if (sheet.status === "accepted")
+  if (stage === "Accounting accepted")
     return result(
       "Accounting accepted",
       "The sheet is locked. Refer any changes to Accounting.",
       sheet,
     );
-  if (sheet.status === "change_required")
+  if (stage === "Changes requested")
     return result("Changes requested", "Review the requested changes with Accounting.", sheet);
+  if (stage)
+    return result(stage, "Ask Accounting to confirm the handoff status before continuing.", sheet);
   const first = checks.find((c) => !c.ok);
   if (first) return result("Complete the handoff", first.detail, sheet);
   return result(

@@ -213,11 +213,13 @@ function Problem({ refresh }: { refresh: () => void }) {
   );
 }
 function Result({
+  picker,
   choice,
   kind,
   refresh,
   actorId,
 }: {
+  picker: import("react").ReactNode;
   choice: Choice;
   kind: AssistantType;
   refresh: () => void;
@@ -239,10 +241,15 @@ function Result({
   });
   if (plan.isPending) return <Waiting />;
   if (plan.isError || !plan.data || plan.data.kind !== kind) return <Problem refresh={refresh} />;
-  return plan.data.kind === "campaign" ? (
-    <CampaignResult plan={plan.data} />
-  ) : (
-    <HandoffResult plan={plan.data} />
+  return (
+    <>
+      {picker}
+      {plan.data.kind === "campaign" ? (
+        <CampaignResult plan={plan.data} />
+      ) : (
+        <HandoffResult plan={plan.data} />
+      )}
+    </>
   );
 }
 const keyOf = (c: Choice) => c.sessionId ?? c.id;
@@ -267,25 +274,32 @@ function Picker({ kind, actorId }: { kind: AssistantType; actorId: string }) {
     return <p className="py-4 text-sm text-muted-foreground">{labels[kind].empty}</p>;
   const choice = selection ? choices.find((c) => keyOf(c) === selection) : choices[0];
   if (!choice) return <Problem refresh={refresh} />;
+  const picker = (
+    <label className="block space-y-1.5 text-sm font-medium">
+      <span>{labels[kind].picker}</span>
+      <select
+        aria-label={labels[kind].picker}
+        value={keyOf(choice)}
+        className="block h-10 w-full min-w-0 rounded-lg border bg-background px-2 text-sm font-normal"
+        onChange={(e) => select(e.target.value)}
+      >
+        {choices.map((c) => (
+          <option key={keyOf(c)} value={keyOf(c)}>
+            {c.name} · {c.detail}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
   return (
-    <>
-      <label className="block space-y-1.5 text-sm font-medium">
-        <span>{labels[kind].picker}</span>
-        <select
-          aria-label={labels[kind].picker}
-          value={keyOf(choice)}
-          className="block h-10 w-full min-w-0 rounded-lg border bg-background px-2 text-sm font-normal"
-          onChange={(e) => select(e.target.value)}
-        >
-          {choices.map((c) => (
-            <option key={keyOf(c)} value={keyOf(c)}>
-              {c.name} · {c.detail}
-            </option>
-          ))}
-        </select>
-      </label>
-      <Result actorId={actorId} key={keyOf(choice)} kind={kind} choice={choice} refresh={refresh} />
-    </>
+    <Result
+      picker={picker}
+      actorId={actorId}
+      key={keyOf(choice)}
+      kind={kind}
+      choice={choice}
+      refresh={refresh}
+    />
   );
 }
 export function WorkforceAssistant({ actorId, kind }: { actorId: string; kind: AssistantType }) {

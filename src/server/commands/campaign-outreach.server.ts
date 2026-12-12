@@ -62,6 +62,11 @@ async function compute(
     db,
   );
   for (const row of rows) {
+    requireResolvedCapability(ctx, "campaigns.view", {
+      resourceType: "campaign_member",
+      resourceId: row.id,
+      ownerProfileId: campaign.owner,
+    });
     if (row.account_id)
       requireResolvedCapability(ctx, "accounts.view", {
         ownerProfileId: ctx.actor.profileId,
