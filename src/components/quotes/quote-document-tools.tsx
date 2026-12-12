@@ -26,6 +26,10 @@ export function QuoteDocumentPreview({ quote, versions, clientName }: QuoteDocum
   }
 
   return (
-    <QuotePdfPreview quote={source.quote} lineItems={source.lineItems} clientName={clientName} />
+    <QuotePdfPreview
+      quote={source.quote}
+      lineItems={source.lineItems}
+      clientName={source.quote.customer_name ?? clientName}
+    />
   );
 }

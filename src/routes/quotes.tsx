@@ -321,7 +321,8 @@ function QuotesIndex() {
    * is missing rather than being shown an unqualified success.
    */
   const duplicateQuote = async (source: Quote) => {
-    if (duplicateLock.current) return;
+    if (duplicateLock.current || (source as Quote & { sales_brief_id?: string }).sales_brief_id)
+      return;
     duplicateLock.current = true;
     setDuplicatingId(source.id);
 
@@ -331,6 +332,7 @@ function QuotesIndex() {
       const copy = await createQuote({
         data: {
           idempotencyKey,
+          duplicate_source_id: source.id,
           lead_id: source.lead_id,
           client_id: source.client_id,
           contact_id: source.contact_id,
@@ -545,7 +547,10 @@ function QuotesIndex() {
             rowHref={(quote) => `/quotes/${quote.id}`}
             rowActions={(quote) => (
               <DropdownMenuItem
-                disabled={duplicatingId !== null}
+                disabled={
+                  duplicatingId !== null ||
+                  !!(quote as Quote & { sales_brief_id?: string }).sales_brief_id
+                }
                 onSelect={(event) => {
                   event.preventDefault();
                   void duplicateQuote(quote);

@@ -1,3 +1,4 @@
+import { InternalReview } from "@/components/sales/internal-review";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1112,7 +1113,17 @@ function ApprovalsInbox() {
   };
 
   const detailSections = (approval: Approval, surface: "inline" | "panel") => {
+    const guidedId = getQuoteId(approval);
     const sections: RecordSummarySection[] = [
+      ...(guidedId
+        ? [
+            {
+              id: "sales-review",
+              title: "Quote review",
+              content: <InternalReview quoteId={guidedId} />,
+            },
+          ]
+        : []),
       {
         id: "summary",
         title: "What the agent proposes",

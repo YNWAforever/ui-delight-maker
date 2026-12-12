@@ -45,7 +45,12 @@ function QuotePdfRoute() {
   const { quote, versions, client, lead } = Route.useLoaderData();
   const previewSource = resolveQuotePdfSource(quote, versions);
   const clientName =
-    client?.company_name ?? lead?.company_name ?? quote.client_id ?? quote.lead_id ?? "Client";
+    (client || lead ? previewSource.quote?.customer_name : null) ??
+    client?.company_name ??
+    lead?.company_name ??
+    quote.client_id ??
+    quote.lead_id ??
+    "Client";
 
   return (
     /*

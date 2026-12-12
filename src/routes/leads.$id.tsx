@@ -1,3 +1,4 @@
+import { SalesWorkspacePanel } from "@/components/sales/sales-workspace-panel";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
@@ -367,6 +368,7 @@ function LeadDetail() {
                 </TabsContent>
 
                 <TabsContent value="quotes" className="mt-4">
+                  <SalesWorkspacePanel key={lead.id} target={{ leadId: lead.id }} />
                   {relatedQuotes.length === 0 ? (
                     <p className="text-sm text-muted-foreground">No quotes yet.</p>
                   ) : (

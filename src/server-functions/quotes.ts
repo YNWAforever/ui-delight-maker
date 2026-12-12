@@ -1,3 +1,4 @@
+import { assertCopySource } from "@/server/commands/sales-guard.server";
 import { parseOperationInput } from "@/lib/operations/errors";
 import { resolveDispatchableAgent } from "@/lib/agents";
 import {
@@ -211,7 +212,9 @@ export const createQuote = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireCapability("quotes.create");
     const session = await requireNeonAuthSession();
-    const { idempotencyKey, ...values } = data;
+    const { idempotencyKey, duplicate_source_id, ...values } = data;
+    if (duplicate_source_id)
+      await assertCopySource(await loadRequestAuthorization(), duplicate_source_id);
     const input = { ...values, created_by: session.profile.id };
     if (!idempotencyKey) return createQuoteInNeon(input);
 

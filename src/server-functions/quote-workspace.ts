@@ -158,7 +158,9 @@ function redactLeadIdentity(quote: Quote) {
 function redactLeadIdentityFromVersion(version: QuoteVersion): QuoteVersion {
   const { snapshot } = version;
   if (snapshot === null || typeof snapshot !== "object" || Array.isArray(snapshot)) return version;
-  return { ...version, snapshot: { ...snapshot, lead_id: null } };
+  const clean = { ...snapshot };
+  if (snapshot.lead_id) delete clean.customer_name;
+  return { ...version, snapshot: { ...clean, lead_id: null } };
 }
 
 export const getQuoteDetailRead = createServerFn({ method: "GET" })

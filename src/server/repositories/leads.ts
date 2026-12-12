@@ -206,7 +206,7 @@ export async function assertLeadExists(id: string, db?: Queryable) {
   if (!lead) throw new Error("Lead not found");
 }
 
-export async function createLead(input: CreateLeadInput) {
+export async function createLead(input: CreateLeadInput, db?: Queryable) {
   const lead = await queryOne<Lead>(
     `
       insert into leads
@@ -228,6 +228,7 @@ export async function createLead(input: CreateLeadInput) {
       input.source_campaign_id ?? null,
       input.campaign_member_id ?? null,
     ],
+    db,
   );
 
   if (!lead) throw new Error("Failed to create lead");
