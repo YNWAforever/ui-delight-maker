@@ -1,3 +1,8 @@
+import {
+  getCampaignWithMembers,
+  getCampaignWithAttendeeSummary,
+  listCampaignAttendeeImportSection,
+} from "@/server/repositories/campaigns";
 import { listConsultations, saveCallbacks } from "@/server/commands/campaign-callbacks.server";
 import { availableMcpTools, executeMcpTool } from "@/lib/mcp/tools.server";
 import {
@@ -319,6 +324,21 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+  it("keeps session participants out of legacy attendees, failure counts, history and bulk selection", async () => {
+    const summary = await getCampaignWithAttendeeSummary(campaign);
+    expect(summary.attendeeSummary).toMatchObject({
+      total: 1,
+      openFollowUp: 1,
+      unmatchedAccounts: 1,
+      hasWebinarSessions: true,
+    });
+    const section = await listCampaignAttendeeImportSection(campaign);
+    expect(section.total).toBe(1);
+    expect(section.members.map((r) => r.id)).toEqual([member]);
+    expect(section.importHistory.map((r) => r.attendeeCount)).toEqual([1]);
+    expect((await getCampaignWithMembers(campaign)).members.map((r) => r.id)).toEqual([member]);
+    expect((await getParticipationSummary(ctx(), sid)).attendedRegistered).toBe(70);
   });
   it("protects private roster names and emails from legacy campaign readers", async () => {
     expect(

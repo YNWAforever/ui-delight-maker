@@ -91,6 +91,11 @@ export async function listCampaignsPage(
 
   return { items, total: parseCount(count), page, limit };
 }
+// Only stand-alone imports belong to the general attendee list and bulk queue.
+// Webinar members can belong to multiple sessions. The session panel owns their counts.
+const GENERAL_ROSTER =
+  "not exists (select 1 from campaign_participation p where p.member_id=campaign_members.id)";
+
 export async function getCampaignWithMembers(id: string) {
   const [campaign, members] = await Promise.all([
     queryOne<Campaign>(
@@ -108,7 +113,7 @@ export async function getCampaignWithMembers(id: string) {
       [id],
     ),
     query<CampaignMember>(
-      "select * from campaign_members where campaign_id = $1 order by created_at desc",
+      `select * from campaign_members where campaign_id = $1 and ${GENERAL_ROSTER} order by created_at desc`,
       [id],
     ),
   ]);
@@ -151,6 +156,7 @@ const ATTENDEE_DUPLICATE_COUNT_SQL = `
 `;
 
 export type CampaignAttendeeSummary = {
+  hasWebinarSessions?: boolean;
   total: number;
   attended: number;
   highIntent: number;
@@ -164,6 +170,7 @@ export type CampaignAttendeeSummary = {
 };
 
 type CampaignAttendeeSummaryRow = {
+  has_webinar_sessions: boolean;
   attendee_count: number | string;
   attended_count: number | string;
   high_intent_count: number | string;
@@ -195,6 +202,7 @@ export async function getCampaignWithAttendeeSummary(id: string) {
       // group size as columns; the aggregate above them is the same aggregate as before.
       `
         select
+          exists(select 1 from campaign_sessions s where s.campaign_id=$1) as has_webinar_sessions,
           count(*) as attendee_count,
           count(*) filter (where attendee_status in ('attended', 'met', 'high_intent')) as attended_count,
           count(*) filter (where attendee_status = 'high_intent') as high_intent_count,
@@ -220,7 +228,7 @@ export async function getCampaignWithAttendeeSummary(id: string) {
               created_at,
               ${ATTENDEE_DEDUPE_KEY_SQL} as dedupe_key
             from campaign_members
-            where campaign_id = $1
+            where campaign_id = $1 and ${GENERAL_ROSTER}
           ) keyed
         ) counted
       `,
@@ -232,6 +240,7 @@ export async function getCampaignWithAttendeeSummary(id: string) {
   return {
     campaign,
     attendeeSummary: {
+      ...(summary?.has_webinar_sessions ? { hasWebinarSessions: true } : {}),
       total: Number(summary?.attendee_count ?? 0),
       attended: Number(summary?.attended_count ?? 0),
       highIntent: Number(summary?.high_intent_count ?? 0),
@@ -313,7 +322,7 @@ export async function listCampaignAttendeeImportSection(
                  created_at,
                  ${ATTENDEE_DEDUPE_KEY_SQL} as dedupe_key
           from campaign_members
-          where campaign_id = $1
+          where campaign_id = $1 and ${GENERAL_ROSTER}
         ) keyed
         order by created_at desc, id desc
         limit $2 offset $3
@@ -321,7 +330,7 @@ export async function listCampaignAttendeeImportSection(
       [campaignId, limit, offset],
     ),
     queryOne<{ total: number | string }>(
-      "select count(*) as total from campaign_members where campaign_id = $1",
+      `select count(*) as total from campaign_members where campaign_id = $1 and ${GENERAL_ROSTER}`,
       [campaignId],
     ),
     query<CampaignImportHistoryRow>(
@@ -330,7 +339,7 @@ export async function listCampaignAttendeeImportSection(
                max(created_at) as last_imported_at,
                count(*) as attendee_count
         from campaign_members
-        where campaign_id = $1
+        where campaign_id = $1 and ${GENERAL_ROSTER}
         group by date_trunc('day', created_at)
         order by imported_at desc
         limit $2

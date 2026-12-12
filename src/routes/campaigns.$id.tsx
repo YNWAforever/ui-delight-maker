@@ -241,6 +241,8 @@ function CampaignDetailRoute() {
   });
   const { campaign, attendeeSummary } = workspaceQuery.data;
 
+  const hasSessions = campaign.type === "webinar" && !!attendeeSummary.hasWebinarSessions;
+  const sessionOnly = hasSessions && attendeeSummary.total === 0;
   const attendeeFilters = { page: search.attendeePage, limit: ATTENDEE_PAGE_SIZE };
   const attendeeQuery = useQuery({
     ...routeQueryOptions({
@@ -248,6 +250,7 @@ function CampaignDetailRoute() {
       queryFn: () =>
         getCampaignWorkspaceSection({ data: { campaignId: campaign.id, ...attendeeFilters } }),
     }),
+    enabled: !sessionOnly,
     placeholderData: (previousData) => previousData,
   });
   const members = useMemo(() => attendeeQuery.data?.members ?? [], [attendeeQuery.data]);
@@ -457,38 +460,40 @@ function CampaignDetailRoute() {
           />
         )}
 
-        <MetricStrip
-          metrics={[
-            {
-              id: "attendees",
-              label: "Attendees",
-              value: formatCount(attendeeSummary.total),
-              hint: "imported to this campaign",
-            },
-            {
-              id: "unmatched",
-              label: "Unmatched accounts",
-              value: formatCount(attendeeSummary.unmatchedAccounts),
-              hint: "no account to follow up through",
-              tone: attendeeSummary.unmatchedAccounts > 0 ? "warning" : "neutral",
-            },
-            {
-              id: "open-follow-up",
-              label: "Open follow-up",
-              value: formatCount(attendeeSummary.openFollowUp),
-              hint: "not started, queued or in progress",
-              tone: attendeeSummary.openFollowUp > 0 ? "warning" : "neutral",
-            },
-            {
-              id: "converted",
-              label: "Converted",
-              value: formatCount(attendeeSummary.converted),
-              hint: "a lead, quote or engagement exists",
-              tone: attendeeSummary.converted > 0 ? "success" : "neutral",
-            },
-          ]}
-          columns={4}
-        />
+        {!sessionOnly && (
+          <MetricStrip
+            metrics={[
+              {
+                id: "attendees",
+                label: hasSessions ? "Other imported contacts" : "Attendees",
+                value: formatCount(attendeeSummary.total),
+                hint: "imported to this campaign",
+              },
+              {
+                id: "unmatched",
+                label: "Unmatched accounts",
+                value: formatCount(attendeeSummary.unmatchedAccounts),
+                hint: "no account to follow up through",
+                tone: attendeeSummary.unmatchedAccounts > 0 ? "warning" : "neutral",
+              },
+              {
+                id: "open-follow-up",
+                label: "Open follow-up",
+                value: formatCount(attendeeSummary.openFollowUp),
+                hint: "not started, queued or in progress",
+                tone: attendeeSummary.openFollowUp > 0 ? "warning" : "neutral",
+              },
+              {
+                id: "converted",
+                label: "Converted",
+                value: formatCount(attendeeSummary.converted),
+                hint: "a lead, quote or engagement exists",
+                tone: attendeeSummary.converted > 0 ? "success" : "neutral",
+              },
+            ]}
+            columns={4}
+          />
+        )}
 
         {dataQualityIssues > 0 && (
           <div
@@ -514,121 +519,128 @@ function CampaignDetailRoute() {
 
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(340px,1fr)]">
           <div className="space-y-6">
-            <section className="space-y-3">
-              <SectionHeader
-                title="Follow-up queue"
-                description={`Attendees on this page that nobody has picked up, unmatched first. ${formatCount(attendeeSummary.openFollowUp)} across the whole campaign still have follow-up open.`}
-                action={
-                  <Button
-                    size="sm"
-                    onClick={() => void createFollowUpTasks()}
-                    disabled={isCreatingTasks || attendeeSummary.total === 0}
-                  >
-                    {isCreatingTasks ? "Creating tasks…" : "Create follow-up tasks"}
-                  </Button>
-                }
-              />
-              {attendeeQuery.isPending ? (
-                <p role="status" className="text-sm text-muted-foreground">
-                  Loading attendees…
-                </p>
-              ) : attendeeQuery.isError ? (
-                /*
+            {hasSessions && <WebinarPanel key={campaign.id} campaignId={campaign.id} />}
+            {!sessionOnly && (
+              <>
+                {" "}
+                <section className="space-y-3">
+                  <SectionHeader
+                    title="Follow-up queue"
+                    description={`Attendees on this page that nobody has picked up, unmatched first. ${formatCount(attendeeSummary.openFollowUp)} across the whole campaign still have follow-up open.`}
+                    action={
+                      <Button
+                        size="sm"
+                        onClick={() => void createFollowUpTasks()}
+                        disabled={isCreatingTasks || attendeeSummary.total === 0}
+                      >
+                        {isCreatingTasks ? "Creating tasks…" : "Create follow-up tasks"}
+                      </Button>
+                    }
+                  />
+                  {attendeeQuery.isPending ? (
+                    <p role="status" className="text-sm text-muted-foreground">
+                      Loading attendees…
+                    </p>
+                  ) : attendeeQuery.isError ? (
+                    /*
                   An empty AttentionQueue says "nothing waiting", which is the opposite of
                   what a failed read means. The error goes here rather than the queue's own
                   empty state so the good news is never printed over a failure.
                 */
-                <ErrorState
-                  kind="server"
-                  error={attendeeQuery.error}
-                  title="The follow-up queue did not load"
-                  onRetry={() => void attendeeQuery.refetch()}
-                />
-              ) : (
-                <AttentionQueue
-                  items={attentionItems}
-                  emptyTitle="Nothing waiting on this page"
-                  emptyDescription="Every attendee here is matched to an account and has a follow-up task."
-                />
-              )}
-            </section>
-
-            <section className="space-y-3">
-              <SectionHeader
-                title="Attendees"
-                description="Every imported row, with the account it resolved to and the state of its follow-up."
-              />
-
-              {attendeeQuery.isPending ? (
-                <p role="status" className="text-sm text-muted-foreground">
-                  Loading attendees…
-                </p>
-              ) : attendeeQuery.isError ? (
-                <ErrorState
-                  kind="server"
-                  error={attendeeQuery.error}
-                  title="Attendees did not load"
-                  onRetry={() => void attendeeQuery.refetch()}
-                />
-              ) : members.length === 0 ? (
-                <EmptyWorkspaceState
-                  icon={Users}
-                  title="No attendees yet"
-                  description="Import an attendee list to match accounts, capture interests and queue follow-up work."
-                />
-              ) : (
-                <>
-                  <ResponsiveRecordList
-                    caption="Campaign attendees"
-                    columns={attendeeColumns}
-                    rows={members}
-                    rowKey={(member) => member.id}
-                    rowLabel={(member) => attendeeName(member)}
-                    breakpoint="lg"
-                    renderCard={(member) => (
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <span className="font-medium">{attendeeName(member)}</span>
-                          <StatusBadge domain="campaigns" value={member.follow_up_status} />
-                        </div>
-                        <p className="text-xs text-muted-foreground">
-                          {member.raw_email?.trim() || "No email captured"}
-                        </p>
-                        <AttendeeMatchCell member={member} />
-                      </div>
-                    )}
+                    <ErrorState
+                      kind="server"
+                      error={attendeeQuery.error}
+                      title="The follow-up queue did not load"
+                      onRetry={() => void attendeeQuery.refetch()}
+                    />
+                  ) : (
+                    <AttentionQueue
+                      items={attentionItems}
+                      emptyTitle="Nothing waiting on this page"
+                      emptyDescription="Every attendee here is matched to an account and has a follow-up task."
+                    />
+                  )}
+                </section>
+                <section className="space-y-3">
+                  <SectionHeader
+                    title="Attendees"
+                    description="Every imported row, with the account it resolved to and the state of its follow-up."
                   />
-                  <ListPagination
-                    page={attendeeQuery.data.page}
-                    limit={attendeeQuery.data.limit}
-                    total={attendeeQuery.data.total}
-                    onPageChange={setAttendeePage}
-                  />
-                </>
-              )}
-            </section>
+
+                  {attendeeQuery.isPending ? (
+                    <p role="status" className="text-sm text-muted-foreground">
+                      Loading attendees…
+                    </p>
+                  ) : attendeeQuery.isError ? (
+                    <ErrorState
+                      kind="server"
+                      error={attendeeQuery.error}
+                      title="Attendees did not load"
+                      onRetry={() => void attendeeQuery.refetch()}
+                    />
+                  ) : members.length === 0 ? (
+                    <EmptyWorkspaceState
+                      icon={Users}
+                      title="No attendees yet"
+                      description="Import an attendee list to match accounts, capture interests and queue follow-up work."
+                    />
+                  ) : (
+                    <>
+                      <ResponsiveRecordList
+                        caption="Campaign attendees"
+                        columns={attendeeColumns}
+                        rows={members}
+                        rowKey={(member) => member.id}
+                        rowLabel={(member) => attendeeName(member)}
+                        breakpoint="lg"
+                        renderCard={(member) => (
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <span className="font-medium">{attendeeName(member)}</span>
+                              <StatusBadge domain="campaigns" value={member.follow_up_status} />
+                            </div>
+                            <p className="text-xs text-muted-foreground">
+                              {member.raw_email?.trim() || "No email captured"}
+                            </p>
+                            <AttendeeMatchCell member={member} />
+                          </div>
+                        )}
+                      />
+                      <ListPagination
+                        page={attendeeQuery.data.page}
+                        limit={attendeeQuery.data.limit}
+                        total={attendeeQuery.data.total}
+                        onPageChange={setAttendeePage}
+                      />
+                    </>
+                  )}
+                </section>
+              </>
+            )}
           </div>
 
           <div className="space-y-6">
             <OutreachPanel key={"outreach-" + campaign.id} campaignId={campaign.id} />
-            {campaign.type === "webinar" && (
+            {campaign.type === "webinar" && !hasSessions && (
               <WebinarPanel key={campaign.id} campaignId={campaign.id} />
             )}
-            <ImportSessionPanel
-              kind="event"
-              campaignId={campaign.id}
-              title="Import attendee CSV"
-              onProgress={async (result) => {
-                if (!result.rows.some((row) => row.status === "succeeded")) return;
-                setAttendeePage(1);
-                await invalidateCampaignMutation(
-                  queryClient,
-                  router,
-                  campaign.id,
-                  "attendee_import",
-                );
-              }}
-            />
+            {!sessionOnly && (
+              <ImportSessionPanel
+                kind="event"
+                campaignId={campaign.id}
+                title="Import attendee CSV"
+                onProgress={async (result) => {
+                  if (!result.rows.some((row) => row.status === "succeeded")) return;
+                  setAttendeePage(1);
+                  await invalidateCampaignMutation(
+                    queryClient,
+                    router,
+                    campaign.id,
+                    "attendee_import",
+                  );
+                }}
+              />
+            )}
 
             <Card>
               <CardHeader>
@@ -646,24 +658,28 @@ function CampaignDetailRoute() {
                   label="Objective"
                   value={campaign.objective ?? "No objective recorded"}
                 />
-                <SummaryRow
-                  label="Last import"
-                  value={formatDateTime(attendeeSummary.latestImportAt)}
-                />
+                {!sessionOnly && (
+                  <SummaryRow
+                    label="Last import"
+                    value={formatDateTime(attendeeSummary.latestImportAt)}
+                  />
+                )}
               </CardContent>
             </Card>
 
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-base">Import history</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <ActivityTimeline
-                  events={importEvents}
-                  emptyMessage="No attendees have been imported into this campaign yet."
-                />
-              </CardContent>
-            </Card>
+            {!sessionOnly && (
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-base">Import history</CardTitle>
+                </CardHeader>
+                <CardContent>
+                  <ActivityTimeline
+                    events={importEvents}
+                    emptyMessage="No attendees have been imported into this campaign yet."
+                  />
+                </CardContent>
+              </Card>
+            )}
           </div>
         </div>
       </div>

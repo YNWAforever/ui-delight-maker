@@ -257,6 +257,51 @@ describe("attendee import session entry", () => {
     expect(await screen.findByRole("button", { name: "Commit next 20" })).toBeTruthy();
   });
 });
+it("keeps session-only webinars out of the legacy failed-attendee view and bulk action", async () => {
+  const view = {
+    campaign: { ...CAMPAIGN, type: "webinar" },
+    attendeeSummary: {
+      ...SUMMARY,
+      total: 0,
+      attended: 0,
+      openFollowUp: 0,
+      unmatchedAccounts: 0,
+      possibleDuplicates: 0,
+      hasWebinarSessions: true,
+    },
+  };
+  workspaceReadMock.mockResolvedValue(view);
+  workspaceSectionMock.mockResolvedValue({ ...SECTION, members: [], total: 0, importHistory: [] });
+  vi.mocked(Route.useLoaderData).mockReturnValue(view as never);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.setQueryData(["webinars", CAMPAIGN.id], {
+    sessions: [{ id: "only", title: "June", starts_at: "2026-06-11T10:00:00Z" }],
+    canReconcile: false,
+  });
+  queryClient.setQueryData(["webinar-summary", CAMPAIGN.id, "only"], {
+    reportComplete: true,
+    registered: 100,
+    active: 95,
+    cancelled: 5,
+    attendedRegistered: 70,
+    unresolved: 5,
+    noShow: 20,
+    consultationRequests: 8,
+    walkIns: 0,
+  });
+  const Component = Route.options.component as ComponentType;
+  render(
+    <QueryClientProvider client={queryClient}>
+      <Component />
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText("Webinar attendance")).toBeTruthy();
+  expect(screen.getByText("70")).toBeTruthy();
+  expect(screen.queryByText("Create follow-up tasks")).toBeNull();
+  expect(screen.queryByText("Import attendee CSV")).toBeNull();
+  expect(screen.queryByText("Unmatched accounts")).toBeNull();
+  expect(screen.queryByText("No attendees yet")).toBeNull();
+});
 
 describe("attendee data quality is stated, not implied", () => {
   it("says Unmatched for an attendee that resolved to no account", async () => {

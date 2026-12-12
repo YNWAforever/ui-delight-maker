@@ -33,6 +33,9 @@ export function WebinarPanel({ campaignId }: { campaignId: string }) {
     retry: false,
   });
   const data = summary.data;
+  if (sessions.isError)
+    return <p role="alert">Session information is unavailable for this account.</p>;
+  if (sessions.isPending) return <p role="status">Loading webinar sessions…</p>;
   if (!sessions.data) return null;
   const canEdit = sessions.data.canReconcile;
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -110,12 +113,16 @@ export function WebinarPanel({ campaignId }: { campaignId: string }) {
               </select>
             </label>
           )}
+          {summary.isError && (
+            <p role="alert">Attendance could not be refreshed. Check your access or try again.</p>
+          )}
           {data && (
             <>
               <dl className="grid grid-cols-2 gap-2">
                 {Object.entries({
                   Registrations: data.registered,
                   Cancelled: data.cancelled,
+                  "Active registrations": data.active,
                   Attended: data.attendedRegistered,
                   "No-shows": data.reportComplete ? data.noShow : "Pending",
                   Unresolved: data.unresolved,
