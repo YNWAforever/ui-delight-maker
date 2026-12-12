@@ -2,14 +2,15 @@ import { createFileRoute, redirect, useRouterState } from "@tanstack/react-route
 import { LoginAuthPage } from "@/components/auth/login-auth-page";
 import { getLoginAuthPath } from "@/lib/auth/auth-routes";
 import { getCurrentWorkspaceAccess } from "@/server-functions/auth";
+import { isOAuthLogin } from "@/lib/auth/oauth-handoff";
 
 export const Route = createFileRoute("/login")({
   head: () => ({
     meta: [{ title: "Login - Fimmick ClientOps" }],
   }),
-  loader: async () => {
+  loader: async ({ location }) => {
     const access = await getCurrentWorkspaceAccess();
-    if (access.state === "active") throw redirect({ to: "/" });
+    if (access.state === "active" && !isOAuthLogin(location)) throw redirect({ to: "/" });
     return access;
   },
   component: LoginPage,

@@ -28,21 +28,38 @@ export function LoginAuthPage({
   accessEmail,
 }: LoginAuthPageProps) {
   const [signOutError, setSignOutError] = useState(false);
+  const [resumeFailed, setResumeFailed] = useState(false);
 
-  // An OAuth flow redirected here while the visitor already has a session: resume it without
-  // showing the form again. Without a pending query this is a no-op.
+  // Signed-in visitors reach this page only to resume a pending authorization request.
   useEffect(() => {
     if (accessState !== "active") return;
     const query = readOAuthQuery();
-    if (!query) return;
+    if (!query) {
+      setResumeFailed(true);
+      return;
+    }
     let cancelled = false;
     void resumeOAuthAuthorization(query).then((url) => {
-      if (!cancelled && url) window.location.assign(url);
+      if (cancelled) return;
+      if (url) window.location.assign(url);
+      else setResumeFailed(true);
     });
     return () => {
       cancelled = true;
     };
   }, [accessState]);
+
+  if (accessState === "active") {
+    return (
+      <main id="main-content" tabIndex={-1} className="grid min-h-screen place-items-center px-4">
+        <p role={resumeFailed ? "alert" : "status"} className="max-w-sm text-center text-sm">
+          {resumeFailed
+            ? "This sign-in request could not be resumed. Return to the app and start the connection again."
+            : "Resuming your connection…"}
+        </p>
+      </main>
+    );
+  }
 
   const isSignUp = authPath === "sign-up" && redirectTo.startsWith("/invite/");
   const supportingCopy =
@@ -69,7 +86,7 @@ export function LoginAuthPage({
           <h1 className="text-xl font-semibold">{title}</h1>
           <p className="text-sm leading-6 text-muted-foreground">{supportingCopy}</p>
         </div>
-        {accessState !== "anonymous" && accessState !== "active" ? (
+        {accessState !== "anonymous" ? (
           <>
             <WorkspaceAccessState
               state={accessState}
