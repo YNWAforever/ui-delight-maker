@@ -3,7 +3,7 @@ import { runDueJobs } from "../worker.server";
 import { runJob, requestCheck } from "../worker.server";
 import { visibleFindings, recordFindingDecision } from "../findings.server";
 import { scan } from "../checks.server";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -79,7 +79,43 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
   }, 60000);
   afterAll(async () => {
     vi.unstubAllEnvs();
-    await h.pool?.end();
+    if (!h.pool) return;
+    // Suites share a database on CI. Remove every fixture we own, especially
+    // overdue approvals, active approvers and paused import rows.
+    const actors = [owner, other, admin];
+    const clean = await h.pool.connect();
+    try {
+      await clean.query("begin");
+      for (const statement of [
+        "delete from native_ops_decisions where actor_id=any($1::text[])",
+        "delete from native_ops_findings where actor_id=any($1::text[])",
+        "delete from native_ops_attempts where job_id in(select id from native_ops_jobs where actor_id=any($1::text[]))",
+        "delete from native_ops_jobs where actor_id=any($1::text[])",
+        "delete from native_ops_policies where changed_by=any($1::text[])",
+        "delete from human_approvals where requested_by=any($1::text[]) or agent_run_id in(select id from agent_runs where subject_id in(select id from leads where assigned_to=any($1::text[])))",
+        "delete from agent_runs where subject_id in(select id from leads where assigned_to=any($1::text[]))",
+        "delete from quotes where created_by=any($1::text[])",
+        "delete from sales_briefs where created_by=any($1::text[])",
+        "delete from leads where assigned_to=any($1::text[])",
+        "delete from import_sessions where actor_profile_id=any($1::text[])",
+      ])
+        await clean.query(statement, [actors]);
+      await clean.query("delete from native_ops_checkpoints where role_key like $1", [
+        "%:" +
+          createHash("sha256")
+            .update(JSON.stringify([owner]))
+            .digest("hex"),
+      ]);
+      await clean.query("delete from campaigns where id=$1", [campaign]);
+      await clean.query("delete from profiles where id=any($1::text[])", [actors]);
+      await clean.query("commit");
+    } catch (e) {
+      await clean.query("rollback");
+      throw e;
+    } finally {
+      clean.release();
+      await h.pool.end();
+    }
   });
   it("reuses a request only for its original actor and operation", async () => {
     const actor = await ctx(),

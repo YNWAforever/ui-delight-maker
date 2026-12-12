@@ -618,7 +618,8 @@ export function NativeOps({
                   <div>
                     <p className="font-medium">{nameOf(j.role_key)}</p>
                     <p className="text-xs text-muted-foreground">
-                      {formatDateTime(j.created_at)} · {j.origin} · {j.attempts} attempts
+                      {formatDateTime(j.created_at)} · {j.origin} · {j.attempts}{" "}
+                      {j.attempts === 1 ? "attempt" : "attempts"}
                     </p>
                   </div>
                   <div className="text-right">
