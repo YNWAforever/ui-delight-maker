@@ -1,3 +1,4 @@
+import { useNativePreview } from "@/components/agents/native-preview";
 import { SalesWorkspacePanel } from "@/components/sales/sales-workspace-panel";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -174,6 +175,7 @@ function LeadDetail() {
   useEffect(() => setStatus(lead.status), [lead.status]);
 
   const [statusSaving, setStatusSaving] = useState(false);
+  const { present, dialog: nativeDialog } = useNativePreview(lead.id);
   const [agentPending, setAgentPending] = useState<"qualify" | "quote" | null>(null);
 
   const handleGenerateQuote = async () => {
@@ -181,6 +183,10 @@ function LeadDetail() {
     setAgentPending("quote");
     try {
       const result = await triggerQuoteAgent({ data: { leadId: lead.id } });
+      if ("preview" in result && result.preview) {
+        present(result.preview);
+        return;
+      }
       if (result.reason === "already_running") {
         toast.message("A quote draft is already running for this lead.");
         return;
@@ -207,6 +213,10 @@ function LeadDetail() {
     setAgentPending("qualify");
     try {
       const result = await triggerLeadAgent({ data: { leadId: lead.id } });
+      if ("preview" in result && result.preview) {
+        present(result.preview);
+        return;
+      }
       if (result.reason === "already_running") {
         toast.message("Qualification is already running for this lead.");
         return;
@@ -257,6 +267,7 @@ function LeadDetail() {
 
   return (
     <>
+      {nativeDialog}
       <WorkspaceHeader
         context="Acquire"
         title={lead.company_name}

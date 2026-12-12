@@ -1,3 +1,4 @@
+import { nativeCutover } from "@/lib/native-cutover";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { checkRole, type CheckRole } from "@/lib/native-ops";
@@ -52,6 +53,7 @@ export const getNativeOps = createServerFn({ method: "GET" }).handler(async () =
     findings,
     usage,
     legacy,
+    cutover: nativeCutover(),
     canRun: can(ctx, "agents.run"),
     canConfigure: can(ctx, "agents.configure"),
     explain: !!explanationConfig(process.env),

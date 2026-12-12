@@ -1,3 +1,5 @@
+import { nativeCutover } from "@/lib/native-cutover";
+import { renewalFindings } from "./renewal.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import { legacyScope } from "./access.server";
 import { createHash } from "node:crypto";
@@ -51,6 +53,7 @@ export async function scan(
       db,
     );
     const found = rows.filter((r) => permitted(ctx, "campaign", r.target, id)).map(finding);
+    if (nativeCutover()) found.push(...(await renewalFindings(ctx, db)));
     // Operational IDs only. No record contents, summaries or invitation links.
     if (isOperator(ctx)) {
       const visible = legacyScope(ctx);

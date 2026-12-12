@@ -4,7 +4,7 @@ import { scheduleStatus, incidentReport } from "../maintenance.server";
 import { simulatedExplanation, explanationConfig } from "../deepseek.server";
 import { rules, type Rule } from "@/lib/native-ops";
 
-it("simulates all nine rule explanations without arming paid inference", () => {
+it("simulates all rule explanations without arming paid inference", () => {
   expect(
     explanationConfig({
       CLIENTOPS_NATIVE_OPS: "true",

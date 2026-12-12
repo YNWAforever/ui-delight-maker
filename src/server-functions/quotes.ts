@@ -1,3 +1,5 @@
+import { nativeCutover } from "@/lib/native-cutover";
+import { salesPreview } from "@/server/native-ops/sales-preview.server";
 import { assertCopySource } from "@/server/commands/sales-guard.server";
 import { parseOperationInput } from "@/lib/operations/errors";
 import { resolveDispatchableAgent } from "@/lib/agents";
@@ -284,6 +286,14 @@ export const triggerQuoteAgent = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireCapability("agents.run", { resourceType: "lead", resourceId: data.leadId });
     const session = await requireNeonAuthSession();
+    if (nativeCutover()) {
+      const preview = await salesPreview(
+        await loadRequestAuthorization(),
+        "draft_quote",
+        data.leadId,
+      );
+      return { triggered: false as const, reason: "native_preview" as const, preview };
+    }
     const existingRun = await findActiveRun(data.leadId, "draft_quote");
     if (existingRun) {
       return {

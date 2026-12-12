@@ -1,3 +1,8 @@
+import { nativeCutover, legacyWorkflowsRetired } from "@/lib/native-cutover";
+import { isGovernedReplyEnabled } from "./governed-reply-config.server";
+import { createApproval } from "@/server/repositories/approvals";
+import { updateAgentRunResult } from "@/server/repositories/agent-runs";
+import { replyText } from "@/server/native-ops/sales-preview.server";
 import { AdminError } from "@/lib/admin/errors";
 import { resolveDispatchableAgent } from "@/lib/agents";
 import { buildReplyDraftPayload } from "@/lib/workflows/payloads";
@@ -44,7 +49,8 @@ export async function queueGovernedReply(
   leadId: string,
 ) {
   await requireLeadDispatch(db, context, leadId);
-  if (!getGovernedReplyDispatchConfig()) {
+  const local = nativeCutover() && isGovernedReplyEnabled();
+  if (!local && !getGovernedReplyDispatchConfig()) {
     throw new AdminError("CONFLICT", "Sandbox reply dispatch is unavailable");
   }
   const agent = await requireDraftAgent(db);
@@ -64,6 +70,57 @@ export async function queueGovernedReply(
     proposalId,
     run.id,
   ]);
+  if (local) {
+    const bound = await queryOne<{ enquiry_text: string | null; assigned_to: string | null }>(
+      `select l.enquiry_text,l.assigned_to from human_approvals a join leads l on l.id=$2
+       where a.id=$1 and a.approval_type='agent_action' and a.status='approved'
+       and a.requested_by_profile_id<>$3 and a.context_data->>'action'='propose_agent_dispatch'
+       and a.context_data->>'workflow_type'='draft_reply' and a.context_data->>'lead_id'=l.id::text
+       and a.superseded_by is null for share of a,l`,
+      [proposalId, leadId, context.actor.profileId],
+      db,
+    );
+    if (!bound || !bound.assigned_to || run.retry_of)
+      throw new AdminError("CONFLICT", "Review the proposal and original lead before drafting");
+    requireResolvedCapability(context, "leads.view", {
+      resourceType: "lead",
+      resourceId: leadId,
+      ownerProfileId: bound.assigned_to,
+    });
+    const draft = replyText(bound.enquiry_text ?? "");
+    const summary = "Local reply draft. Human wording review required.";
+    const review = await createApproval(
+      {
+        agent_run_id: run.id,
+        approval_type: "reply_draft_review",
+        requested_by: "Reply Draft Agent",
+        context_summary: summary,
+        context_data: {
+          lead_id: leadId,
+          draft_message: draft,
+          context_summary: summary,
+          risk_notes: [],
+          governed_reply_proposal_id: proposalId,
+          attempt_id: run.attempt_id,
+        },
+      },
+      db,
+    );
+    await updateAgentRunResult(
+      run.id,
+      {
+        status: "waiting_approval",
+        output_summary: summary,
+        output_data: { approval_id: review.id, draft_message: draft },
+        human_review_required: true,
+      },
+      db,
+    );
+    await db.query(
+      "update governed_reply_dispatches set state='received',updated_at=clock_timestamp() where agent_run_id=$1 and state='queued'",
+      [run.id],
+    );
+  }
   await createActivityLog(
     {
       actor_type: "user",
@@ -87,6 +144,7 @@ type QueuedReply = {
 
 /** A queued intent is the only one eligible for HTTP. Commit the claim before contacting n8n. */
 export async function deliverGovernedReply(context: RequestAuthorization, proposalId: string) {
+  if (legacyWorkflowsRetired()) return; // Only newly approved local drafts are handled in the original transaction.
   const config = getGovernedReplyDispatchConfig();
   if (!config) throw new AdminError("CONFLICT", "Sandbox reply dispatch is unavailable");
   const run = await transaction(async (db) => {

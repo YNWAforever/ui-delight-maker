@@ -153,3 +153,27 @@ it("offers the pre-redacted brief only to operators", async () => {
   expect(screen.getByText(/Case 003/)).toBeTruthy();
   expect(screen.getByRole("button", { name: "Copy for OpenCode Go" })).toBeTruthy();
 });
+it("shows native sales actions and separates renewal follow-up from technical faults", async () => {
+  api.getNativeOps.mockResolvedValue({
+    ...fixture,
+    cutover: true,
+    findings: [
+      ...fixture.findings,
+      {
+        ...fixture.findings[0],
+        role: "health",
+        id: "renew",
+        rule: "renewal_60",
+        target: "client",
+        label: "Sample renewal",
+      },
+    ],
+  });
+  await mount();
+  expect(screen.getByRole("link", { name: "Sample renewal" }).getAttribute("href")).toBe(
+    "/clients/client",
+  );
+  fireEvent.click(screen.getByRole("tab", { name: "Agent Workforce" }));
+  expect(screen.getAllByText("Planned")).toHaveLength(2);
+  expect(screen.getAllByText("Local preview")).toHaveLength(5);
+});

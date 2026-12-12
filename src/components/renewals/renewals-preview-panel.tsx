@@ -1,3 +1,4 @@
+import { useNativePreview } from "@/components/agents/native-preview";
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -84,6 +85,7 @@ export function RenewalsPreviewPanel({
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [dialogAction, setDialogAction] = useState<"renew" | "end" | null>(null);
+  const { present, dialog: nativeDialog } = useNativePreview(engagement?.id);
   const [scoreStatus, setScoreStatus] = useState<"idle" | "running" | "failed">("idle");
   const annualizedValue = engagement
     ? annualizeValue(engagement.value, engagement.billing_period)
@@ -98,6 +100,11 @@ export function RenewalsPreviewPanel({
     setScoreStatus("running");
     try {
       const result = await triggerRiskScoreAgent({ data: { engagementId: engagement.id } });
+      if ("preview" in result && result.preview) {
+        setScoreStatus("idle");
+        present(result.preview);
+        return;
+      }
       if (result.reason === "already_running") {
         toast.message("A risk score is already running for this engagement.");
       } else {
@@ -128,6 +135,7 @@ export function RenewalsPreviewPanel({
   return (
     <Sheet open={engagement !== null} onOpenChange={(open) => !open && onClose()}>
       <SheetContent className="w-full overflow-y-auto sm:max-w-md">
+        {nativeDialog}
         {engagement && (
           <div className="space-y-4 p-4">
             <div className="flex items-start justify-between">

@@ -1,3 +1,5 @@
+import { nativeCutover } from "@/lib/native-cutover";
+import { salesPreview } from "@/server/native-ops/sales-preview.server";
 import { createInbound, salesEnabled } from "@/server/commands/sales-brief.server";
 import { resolveDispatchableAgent } from "@/lib/agents";
 import {
@@ -199,6 +201,14 @@ export const triggerLeadAgent = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireCapability("agents.run", { resourceType: "lead", resourceId: data.leadId });
     const session = await requireNeonAuthSession();
+    if (nativeCutover()) {
+      const preview = await salesPreview(
+        await loadRequestAuthorization(),
+        "qualify_lead",
+        data.leadId,
+      );
+      return { triggered: false as const, reason: "native_preview" as const, preview };
+    }
     const existingRun = await findActiveRun(data.leadId, "qualify_lead");
     if (existingRun) {
       return {
@@ -267,6 +277,14 @@ export const triggerLeadReplyDraft = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireCapability("agents.run", { resourceType: "lead", resourceId: data.leadId });
     const session = await requireNeonAuthSession();
+    if (nativeCutover()) {
+      const preview = await salesPreview(
+        await loadRequestAuthorization(),
+        "draft_reply",
+        data.leadId,
+      );
+      return { triggered: false as const, reason: "native_preview" as const, preview };
+    }
     const existingRun = await findActiveRun(data.leadId, "draft_reply");
     if (existingRun) {
       return {

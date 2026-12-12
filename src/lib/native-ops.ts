@@ -92,6 +92,31 @@ export const nativeRoles = [
   },
 ] as const;
 export const rules = {
+  renewal_90: {
+    title: "Renewal within 90 days",
+    next: "Confirm the renewal owner and arrange a scope review.",
+    area: "clients",
+  },
+  renewal_60: {
+    title: "Renewal within 60 days",
+    next: "Review scope and confirm the client’s decision timeline.",
+    area: "clients",
+  },
+  renewal_30: {
+    title: "Renewal within 30 days",
+    next: "Check the renewal proposal and outstanding decisions.",
+    area: "clients",
+  },
+  renewal_overdue: {
+    title: "Renewal date passed",
+    next: "Confirm the current contract status before follow-up.",
+    area: "clients",
+  },
+  inactive_touch: {
+    title: "No contact for 30 days",
+    next: "Review the last touchpoint and plan a follow-up.",
+    area: "clients",
+  },
   paused_import: {
     title: "Import paused",
     next: "Review the import receipt before continuing.",

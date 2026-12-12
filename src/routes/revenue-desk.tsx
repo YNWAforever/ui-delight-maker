@@ -1,3 +1,4 @@
+import { useNativePreview } from "@/components/agents/native-preview";
 import { lazy, Suspense, useMemo, useState } from "react";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
@@ -162,6 +163,7 @@ function PipelineCommandCenter() {
    * second identical follow-up task.
    */
   const [pendingMoveLeadId, setPendingMoveLeadId] = useState<string | null>(null);
+  const { present, dialog: nativeDialog } = useNativePreview("desk");
   const [pendingAiLeadId, setPendingAiLeadId] = useState<string | null>(null);
   const [pendingTaskLeadId, setPendingTaskLeadId] = useState<string | null>(null);
   const [stageMoveSubmitting, setStageMoveSubmitting] = useState(false);
@@ -256,6 +258,10 @@ function PipelineCommandCenter() {
     setPendingAiLeadId(lead.id);
     try {
       const result = await triggerLeadAgent({ data: { leadId: lead.id } });
+      if ("preview" in result && result.preview) {
+        present(result.preview);
+        return;
+      }
       if (result.reason === "already_running") {
         toast.message("Qualification is already running");
         return;
@@ -279,6 +285,10 @@ function PipelineCommandCenter() {
     setPendingAiLeadId(lead.id);
     try {
       const result = await triggerLeadReplyDraft({ data: { leadId: lead.id } });
+      if ("preview" in result && result.preview) {
+        present(result.preview);
+        return;
+      }
       if (result.reason === "already_running") {
         toast.message("Reply draft is already running");
         return;
@@ -302,6 +312,10 @@ function PipelineCommandCenter() {
     setPendingAiLeadId(lead.id);
     try {
       const result = await triggerQuoteAgent({ data: { leadId: lead.id } });
+      if ("preview" in result && result.preview) {
+        present(result.preview);
+        return;
+      }
       if (result.reason === "already_running") {
         toast.message("Quote draft is already running");
         return;
@@ -364,6 +378,7 @@ function PipelineCommandCenter() {
 
   return (
     <>
+      {nativeDialog}
       <WorkspaceHeader
         context="Today"
         title="Revenue Desk"

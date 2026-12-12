@@ -1,3 +1,4 @@
+import { nativeCutover } from "@/lib/native-cutover";
 import { getN8nDispatchConfig } from "@/lib/n8n";
 
 /** Vercel uses NODE_ENV=production for previews as well as production deployments. */
@@ -5,7 +6,7 @@ export function isGovernedReplyEnabled(env: NodeJS.ProcessEnv = process.env): bo
   const sandbox = env.VERCEL_ENV
     ? env.VERCEL_ENV === "preview" || env.VERCEL_ENV === "development"
     : env.NODE_ENV === "development" || env.NODE_ENV === "test";
-  return sandbox && env.CLIENTOPS_GOVERNED_REPLY_SANDBOX === "true";
+  return (sandbox || nativeCutover(env)) && env.CLIENTOPS_GOVERNED_REPLY_SANDBOX === "true";
 }
 
 export function getGovernedReplyDispatchConfig() {
