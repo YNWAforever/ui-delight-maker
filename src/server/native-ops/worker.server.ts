@@ -1,0 +1,196 @@
+import { randomUUID } from "node:crypto";
+import { AdminError } from "@/lib/admin/errors";
+import { type CheckRole, nativeOpsEnabled, runnable, cadence } from "@/lib/native-ops";
+import {
+  loadAuthorizationForProfile,
+  type RequestAuthorization,
+} from "@/server/auth/authorization.server";
+import { getProfileById } from "@/server/repositories/profiles";
+import { transaction, query, queryOne } from "@/server/db/neon.server";
+import { enqueueJob, guard, lockPolicy, policy, type Job } from "./repository.server";
+import { publishFindings } from "./findings.server";
+import { scan, type FindingInput } from "./checks.server";
+const roles = new Set<CheckRole>(runnable);
+export const retryEnabled = () => process.env.CLIENTOPS_OPS_RETRIES !== "false";
+export function scheduleReady() {
+  return (
+    nativeOpsEnabled(process.env) &&
+    process.env.CLIENTOPS_OPS_SCHEDULE === "true" &&
+    !!process.env.CLIENTOPS_OPS_OWNER_IDS?.trim() &&
+    (process.env.CLIENTOPS_OPS_TICK_SECRET?.length ?? 0) >= 32
+  );
+}
+export async function requestCheck(actor: RequestAuthorization, role: CheckRole, key: string) {
+  return transaction((db) => enqueueJob(db, { actor, role, key }));
+}
+function transient(e: unknown) {
+  return (
+    e instanceof Error &&
+    "code" in e &&
+    ["ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", "40001", "40P01", "57014", "08006", "08001"].includes(
+      String(e.code),
+    )
+  );
+}
+async function freshActor(id: string) {
+  const profile = await getProfileById(id);
+  if (!profile || profile.status !== "active") throw new AdminError("FORBIDDEN", "Inactive actor");
+  const ctx = await loadAuthorizationForProfile(profile);
+  guard(ctx, "agents.run");
+  return ctx;
+}
+async function claim(id: string, now: number) {
+  return transaction(async (db) => {
+    const time = new Date(now);
+    const job = await queryOne<Job>(
+      `select * from native_ops_jobs where id=$1 and
+ ((state in ('queued','retry') and due_at<=$2) or (state='running' and lease_until<=$2))
+ for update skip locked`,
+      [id, time],
+      db,
+    );
+    if (!job) return null;
+    if (job.attempt_id)
+      await db.query(
+        "update native_ops_attempts set outcome='expired',ended_at=$2 where id=$1 and ended_at is null",
+        [job.attempt_id, time],
+      );
+    const p = await policy(db, job.role_key);
+    if (
+      !roles.has(job.role_key) ||
+      p.paused ||
+      p.version !== job.policy_version ||
+      job.attempts >= 3 ||
+      (job.attempts > 0 && !retryEnabled())
+    ) {
+      await db.query(
+        "update native_ops_jobs set state='blocked',finished_at=now(),lease_until=null,outcome='policy_or_limit' where id=$1",
+        [id],
+      );
+      return null;
+    }
+    const attempt = randomUUID();
+    await db.query(
+      "insert into native_ops_attempts(id,job_id,attempt,started_at)values($1,$2,$3,$4)",
+      [attempt, id, job.attempts + 1, time],
+    );
+    return queryOne<Job>(
+      "update native_ops_jobs set attempts=attempts+1,attempt_id=$2,state='running',lease_until=$3,outcome=null where id=$1 returning *",
+      [id, attempt, new Date(now + 90000)],
+      db,
+    );
+  });
+}
+// Only three local read operations can reach this worker. Model calls are separate.
+export async function runJob(id: string, now = Date.now(), execute: typeof scan = scan) {
+  if (!nativeOpsEnabled(process.env)) return "skipped";
+  const job = await claim(id, now);
+  if (!job) return "skipped";
+  let result: FindingInput[] | undefined;
+  let code = "completed";
+  try {
+    const ctx = await freshActor(job.actor_id);
+    result = await execute(ctx, job.role_key);
+  } catch (e) {
+    code = e instanceof AdminError ? "blocked" : transient(e) ? "transient" : "check_failed";
+  }
+  return transaction(async (db) => {
+    const live = await queryOne<Job>(
+      "select * from native_ops_jobs where id=$1 and attempt_id=$2 and state='running' and lease_until>clock_timestamp() for update",
+      [job.id, job.attempt_id],
+      db,
+    );
+    if (!live) return "skipped";
+    const p = await lockPolicy(db, job.role_key);
+    if (p.version !== job.policy_version || p.paused || !nativeOpsEnabled(process.env))
+      code = "blocked";
+    if (code === "completed" && result) {
+      // Only minimal references are published. Every read re-evaluates record visibility.
+      const authorized = await queryOne(
+        "select id from profiles where id=$1 and status='active' for share",
+        [job.actor_id],
+        db,
+      );
+      if (!authorized) code = "blocked";
+      else await publishFindings(db, job, result);
+    }
+    const retry = code === "transient" && retryEnabled() && job.attempts < 3;
+    const state = retry
+      ? "retry"
+      : code === "completed"
+        ? "completed"
+        : code === "blocked"
+          ? "blocked"
+          : "failed";
+    const due = new Date(Math.max(Date.now(), now) + (job.attempts === 1 ? 60000 : 300000));
+    await db.query("update native_ops_attempts set ended_at=now(),outcome=$2 where id=$1", [
+      job.attempt_id,
+      code,
+    ]);
+    await db.query(
+      "update native_ops_jobs set lease_until=null, state=$2, outcome=$3, due_at=case when $2='retry' then $4 else due_at end,finished_at=case when $2='retry' then null else now() end where id=$1",
+      [job.id, state, code, due],
+    );
+    return state;
+  });
+}
+export async function runDueJobs(limit: number, now: number) {
+  if (!scheduleReady()) throw new AdminError("FORBIDDEN", "Scheduling unavailable");
+  const take = Math.max(1, Math.min(limit, 8)),
+    owners = Array.from(
+      new Set(
+        process.env
+          .CLIENTOPS_OPS_OWNER_IDS!.split(",")
+          .map((x) => x.trim())
+          .filter(Boolean),
+      ),
+    ).sort();
+  const deadline = Date.now() + 40000;
+  for (const role of runnable) {
+    if (Date.now() >= deadline) break;
+    const width = cadence(role) * 60000,
+      window = new Date(Math.floor(now / width) * width);
+    // Each scan evaluates current outstanding conditions, including any missed windows.
+    const checkpoint = await queryOne<{ last_window: string; last_actor: string | null }>(
+      "select * from native_ops_checkpoints where role_key=$1",
+      [role],
+    );
+    const cursor = checkpoint?.last_actor;
+    if (checkpoint && !cursor && Date.parse(checkpoint.last_window) >= window.getTime()) continue;
+    const due = cursor ? new Date(checkpoint!.last_window) : window;
+    const next = owners.filter((o) => !cursor || o > cursor).slice(0, take);
+    for (const id of next) {
+      if (Date.now() >= deadline) break;
+      try {
+        const actor = await freshActor(id);
+        await transaction((db) =>
+          enqueueJob(db, {
+            actor,
+            role,
+            key: "tick:" + role + ":" + due.toISOString(),
+            origin: "schedule",
+          }),
+        );
+      } catch (e) {
+        if (!(e instanceof AdminError)) throw e;
+      }
+      const last = id === owners.at(-1) ? null : id;
+      await query(
+        `insert into native_ops_checkpoints(role_key,last_window,last_actor) values($1,$2,$3)
+ on conflict(role_key) do update set last_window=$2,last_actor=$3,updated_at=now()
+ where native_ops_checkpoints.last_window<=$2`,
+        [role, due, last],
+      );
+    }
+  }
+  const jobs = await query<{ id: string }>(
+    "select id from native_ops_jobs where (state in ('queued','retry') and due_at<=$1) or (state='running' and lease_until<=$1) order by created_at limit $2",
+    [new Date(now), take],
+  );
+  let processed = 0;
+  for (const job of jobs) {
+    if (Date.now() >= deadline) break;
+    if ((await runJob(job.id)) !== "skipped") processed++;
+  }
+  return { processed };
+}

@@ -1,3 +1,5 @@
+import { runJob, requestCheck } from "../worker.server";
+import { visibleFindings, recordFindingDecision } from "../findings.server";
 import { scan } from "../checks.server";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -173,5 +175,83 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     expect(
       (await sql().query("select state from import_sessions where id=$1", [imp])).rows[0].state,
     ).toBe("paused");
+  });
+  it("fences duplicate workers and stores each finding once", async () => {
+    const actor = await ctx();
+    const job = await requestCheck(actor, "quality", randomUUID());
+    const attempts = await Promise.all([runJob(job.id), runJob(job.id)]);
+    expect(attempts.filter((x) => x === "completed")).toHaveLength(1);
+    const rows = await visibleFindings(actor);
+    const shared = rows.find((r) => r.rule === "shared_address")!;
+    expect(shared).toBeTruthy();
+    expect(await visibleFindings(await ctx(other))).toEqual([]);
+    await expect(
+      recordFindingDecision(await ctx(other), {
+        id: shared.id,
+        version: shared.version,
+        action: "expected",
+        reason: "shared group mailbox",
+      }),
+    ).rejects.toThrow();
+    await recordFindingDecision(actor, {
+      id: shared.id,
+      version: shared.version,
+      action: "expected",
+      reason: "shared group mailbox",
+    });
+    const again = async () => runJob((await requestCheck(actor, "quality", randomUUID())).id);
+    await again();
+    expect((await visibleFindings(actor)).find((f) => f.id === shared.id)?.state).toBe("expected");
+    await sql().query(
+      "insert into campaign_members(campaign_id,raw_email) values($1,'same@example.invalid')",
+      [campaign],
+    );
+    await again();
+    expect((await visibleFindings(actor)).find((f) => f.id === shared.id)?.state).toBe("open");
+    await sql().query("update campaigns set owner=$1 where id=$2", [other, campaign]);
+    expect(await visibleFindings(actor)).toEqual([]);
+    await sql().query("update campaigns set owner=$1 where id=$2", [owner, campaign]);
+  }, 30000);
+  it("retries known transient reads at 1 and 5 minutes and never a fourth time", async () => {
+    const actor = await ctx(),
+      job = await requestCheck(actor, "health", randomUUID());
+    const fail = vi.fn(async () => {
+      throw Object.assign(new Error("redact"), { code: "ECONNRESET" });
+    });
+    const now = Date.now() + 500;
+    expect(await runJob(job.id, now, fail)).toBe("retry");
+    expect(await runJob(job.id, now + 59_000, fail)).toBe("skipped");
+    expect(await runJob(job.id, now + 60_000, fail)).toBe("retry");
+    expect(await runJob(job.id, now + 359_000, fail)).toBe("skipped");
+    expect(await runJob(job.id, now + 360_000, fail)).toBe("failed");
+    expect(await runJob(job.id, now + 500_000, fail)).toBe("skipped");
+    expect(fail).toHaveBeenCalledTimes(3);
+    expect(
+      (await sql().query("select outcome from native_ops_jobs where id=$1", [job.id])).rows[0]
+        .outcome,
+    ).toBe("transient");
+  }, 30000);
+  it("rejects late results and revoked work and keeps legacy state intact", async () => {
+    const actor = await ctx(),
+      job = await requestCheck(actor, "health", randomUUID());
+    const before = (
+      await sql().query("select state from import_sessions where campaign_id=$1", [campaign])
+    ).rows;
+    const late = await runJob(job.id, Date.now() + 1500, async () => {
+      await sql().query(
+        "update native_ops_jobs set lease_until=now()-interval '1 second' where id=$1",
+        [job.id],
+      );
+      return [];
+    });
+    expect(late).toBe("skipped");
+    const disabled = await requestCheck(await ctx(other), "health", randomUUID());
+    await sql().query("update profiles set status='suspended' where id=$1", [other]);
+    expect(await runJob(disabled.id)).toBe("blocked");
+    await sql().query("update profiles set status='active' where id=$1", [other]);
+    expect(
+      (await sql().query("select state from import_sessions where campaign_id=$1", [campaign]))
+        .rows,
+    ).toEqual(before);
   });
 });
