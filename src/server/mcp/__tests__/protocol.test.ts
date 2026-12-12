@@ -277,6 +277,31 @@ describe("MCP endpoint transport behaviour", () => {
     expect(search?.inputSchema.properties?.query).toBeTruthy();
   });
 
+  it("publishes draft query modes that clients can validate before a tool call", async () => {
+    const { AjvJsonSchemaValidator } = await import("@modelcontextprotocol/sdk/validation/ajv");
+    const { deps } = testDeps();
+    const response = await call(deps, jsonRpcRequest("tools/list", {}));
+    const { result } = await readJson(response);
+    const tools = result!.tools as { name: string; inputSchema: Record<string, unknown> }[];
+    const schema = tools.find((tool) => tool.name === "list_my_proposals")!.inputSchema;
+    const validate = new AjvJsonSchemaValidator().getValidator(schema);
+    const id = "91373c42-7864-46c6-9223-ea6311486608";
+    for (const args of [
+      {},
+      { proposal_id: id, status: "approved" },
+      { view: "reply_drafts", stage: "draft_approved" },
+      { view: "reply_drafts", run_id: id },
+    ])
+      expect(validate(args).valid).toBe(true);
+    for (const args of [
+      { stage: "draft_approved" },
+      { run_id: id },
+      { view: "reply_drafts", status: "pending" },
+      { view: "reply_drafts", run_id: id, cursor: "abc" },
+    ])
+      expect(validate(args).valid).toBe(false);
+  });
+
   it("hides the governed dispatch tool by default while the pilot switch is off", async () => {
     governedReplySwitch.enabled = false;
     const names = await toolsListNames({

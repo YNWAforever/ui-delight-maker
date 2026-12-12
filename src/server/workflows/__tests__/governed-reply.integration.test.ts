@@ -39,6 +39,8 @@ import {
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
 import { recoverAgentRunCommand } from "@/server/commands/agent-recovery.server";
+import { recordManualMessageSentCommand } from "@/server/commands/message-handoff.server";
+import { createAgentRun } from "@/server/repositories/agent-runs";
 import { decideApprovalCommand } from "@/server/commands/approval-decision.server";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import { transaction } from "@/server/db/neon.server";
@@ -131,6 +133,24 @@ async function callTool(leadId: string, key: string, token = writeToken, extra: 
     result?: { isError?: boolean; content: { text: string }[] };
   };
 }
+async function readTrackedDraft(runId: string) {
+  const response = await post(
+    mcpRoute,
+    "/api/mcp",
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "list_my_proposals", arguments: { view: "reply_drafts", run_id: runId } },
+    },
+    { authorization: "Bearer " + readToken },
+  );
+  expect(response.status).toBe(200);
+  const { result } = await response.json();
+  expect(result.isError).not.toBe(true);
+  return JSON.parse(result.content[0].text).items[0];
+}
+
 async function makeLead(owner = author.actor.profileId) {
   const id = randomUUID();
   await db().query(
@@ -314,6 +334,10 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
       const original = run.output_data!.draft_message as string;
       expect(original.length).toBeGreaterThan(0);
       await assertIndividual(reviewId);
+      expect(await readTrackedDraft(run.run_id)).toMatchObject({
+        stage: "awaiting_draft_review",
+        finalDraftMessage: null,
+      });
       const edited = "An authorised reviewer edited this synthetic draft.";
       const final = { ...decide(reviewId), finalDraftMessage: edited };
       await decideApprovalCommand(reviewer, final);
@@ -344,6 +368,20 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
       );
       expect(activity.rows).toHaveLength(1);
       expect(JSON.stringify(activity.rows)).not.toContain(edited);
+      expect(await readTrackedDraft(run.run_id)).toMatchObject({
+        proposalId: id,
+        stage: "draft_approved",
+        finalDraftMessage: edited,
+      });
+      const readTraces = await db().query(
+        `select c.profile_id, t.input_params, t.output_result from mcp_tool_calls c
+           join agent_tool_calls t on t.mcp_tool_call_id=c.id
+          where c.tool='list_my_proposals' and c.profile_id=$1 and c.status='ok'`,
+        [author.actor.profileId],
+      );
+      expect(readTraces.rows.length).toBeGreaterThanOrEqual(2);
+      for (const trace of readTraces.rows)
+        expect(trace).toMatchObject({ input_params: null, output_result: null });
       expect((await callback(outputFor(run))).status).toBe(200);
       expect(
         (await db().query("select id from human_approvals where agent_run_id=$1", [run.run_id]))
@@ -409,6 +447,10 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
       expect(run.state).toBe("unconfirmed");
       await decideApprovalCommand(reviewer, input);
       expect(deliveries).toHaveLength(1);
+      expect(await readTrackedDraft(run.run_id)).toMatchObject({
+        stage: "delivery_unconfirmed",
+        finalDraftMessage: null,
+      });
       const body = outputFor(run);
       for (const extra of [
         { attempt_id: randomUUID() },
@@ -429,7 +471,12 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
       expect(first.status).toBe(200);
       expect(await first.json()).toEqual(await second.json());
       const reviewId = (await delivery(id)).output_data!.approval_id as string;
+      expect(await readTrackedDraft(run.run_id)).toMatchObject({ stage: "awaiting_draft_review" });
       await decideApprovalCommand(reviewer, decide(reviewId, "rejected"));
+      expect(await readTrackedDraft(run.run_id)).toMatchObject({
+        stage: "draft_rejected",
+        finalDraftMessage: null,
+      });
       expect((await delivery(id)).output_data?.final_draft_message).toBeUndefined();
       expect(
         (
@@ -492,6 +539,75 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
       expect((await delivery(id)).output_data).toMatchObject({
         final_draft_message: "Synthetic draft for review",
         final_draft_edited: false,
+      });
+    });
+
+    it("reports a cancelled governed review as stopped through the requesting salesperson's connector", async () => {
+      behavior = "callback-first";
+      const id = await propose(await makeLead());
+      await decideApprovalCommand(reviewer, decide(id));
+      const run = await delivery(id);
+      expect((await readTrackedDraft(run.run_id)).stage).toBe("awaiting_draft_review");
+      await recoverAgentRunCommand(reviewer, {
+        runId: run.run_id,
+        action: "cancel",
+        reason: "Closing the synthetic review",
+        idempotencyKey: randomUUID(),
+      });
+      expect(await readTrackedDraft(run.run_id)).toMatchObject({
+        stage: "stopped",
+        finalDraftMessage: null,
+      });
+    });
+
+    it("tracks a direct request and copies its approved snapshot before and after a manual handoff", async () => {
+      await db().query(
+        "insert into agent_policy_versions(workflow_type,status,human_approval,changed_by) values('draft_reply','active',true,$1)",
+        [reviewer.actor.profileId],
+      );
+      const leadId = await makeLead();
+      const { run } = await createAgentRun({
+        agent_name: "Reply Draft Agent",
+        workflow_type: "draft_reply",
+        subject_id: leadId,
+        input_data: { lead_id: leadId },
+        created_by: author.actor.profileId,
+      });
+      const draft = "多謝查詢！\n\nThis is the exact direct reply.";
+      const response = await callback({
+        lead_id: leadId,
+        agent_run_id: run.id,
+        workflow_type: "draft_reply",
+        attempt_id: run.attempt_id,
+        draft_message: draft,
+        confidence_score: 0.7,
+        context_summary: "Direct synthetic reply",
+      });
+      expect(response.status).toBe(200);
+      const {
+        rows: [review],
+      } = await db().query(
+        "select id from human_approvals where agent_run_id=$1 and approval_type='message_send'",
+        [run.id],
+      );
+      expect(await readTrackedDraft(run.id)).toMatchObject({
+        source: "manual",
+        stage: "awaiting_draft_review",
+        finalDraftMessage: null,
+      });
+      await decideApprovalCommand(reviewer, decide(review.id));
+      expect(await readTrackedDraft(run.id)).toMatchObject({
+        stage: "draft_approved",
+        finalDraftMessage: draft,
+      });
+      await recordManualMessageSentCommand(reviewer, {
+        approvalId: review.id,
+        reference: "synthetic handoff receipt",
+        idempotencyKey: randomUUID(),
+      });
+      expect(await readTrackedDraft(run.id)).toMatchObject({
+        stage: "draft_approved",
+        finalDraftMessage: draft,
       });
     });
 

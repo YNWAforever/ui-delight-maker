@@ -116,6 +116,12 @@ untouched, and support for more actions is additive (`docs/ai/mcp-write-proposal
 Deliberately not in v1: quote list (per-row linked-record redaction), agent-run/approval history
 (subject-level redaction), and direct writes. Those are phase-2/3 items, not gaps in the protocol.
 
+### Personal reply-draft history and approved copy
+
+Use `list_my_proposals({"view":"reply_drafts"})` for a page of the authenticated salesperson’s governed and direct manual lead reply requests. The optional `stage` filter applies before the page limit (default 20, maximum 50). Continue with `nextCursor` as `cursor`. Each request is checked against current `agents.view` and lead visibility.
+
+Use `list_my_proposals({"view":"reply_drafts","run_id":"<run UUID>"})` to retrieve one visible item with its `finalDraftMessage`. A readable, approved final review supplies the saved text. Governed drafts use the finalized edit for the bound review and attempt. Direct drafts use the approved message snapshot with its recorded handoff. The exact lookup returns null wording when this evidence or final approval access is missing. The list projection contains tracking metadata. [Grok examples](./grok-connector.md#track-and-copy-my-reply-drafts)
+
 ## Security model
 
 | Concern                                           | v1 mitigation                                                                                                                                                                                                            |
