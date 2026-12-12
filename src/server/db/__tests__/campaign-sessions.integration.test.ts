@@ -1,3 +1,4 @@
+import { listConsultations, saveCallbacks } from "@/server/commands/campaign-callbacks.server";
 import { availableMcpTools, executeMcpTool } from "@/lib/mcp/tools.server";
 import { previewAudience, exportAudience } from "@/server/commands/campaign-outreach.server";
 import { finalizeAttendance } from "@/server/imports/webinar.server";
@@ -82,6 +83,8 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
   }, 60000);
   afterAll(async () => {
     if (!h.pool) return;
+    await h.pool.query("delete from command_receipts where actor_id=$1", [owner]);
+    await h.pool.query("delete from tasks where assigned_to=$1", [owner]);
     await h.pool.query("delete from import_sessions where actor_profile_id=$1", [owner]);
     await h.pool.query("delete from campaign_sessions where campaign_id=$1", [campaign]);
     await h.pool.query("delete from campaign_members where campaign_id=$1", [campaign]);
@@ -256,6 +259,51 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
           })
         ).errorCode,
       ).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("creates only selected consultation tasks on explicit review and is safe on retry", async () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    try {
+      const result = await listConsultations(ctx(), sid);
+      expect(result.items).toHaveLength(8);
+      const request = {
+        campaignId: campaign,
+        sessionId: sid,
+        version: result.version,
+        memberIds: result.items.map((i) => i.id),
+        ownerId: owner,
+        dueDate: "2027-04-30",
+        receiptId: randomUUID(),
+      };
+      await expect(saveCallbacks(ctx(), { ...request, memberIds: [member] })).rejects.toThrow();
+      await expect(saveCallbacks(ctx(), { ...request, ownerId: randomUUID() })).rejects.toThrow();
+      const first = await saveCallbacks(ctx(), request);
+      expect(first.created).toBe(8);
+      expect(await saveCallbacks(ctx(), request)).toEqual(first);
+      expect((await listConsultations(ctx(), sid)).items).toHaveLength(0);
+      expect(
+        (await h.pool!.query("select count(*)::int as n from tasks where assigned_to=$1", [owner]))
+          .rows[0].n,
+      ).toBe(8);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("does not advertise any direct campaign writes for the OAuth pilot", () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    try {
+      expect(
+        availableMcpTools()
+          .filter((t) => t.definition.name.includes("campaign"))
+          .map((t) => t.definition.name),
+      ).toEqual(["list_campaigns", "get_campaign_summary", "preview_campaign_audience"]);
+      expect(availableMcpTools().some((t) => t.definition.name === "commit_sales_action")).toBe(
+        false,
+      );
     } finally {
       vi.unstubAllEnvs();
     }

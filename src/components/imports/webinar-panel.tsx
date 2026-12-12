@@ -1,3 +1,4 @@
+import { ConsultationPanel } from "./consultation-panel";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -175,6 +176,9 @@ export function WebinarPanel({ campaignId }: { campaignId: string }) {
                 and a timestamp with timezone.
               </p>
             </>
+          )}
+          {canEdit && id && data && (
+            <ConsultationPanel key={id + data.reportVersion} sessionId={id} />
           )}
         </CardContent>
       </Card>

@@ -1,3 +1,8 @@
+import {
+  listConsultations,
+  saveCallbacks,
+  callbackRequest,
+} from "@/server/commands/campaign-callbacks.server";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { loadRequestAuthorization } from "@/server/auth/authorization.server";
@@ -69,3 +74,9 @@ export const completeWebinar = createServerFn({ method: "POST" })
   .handler(async ({ data }) =>
     finalizeAttendance(await loadRequestAuthorization(), data.id, data.version),
   );
+export const getConsultations = createServerFn({ method: "GET" })
+  .validator((v: unknown) => z.uuid().parse(v))
+  .handler(async ({ data }) => listConsultations(await loadRequestAuthorization(), data));
+export const confirmCallbacks = createServerFn({ method: "POST" })
+  .validator((v: unknown) => callbackRequest.parse(v))
+  .handler(async ({ data }) => saveCallbacks(await loadRequestAuthorization(), data));
