@@ -43,13 +43,11 @@ export async function getBriefing(
       total: rows.length,
       page: input.page,
       next_page: start + 5 < rows.length ? input.page + 1 : null,
-      items: rows
-        .slice(start, start + 5)
-        .map(({ key, created, subject, ...item }) => ({
-          ...item,
-          has_client: !!subject,
-          reference: refFor(actor, key),
-        })),
+      items: rows.slice(start, start + 5).map(({ key, created, subject, ...item }) => ({
+        ...item,
+        has_client: !!subject,
+        reference: refFor(actor, key),
+      })),
       ...(input.reference && !rows.length
         ? {
             notice: unavailable.length

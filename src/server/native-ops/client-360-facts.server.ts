@@ -1,3 +1,4 @@
+import { visibleTasks } from "./briefing-inbox.server";
 import { AdminError } from "@/lib/admin/errors";
 import type { ClientBrief, ClientFact } from "@/lib/client-360";
 import { localDay, type BriefingDay } from "@/lib/sales-briefing";
@@ -20,12 +21,7 @@ import {
 
 type Commercial = Awaited<ReturnType<typeof ownedQuotes>>;
 type Dated = { id: string; at: string };
-type AccountLink = Link & {
-  id: string;
-  contact_id: string | null;
-  deal_id: string | null;
-  project_id: string | null;
-};
+
 const words = (s: string) => s.replaceAll("_", " ");
 const ref = (value: string | null, backup: string) =>
   value && /^[A-Z0-9_-]{1,64}$/i.test(value) ? value : backup;
@@ -82,29 +78,30 @@ export async function clientFacts(
   const idLabel = (name: string, id: string) => sourceRef(ctx, name, id);
   const canContact = (id: string | null) => !id || visible(ctx, "account_contact", id);
   const activeQuotes = new Set(current.map((q) => q.id));
-  const opportunities =
+  const deals =
     account && commercial
       ? await query<
           Link &
             Dated & {
               name: string;
               stage: string;
+              status: string;
               quote_id: string | null;
               contact_id: string | null;
               source_campaign_id: string | null;
             }
         >(
           `
-  select d.id,d.name,d.stage,d.updated_at as at,d.account_id,d.contact_id,d.lead_id,d.quote_id,d.source_campaign_id
+  select d.id,d.name,d.stage,d.status,d.updated_at as at,d.account_id,d.contact_id,d.lead_id,d.quote_id,d.source_campaign_id
   from deals d left join campaigns c on c.id=d.source_campaign_id
-  where d.owner=$1 and d.account_id=$2 and d.status='open' and d.stage not in ('won','lost')
+  where d.owner=$1 and d.account_id=$2
   and (d.source_campaign_id is null or c.owner=$1) order by d.updated_at desc,d.id`,
           [actor, account],
           db,
         )
       : [];
   const dealIds = new Set<string>();
-  for (const d of opportunities) {
+  for (const d of deals) {
     if (
       !belongs(t, d) ||
       !visible(ctx, "deal", d.id) ||
@@ -113,7 +110,9 @@ export async function clientFacts(
       (d.source_campaign_id && !visible(ctx, "campaign", d.source_campaign_id))
     )
       continue;
+    // Closed deals can still have active delivery work.
     dealIds.add(d.id);
+    if (d.status !== "open" || ["won", "lost"].includes(d.stage)) continue;
     result.opportunities.push({
       ...facts(idLabel("Opportunity", d.id), d.at, displayName(d.name, "Open opportunity")),
       stage: words(d.stage),
@@ -179,30 +178,21 @@ export async function clientFacts(
       .map((p) => p.id),
   );
   if (delivery && can(ctx, "tasks.view")) {
-    const rows = await query<
-      AccountLink & Dated & { due: string | null; status: string; contact_account: string | null }
-    >(
-      `
-    select t.id,t.lead_id,t.client_id,t.account_id,t.contact_id,t.deal_id,t.project_id,t.created_at as at,t.due_date::text due,t.status,ac.account_id contact_account
-    from tasks t left join account_contacts ac on ac.id=t.contact_id where t.assigned_to=$1 and t.status<>'done'
-    and (t.account_id=$2 or t.lead_id=any($3::uuid[]) or t.client_id=any($4::uuid[]) or t.deal_id=any($5::uuid[]) or t.project_id=any($6::uuid[]))
-    order by t.due_date nulls last,t.created_at,t.id`,
-      [actor, account, leads, clients, [...dealIds], [...projectIds]],
-      db,
-    );
+    const rows = await visibleTasks(ctx, db, null);
     for (const r of rows) {
       if (
-        !visible(ctx, "task", r.id) ||
         (r.project_id && !projectIds.has(r.project_id)) ||
         (r.deal_id && !dealIds.has(r.deal_id)) ||
-        (r.contact_id && (!account || r.contact_account !== account || !canContact(r.contact_id)))
+        r.accounts.some((id) => id && id !== account)
       )
         continue;
-      if ((r.account_id || r.lead_id || r.client_id) && !belongs(t, r)) continue;
+      if (r.account_id || r.lead_id || r.client_id) {
+        if (!belongs(t, r)) continue;
+      } else if (!r.deal_id && !r.project_id) continue;
       result.commitments.push(
         facts(
           idLabel("Task", r.id),
-          r.at,
+          r.created,
           words(r.status) + (r.due ? " · Due " + r.due : " · No due date recorded"),
         ),
       );
@@ -285,6 +275,8 @@ export async function clientFacts(
         name: string;
         campaign_id: string;
         member_id: string | null;
+        registered_at: string | null;
+        attended_at: string | null;
         registration: string | null;
         attendance: string | null;
         unresolved: boolean;
@@ -294,13 +286,15 @@ export async function clientFacts(
     >(
       `
     select c.id,c.name,c.id campaign_id,m.id member_id,m.contact_id,link.lead_id linked_lead,p.registration,p.attendance,p.unresolved,
-      coalesce(p.attendance_at,p.registration_at,m.last_event_at,m.updated_at,c.updated_at) as at
-    from campaigns c left join campaign_members m on m.campaign_id=c.id and (m.account_id=$2 or m.id=any($3::uuid[]))
+      coalesce(p.attendance_at,p.registration_at,m.last_event_at,m.updated_at,c.updated_at) as at,
+    p.registration_at registered_at,p.attendance_at attended_at
+    from campaigns c left join campaign_members m on m.campaign_id=c.id and (m.account_id=$2 or m.id=any($3::uuid[]) or
+      exists(select 1 from sales_consultation_leads l where l.member_id=m.id and l.lead_id=any($5::uuid[]) and l.created_by=$1))
     left join campaign_participation p on p.member_id=m.id and p.campaign_id=c.id
     left join sales_consultation_leads link on link.member_id=m.id
     where c.owner=$1 and (m.id is not null or c.id=any($4::uuid[])) and (m.account_id is null or m.account_id=$2)
-     and (m.follow_up_owner is null or m.follow_up_owner=$1) order by 9 desc,c.id`,
-      [actor, account, members, campaigns],
+     and (m.follow_up_owner is null or m.follow_up_owner=$1) order by at desc,c.id`,
+      [actor, account, members, campaigns, leads],
       db,
     );
     const grouped = new Map<string, { source: string; at: string; statuses: Set<string> }>();
@@ -323,13 +317,17 @@ export async function clientFacts(
           ? "Registration cancelled"
           : r.attendance === "attended"
             ? "Attendance confirmed"
-            : r.registration === "registered"
-              ? "Registration confirmed"
-              : "Campaign linked";
+            : r.attendance === "no_show"
+              ? "No-show recorded"
+              : r.registration === "registered"
+                ? "Registration confirmed"
+                : "Campaign linked";
       group.statuses.add(status);
       grouped.set(r.id, group);
-      if (status === "Attendance confirmed" || status === "Registration confirmed")
-        event(group.source, r.at, status);
+      if (!r.unresolved && r.registration === "registered") {
+        event(group.source, r.registered_at, "Registration confirmed");
+      }
+      if (status === "Attendance confirmed") event(group.source, r.attended_at, status);
     }
     result.campaigns = [...grouped.values()].map((r) =>
       facts(r.source, r.at, [...r.statuses].join(" · ")),

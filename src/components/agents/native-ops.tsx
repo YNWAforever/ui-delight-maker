@@ -1,3 +1,4 @@
+import { Client360 } from "./client-360";
 import { DailyBriefing } from "./sales-briefing";
 import { WorkforceAssistant } from "./workforce-assistant";
 import { type ReactNode, useState, useRef } from "react";
@@ -535,7 +536,8 @@ export function NativeOps({
           </div>
           {view.cutover && view.canRun && (
             <div className="flex flex-wrap items-center gap-2">
-              <DailyBriefing actorId={actorId} />
+              <DailyBriefing actorId={actorId} canClient360={view.canClient360} />
+              {view.canClient360 && <Client360 actorId={actorId} />}
               <WorkforceAssistant actorId={actorId} kind="campaign" />
               <WorkforceAssistant actorId={actorId} kind="handoff" />
             </div>
@@ -670,8 +672,12 @@ export function NativeOps({
                           <WorkforceAssistant actorId={actorId} kind={assistant} />
                         )}
                         {view.cutover && view.canRun && r.key === "followup" && (
-                          <DailyBriefing actorId={actorId} />
+                          <DailyBriefing actorId={actorId} canClient360={view.canClient360} />
                         )}
+                        {view.cutover &&
+                          view.canRun &&
+                          view.canClient360 &&
+                          r.key === "relationships" && <Client360 actorId={actorId} />}
                         {location && view.canRun && (
                           <a
                             className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"

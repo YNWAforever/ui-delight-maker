@@ -1,3 +1,4 @@
+import { visible } from "./briefing-access.server";
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
 import type { JsonValue } from "@/lib/types";
 import { isDeepStrictEqual } from "node:util";
@@ -14,6 +15,10 @@ import { eligibleReviewer } from "@/server/commands/sales-guard.server";
 import { permitted, canPreview } from "./access.server";
 
 type Candidate = {
+  deal_id: string | null;
+  deal_account: string | null;
+  linked_account: string | null;
+  client_account: string | null;
   updated_at: string;
   brief_id: string | null;
   id: string;
@@ -36,13 +41,16 @@ type Candidate = {
 export async function ownedQuotes(ctx: RequestAuthorization, id?: string, db?: Queryable) {
   const owner = ctx.actor.profileId;
   const rows = await query<Candidate>(
-    `select q.id,q.updated_at,q.sales_brief_id as brief_id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,ac.account_id contact_account,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
+    `select q.id,q.deal_id,d.account_id deal_account,l.account_id linked_account,c.account_id client_account,q.updated_at,q.sales_brief_id as brief_id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,ac.account_id contact_account,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
  q.issued_version_id,q.accepted_version_id,b.issued_quote_id,b.accepted_quote_id,q.sales_brief_id is not null guided
  from quotes q join profiles p on p.id=q.created_by and p.status='active'
  left join sales_briefs b on b.id=q.sales_brief_id
  left join account_contacts ac on ac.id=q.contact_id left join accounts ca on ca.id=ac.account_id
  left join leads l on l.id=q.lead_id left join clients c on c.id=q.client_id left join accounts a on a.id=q.account_id
- where q.created_by=$1 and ($2::uuid is null or q.id=$2)
+ left join deals d on d.id=q.deal_id
+ where (q.deal_id is null or (d.owner=$1 and d.account_id=coalesce(q.account_id,l.account_id,c.account_id) and
+ (d.lead_id is null or d.lead_id=q.lead_id)))
+ and q.created_by=$1 and ($2::uuid is null or q.id=$2)
  and (q.lead_id is null or l.assigned_to=$1) and (q.client_id is null or c.account_owner=$1)
  and (q.account_id is null or a.account_owner=$1)
  and (q.contact_id is null or (ca.account_owner=$1 and (q.account_id is null or q.account_id=ca.id)))
@@ -55,6 +63,16 @@ export async function ownedQuotes(ctx: RequestAuthorization, id?: string, db?: Q
   return rows.filter(
     (q) =>
       canPreview(ctx, "quote", q.id) &&
+      (!q.deal_id || visible(ctx, "deal", q.deal_id)) &&
+      new Set(
+        [
+          q.account_id,
+          q.deal_account,
+          q.linked_account,
+          q.contact_account,
+          q.client_account,
+        ].filter(Boolean),
+      ).size <= 1 &&
       (!q.contact_account || permitted(ctx, "account", q.contact_account, owner)) &&
       (!q.contact_id ||
         evaluateAuthorization({

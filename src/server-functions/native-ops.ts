@@ -1,7 +1,14 @@
+import { client360Input } from "@/lib/client-360";
+import { client360 } from "@/server/native-ops/client-360.server";
 import { briefingInput } from "@/lib/sales-briefing";
 import { getBriefing } from "@/server/native-ops/briefing.server";
 import { assistantInput } from "@/lib/native-workforce";
-import { planCampaign, checkHandoff, workChoices } from "@/server/native-ops/workforce.server";
+import {
+  canUseWorkforce,
+  planCampaign,
+  checkHandoff,
+  workChoices,
+} from "@/server/native-ops/workforce.server";
 import { nativeCutover } from "@/lib/native-cutover";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
@@ -58,6 +65,7 @@ export const getNativeOps = createServerFn({ method: "GET" }).handler(async () =
     usage,
     legacy,
     cutover: nativeCutover(),
+    canClient360: canUseWorkforce(ctx, "client360"),
     canRun: can(ctx, "agents.run"),
     canConfigure: can(ctx, "agents.configure"),
     explain: !!explanationConfig(process.env),
@@ -128,4 +136,11 @@ export const dailySalesBriefing = createServerFn({ method: "POST" })
     const ctx = await loadRequestAuthorization();
     await requireCapability("agents.run", {}, ctx);
     return getBriefing(ctx, data);
+  });
+export const client360Preview = createServerFn({ method: "POST" })
+  .validator((v: unknown) => client360Input.parse(v))
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("agents.run", {}, ctx);
+    return client360(ctx, data);
   });

@@ -24,7 +24,11 @@ export const client360Input = z.strictObject({
 });
 export type ClientSelection = z.input<typeof client360Input>;
 export type Kind = "account" | "client" | "lead";
-export type Subject = { kind: Kind; id: string };
+export type Subject = {
+  lead_id?: string | null;
+  client_id?: string | null;
+  account_id?: string | null;
+};
 export type ClientChoice = {
   name: string;
   scope: "account" | "client" | "lead_only";

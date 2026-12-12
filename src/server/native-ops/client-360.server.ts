@@ -4,7 +4,7 @@ import { AdminError } from "@/lib/admin/errors";
 import { queryOne } from "@/server/db/neon.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { withWorkSnapshot } from "./workforce.server";
-import { clientDirectory, linked, belongs, section } from "./client-360-access.server";
+import { clientDirectory, belongs, section } from "./client-360-access.server";
 import { resolveBriefingSubject } from "./briefing.server";
 import { ownedQuotes } from "./handoff.server";
 import { clientFacts } from "./client-360-facts.server";
@@ -45,7 +45,7 @@ export function client360(ctx: RequestAuthorization, raw: unknown): Promise<Clie
     if (briefing_reference) {
       const subject = await resolveBriefingSubject(ctx, db, day, briefing_reference);
       if (!subject) return unavailable;
-      matched = directory.filter((t) => linked(t, subject));
+      matched = directory.filter((t) => belongs(t, subject));
     }
     const quotes =
       salesEnabled() &&

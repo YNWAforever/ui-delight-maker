@@ -34,10 +34,9 @@ export type Target = {
   leads: Lead[];
   clients: RecordRow[];
 };
-export const owns = (ids: string[], id?: string | null) => !id || ids.includes(id);
 export function displayName(raw: string | null, kind: string) {
   const name = (raw ?? "")
-    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, " ")
     .trim()
     .slice(0, 96);
   if (!name || /@|https?:|www\.|\+?\d[\d ()-]{7,}\d|(?:HKD|USD|CNY|HK\$)\s*\d/i.test(name))
@@ -129,16 +128,7 @@ export async function clientDirectory(ctx: RequestAuthorization, db: Queryable, 
       a.choice.reference.localeCompare(b.choice.reference),
   );
 }
-export function linked(t: Target, s: Subject) {
-  if (s.kind === "lead") return t.leads.some((l) => l.id === s.id);
-  if (s.kind === "client") return t.clients.some((c) => c.id === s.id);
-  return t.kind === "account" && t.id === s.id;
-}
-export type Link = {
-  lead_id?: string | null;
-  client_id?: string | null;
-  account_id?: string | null;
-};
+export type Link = Subject;
 export function belongs(t: Target, row: Link) {
   // All populated links must agree. Absent links never justify a match.
   return (

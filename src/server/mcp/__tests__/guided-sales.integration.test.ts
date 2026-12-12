@@ -1541,7 +1541,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
     const title = "Studio " + randomUUID().slice(0, 8);
     const get = async (c = auth) => rpc(c, "get_client_360", { query: title });
     const deny = (
-      capability: "tasks.view" | "accounts.view" | "engagements.view",
+      capability: "tasks.view" | "accounts.view" | "engagements.view" | "campaigns.view",
       resourceType: string,
       resourceId: string,
     ) => ({
@@ -1608,6 +1608,70 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect((await get(deny("accounts.view", "deal", deal))).opportunities).toHaveLength(1);
       expect((await get(deny("engagements.view", "engagement", eng))).renewals).toEqual([]);
       expect((await get(deny("accounts.view", "account", acct))).status).toBe("unavailable");
+      const alternate = randomUUID(),
+        member = randomUUID(),
+        campaign = randomUUID(),
+        project = randomUUID(),
+        quote = randomUUID();
+      await db().query(
+        "insert into accounts(id,name,account_owner)values($1,'Another account',$2)",
+        [alternate, owner],
+      );
+      try {
+        await db().query(
+          "insert into campaigns(id,name,type,owner)values($1,'Workshop','webinar',$2)",
+          [campaign, owner],
+        );
+        await db().query(
+          "insert into campaign_members(id,campaign_id,account_id,follow_up_owner)values($1,$2,$3,$4)",
+          [member, campaign, acct, owner],
+        );
+        await db().query("update tasks set description=$1 where id=$2", [
+          "Campaign member: " + member,
+          task,
+        ]);
+        const restricted = await get(deny("campaigns.view", "campaign_member", member));
+        expect.soft(restricted.commitments).toEqual([]);
+        expect.soft(restricted.suggested_question).toBe(hidden.suggested_question);
+        await db().query("update tasks set account_id=$1,lead_id=$2,description=null where id=$3", [
+          alternate,
+          lead,
+          task,
+        ]);
+        const briefing = await rpc(auth, "get_daily_sales_briefing");
+        const item = briefing.items.find((i: { kind: string }) => i.kind === "task");
+        expect.soft(item.has_client).toBe(false);
+        expect
+          .soft((await rpc(auth, "get_client_360", { briefing_reference: item.reference })).status)
+          .toBe("unavailable");
+        await db().query(
+          "insert into quotes(id,account_id,deal_id,created_by,status,currency,lead_id)values($1,$2,$3,$4,'draft','HKD',$5)",
+          [quote, acct, deal, owner, lead],
+        );
+        expect.soft((await get()).quotes).toHaveLength(1);
+        expect.soft((await get(deny("accounts.view", "deal", deal))).quotes).toEqual([]);
+        await db().query("update deals set status='won',stage='won' where id=$1", [deal]);
+        await db().query(
+          "insert into projects(id,account_id,deal_id,name,owner)values($1,$2,$3,'Delivery',$4)",
+          [project, acct, deal, owner],
+        );
+        await db().query("update tasks set account_id=$1,project_id=$2 where id=$3", [
+          acct,
+          project,
+          task,
+        ]);
+        const delivery = await get();
+        expect.soft(delivery.opportunities).toHaveLength(1);
+        expect.soft(delivery.commitments).toHaveLength(1);
+        expect.soft((await get(deny("accounts.view", "deal", deal))).commitments).toEqual([]);
+      } finally {
+        await db().query("delete from tasks where id=$1", [task]);
+        await db().query("delete from projects where id=$1", [project]);
+        await db().query("delete from quotes where id=$1", [quote]);
+        await db().query("delete from campaign_members where id=$1", [member]);
+        await db().query("delete from campaigns where id=$1", [campaign]);
+        await db().query("delete from accounts where id=$1", [alternate]);
+      }
       await db().query("update accounts set account_owner=$1 where id=$2", [otherId, acct]);
       expect((await get()).status).toBe("unavailable");
     } finally {
@@ -1620,6 +1684,49 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await db().query("delete from leads where id=$1", [lead]);
       await db().query("delete from accounts where id=$1", [acct]);
       await db().query("delete from profiles where id=$1", [owner]);
+    }
+  }, 30000);
+  it("Client 360 resolves an existing consultation lead and distinguishes a no-show from earlier registration", async () => {
+    useNativeOAuth();
+    const mid = randomUUID(),
+      lead = randomUUID(),
+      title = "Link " + randomUUID().slice(0, 8);
+    try {
+      await db().query(
+        "insert into leads(id,company_name,assigned_to,status)values($1,$2,$3,'new')",
+        [lead, title, salesId],
+      );
+      await db().query(
+        "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+        [mid, campaignId, salesId],
+      );
+      await db().query(
+        "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation,registration_at,attendance_at) values($1,$2,$3,'registered','no_show',true,'2026-10-05T03:00Z','2026-10-09T03:00Z')",
+        [sessionId, campaignId, mid],
+      );
+      await db().query(
+        "insert into sales_consultation_leads(member_id,session_id,lead_id,created_by)values($1,$2,$3,$4)",
+        [mid, sessionId, lead, salesId],
+      );
+      const first = await rpc(sales, "get_client_360", { query: title });
+      expect
+        .soft(first.campaigns)
+        .toMatchObject([{ source: "Launch", date: "2026-10-09", detail: "No-show recorded" }]);
+      await db().query("update leads set campaign_member_id=$1,source_campaign_id=$2 where id=$3", [
+        mid,
+        campaignId,
+        lead,
+      ]);
+      const again = await rpc(sales, "get_client_360", { query: title });
+      expect
+        .soft(again.interactions)
+        .toEqual([{ source: "Launch", date: "2026-10-05", detail: "Registration confirmed" }]);
+      expect.soft(again.campaigns).toEqual(first.campaigns);
+    } finally {
+      await db().query("delete from sales_consultation_leads where member_id=$1", [mid]);
+      await db().query("delete from campaign_participation where member_id=$1", [mid]);
+      await db().query("delete from leads where id=$1", [lead]);
+      await db().query("delete from campaign_members where id=$1", [mid]);
     }
   }, 30000);
 });
