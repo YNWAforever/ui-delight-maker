@@ -19,13 +19,18 @@ import {
   readSession,
 } from "@/server/repositories/campaign-sessions";
 
-async function compute(ctx: RequestAuthorization, input: AudienceInput, db?: Queryable) {
+async function compute(
+  ctx: RequestAuthorization,
+  input: AudienceInput,
+  db?: Queryable,
+  previewOnly = false,
+) {
   if (!campaignPilotEnabled()) return unavailable();
   const campaign = await requirePilotCampaign(
     ctx,
     input.campaignId,
     db,
-    db ? "prepare" : undefined,
+    db && !previewOnly ? "prepare" : undefined,
   );
   if (input.purpose !== "outreach" && !input.sessionId) throw new Error("Choose a session first");
   if (input.sessionId && (await readSession(ctx, input.sessionId, db)).campaign_id !== campaign.id)
@@ -76,8 +81,12 @@ async function compute(ctx: RequestAuthorization, input: AudienceInput, db?: Que
     .digest("hex");
   return { ...selected, version };
 }
-export async function previewAudience(ctx: RequestAuthorization, input: AudienceInput) {
-  const { summary, version } = await compute(ctx, input);
+export async function previewAudience(
+  ctx: RequestAuthorization,
+  input: AudienceInput,
+  db?: Queryable,
+) {
+  const { summary, version } = await compute(ctx, input, db, true);
   return { summary, version };
 }
 export async function exportAudience(

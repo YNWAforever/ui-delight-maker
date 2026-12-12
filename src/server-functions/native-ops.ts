@@ -1,3 +1,5 @@
+import { assistantInput } from "@/lib/native-workforce";
+import { planCampaign, checkHandoff, workChoices } from "@/server/native-ops/workforce.server";
 import { nativeCutover } from "@/lib/native-cutover";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
@@ -107,4 +109,14 @@ export const explainNativeFinding = createServerFn({ method: "POST" })
     const ctx = await loadRequestAuthorization();
     await requireCapability("agents.run", {}, ctx);
     return explainFinding(ctx, data.id, data.version, data.mode);
+  });
+export const nativeWorkPreview = createServerFn({ method: "POST" })
+  .validator((v: unknown) => assistantInput.parse(v))
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("agents.run", {}, ctx);
+    if (data.action === "list")
+      return { kind: "list" as const, choices: await workChoices(ctx, data.kind) };
+    if (data.action === "handoff") return checkHandoff(ctx, data.quoteId);
+    return planCampaign(ctx, { campaignId: data.campaignId, sessionId: data.sessionId });
   });
