@@ -1,0 +1,73 @@
+import { z } from "zod";
+export const briefingInput = z.strictObject({
+  page: z.int().min(1).max(10000).default(1),
+  reference: z
+    .string()
+    .regex(/^[a-f0-9]{24}$/)
+    .optional(),
+});
+export type Signal = {
+  key: string;
+  priority: 1 | 2 | 3 | 4;
+  created: string;
+  due: string | null;
+  group: "my_actions" | "waiting_on_others";
+  kind:
+    | "task"
+    | "renewal"
+    | "inactivity"
+    | "review"
+    | "quote"
+    | "handoff"
+    | "reply"
+    | "consultation"
+    | "lead";
+  label: string;
+  reason: string;
+  next: string;
+  owner: string;
+  reply_run_id?: string;
+};
+export function localDay(time: string | Date, zone: string) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: zone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(time));
+  return ["year", "month", "day"]
+    .map((name) => parts.find((p) => p.type === name)!.value)
+    .join("-");
+}
+export function briefingDay(now: string, profileZone: string | null) {
+  let zone = profileZone || "Asia/Singapore",
+    date: string;
+  try {
+    date = localDay(now, zone);
+  } catch {
+    zone = "Asia/Singapore";
+    date = localDay(now, zone);
+  }
+  const previous = new Date(date + "T00:00:00Z");
+  do {
+    previous.setUTCDate(previous.getUTCDate() - 1);
+  } while ([0, 6].includes(previous.getUTCDay()));
+  return { date, zone, since: previous.toISOString().slice(0, 10) };
+}
+export type BriefingDay = ReturnType<typeof briefingDay> & { now: string };
+export function rankBriefing(input: Signal[]) {
+  const seen = new Set<string>();
+  return [...input]
+    .sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        (a.due ?? "9999-12-31").localeCompare(b.due ?? "9999-12-31") ||
+        Date.parse(a.created) - Date.parse(b.created) ||
+        a.key.localeCompare(b.key),
+    )
+    .filter((row) => {
+      if (seen.has(row.key)) return false;
+      seen.add(row.key);
+      return true;
+    });
+}
