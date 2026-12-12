@@ -1,3 +1,4 @@
+import { useNativePreview } from "@/components/agents/native-preview";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
@@ -287,6 +288,7 @@ function AccountDetailRoute() {
   const [dismissedSignalIds, setDismissedSignalIds] = useState<string[]>([]);
   const [dismissTarget, setDismissTarget] = useState<RelationshipSignal | null>(null);
   const [dismissReason, setDismissReason] = useState("");
+  const { present, dialog: nativeDialog } = useNativePreview(account.id);
   const [dismissPending, setDismissPending] = useState(false);
   const [isTriggeringRelationshipIntelligence, setIsTriggeringRelationshipIntelligence] =
     useState(false);
@@ -405,6 +407,10 @@ function AccountDetailRoute() {
     setIsTriggeringRelationshipIntelligence(true);
     try {
       const result = await triggerRelationshipIntelligence({ data: { accountId: account.id } });
+      if ("preview" in result && result.preview) {
+        present(result.preview);
+        return;
+      }
 
       if (result.reason === "already_running") {
         toast.message("Relationship intelligence is already running for this account.");
@@ -473,6 +479,7 @@ function AccountDetailRoute() {
 
   return (
     <>
+      {nativeDialog}
       <WorkspaceHeader
         context="Retain & Grow"
         title={account.name}

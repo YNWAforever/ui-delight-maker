@@ -1,3 +1,4 @@
+import { legacyWorkflowsRetired } from "@/lib/native-cutover";
 import { createHash, timingSafeEqual } from "node:crypto";
 
 /** Hashing both sides guarantees equal-length buffers for every attacker-supplied value. */
@@ -14,6 +15,11 @@ function tokenDigest(token: string) {
  * bytes regardless of the header length, and a missing header is rejected before any hashing.
  */
 export function assertWorkflowToken(request: Request) {
+  if (legacyWorkflowsRetired())
+    throw new Response("Workflow retired", {
+      status: 410,
+      headers: { "cache-control": "no-store" },
+    });
   const expected = process.env.N8N_WORKFLOW_TOKEN;
 
   // Fail closed: a missing secret must never mean "no token required".

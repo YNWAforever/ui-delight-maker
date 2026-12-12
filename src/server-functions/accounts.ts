@@ -1,3 +1,6 @@
+import { loadRequestAuthorization } from "@/server/auth/authorization.server";
+import { nativeCutover } from "@/lib/native-cutover";
+import { salesPreview } from "@/server/native-ops/sales-preview.server";
 import { resolveDispatchableAgent } from "@/lib/agents";
 import { requireCapability } from "@/server/auth/authorization.server";
 import { loadAgentPolicies } from "@/server/repositories/agent-policy";
@@ -68,6 +71,14 @@ export const triggerRelationshipIntelligence = createServerFn({ method: "POST" }
   .handler(async ({ data }) => {
     await requireCapability("agents.run", { resourceType: "account", resourceId: data.accountId });
     const session = await requireNeonAuthSession();
+    if (nativeCutover()) {
+      const preview = await salesPreview(
+        await loadRequestAuthorization(),
+        "relationship_intelligence",
+        data.accountId,
+      );
+      return { triggered: false as const, reason: "native_preview" as const, preview };
+    }
     const existingRun = await findActiveRun(data.accountId, "relationship_intelligence", "account");
     if (existingRun) {
       return {

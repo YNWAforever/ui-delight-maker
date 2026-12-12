@@ -1,9 +1,11 @@
+import { legacyWorkflowsRetired } from "./native-cutover";
 export type N8nDispatchConfig = {
   webhookUrl: string;
   workflowToken: string;
 };
 
 export function getN8nDispatchConfig(webhookUrl: string | undefined): N8nDispatchConfig | null {
+  if (legacyWorkflowsRetired()) return null;
   const workflowToken = process.env.N8N_WORKFLOW_TOKEN;
 
   if (!webhookUrl || !workflowToken) {
@@ -30,6 +32,7 @@ export async function triggerN8n(
   config: N8nDispatchConfig,
   payload: Record<string, unknown>,
 ): Promise<void> {
+  if (legacyWorkflowsRetired()) throw new Error("Legacy workflow dispatch is retired");
   const body = JSON.stringify(payload);
   if (body.length > 20_000) throw new Error("n8n payload must be at most 20,000 characters");
   let response: Response;

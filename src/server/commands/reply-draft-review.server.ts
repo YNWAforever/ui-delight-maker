@@ -1,3 +1,5 @@
+import { legacyWorkflowsRetired } from "@/lib/native-cutover";
+import { requireCurrentReply } from "@/server/native-ops/reply-scope.server";
 import { AdminError } from "@/lib/admin/errors";
 import {
   normalizeReplyDraft,
@@ -133,6 +135,8 @@ export async function finalizeReplyDraftReviewInTransaction(
     throw conflict("The original agent draft does not match the run evidence");
   }
 
+  if (legacyWorkflowsRetired())
+    await requireCurrentReply(db, context, review.governedReplyProposalId, review.leadId);
   const finalDraft =
     finalDraftMessage === undefined
       ? normalizeReplyDraft(originalDraftMessage)

@@ -84,3 +84,18 @@ describe("Note Tidy direct provider guards", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+it("formats notes locally under cutover with no external call even when configured", async () => {
+  vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+  vi.stubEnv("VERCEL_ENV", "production");
+  vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+  vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+  vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+  const network = vi.fn();
+  vi.stubGlobal("fetch", network);
+  const answer = await call({
+    data: { ...input.data, notes: "  Date   confirmed.   \n\n\n  Keep  12  guests.  " },
+  });
+  expect(answer.tidied).toBe("Date confirmed.\n\nKeep 12 guests.");
+  expect(network).not.toHaveBeenCalled();
+  expect(api.authorize).toHaveBeenCalled();
+});

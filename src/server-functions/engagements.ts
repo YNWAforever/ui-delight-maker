@@ -1,3 +1,6 @@
+import { loadRequestAuthorization } from "@/server/auth/authorization.server";
+import { nativeCutover } from "@/lib/native-cutover";
+import { salesPreview } from "@/server/native-ops/sales-preview.server";
 import { resolveDispatchableAgent } from "@/lib/agents";
 import { requireCapability } from "@/server/auth/authorization.server";
 import { loadAgentPolicies } from "@/server/repositories/agent-policy";
@@ -91,6 +94,14 @@ export const triggerRiskScoreAgent = createServerFn({ method: "POST" })
       resourceId: data.engagementId,
     });
     const session = await requireNeonAuthSession();
+    if (nativeCutover()) {
+      const preview = await salesPreview(
+        await loadRequestAuthorization(),
+        "score_renewal_risk",
+        data.engagementId,
+      );
+      return { triggered: false as const, reason: "native_preview" as const, preview };
+    }
     const existingRun = await findActiveRun(data.engagementId, "score_renewal_risk", "engagement");
     if (existingRun) {
       return {

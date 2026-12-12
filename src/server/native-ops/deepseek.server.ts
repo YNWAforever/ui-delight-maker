@@ -1,3 +1,4 @@
+import { legacyWorkflowsRetired } from "@/lib/native-cutover";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { type Rule, nativeOpsEnabled, rules } from "@/lib/native-ops";
@@ -14,6 +15,7 @@ export function explanationConfig(env: Record<string, string | undefined>) {
   const budget = Number(env.CLIENTOPS_OPS_DAILY_MICROS);
   const key = env.DEEPSEEK_API_KEY?.trim();
   if (
+    legacyWorkflowsRetired(env) ||
     !nativeOpsEnabled(env) ||
     simulationEnabled(env) ||
     env.CLIENTOPS_OPS_EXPLAIN !== "true" ||
@@ -106,6 +108,11 @@ function validateExplanation(rule: Rule, content: string) {
   return { text: answer.explanation };
 }
 const samples: Record<Rule, string> = {
+  renewal_90: "Early review gives the team time to confirm renewal scope.",
+  renewal_60: "The renewal is approaching and the decision timeline needs review.",
+  renewal_30: "There is limited time left to resolve outstanding renewal questions.",
+  renewal_overdue: "The recorded renewal date has passed and the contract status needs review.",
+  inactive_touch: "A long gap in contact can leave changes in client needs unnoticed.",
   paused_import: "The import stopped before all rows could be processed.",
   stalled: "The previous worker has no confirmed outcome and needs investigation.",
   report_issue: "Conflicting evidence prevents the attendance report from being reliable.",

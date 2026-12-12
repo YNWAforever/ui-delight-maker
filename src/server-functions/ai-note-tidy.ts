@@ -1,3 +1,4 @@
+import { legacyWorkflowsRetired } from "@/lib/native-cutover";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { requireCapability } from "@/server/auth/authorization.server";
@@ -33,6 +34,16 @@ export const tidyTouchpointNote = createServerFn({ method: "POST" })
       beginRun: beginNoteTidyRun,
       finishRun: finishNoteTidyRun,
       execute: async (input, signal) => {
+        if (legacyWorkflowsRetired()) {
+          if (typeof input !== "string") throw new Error("Expected note text");
+          const output = input
+            .trim()
+            .split(/\r?\n/)
+            .map((line) => line.trim().replace(/[ \t]+/g, " "))
+            .join("\n")
+            .replace(/\n{3,}/g, "\n\n");
+          return { output, model: null, usage: null };
+        }
         const apiKey = process.env.OPENROUTER_API_KEY;
         if (!apiKey) throw new Error("OpenRouter is not configured");
         const model = process.env.OPENROUTER_MODEL || "anthropic/claude-sonnet-4-6";
@@ -101,5 +112,9 @@ export const isAiNoteTidyAvailable = createServerFn({ method: "GET" }).handler(a
   await requireCapability("agents.view");
   await requireNeonAuthSession();
   const policy = await readNoteTidyPolicy();
-  return { available: Boolean(process.env.OPENROUTER_API_KEY) && policy.status === "active" };
+  return {
+    available:
+      (legacyWorkflowsRetired() || Boolean(process.env.OPENROUTER_API_KEY)) &&
+      policy.status === "active",
+  };
 });

@@ -46,6 +46,8 @@ const tint = {
 const icons = { approvals: ClipboardCheck, health: Activity, quality: ShieldCheck };
 function href(f: Finding) {
   switch (rules[f.rule].area) {
+    case "clients":
+      return "/clients/" + f.target;
     case "quotes":
       return "/quotes/" + f.target;
     case "campaigns":
@@ -72,7 +74,7 @@ function Evidence({
   const [busy, setBusy] = useState(false);
   const [message, say] = useState("");
   const rule = rules[f.rule];
-  const Icon = icons[f.role];
+  const Icon = rule.area === "clients" ? History : icons[f.role];
   async function save() {
     if (!action || busy) return;
     setBusy(true);
@@ -121,8 +123,8 @@ function Evidence({
         </div>
         <p className="text-sm text-muted-foreground">{rule.next}</p>
         <p className="text-xs text-muted-foreground">
-          {nameOf(f.role)} · {formatDateTime(f.lastSeen)} ·{" "}
-          {f.changed ? "Changed since scan" : f.state}
+          {rule.area === "clients" ? "Revenue & Renewal" : nameOf(f.role)} ·{" "}
+          {formatDateTime(f.lastSeen)} · {f.changed ? "Changed since scan" : f.state}
         </p>
         {view.canRun && !f.changed && (
           <div className="flex flex-wrap gap-2 pt-1">
@@ -352,11 +354,38 @@ export function NativeOps({
       </p>
     );
   const { findings, jobs, policies, usage } = view;
+  const locations: Record<string, [string, string, string]> = {
+    lead: [
+      "/revenue-desk",
+      "Open Revenue Desk",
+      "Identify missing information and prepare qualification questions.",
+    ],
+    followup: [
+      "/revenue-desk",
+      "Open Revenue Desk",
+      "Draft a reply for a selected lead. Review permissions before contacting anyone.",
+    ],
+    quote: [
+      "/revenue-desk",
+      "Open Revenue Desk",
+      "Check scope and catalogue rates before opening the quote editor.",
+    ],
+    relationships: [
+      "/accounts",
+      "Open accounts",
+      "Review lifecycle, recorded health and the account’s next step.",
+    ],
+    renewal: [
+      "/renewals",
+      "Open renewals",
+      "Review upcoming renewals and inactivity. Automatic reminders run with the health check.",
+    ],
+  };
   const enabled = runnable.filter((k) => !policies.find((p) => p.role_key === k)?.paused);
   const active = findings.filter((f) => f.state !== "expected");
   const waiting = active.filter((f) => ["overdue", "changes"].includes(f.rule));
-  const issues = active.filter((f) => f.role === "health");
-  const next = active.filter((f) => !waiting.includes(f) && f.role !== "health");
+  const issues = active.filter((f) => f.role === "health" && rules[f.rule].area !== "clients");
+  const next = active.filter((f) => !waiting.includes(f) && !issues.includes(f));
   const recent = jobs[0];
   const latest = view.maintenance?.latest ?? jobs;
   const complete = (...keys: CheckRole[]) =>
@@ -552,6 +581,7 @@ export function NativeOps({
                     const role = checkRole.safeParse(r.key).data;
                     const p = policies.find((x) => x.role_key === role);
                     const last = latest.find((j) => j.role_key === role);
+                    const location = view.cutover ? locations[r.key] : undefined;
                     const support =
                       r.key === "audit"
                         ? "Validation active"
@@ -584,7 +614,9 @@ export function NativeOps({
                             }
                           >
                             {!role
-                              ? (support ?? "Planned")
+                              ? location
+                                ? "Local preview"
+                                : (support ?? "Planned")
                               : p?.paused
                                 ? "Paused"
                                 : view.explain
@@ -596,7 +628,9 @@ export function NativeOps({
                         </div>
                         <div className="flex-1">
                           <h3 className="font-semibold">{r.name}</h3>
-                          <p className="mt-1 text-sm text-muted-foreground">{r.purpose}</p>
+                          <p className="mt-1 text-sm text-muted-foreground">
+                            {location?.[2] ?? r.purpose}
+                          </p>
                         </div>
                         <div className="border-t pt-3 text-xs text-muted-foreground">
                           {r.owner}
@@ -617,6 +651,15 @@ export function NativeOps({
                             </>
                           )}
                         </div>
+                        {location && view.canRun && (
+                          <a
+                            className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
+                            href={location[0]}
+                          >
+                            {location[1]}
+                            <ArrowUpRight aria-hidden className="size-4" />
+                          </a>
+                        )}
                         {support && (r.key === "audit" || view.maintenance?.reports) && (
                           <Button size="sm" variant="outline" onClick={() => setTab("health")}>
                             View system health
@@ -695,7 +738,7 @@ export function NativeOps({
         <TabsContent value="tasks" className="space-y-5">
           {group(
             "Needs a decision",
-            active.filter((f) => f.role !== "health"),
+            active.filter((f) => !issues.includes(f)),
             "No recorded findings to review.",
           )}
           {group(
