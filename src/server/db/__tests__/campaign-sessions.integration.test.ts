@@ -1,3 +1,4 @@
+import { availableMcpTools, executeMcpTool } from "@/lib/mcp/tools.server";
 import { previewAudience, exportAudience } from "@/server/commands/campaign-outreach.server";
 import { finalizeAttendance } from "@/server/imports/webinar.server";
 import { createImportService } from "@/server/imports/import-session.server";
@@ -196,6 +197,66 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
       await h.pool!.query(
         "delete from campaign_channel_permissions where endpoint='eligible@example.org'",
       );
+      vi.unstubAllEnvs();
+    }
+  });
+  it("exposes scoped aggregate campaign tools only in the enabled UAT pilot", async () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "false");
+    const names = () => availableMcpTools().map((t) => t.definition.name);
+    expect(names()).not.toContain("list_campaigns");
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    try {
+      expect(names()).toEqual(
+        expect.arrayContaining([
+          "list_campaigns",
+          "get_campaign_summary",
+          "preview_campaign_audience",
+        ]),
+      );
+      async function call(name: string, args: Record<string, unknown>, id = owner) {
+        const auth = ctx(id);
+        return executeMcpTool(
+          availableMcpTools().find((t) => t.definition.name === name)!,
+          {
+            authorization: auth,
+            session: auth.session,
+            credential: { kind: "oauth", clientId: "uat" },
+            tokenName: "UAT",
+            scopes: ["read"],
+          },
+          args,
+        );
+      }
+      const listed = await call("list_campaigns", { query: "Pilot webinar" });
+      expect(listed.result.content[0].text).toContain(campaign);
+      expect(
+        (await call("list_campaigns", { query: "Pilot webinar" }, randomUUID())).result.content[0]
+          .text,
+      ).not.toContain(campaign);
+      const result = await call("get_campaign_summary", { campaign_id: campaign, session_id: sid });
+      expect(result.errorCode).toBeNull();
+      expect(result.result.content[0].text).not.toMatch(/@|raw_email|contact_name|registrant_id/);
+      expect(
+        (
+          await call(
+            "get_campaign_summary",
+            { campaign_id: campaign, session_id: sid },
+            randomUUID(),
+          )
+        ).result.isError,
+      ).toBe(true);
+      expect((await call("list_campaigns", { actor_id: owner })).result.isError).toBe(true);
+      expect(
+        (
+          await call("preview_campaign_audience", {
+            campaign_id: campaign,
+            channels: ["email"],
+            purpose: "outreach",
+          })
+        ).errorCode,
+      ).toBeNull();
+    } finally {
       vi.unstubAllEnvs();
     }
   });
