@@ -47,6 +47,7 @@ describe("campaign follow-up repository", () => {
       actorId: "owner-1",
     });
 
+    expect(queryMock.mock.calls[0][0]).toContain("campaign_participation");
     expect(createTaskMock).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Follow up event attendee: Ada Wong",

@@ -1,3 +1,4 @@
+import { availableCampaignTools } from "@/server/mcp/campaigns.server";
 import { z } from "zod";
 import {
   AGENT_ACTION_IDEMPOTENCY_KEY_MAX_LENGTH,
@@ -123,7 +124,6 @@ export const MCP_TOOL_ERROR_MESSAGES = {
   internal: "The tool failed unexpectedly. Please try again.",
 } as const;
 
-/** The only tool whose availability depends on a feature switch rather than the token alone. */
 const PROPOSE_AGENT_DISPATCH_TOOL_NAME = "propose_agent_dispatch";
 
 /**
@@ -134,7 +134,8 @@ const PROPOSE_AGENT_DISPATCH_TOOL_NAME = "propose_agent_dispatch";
  * the same switch, so a client that calls it anyway is refused safely.
  */
 export function availableMcpTools(): readonly McpTool[] {
-  return MCP_TOOLS.filter(
+  const enabled = [...MCP_TOOLS, ...availableCampaignTools()];
+  return enabled.filter(
     (tool) => tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || isGovernedReplyEnabled(),
   );
 }

@@ -60,6 +60,7 @@ export async function createCampaignFollowUpTasks(
         from campaign_members
         where campaign_id = $1
           and follow_up_status = 'not_started'
+          and not exists (select 1 from campaign_participation p where p.member_id=campaign_members.id)
         order by created_at asc
         for update
       `,

@@ -34,6 +34,8 @@ export const previewImportFn = createServerFn({ method: "POST" })
     else if (data.kind === "client") await requireCapability("accounts.view", {}, authorization);
     else {
       if (!data.campaignId) throw new Error("Campaign ID is required");
+      if (data.sourceNamespace?.startsWith("webinar:"))
+        return importService.previewImport(authorization, data);
       await requireCapability("engagements.view", {}, authorization);
       await requireCapability(
         "campaigns.manage",
