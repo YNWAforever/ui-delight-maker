@@ -6,6 +6,7 @@ import { NativeOps } from "../native-ops";
 import { nativeRoles } from "@/lib/native-ops";
 const api = vi.hoisted(() => ({
   getNativeOps: vi.fn(),
+  nativeWorkPreview: vi.fn(),
   runNativeOps: vi.fn(),
   decideNativeFinding: vi.fn(),
   changeNativePolicy: vi.fn(),
@@ -174,6 +175,108 @@ it("shows native sales actions and separates renewal follow-up from technical fa
     "/clients/client",
   );
   fireEvent.click(screen.getByRole("tab", { name: "Agent Workforce" }));
-  expect(screen.getAllByText("Planned")).toHaveLength(2);
+  expect(screen.queryAllByText("Planned")).toHaveLength(0);
+  expect(screen.getAllByText("On demand")).toHaveLength(2);
   expect(screen.getAllByText("Local preview")).toHaveLength(5);
+});
+it("previews both follow-up groups without a roster, save or send controls", async () => {
+  api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true });
+  const step = {
+    purpose: "thanks",
+    title: "Thank attendees",
+    timing: "After attendance",
+    email: 2,
+    whatsapp: 1,
+    excluded: 3,
+    subject: "Thanks",
+    body: "Thanks for joining",
+    message: "Thank you",
+  };
+  api.nativeWorkPreview.mockImplementation(async ({ data }) =>
+    data.action === "list"
+      ? {
+          kind: "list",
+          choices: [
+            { id: "campaign", sessionId: "event", name: "Lantern", detail: "June webinar" },
+            { id: "lost", name: "Different campaign", detail: "Launch" },
+          ],
+        }
+      : data.campaignId === "lost"
+        ? Promise.reject(new Error("access revoked"))
+        : {
+            kind: "campaign",
+            href: "/campaigns/campaign",
+            name: "Lantern",
+            steps: [
+              step,
+              {
+                ...step,
+                purpose: "recording",
+                title: "Confirmed no-shows",
+                email: 0,
+                whatsapp: 0,
+                message: "Replay copy",
+                body: "Recording copy",
+              },
+            ],
+            note: "Review the links first.",
+          },
+  );
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Plan campaign" }));
+  await screen.findByText("Thanks for joining");
+  const old = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Copy Email draft" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("Thanks\n\nThanks for joining"));
+    fireEvent.click(screen.getByRole("button", { name: "Copy WhatsApp draft" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("Thank you"));
+  } finally {
+    if (old) Object.defineProperty(navigator, "clipboard", old);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
+  expect(api.nativeWorkPreview).toHaveBeenCalledWith({
+    data: { action: "campaign", campaignId: "campaign", sessionId: "event" },
+  });
+  expect(screen.queryByRole("button", { name: /send|save|export/i })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /Confirmed no-shows/ }));
+  expect(screen.getByText("Recording copy")).toBeTruthy();
+  expect(screen.getByText(/No eligible recipients/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Campaign or webinar"), { target: { value: "lost" } });
+  await screen.findByRole("alert");
+  expect(screen.queryByText("Recording copy")).toBeNull();
+});
+it("opens a quote-specific checklist and retains human control of acceptance", async () => {
+  api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true });
+  api.nativeWorkPreview
+    .mockResolvedValueOnce({
+      kind: "list",
+      choices: [{ id: "quote", name: "Q202600001", detail: "draft" }],
+    })
+    .mockResolvedValueOnce({
+      kind: "handoff",
+      href: "/quotes/quote",
+      number: "Q202600001",
+      title: "Manager approval needed",
+      next: "Check the reporting line.",
+      checks: [{ label: "Eligible reviewer", ok: false, detail: "Missing manager" }],
+      sheet: null,
+    });
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Check handoff" }));
+  await screen.findByText("Manager approval needed");
+  expect(screen.getByText("Missing manager")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Open quote" }).getAttribute("href")).toBe(
+    "/quotes/quote",
+  );
+  expect(screen.queryByRole("button", { name: /accept|approve|create/i })).toBeNull();
+});
+it("does not offer assistant controls to a restricted viewer", async () => {
+  api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true, canRun: false });
+  await mount();
+  expect(screen.queryByRole("button", { name: /Plan campaign|Check handoff/ })).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: "Agent Workforce" }));
+  expect(screen.queryByRole("button", { name: /Plan campaign|Check handoff/ })).toBeNull();
 });
