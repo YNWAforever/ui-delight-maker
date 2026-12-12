@@ -11,6 +11,7 @@ it("simulates all nine rule explanations without arming paid inference", () => {
       APP_BASE_URL: "https://clientops-uat-20260930.vercel.app",
       CLIENTOPS_OPS_SIMULATE: "true",
       CLIENTOPS_OPS_EXPLAIN: "true",
+      CLIENTOPS_OPS_DATA_APPROVED: "rules-only",
       CLIENTOPS_OPS_DAILY_MICROS: "2000",
       DEEPSEEK_API_KEY: "test-only",
     }),
@@ -21,6 +22,9 @@ it("simulates all nine rule explanations without arming paid inference", () => {
 it("reports a missed window after a two-minute grace period and never treats configuration as delivery", () => {
   const t = Date.parse("2026-12-12T14:15:00Z");
   const last = "2026-12-12T14:00:20Z";
+  expect(scheduleStatus("health", last, t - 1, "failed").status).toBe("Failed");
+  expect(scheduleStatus("health", last, t - 1, "running").status).toBe("Stalled");
+  expect(scheduleStatus("health", last, t - 1, "completed").status).toBe("On schedule");
   expect(scheduleStatus("health", null, t).status).toBe("Awaiting first run");
   expect(scheduleStatus("approvals", last, t + 120001).status).toBe("Overdue");
   expect(scheduleStatus("health", last, t).status).toBe("Due");

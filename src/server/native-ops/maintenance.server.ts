@@ -6,7 +6,13 @@ import { guard, type Job } from "./repository.server";
 import { isOperator } from "./access.server";
 import { scheduledOwners, scheduleReady } from "./worker.server";
 
-export function scheduleStatus(role: CheckRole, last: string | null, now: number) {
+export function scheduleStatus(
+  role: CheckRole,
+  last: string | null,
+  now: number,
+  state?: Job["state"] | null,
+  success?: string | null,
+) {
   const width = cadence(role) * 60_000;
   const start = Math.floor(now / width) * width;
   const previous = last ? new Date(last).getTime() : NaN;
@@ -15,11 +21,23 @@ export function scheduleStatus(role: CheckRole, last: string | null, now: number
   const status = !Number.isFinite(previous)
     ? "Awaiting first run"
     : current
-      ? "On schedule"
+      ? state === "completed"
+        ? "On schedule"
+        : state === "failed"
+          ? "Failed"
+          : state === "blocked"
+            ? "Blocked"
+            : state === "retry"
+              ? "Retry pending"
+              : now - previous > 120_000
+                ? "Stalled"
+                : state === "running"
+                  ? "Running"
+                  : "Queued"
       : now - start > 120_000
         ? "Overdue"
         : "Due";
-  return { role, last, status, next };
+  return { role, last, status, next, success: success ?? null };
 }
 
 type Incident = Pick<Job, "id" | "role_key" | "state" | "attempts" | "outcome">;
@@ -54,7 +72,11 @@ export function incidentReport(row: Incident, revision: string | undefined) {
   ].join("\n");
 }
 
-type Summary = Pick<Job, "role_key" | "created_at" | "state"> & { scheduled_at: string | null };
+type Summary = Pick<Job, "role_key" | "created_at" | "state"> & {
+  scheduled_at: string | null;
+  scheduled_state: Job["state"] | null;
+  success: string | null;
+};
 export async function maintenanceSnapshot(ctx: RequestAuthorization) {
   guard(ctx);
   const actor = ctx.actor.profileId;
@@ -63,7 +85,9 @@ export async function maintenanceSnapshot(ctx: RequestAuthorization) {
   const [latest, audit, incidents] = await Promise.all([
     query<Summary>(
       `select distinct on(role_key) role_key,created_at,state,
-      max(created_at) filter(where origin='schedule') over(partition by role_key) scheduled_at
+      max(created_at) filter(where origin='schedule') over(partition by role_key) scheduled_at,
+      max(finished_at) filter(where origin='schedule' and state='completed') over(partition by role_key) success,
+      first_value(state) over(partition by role_key order by (origin='schedule') desc,created_at desc,id desc) scheduled_state
       from native_ops_jobs where actor_id=$1 order by role_key,created_at desc,id desc`,
       [actor],
     ),
@@ -91,9 +115,10 @@ export async function maintenanceSnapshot(ctx: RequestAuthorization) {
     latest,
     audit,
     schedule: enabled
-      ? runnable.map((role) =>
-          scheduleStatus(role, latest.find((j) => j.role_key === role)?.scheduled_at ?? null, now),
-        )
+      ? runnable.map((role) => {
+          const j = latest.find((row) => row.role_key === role);
+          return scheduleStatus(role, j?.scheduled_at ?? null, now, j?.scheduled_state, j?.success);
+        })
       : [],
     reports:
       incidents

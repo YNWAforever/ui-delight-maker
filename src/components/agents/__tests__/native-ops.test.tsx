@@ -129,6 +129,9 @@ it("labels local explanations, schedule delivery and maintenance access for Sale
   await mount();
   fireEvent.click(screen.getByRole("button", { name: "Preview simulated explanation" }));
   await screen.findByText(/Simulated DeepSeek · A manager/);
+  expect(api.explainNativeFinding).toHaveBeenCalledWith({
+    data: { id: "1", version: 1, mode: "simulate" },
+  });
   fireEvent.click(screen.getByRole("tab", { name: "System Health" }));
   expect(screen.getByText(/Awaiting first run/)).toBeTruthy();
   expect(screen.getByText(/Simulation only/)).toBeTruthy();

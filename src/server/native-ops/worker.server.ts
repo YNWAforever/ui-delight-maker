@@ -1,3 +1,4 @@
+import { nativeCrons } from "../../../scripts/native-ops-cron.mjs";
 import { randomUUID, createHash } from "node:crypto";
 import { AdminError } from "@/lib/admin/errors";
 import { type CheckRole, nativeOpsEnabled, runnable, cadence } from "@/lib/native-ops";
@@ -23,12 +24,7 @@ export function scheduledOwners() {
   ].sort();
 }
 export function scheduleReady() {
-  return (
-    nativeOpsEnabled(process.env) &&
-    process.env.CLIENTOPS_OPS_SCHEDULE === "true" &&
-    scheduledOwners().length > 0 &&
-    (process.env.CRON_SECRET?.trim().length ?? 0) >= 32
-  );
+  return nativeCrons(process.env).length === 1;
 }
 export async function requestCheck(actor: RequestAuthorization, role: CheckRole, key: string) {
   return transaction((db) => enqueueJob(db, { actor, role, key }));
@@ -98,10 +94,13 @@ export async function runJob(id: string, now = Date.now(), execute: typeof scan 
   const job = await claim(id, now);
   if (!job) return "skipped";
   let result: FindingInput[] | undefined;
+  let current: RequestAuthorization | undefined;
   let code = "completed";
   try {
     const ctx = await freshActor(job.actor_id);
     result = await execute(ctx, job.role_key);
+    // Resolve access again after execution. Never publish a scan made under revoked permissions.
+    current = await freshActor(job.actor_id);
   } catch (e) {
     code = e instanceof AdminError ? "blocked" : transient(e) ? "transient" : "check_failed";
   }
@@ -121,7 +120,7 @@ export async function runJob(id: string, now = Date.now(), execute: typeof scan 
       db,
     );
     if (newer) code = "blocked";
-    if (code === "completed" && result) {
+    if (code === "completed" && result && current) {
       // Only minimal references are published. Every read re-evaluates record visibility.
       const authorized = await queryOne(
         "select id from profiles where id=$1 and status='active' for share",
@@ -129,7 +128,15 @@ export async function runJob(id: string, now = Date.now(), execute: typeof scan 
         db,
       );
       if (!authorized) code = "blocked";
-      else await publishFindings(db, job, result);
+      else {
+        const fresh = await scan(current, job.role_key, db);
+        const signatures = (rows: FindingInput[]) =>
+          JSON.stringify(
+            rows.map((r) => [r.rule, r.subjectId, r.targetId, r.evidence].join(":")).sort(),
+          );
+        if (signatures(fresh) !== signatures(result)) code = "blocked";
+        else await publishFindings(db, job, fresh);
+      }
     }
     const retry = code === "transient" && retryEnabled() && job.attempts < 3;
     const state = retry

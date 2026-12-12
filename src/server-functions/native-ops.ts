@@ -92,9 +92,17 @@ export const changeNativePolicy = createServerFn({ method: "POST" })
     return setPolicy(ctx, data.role, data.paused, data.version, data.reason);
   });
 export const explainNativeFinding = createServerFn({ method: "POST" })
-  .validator((v: unknown) => z.strictObject({ id: z.uuid(), version: z.int().positive() }).parse(v))
+  .validator((v: unknown) =>
+    z
+      .strictObject({
+        id: z.uuid(),
+        version: z.int().positive(),
+        mode: z.enum(["simulate", "billable"]),
+      })
+      .parse(v),
+  )
   .handler(async ({ data }) => {
     const ctx = await loadRequestAuthorization();
     await requireCapability("agents.run", {}, ctx);
-    return explainFinding(ctx, data.id, data.version);
+    return explainFinding(ctx, data.id, data.version, data.mode);
   });

@@ -89,7 +89,9 @@ function Evidence({
   async function explain() {
     setBusy(true);
     try {
-      const result = await explainNativeFinding({ data: { id: f.id, version: f.version } });
+      const result = await explainNativeFinding({
+        data: { id: f.id, version: f.version, mode: view.simulation ? "simulate" : "billable" },
+      });
       say(result.text ?? result.reason ?? "Explanation unavailable");
     } catch {
       say("Explanation unavailable. Check the original evidence.");
@@ -208,7 +210,7 @@ function MaintenanceStatus({ view }: { view: View }) {
         <section className="space-y-3">
           <h2 className="text-base font-semibold">Automatic checks</h2>
           <ul className="divide-y rounded-xl border bg-card text-sm">
-            {schedule.map(({ role, status, last, next }) => {
+            {schedule.map(({ role, status, last, next, success }) => {
               const Icon = icons[role];
               const paused = busy.has(role);
               return (
@@ -221,14 +223,15 @@ function MaintenanceStatus({ view }: { view: View }) {
                       <h3 className="font-medium">{nameOf(role)}</h3>
                       <p className="mt-1 text-xs text-muted-foreground">
                         {role === "quality" ? "Daily at 00:00 UTC" : "Every 15 minutes"}
-                        {last ? " · Last started " + formatDateTime(last) : ""}
+                        {last ? " · Scheduled " + formatDateTime(last) : ""}
+                        {success ? " · Last success " + formatDateTime(success) : ""}
                       </p>
                     </div>
                   </div>
                   <div className="sm:text-right">
                     <p
                       className={
-                        status === "Overdue" && !paused
+                        ["Overdue", "Stalled", "Blocked", "Failed"].includes(status) && !paused
                           ? "font-medium text-tone-warning-fg"
                           : "font-medium"
                       }
@@ -361,7 +364,9 @@ export function NativeOps({
       (k) =>
         latest.find((j) => j.role_key === k)?.state === "completed" &&
         !policies.some((p) => p.role_key === k && p.paused) &&
-        !view.maintenance?.schedule.some((s) => s.role === k && s.status === "Overdue"),
+        !view.maintenance?.schedule.some(
+          (s) => s.role === k && ["Overdue", "Stalled", "Blocked", "Failed"].includes(s.status),
+        ),
     );
   const coverage = (label: string) =>
     label === "System issues"

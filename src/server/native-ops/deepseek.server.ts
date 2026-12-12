@@ -127,10 +127,14 @@ export async function explainFinding(
   ctx: RequestAuthorization,
   findingId: string,
   version: number,
+  mode: "simulate" | "billable",
 ) {
   guard(ctx, "agents.run");
   const config = explanationConfig(process.env);
   const simulate = simulationEnabled(process.env);
+  // Never turn a preview from a stale browser into a paid request.
+  if (mode !== (simulate ? "simulate" : "billable"))
+    return { reason: "Refresh before requesting an explanation" } as const;
   if (!config && !simulate) return { reason: "Provider disabled" } as const;
   const item = (await visibleFindings(ctx, undefined, findingId))[0];
   if (!item || item.version !== version || item.changed)
