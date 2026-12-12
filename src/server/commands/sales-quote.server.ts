@@ -387,6 +387,13 @@ export async function getSalesHandoff(ctx: RequestAuthorization, id: string) {
       blockers.push("Job sheet unavailable. Ask Accounting to verify the link.");
     else {
       const { jobSheet: j, portions } = await getJobSheet(job.id);
+      if (j.sales_owner !== ctx.actor.profileId || j.quote_id !== id) return denied();
+      for (const part of portions)
+        requireResolvedCapability(ctx, "job_sheets.view", {
+          resourceType: "job_sheet_portion",
+          resourceId: part.id,
+          ownerProfileId: j.sales_owner,
+        });
       if (
         j.accepted_quote_version_id !== q.accepted_version_id ||
         j.currency !== q.currency ||

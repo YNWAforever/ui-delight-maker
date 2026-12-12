@@ -1,3 +1,5 @@
+import { canUseWorkforce } from "@/server/native-ops/workforce.server";
+import { availableWorkforceTools } from "@/server/mcp/native-workforce.server";
 import { availableSalesTools } from "@/server/mcp/sales-workspace.server";
 import { availableCampaignTools } from "@/server/mcp/campaigns.server";
 import { z } from "zod";
@@ -26,6 +28,7 @@ import {
 import {
   effectiveCapabilitiesWithContext,
   requireAnyCapability,
+  requireResolvedCapability,
   requireCapability,
   requirePageAuthorization,
   type RequestAuthorization,
@@ -92,6 +95,8 @@ export type McpTool = {
   inputSchema: z.ZodObject<z.ZodRawShape>;
   /** Token scope required to run this tool; defaults to `read` when unspecified. */
   requiredScope?: McpTokenScope;
+  /** AI Ops is enabled for verified OAuth reads only. */
+  oauthReadOnly?: "campaign" | "handoff";
   handler: (context: McpToolContext, args: Record<string, unknown>) => Promise<unknown>;
 };
 
@@ -135,7 +140,12 @@ const PROPOSE_AGENT_DISPATCH_TOOL_NAME = "propose_agent_dispatch";
  * the same switch, so a client that calls it anyway is refused safely.
  */
 export function availableMcpTools(): readonly McpTool[] {
-  const enabled = [...MCP_TOOLS, ...availableCampaignTools(), ...availableSalesTools()];
+  const enabled = [
+    ...MCP_TOOLS,
+    ...availableCampaignTools(),
+    ...availableSalesTools(),
+    ...availableWorkforceTools(),
+  ];
   return enabled.filter(
     (tool) => tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || isGovernedReplyEnabled(),
   );
@@ -144,18 +154,20 @@ export function availableMcpTools(): readonly McpTool[] {
 /**
  * Tools advertised to one verified credential.
  *
- * Read-only and OAuth credentials keep the legacy registry unchanged for compatibility; only the
- * governed dispatch tool is additionally hidden from anything that could not call it, so
- * tools/list never advertises a write the call would refuse. It needs the pilot switch
- * (`availableMcpTools`) and a personal token's write scope.
+ * Keep legacy entries compatible. Offer native previews only to an authorized OAuth reader.
+ * Governed proposals still require a personal write credential.
  */
 export function mcpToolsForContext(
-  context: Pick<McpToolContext, "credential" | "scopes">,
+  context: Pick<McpToolContext, "credential" | "scopes" | "authorization">,
 ): readonly McpTool[] {
   const canProposeDispatch =
     context.credential.kind === "personal" && context.scopes.includes("write");
-  return availableMcpTools().filter(
-    (tool) => tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || canProposeDispatch,
+  return availableMcpTools().filter((tool) =>
+    tool.oauthReadOnly
+      ? context.credential.kind === "oauth" &&
+        context.scopes.includes("read") &&
+        canUseWorkforce(context.authorization, tool.oauthReadOnly)
+      : tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || canProposeDispatch,
   );
 }
 
@@ -507,7 +519,15 @@ const getJobSheetTool: McpTool = {
       { resourceType: "job_sheet", resourceId: id },
       context.authorization,
     );
-    return getJobSheet(id);
+    const result = await getJobSheet(id);
+    for (const part of result.portions)
+      requireResolvedCapability(context.authorization, "job_sheets.view", {
+        resourceType: "job_sheet_portion",
+        resourceId: part.id,
+        ownerProfileId:
+          result.jobSheet.sales_owner ?? result.jobSheet.accounting_owner ?? undefined,
+      });
+    return result;
   },
 };
 

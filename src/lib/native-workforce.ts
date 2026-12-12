@@ -10,7 +10,14 @@ export const assistantInput = z.discriminatedUnion("action", [
   }),
   z.strictObject({ action: z.literal("handoff"), quoteId: z.uuid() }),
 ]);
-export type Choice = { id: string; name: string; sessionId?: string; detail: string };
+export type Choice = {
+  id: string;
+  name: string;
+  sessionId?: string;
+  sessionTitle?: string;
+  localDate?: string;
+  detail: string;
+};
 export type CampaignStep = {
   purpose: "outreach" | "invitation" | "logistics" | "thanks" | "recording";
   title: string;
@@ -34,6 +41,8 @@ export type CampaignPlan = {
 export type Check = { label: string; ok: boolean; detail: string };
 export type HandoffPlan = {
   kind: "handoff";
+  quoteStatus: string;
+  sheetStatus: string | null;
   title: string;
   number: string;
   next: string;

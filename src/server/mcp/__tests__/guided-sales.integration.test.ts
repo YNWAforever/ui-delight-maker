@@ -19,6 +19,60 @@ import { Pool, types as pgTypes } from "pg";
 import type { Queryable } from "@/server/db/neon.server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { handleMcpRequest, type McpToolCallRecord } from "../protocol.server";
+const receipts: McpToolCallRecord[] = [];
+async function rpc(
+  auth: RequestAuthorization,
+  tool?: string,
+  args: Record<string, unknown> = {},
+  kind: "oauth" | "personal" = "oauth",
+) {
+  const method = tool ? "tools/call" : "tools/list";
+  const token = {
+    credential:
+      kind === "oauth"
+        ? { kind: "oauth" as const, clientId: "grok-uat" }
+        : { kind: "personal" as const, tokenId: "personal-test" },
+    profileId: auth.actor.profileId,
+    tokenName: "test",
+    scopes: ["read" as const],
+  };
+  const request = new Request("https://clientops-uat-20260930.vercel.app/api/mcp", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + (kind === "oauth" ? "test-oauth" : "fmcp_" + "a".repeat(64)),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params: tool ? { name: tool, arguments: args } : {},
+    }),
+  });
+  const reply = await handleMcpRequest(request, {
+    resolveToken: async () => (kind === "personal" ? { token, authorization: auth } : null),
+    resolveOAuthToken: async () => (kind === "oauth" ? { token, authorization: auth } : null),
+    recordToolCall: async (entry) => {
+      receipts.push(entry);
+    },
+  });
+  expect(reply.status).toBe(200);
+  const payload = await reply.json();
+  if (!tool) return payload.result.tools;
+  if (payload.error || payload.result?.isError) return { error: true };
+  return JSON.parse(payload.result.content[0].text);
+}
+function useNativeOAuth() {
+  vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+  vi.stubEnv("VERCEL_ENV", "production");
+  vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+  vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+  vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+  vi.stubEnv("CLIENTOPS_MCP_OAUTH", "true");
+  vi.stubEnv("CLIENTOPS_OPS_EXPLAIN", "false");
+  vi.stubEnv("CLIENTOPS_OPS_SIMULATE", "true");
+}
 const holder = vi.hoisted(() => ({ pool: null as Pool | null, connectionPids: new Set<number>() }));
 vi.mock("@/server/db/neon.server", () => ({
   query: async <T>(text: string, values: readonly unknown[] = [], db?: Queryable): Promise<T[]> =>
@@ -629,6 +683,19 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(plan.steps[0].whatsapp).toBe(0);
       expect(plan.steps[1].email).toBe(0);
       expect(plan.steps[0].subject).toContain("Launch");
+      useNativeOAuth();
+      const fromChat = await rpc(sales, "plan_campaign", {
+        campaign_id: campaignId,
+        session_id: sessionId,
+      });
+      expect(fromChat.steps.map((step: { purpose: string }) => step.purpose)).toEqual([
+        "thanks",
+        "recording",
+      ]);
+      expect(fromChat.steps[0].eligible.email).toBe(1);
+      expect(fromChat.steps[1].eligible.email).toBe(0);
+      expect(fromChat.steps[0].email_body).toBe(plan.steps[0].body);
+      expect(fromChat.steps[0].whatsapp_body).toBe(plan.steps[0].message);
       expect(JSON.stringify(plan)).not.toContain(email);
       expect(JSON.stringify(plan)).not.toContain(memberId);
       await db().query(
@@ -636,6 +703,10 @@ describe.runIf(hasDatabase)("guided sales", () => {
         [email],
       );
       expect((await planCampaign(sales, input)).steps[0].email).toBe(0);
+      expect(
+        (await rpc(sales, "plan_campaign", { campaign_id: campaignId, session_id: sessionId }))
+          .steps[0].eligible.email,
+      ).toBe(0);
       await db().query(
         "update campaign_pilot_access set expires_at=now()-interval '1 day' where profile_id=$1",
         [salesId],
@@ -775,4 +846,257 @@ describe.runIf(hasDatabase)("guided sales", () => {
       1,
     );
   }, 30000);
+  it("offers only the two read-only native actions on the existing UAT OAuth path and fails closed", async () => {
+    useNativeOAuth();
+    const names = ["plan_campaign", "check_job_sheet_status"];
+    for (const [capability, remaining] of [
+      ["agents.run", []],
+      ["agents.view", []],
+      ["contacts.view", ["check_job_sheet_status"]],
+      ["quotes.view", ["plan_campaign"]],
+    ] as const) {
+      const restricted = {
+        ...sales,
+        overrides: [{ profileId: salesId, capability, effect: "deny" as const }],
+      };
+      const advertised = (await rpc(restricted))
+        .map((t: { name: string }) => t.name)
+        .filter((name: string) => names.includes(name));
+      expect.soft(advertised).toEqual(remaining);
+    }
+    const listed = (await rpc(sales)).filter((t: { name: string }) => names.includes(t.name));
+    expect(listed.map((t: { name: string }) => t.name)).toEqual(names);
+    for (const tool of listed) {
+      expect(tool.annotations).toMatchObject({
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      });
+      expect(tool.inputSchema.additionalProperties).toBe(false);
+      expect(await rpc(sales, tool.name, { actor_id: salesId, send: true })).toEqual({
+        error: true,
+      });
+      expect(await rpc(sales, tool.name, {}, "personal")).toEqual({ error: true });
+    }
+    expect(
+      (await rpc(sales, undefined, {}, "personal")).some((x: { name: string }) =>
+        names.includes(x.name),
+      ),
+    ).toBe(false);
+    const cached = availableMcpTools().find((t) => t.definition.name === "plan_campaign")!;
+    vi.stubEnv("VERCEL_ENV", "preview");
+    expect((await rpc(sales)).some((x: { name: string }) => names.includes(x.name))).toBe(false);
+    const ctx = {
+      authorization: sales,
+      session: sales.session,
+      credential: { kind: "oauth" as const, clientId: "grok-uat" },
+      scopes: ["read" as const],
+      tokenName: "test",
+    };
+    expect((await executeMcpTool(cached, ctx, { campaign_id: campaignId })).result.isError).toBe(
+      true,
+    );
+    useNativeOAuth();
+    expect(
+      (await executeMcpTool(cached, { ...ctx, scopes: ["write"] }, { campaign_id: campaignId }))
+        .result.isError,
+    ).toBe(true);
+    expect(
+      (
+        await executeMcpTool(
+          cached,
+          { ...ctx, credential: { kind: "personal", tokenId: "personal-test" } },
+          {},
+        )
+      ).result.isError,
+    ).toBe(true);
+  });
+  it("asks for the right webinar, scopes choices, and returns only copy and eligible totals in Grok", async () => {
+    useNativeOAuth();
+    const extra = randomUUID();
+    const outsider = context(otherId, "sales");
+    await db().query(
+      "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone)values($1,$2,'Second session','2099-06-10T17:00:00Z','2099-06-10T18:00:00Z','Asia/Singapore')",
+      [extra, campaignId],
+    );
+    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No external calls"));
+    try {
+      const options = await rpc(sales, "plan_campaign", { campaign_name: "Launch" });
+      expect(options.status).toBe("choose_session");
+      expect(options.choices).toHaveLength(2);
+      const wrongDate = await rpc(sales, "plan_campaign", {
+        campaign_name: "Launch",
+        session: "1 Jun 2099",
+      });
+      expect.soft(wrongDate.status).toBe("unavailable");
+      const exact = await rpc(sales, "plan_campaign", {
+        campaign_name: "Launch",
+        session: "2099-06-11",
+      });
+      expect.soft(exact.session).toBe("Second session");
+      expect(options.steps).toBeUndefined();
+      const hidden = await rpc(outsider, "plan_campaign", { campaign_name: "Launch" });
+      expect(JSON.stringify(hidden)).not.toMatch(/Launch|Second session/);
+      const plan = await rpc(sales, "plan_campaign", {
+        campaign_name: "launch",
+        session: "Second session",
+      });
+      expect(plan.status).toBe("preview");
+      expect(plan.steps.map((s: { purpose: string }) => s.purpose)).toEqual([
+        "invitation",
+        "logistics",
+      ]);
+      expect(plan.steps[0].email_body).toContain("[registration link]");
+      expect(plan.steps[1].whatsapp_body).toContain("[joining link]");
+      expect(plan.steps[1].eligible).toEqual({ email: 0, whatsapp: 0 });
+      expect(plan).toMatchObject({ read_only: true, sent: false, saved: false, scheduled: false });
+      expect(JSON.stringify(plan)).not.toMatch(
+        /@example|href|member_id|Private decision reference/,
+      );
+      expect(
+        (await rpc(sales, "plan_campaign", { campaign_id: campaignId, session_id: sessionId }))
+          .status,
+      ).toBe("blocked");
+      expect(
+        (await rpc(sales, "plan_campaign", { campaign_id: campaignId, session_id: randomUUID() }))
+          .status,
+      ).toBe("unavailable");
+      expect(await rpc(sales, "plan_campaign", { session_id: extra })).toEqual({ error: true });
+      expect(
+        await rpc(sales, "plan_campaign", {
+          session_id: extra,
+          campaign_id: campaignId,
+          channels: ["email"],
+          send: true,
+        }),
+      ).toEqual({ error: true });
+      expect(network).not.toHaveBeenCalled();
+      expect(JSON.stringify(receipts)).not.toMatch(/Second session|registration link|test-oauth/);
+      try {
+        await db().query(
+          "update campaign_pilot_access set expires_at=now()-interval '1 hour' where profile_id=$1",
+          [salesId],
+        );
+        expect(
+          (await rpc(sales, "plan_campaign", { campaign_id: campaignId, session_id: extra }))
+            .status,
+        ).toBe("unavailable");
+      } finally {
+        await db().query(
+          "update campaign_pilot_access set expires_at=now()+interval '1 day' where profile_id=$1",
+          [salesId],
+        );
+      }
+    } finally {
+      network.mockRestore();
+      await db().query("delete from campaign_sessions where id=$1", [extra]);
+    }
+  });
+  it("reads a fresh handoff by reference in chat without revealing private evidence or creating another sheet", async () => {
+    useNativeOAuth();
+    const d = await saveSalesQuote(sales, await proposal());
+    const id = d.id;
+    const number = (await db().query("select number from quotes where id=$1", [id])).rows[0].number;
+    const draft = await rpc(sales, "check_job_sheet_status", { quote_number: number });
+    expect(draft).toMatchObject({
+      quote_number: number,
+      quote_status: "draft",
+      status: "Manager approval needed",
+      job_sheet: null,
+      read_only: true,
+    });
+    expect(draft.next_action).toBeTruthy();
+    expect(
+      (await rpc(context(otherId, "sales"), "check_job_sheet_status", { quote_id: id })).status,
+    ).toBe("unavailable");
+    expect(
+      await rpc(sales, "check_job_sheet_status", { quote_number: number, quote_id: id }),
+    ).toEqual({ error: true });
+    await issue(id);
+    expect((await rpc(sales, "check_job_sheet_status", { quote_id: id })).status).toBe(
+      "Client acceptance needed",
+    );
+    const accepted = await acceptQuoteCommand(accounting, {
+      id,
+      acceptanceEvidence: { reference: "Private decision reference" },
+    });
+    const sheet = accepted.jobSheet;
+    const status = await rpc(sales, "check_job_sheet_status", { job_number: sheet.number });
+    expect(status).toMatchObject({
+      quote_status: "accepted",
+      job_sheet: { number: sheet.number, status: "accounting_review" },
+    });
+    expect(status.checks.find((c: { label: string }) => c.label === "PO or exception").ok).toBe(
+      false,
+    );
+    expect(JSON.stringify(status)).not.toMatch(
+      /Private decision reference|href|accounting_owner|snapshot|billing_instructions|accepted_by/,
+    );
+    const portion = (
+      await db().query("select id from job_sheet_portions where job_sheet_id=$1 limit 1", [
+        sheet.id,
+      ])
+    ).rows[0].id;
+    const denyBilling = (resourceType: string, resourceId: string) => ({
+      ...sales,
+      overrides: [
+        {
+          profileId: salesId,
+          capability: "job_sheets.view" as const,
+          effect: "deny" as const,
+          resourceType,
+          resourceId,
+        },
+      ],
+    });
+    const noPortion = denyBilling("job_sheet_portion", portion);
+    const noSheet = denyBilling("job_sheet", sheet.id);
+    const hiddenNumber = await rpc(noSheet, "check_job_sheet_status", { job_number: sheet.number });
+    const absentNumber = await rpc(noSheet, "check_job_sheet_status", {
+      job_number: "JS-UNAVAILABLE",
+    });
+    expect.soft(hiddenNumber).toEqual(absentNumber);
+    for (const name of ["get_sales_handoff", "check_job_sheet_status"]) {
+      const restricted = await rpc(noPortion, name, { quote_id: id });
+      expect.soft(restricted).toEqual({ error: true });
+    }
+    expect.soft(await rpc(noPortion, "get_job_sheet", { id: sheet.id })).toEqual({ error: true });
+    await db().query(
+      "update job_sheets set status='accepted',accounting_owner=$2,po_number='demo',special_billing_instructions='Private billing text',locked_at=now(),accepted_at=now(),accepted_by=$2 where id=$1",
+      [sheet.id, accountingId],
+    );
+    await db().query(
+      "update job_sheet_portions set target_invoice_date=null where job_sheet_id=$1",
+      [sheet.id],
+    );
+    const incomplete = await rpc(sales, "check_job_sheet_status", { quote_id: id });
+    expect.soft(incomplete.status).toBe("Accounting accepted · reconciliation needed");
+    expect.soft(incomplete.next_action).toMatch(/invoice date/i);
+    expect(incomplete.job_sheet?.status).toBe("accepted");
+    await db().query("update job_sheets set accounting_owner=null where id=$1", [sheet.id]);
+    const unassigned = await rpc(sales, "check_job_sheet_status", { job_number: sheet.number });
+    expect(unassigned.status).toBe("Accounting accepted · reconciliation needed");
+    expect(unassigned.next_action).toMatch(/accounting owner/i);
+    expect(JSON.stringify(incomplete)).not.toContain("Private billing text");
+    const currentLead = (await db().query("select lead_id from quotes where id=$1", [id])).rows[0]
+      .lead_id;
+    await db().query("update leads set assigned_to=$1 where id=$2", [otherId, currentLead]);
+    expect((await rpc(sales, "check_job_sheet_status", { quote_number: number })).status).toBe(
+      "unavailable",
+    );
+    const outside = await rpc(context(otherId, "sales"), "check_job_sheet_status", {
+      job_number: sheet.number,
+    });
+    expect(outside.status).toBe("unavailable");
+    expect((await db().query("select id from job_sheets where quote_id=$1", [id])).rowCount).toBe(
+      1,
+    );
+    expect(
+      receipts.some(
+        (r) =>
+          r.credential.kind === "oauth" && r.tool === "check_job_sheet_status" && r.status === "ok",
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(receipts)).not.toContain("Private decision reference");
+  });
 });
