@@ -1,3 +1,14 @@
+import {
+  saveSalesQuote,
+  getSalesReview,
+  getSalesHandoff,
+} from "@/server/commands/sales-quote.server";
+import {
+  requestQuoteApprovalCommand,
+  decideQuoteSendCommand,
+  issueQuoteCommand,
+  acceptQuoteCommand,
+} from "@/server/commands/quote-lifecycle.server";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool, type PoolClient, types as pgTypes } from "pg";
@@ -200,5 +211,160 @@ describe.runIf(hasDatabase)("guided sales", () => {
     await expect(getSalesWorkspace(sales, { briefId: b.id })).rejects.toThrow();
     await expect(saveBrief(sales, input)).rejects.toThrow();
     expect((await getSalesWorkspace(context(otherId, "sales"), { leadId })).brief?.version).toBe(2);
+  });
+  const manager = context(managerId, "manager"),
+    issuer = context(actorId, "admin"),
+    accounting = context(accountingId, "accounting");
+  async function proposal(leadId?: string) {
+    const ownerLead = leadId ?? (await makeLead());
+    const brief = await saveBrief(sales, {
+      leadId: ownerLead,
+      scope,
+      version: 0,
+      receiptId: randomUUID(),
+    });
+    const templateId = (
+      await db().query(
+        "select id from quote_templates where active and business_unit='fimmick' limit 1",
+      )
+    ).rows[0].id as string;
+    return {
+      briefId: brief.id,
+      version: 1,
+      templateId,
+      prices: [{ rateId: null, unitPrice: 1100, discount: 10, reason: "Pilot package" }],
+      paymentTerms: "30 days",
+      validUntil: "2099-10-01",
+      overBudget: false,
+      receiptId: randomUUID(),
+    };
+  }
+  async function route(id: string, decision: "approved" | "rejected" = "approved") {
+    const review = await requestQuoteApprovalCommand(sales, { id });
+    expect(review.assigned_to).toBe(managerId);
+    expect((await requestQuoteApprovalCommand(sales, { id })).id).toBe(review.id);
+    return decideQuoteSendCommand(manager, {
+      id,
+      decision,
+      approvalId: review.id,
+      expectedVersion: review.row_version,
+      notes: "Decision on pilot",
+    });
+  }
+  async function issue(id: string) {
+    await route(id);
+    return issueQuoteCommand(issuer, { id });
+  }
+  it("computes net prices, validates currency, reasons, overages and keeps internal notes private", async () => {
+    const proposalInput = await proposal();
+    const rateId = (
+      await db().query(
+        "insert into pricing_templates(service,currency,unit_price) values('Creative','USD',500) returning id",
+      )
+    ).rows[0].id;
+    const p = proposalInput.prices[0];
+    for (const invalid of [
+      { ...p, reason: " " },
+      { ...p, rateId },
+      { ...p, unitPrice: 2000 },
+      { ...p, unitPrice: null },
+    ])
+      await expect(
+        saveSalesQuote(sales, { ...proposalInput, prices: [invalid] } as typeof proposalInput),
+      ).rejects.toThrow();
+    const d = await saveSalesQuote(sales, proposalInput);
+    expect(d.total).toBe(1980);
+    expect(await saveSalesQuote(sales, proposalInput)).toEqual(d);
+    await expect(
+      requestQuoteApprovalCommand(sales, { id: d.id, assignedTo: salesId }),
+    ).rejects.toThrow();
+    await route(d.id);
+    const details = await getSalesReview(manager, d.id);
+    expect(JSON.stringify(details)).toContain("Pilot package");
+    await expect(getSalesReview(context(otherId, "sales"), d.id)).rejects.toThrow();
+    const issued = await issueQuoteCommand(issuer, { id: d.id });
+    expect(JSON.stringify(issued.version.snapshot)).not.toContain("Pilot package");
+  });
+  it("blocks stale scope at review, allows rejection and creates a linked replacement", async () => {
+    const input = await proposal();
+    const d = await saveSalesQuote(sales, input);
+    const a = await requestQuoteApprovalCommand(sales, { id: d.id });
+    await saveBrief(sales, {
+      briefId: input.briefId,
+      version: 1,
+      scope: { ...scope, timeline: "1 week" },
+      receiptId: randomUUID(),
+    });
+    await expect(
+      decideQuoteSendCommand(manager, {
+        id: d.id,
+        approvalId: a.id,
+        decision: "approved",
+        expectedVersion: a.row_version,
+      }),
+    ).rejects.toThrow();
+    await route(d.id, "rejected");
+    const replacement = await saveSalesQuote(sales, {
+      ...input,
+      version: 2,
+      previousId: d.id,
+      receiptId: randomUUID(),
+    });
+    expect(replacement.id).not.toBe(d.id);
+    await route(replacement.id);
+  });
+  it("keeps an issued original eligible until a replacement is issued", async () => {
+    const input = await proposal();
+    const original = await saveSalesQuote(sales, input);
+    const first = await issue(original.id);
+    const revision = await saveSalesQuote(sales, {
+      ...input,
+      previousId: first.quote.id,
+      receiptId: randomUUID(),
+    });
+    await issue(revision.id);
+    await expect(
+      acceptQuoteCommand(accounting, {
+        id: original.id,
+        acceptanceEvidence: { reference: "test" },
+      }),
+    ).rejects.toThrow(/superseded/i);
+  });
+  it("acceptance of v1 blocks v2 issue and yields one job for the qualified webinar lead", async () => {
+    const lead = await qualifyConsultation(sales, {
+      sessionId,
+      memberId,
+      company: "Similar Studio",
+      enquiry: "Requested call",
+    });
+    const input = await proposal(lead.id);
+    const d = await saveSalesQuote(sales, input);
+    await issue(d.id);
+    const revision = await saveSalesQuote(sales, {
+      ...input,
+      previousId: d.id,
+      receiptId: randomUUID(),
+    });
+    await route(revision.id);
+    await expect(
+      acceptQuoteCommand(accounting, { id: d.id, acceptanceEvidence: { reference: " " } }),
+    ).rejects.toThrow();
+    const acceptance = { id: d.id, acceptanceEvidence: { reference: "UAT signed copy" } };
+    const accepted = await acceptQuoteCommand(accounting, acceptance);
+    expect((await acceptQuoteCommand(accounting, acceptance)).jobSheet.id).toBe(
+      accepted.jobSheet.id,
+    );
+    await expect(issueQuoteCommand(issuer, { id: revision.id })).rejects.toThrow(/change order/i);
+    const handoff = await getSalesHandoff(sales, d.id);
+    expect(handoff.sheet?.id).toBe(accepted.jobSheet.id);
+    expect(handoff.blockers).toContain("PO or exception reason");
+    await expect(getSalesHandoff(context(otherId, "sales"), d.id)).rejects.toThrow();
+    expect(
+      (
+        await db().query("select count(*)::int n from job_sheets where quote_id=any($1::uuid[])", [
+          [d.id, revision.id],
+        ])
+      ).rows[0].n,
+    ).toBe(1);
   });
 });

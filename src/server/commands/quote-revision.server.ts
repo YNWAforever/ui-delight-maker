@@ -13,7 +13,7 @@ import { getBusinessUnitQuoteTemplate } from "@/server/repositories/quote-templa
 import { createQuoteVersion } from "@/server/repositories/quote-versions";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 
-type LockedQuote = Quote & { account_owner: string | null };
+type LockedQuote = Quote & { account_owner: string | null; sales_brief_id?: string | null };
 type ProfileState = { role: UserRole; status: string };
 type OverrideRow = {
   profile_id: string;
@@ -100,6 +100,8 @@ export async function updateQuoteCommercial(
 ): Promise<Quote> {
   return transaction(async (db) => {
     const current = await lockQuoteAndAuthorize(db, context, input.id, ["quotes.update"]);
+    if (current.sales_brief_id)
+      throw new OperationError("INVALID_STATE", "Edit pricing and scope through the sales brief.");
     if (current.status !== "draft" && current.status !== "revised") {
       throw new OperationError("INVALID_STATE", "Quote commercial content is locked");
     }
@@ -135,6 +137,8 @@ export async function createQuoteRevisionInTransaction(
     "quotes.update",
     "quotes.create",
   ]);
+  if (parent.sales_brief_id)
+    throw new OperationError("INVALID_STATE", "Use the sales brief to review this revision.");
   const currentVersionId =
     parent.status === "accepted"
       ? parent.accepted_version_id
