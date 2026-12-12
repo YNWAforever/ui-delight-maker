@@ -246,7 +246,9 @@ import { describe, expect, it } from "vitest";
 // Lead writes: +1 for the assignee check in leads.ts authorizeLeadLinks (assigned_to must be a
 // profile the caller may target); linked parents reuse authorizeDomainLinks.
 // Draft review evidence adds an approvals.view guard for reads outside the authorized claim path.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 248;
+// Campaign Planner adds seven webinar guards and five outreach guards, plus one
+// import in each module. Resource-specific authorization still runs in the services.
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 262;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {
