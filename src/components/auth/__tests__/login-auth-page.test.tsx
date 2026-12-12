@@ -27,6 +27,8 @@ import { LoginAuthPage } from "../login-auth-page";
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
+  window.history.replaceState({}, "", "/");
 });
 
 describe("LoginAuthPage", () => {
@@ -119,6 +121,22 @@ describe("LoginAuthPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Use a different account" }));
     expect(screen.getByText("Auth view: sign-in")).toBeTruthy();
+  });
+
+  it("forwards the original signed query and explains how to restart an expired request", async () => {
+    const signed = "client_id=app&state=one%2Btwo&sig=abc%3D";
+    window.history.replaceState({}, "", "/login?" + signed);
+    const request = vi.fn().mockResolvedValue(new Response(null, { status: 400 }));
+    vi.stubGlobal("fetch", request);
+    render(<LoginAuthPage accessState="active" />);
+    expect(request).toHaveBeenCalledWith(
+      "/api/oauth/continue",
+      expect.objectContaining({
+        body: JSON.stringify({ oauth_query: signed }),
+      }),
+    );
+    expect((await screen.findByRole("alert")).textContent).toMatch(/start.*again/i);
+    expect(screen.queryByText("Auth view: sign-in")).toBeNull();
   });
 
   it("gives the public skip link one focusable main target", () => {
