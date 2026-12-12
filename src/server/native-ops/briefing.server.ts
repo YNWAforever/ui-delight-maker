@@ -60,7 +60,11 @@ export async function getBriefing(
         .slice(start, start + 5)
         .map(({ key, created, ...item }) => ({ ...item, reference: refFor(actor, key) })),
       ...(input.reference && !rows.length
-        ? { notice: "This item is no longer available. Refresh your briefing." }
+        ? {
+            notice: unavailable.length
+              ? "Could not verify this item. Refresh your briefing."
+              : "This item is no longer available. Refresh your briefing.",
+          }
         : {}),
     };
   });

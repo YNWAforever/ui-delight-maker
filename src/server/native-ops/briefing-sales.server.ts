@@ -10,7 +10,8 @@ import { renewalFindings } from "./renewal.server";
 import {
   allowedLead,
   visible,
-  label,
+  displayRef,
+  eligibleLeadIds,
   stamp,
   leadColumns,
   leadScope,
@@ -34,7 +35,7 @@ export const renewals: Reader = async (ctx, day, db) => {
         priority: overdue ? 1 : 4,
         created: stamp(f.observed),
         due: inactive ? null : f.renewalDate,
-        label: label(f.label, "Engagement"),
+        label: displayRef(ctx, "Engagement", f.subjectId),
         reason: inactive
           ? "No recorded contact for 30 days"
           : overdue
@@ -57,12 +58,11 @@ type Approval = {
   quote: string | null;
   lead: string | null;
   run: string | null;
-  title: string | null;
   kind: string;
   requester: string | null;
 };
 const quoteLabel = (value: string | null, fallback: string) =>
-  value && /^Q[0-9A-Z-]{1,64}$/i.test(value) ? value : label(value, fallback);
+  value && /^Q[0-9]{5,16}(?:-[0-9a-z]{1,12})?$/i.test(value) ? value : fallback;
 const roleName = (role: string | null) =>
   ({
     sales: "Sales",
@@ -74,18 +74,25 @@ const roleName = (role: string | null) =>
 
 export const commercial: Reader = async (ctx, day, db) => {
   const id = ctx.actor.profileId;
-  const quotes =
+  const candidates =
     salesEnabled() && can(ctx, "quotes.view") ? await ownedQuotes(ctx, undefined, db) : [];
+  const allowedLinks = await eligibleLeadIds(
+    ctx,
+    db,
+    candidates.flatMap((q) => (q.lead_id ? [q.lead_id] : [])),
+  );
+  const quotes = candidates.filter((q) => !q.lead_id || allowedLinks.has(q.lead_id));
   const quoteMap = new Map(quotes.map((q) => [q.id, q]));
   const approvals = can(ctx, "approvals.view")
     ? await query<Approval & LeadLinks>(
         `
  select a.id,a.status,a.created_at created,a.assigned_to reviewer,p.role,a.approval_type kind,
- coalesce(a.requested_by_profile_id,a.requested_by) requester,
+ coalesce(a.requested_by_profile_id,proposal.requested_by_profile_id,r.created_by,a.requested_by) requester,
  case when a.approval_type='quote_send' then a.context_data->>'quote_id' when r.subject_type='quote' then r.subject_id::text end quote,
- l.id lead,r.id run,l.company_name title,${leadColumns}
+ l.id lead,r.id run,${leadColumns}
  from human_approvals a left join profiles p on a.assigned_to=p.id and p.status='active'
  left join agent_runs r on r.id=a.agent_run_id
+ left join governed_reply_dispatches gd on gd.agent_run_id=r.id left join human_approvals proposal on proposal.id=gd.proposal_id
  left join leads l on (r.subject_type='lead' and r.subject_id=l.id) or
  (r.id is null and a.approval_type='agent_action' and a.context_data->>'lead_id'=l.id::text)
  ${ownedLeadLinks}
@@ -103,6 +110,13 @@ export const commercial: Reader = async (ctx, day, db) => {
     const q = a.quote ? quoteMap.get(a.quote) : null;
     if (!q && (!a.lead || !allowedLead(ctx, a, a.lead))) continue;
     if (a.quote && !q) continue;
+    if (
+      a.reviewer !== id &&
+      a.requester !== id &&
+      !(q && a.kind === "quote_send" && q.status === "pending_approval")
+    )
+      continue;
+    if (a.status === "escalated" && a.requester !== id && !q) continue;
     if (a.run && !visible(ctx, "agent_run", a.run)) continue;
     if (!permitted(ctx, "human_approval", a.id, a.reviewer ?? id)) continue;
     if (
@@ -124,7 +138,7 @@ export const commercial: Reader = async (ctx, day, db) => {
     results.push({
       key: family ? "quote:" + family + ":review" : "review:" + a.id,
       kind: "review",
-      label: quoteLabel(q?.number ?? a.title, "Review"),
+      label: quoteLabel(q?.number ?? null, displayRef(ctx, "Review", a.id)),
       group: mine ? "my_actions" : "waiting_on_others",
       reason: requested ? "Changes requested" : late ? "Review overdue" : "Pending review",
       priority: late ? 1 : 2,
@@ -151,7 +165,7 @@ export const commercial: Reader = async (ctx, day, db) => {
       owner: "You",
       created: stamp(q.updated_at),
       due: null,
-      label: quoteLabel(q.number, "Quote " + q.id.slice(0, 8)),
+      label: quoteLabel(q.number, displayRef(ctx, "Quote", q.id)),
     };
     if (q.guided && (q.status === "draft" || q.status === "revised")) {
       if (!can(ctx, "approvals.view")) continue;
@@ -183,7 +197,7 @@ export const commercial: Reader = async (ctx, day, db) => {
           key: "quote:" + family + ":handoff",
           kind: "handoff",
           reason: plan.title,
-          next: plan.next,
+          next: "Check the handoff with Accounting before proceeding.",
         });
         families.add(family);
       } catch (error) {

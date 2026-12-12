@@ -836,6 +836,44 @@ describe.runIf(hasDatabase)("guided sales", () => {
       sheet,
     ]);
     expect((await get()).checks.find((c) => c.label === "Billing allocation")?.ok).toBe(false);
+    const { commercial } = await import("../../native-ops/briefing-sales.server");
+    const items = await commercial(
+      sales,
+      {
+        date: "2026-12-13",
+        since: "2026-12-11",
+        zone: "Asia/Hong_Kong",
+        now: new Date().toISOString(),
+      },
+      db(),
+    );
+    const check = items.find((row) => row.kind === "handoff" && row.key.includes(input.briefId));
+    expect.soft(check).toBeDefined();
+    expect.soft(check?.next).not.toMatch(/HKD|USD|\d+\.\d+/);
+    const account = randomUUID(),
+      person = randomUUID(),
+      otherQuote = randomUUID();
+    await db().query("insert into accounts(id,name,account_owner)values($1,'Hidden customer',$2)", [
+      account,
+      otherId,
+    ]);
+    await db().query(
+      "insert into account_contacts(id,account_id,name)values($1,$2,'Hidden person')",
+      [person, account],
+    );
+    try {
+      await db().query(
+        "insert into quotes(id,contact_id,created_by,lead_id,status,currency) values($1,$2,$3,$4,'draft','HKD')",
+        [otherQuote, person, salesId, originalQuote.lead_id],
+      );
+      expect
+        .soft((await workChoices(sales, "handoff")).some((row) => row.id === otherQuote))
+        .toBe(false);
+    } finally {
+      await db().query("delete from quotes where id=$1", [otherQuote]);
+      await db().query("delete from account_contacts where id=$1", [person]);
+      await db().query("delete from accounts where id=$1", [account]);
+    }
     await db().query("update job_sheets set sales_owner=$1 where id=$2", [otherId, sheet]);
     expect(JSON.stringify(await get())).not.toContain(sheet);
     const lead = (await db().query("select lead_id from quotes where id=$1", [id])).rows[0].lead_id;
@@ -1133,7 +1171,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         [actor, lead],
       );
       await db().query(
-        "insert into tasks(id,title,description,assigned_to,lead_id,due_date) values($1,'Oldest callback','NEVER RETURN THIS',$2,$3,current_date-6)",
+        "insert into tasks(id,title,description,assigned_to,lead_id,due_date) values($1,'Private discount rationale HKD 4,500','NEVER RETURN THIS',$2,$3,current_date-6)",
         [urgent, actor, lead],
       );
       const first = await invoke();
@@ -1171,7 +1209,20 @@ describe.runIf(hasDatabase)("guided sales", () => {
         reason: "Overdue task",
       });
       expect(JSON.stringify(first)).not.toContain("NEVER RETURN THIS");
+      expect.soft(JSON.stringify(first)).not.toMatch(/discount rationale|4,500/i);
       const ref = first.items[0].reference;
+      const { getBriefing } = await import("../../native-ops/briefing.server");
+      const unverified = await getBriefing(
+        allowed,
+        { reference: ref },
+        {
+          tasks: async () => {
+            throw Error("read failed");
+          },
+        },
+      );
+      expect.soft(unverified.notice).toMatch(/could not verify/i);
+      expect.soft(unverified.partial).toBe(true);
       expect((await invoke({ reference: ref })).items[0].reference).toBe(ref);
       expect((await rpc(sales, tool, { reference: ref })).items).toEqual([]);
       const next = await invoke({ page: 2 });
@@ -1213,7 +1264,21 @@ describe.runIf(hasDatabase)("guided sales", () => {
         "insert into leads(id,company_name,status,assigned_to)values($1,'Scoped quote','new',$2)",
         [lead, actor],
       );
-      expect((await get()).items[0].reason).toBe("No recorded next step");
+      const first = await get();
+      expect(first.items[0].reason).toBe("No recorded next step");
+      expect.soft(JSON.stringify(first)).not.toContain("Scoped quote");
+      const peer = randomUUID();
+      await db().query(
+        "insert into human_approvals(id,approval_type,requested_by,requested_by_profile_id,assigned_to,status,context_data)values($1,'agent_action',$2,$2,$3,'pending',$4)",
+        [peer, otherId, managerId, { action: "propose_agent_dispatch", lead_id: lead }],
+      );
+      try {
+        expect.soft((await get()).items.map((r) => r.kind)).toEqual(["lead"]);
+        await db().query("update human_approvals set status='escalated' where id=$1", [peer]);
+        expect.soft((await get()).items.map((r) => r.kind)).toEqual(["lead"]);
+      } finally {
+        await db().query("delete from human_approvals where id=$1", [peer]);
+      }
       await db().query("insert into sales_briefs(id,lead_id,created_by) values($1,$2,$3)", [
         brief,
         lead,
@@ -1304,7 +1369,28 @@ describe.runIf(hasDatabase)("guided sales", () => {
         [another, campaignId, memberId],
       );
       expect(await get()).toMatchObject([{ reason: "1 consultation request awaiting follow-up" }]);
-      expect(JSON.stringify(await get())).not.toMatch(/Pilot guest|@example/);
+      expect.soft(JSON.stringify(await get())).not.toMatch(/Pilot guest|@example|Launch/);
+      const linked = randomUUID();
+      await conn.query(
+        "insert into leads(id,company_name,assigned_to,status) values($1,'Moved',$2,'new')",
+        [linked, otherId],
+      );
+      await conn.query("delete from sales_consultation_leads where member_id=$1", [memberId]);
+      await conn.query(
+        "insert into sales_consultation_leads(member_id,session_id,lead_id,created_by) values($1,$2,$3,$4)",
+        [memberId, sessionId, linked, salesId],
+      );
+      expect.soft(await get()).toEqual([]);
+      await conn.query("delete from sales_consultation_leads where member_id=$1", [memberId]);
+      await conn.query(
+        "update campaign_participation set registration='unknown',attendance='unknown' where member_id=$1",
+        [memberId],
+      );
+      expect.soft(await get()).toEqual([]);
+      await conn.query(
+        "update campaign_participation set registration='registered',attendance='attended' where member_id=$1",
+        [memberId],
+      );
       await conn.query(
         "update campaign_participation set registration='cancelled' where session_id=$1",
         [another],
@@ -1336,6 +1422,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const flags = await renewals(sales, day, conn);
       expect(flags.some((x) => x.kind === "renewal" && x.priority === 1)).toBe(true);
       expect(flags.some((x) => x.kind === "inactivity" && x.priority === 4)).toBe(true);
+      const parent = randomUUID();
+      await conn.query("insert into accounts(id,name,account_owner) values($1,'Account',$2)", [
+        parent,
+        otherId,
+      ]);
+      await conn.query("update clients set account_id=$1 where id=$2", [parent, client]);
+      expect.soft(await renewals(sales, day, conn)).toEqual([]);
       await conn.query("update clients set account_owner=$1 where id=$2", [otherId, client]);
       expect(JSON.stringify(await renewals(sales, day, conn))).not.toContain("Renewal client");
     } finally {

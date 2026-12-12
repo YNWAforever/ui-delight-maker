@@ -40,14 +40,8 @@ export function refFor(owner: string, key: string) {
     .digest("hex")
     .slice(0, 24);
 }
-export function label(value: string | null, fallback: string) {
-  return (
-    (value ?? "")
-      .replace(/[\r\n\t]+/g, " ")
-      .replace(/https?:\/\/\S+|\S+@\S+|\+?\d[\d ()-]{7,}\d/gi, "[redacted]")
-      .trim()
-      .slice(0, 96) || fallback
-  );
+export function displayRef(ctx: RequestAuthorization, kind: string, id: string) {
+  return kind + " · " + refFor(ctx.actor.profileId, id).slice(0, 6).toUpperCase();
 }
 export const stamp = (value: string | Date) => new Date(value).toISOString();
 export const ownedLeadLinks = `
@@ -82,4 +76,13 @@ export function allowedLead(ctx: RequestAuthorization, row: LeadLinks, id: strin
     (!row.member || visible(ctx, "campaign_member", row.member)) &&
     (!row.member_campaign || visible(ctx, "campaign", row.member_campaign))
   );
+}
+export async function eligibleLeadIds(ctx: RequestAuthorization, db: Queryable, ids: string[]) {
+  if (!ids.length) return new Set<string>();
+  const rows = await db.query<LeadLinks & { id: string }>(
+    `select l.id,${leadColumns} from leads l ${ownedLeadLinks}
+  where l.assigned_to=$1 and l.id=any($2::uuid[]) and ${leadScope}`,
+    [ctx.actor.profileId, ids],
+  );
+  return new Set(rows.rows.filter((row) => allowedLead(ctx, row, row.id)).map((row) => row.id));
 }

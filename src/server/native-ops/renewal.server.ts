@@ -20,6 +20,7 @@ export async function renewalFindings(
     id: string;
     client_id: string;
     client_owner: string | null;
+    account_id: string | null;
     name: string;
     today: string;
     updated_at: string;
@@ -28,10 +29,10 @@ export async function renewalFindings(
     renewal_date: string | null;
     prior: string[];
   }>(
-    `select e.id,e.client_id,c.account_owner client_owner,c.company_name as name,coalesce($2::date,current_date)::text today,e.updated_at,
+    `select e.id,e.client_id,c.account_owner client_owner,c.account_id,c.company_name as name,coalesce($2::date,current_date)::text today,e.updated_at,
  e.start_date::text,e.last_touch_at::text,e.renewal_date::text,
  array(select n.dedupe_key from notifications n where n.user_id=$1 and n.object_type='engagement' and n.object_id=e.id and n.type in ('renewal_window','stale_touchpoint')) prior
- from engagements e join clients c on c.id=e.client_id where e.owner=$1 and e.status='active'`,
+ from engagements e join clients c on c.id=e.client_id left join accounts a on a.id=c.account_id where e.owner=$1 and e.status='active' and (c.account_id is null or a.account_owner=$1)`,
     [owner, localDate ?? null],
     db,
   );
@@ -40,6 +41,7 @@ export async function renewalFindings(
     if (
       !permitted(ctx, "engagement", e.id, owner) ||
       e.client_owner !== owner ||
+      (e.account_id && !permitted(ctx, "account", e.account_id, owner)) ||
       !permitted(ctx, "client", e.client_id, e.client_owner)
     )
       continue;

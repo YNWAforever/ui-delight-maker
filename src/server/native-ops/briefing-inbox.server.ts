@@ -7,7 +7,8 @@ import {
   allowedLead,
   visible,
   stamp,
-  label,
+  displayRef,
+  eligibleLeadIds,
   ownedLeadLinks,
   leadColumns,
   leadScope,
@@ -20,7 +21,6 @@ export const tasks: Reader = async (ctx, day, db) => {
   const rows = await query<
     LeadLinks & {
       id: string;
-      title: string;
       created: string;
       due: string;
       lead_id: string | null;
@@ -36,7 +36,7 @@ export const tasks: Reader = async (ctx, day, db) => {
     }
   >(
     `
- select t.id,t.title,t.created_at created,t.due_date::date::text due,t.lead_id,t.account_id,t.client_id,t.contact_id,t.deal_id,t.project_id,
+ select t.id,t.created_at created,t.due_date::date::text due,t.lead_id,t.account_id,t.client_id,t.contact_id,t.deal_id,t.project_id,
  x.member_id is not null as callback,m.id mid,c.id campaign,array[cl.account_id,tc.account_id,d.account_id,p.account_id] accounts,${leadColumns}
  from tasks t left join leads l on t.lead_id=l.id ${ownedLeadLinks}
  left join clients cl on t.client_id=cl.id left join accounts a on a.id=t.account_id
@@ -81,7 +81,7 @@ export const tasks: Reader = async (ctx, day, db) => {
         priority: late ? 1 : 2,
         due: r.due,
         created: stamp(r.created),
-        label: label(r.title, "Follow-up task"),
+        label: displayRef(ctx, r.callback ? "Consultation callback" : "Follow-up task", r.id),
         reason: late ? "Overdue task" : "Task due today",
         next: "Review the task and record the outcome after completing it.",
         owner: "You",
@@ -93,10 +93,10 @@ export const tasks: Reader = async (ctx, day, db) => {
 export const leads: Reader = async (ctx, day, db) => {
   if (!can(ctx, "leads.view") || !can(ctx, "tasks.view")) return [];
   const rows = await query<
-    LeadLinks & { id: string; name: string; created: string; tasks: string[]; quotes: string[] }
+    LeadLinks & { id: string; created: string; tasks: string[]; quotes: string[] }
   >(
     `
- select l.id,l.company_name name,l.created_at created,${leadColumns},
+ select l.id,l.created_at created,${leadColumns},
  array(select t.id from tasks t where t.lead_id=l.id and t.assigned_to=$1 and t.status<>'done') tasks,
  array(select q.id from quotes q where q.lead_id=l.id and q.created_by=$1 and q.status not in ('expired','rejected')) quotes
  from leads l ${ownedLeadLinks} where l.assigned_to=$1 and l.status not in ('won','lost')
@@ -118,7 +118,7 @@ export const leads: Reader = async (ctx, day, db) => {
       priority: 3,
       due: null,
       created: stamp(r.created),
-      label: label(r.name, "Open enquiry"),
+      label: displayRef(ctx, "Open enquiry", r.id),
       reason: "No recorded next step",
       next: "Check the latest conversation and agree on a next step.",
       owner: "You",
@@ -129,27 +129,37 @@ export const consultations: Reader = async (ctx, day, db) => {
   if (!campaignPilotEnabled() || !can(ctx, "campaigns.view") || !can(ctx, "tasks.create"))
     return [];
   const rows = await query<{
+    linked: string | null;
     campaign: string;
-    name: string;
     mid: string;
     session: string;
     created: string;
   }>(
     `
- select distinct on (m.id) c.id campaign,c.name,m.id mid,s.id session,coalesce(p.registration_at,m.created_at) created
+ select distinct on (m.id) c.id campaign,link.lead_id linked,m.id mid,s.id session,coalesce(p.registration_at,m.created_at) created
  from campaign_participation p join campaign_sessions s on s.id=p.session_id and s.campaign_id=p.campaign_id
  join campaigns c on c.id=s.campaign_id join campaign_members m on m.id=p.member_id and m.campaign_id=c.id
  join campaign_private_people pp on pp.member_id=m.id and pp.campaign_id=c.id
+ left join sales_consultation_leads link on link.member_id=m.id
  join campaign_pilot_access grant_row on grant_row.profile_id=c.owner and grant_row.can_reconcile and grant_row.expires_at>now()
- where c.owner=$1 and coalesce(m.follow_up_owner,$1)=$1 and p.consultation and not p.unresolved and p.registration<>'cancelled'
+ where c.owner=$1 and coalesce(m.follow_up_owner,$1)=$1 and p.consultation and not p.unresolved and (p.registration='registered' or (p.registration='unknown' and p.attendance='attended'))
  and m.follow_up_status='not_started' and m.contact_id is null and m.account_id is null
  order by m.id,s.starts_at desc,s.id`,
     [ctx.actor.profileId],
     db,
   );
+  const allowedLinks = await eligibleLeadIds(
+    ctx,
+    db,
+    rows.flatMap((r) => (r.linked ? [r.linked] : [])),
+  );
   const groups = new Map<string, typeof rows>();
   for (const r of rows) {
-    if (!canPreview(ctx, "campaign", r.campaign) || !visible(ctx, "campaign_member", r.mid))
+    if (
+      (r.linked && !allowedLinks.has(r.linked)) ||
+      !canPreview(ctx, "campaign", r.campaign) ||
+      !visible(ctx, "campaign_member", r.mid)
+    )
       continue;
     const entries = groups.get(r.campaign) ?? [];
     entries.push(r);
@@ -162,7 +172,7 @@ export const consultations: Reader = async (ctx, day, db) => {
     group: "my_actions",
     due: null,
     created: items.map((x) => stamp(x.created)).sort()[0],
-    label: label(items[0].name, "Campaign"),
+    label: displayRef(ctx, "Consultations", id),
     reason:
       items.length +
       " consultation request" +
@@ -176,8 +186,13 @@ export const consultations: Reader = async (ctx, day, db) => {
 export const replies: Reader = async (ctx, day, db) => {
   if (!can(ctx, "leads.view") || !can(ctx, "approvals.view")) return [];
   const rows = await readyBriefingReplies(ctx, day, db);
+  const linked = await eligibleLeadIds(
+    ctx,
+    db,
+    rows.map((r) => r.leadId),
+  );
   return rows
-    .filter((r) => visible(ctx, "agent_run", r.runId) && visible(ctx, "lead", r.leadId))
+    .filter((r) => visible(ctx, "agent_run", r.runId) && linked.has(r.leadId))
     .map((r) => ({
       key: "reply:" + r.requestId + ":" + r.approvalId,
       kind: "reply",
@@ -186,7 +201,7 @@ export const replies: Reader = async (ctx, day, db) => {
       due: null,
       created: stamp(r.decidedAt),
       reply_run_id: r.runId,
-      label: label(r.companyName, "Approved reply"),
+      label: displayRef(ctx, "Approved reply", r.requestId),
       reason: "Human-approved reply available",
       next: "Retrieve the exact approved wording before copying. Delivery is separate.",
       owner: "You",

@@ -277,6 +277,29 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
         [recent.reviewId, open.reviewId],
       );
       expect(await read()).toHaveLength(1);
+      expect((await read()).map((x) => x.runId)).toEqual([recent.runId]);
+      const { replies } = await import("../../native-ops/briefing-inbox.server");
+      const account = randomUUID();
+      await db.client!.query(
+        "insert into accounts(id,name,account_owner)values($1,'Hidden customer',$2)",
+        [account, colleague],
+      );
+      await db.client!.query("update leads set account_id=$1 where id=$2", [
+        account,
+        recent.leadId,
+      ]);
+      const result = await replies(
+        caller.authorization,
+        {
+          date: "2026-12-14",
+          zone: "Asia/Singapore",
+          since: "2026-12-11",
+          now: "2026-12-14T04:00:00Z",
+        },
+        db.client!,
+      );
+      expect.soft(result).toEqual([]);
+      await db.client!.query("update leads set account_id=null where id=$1", [recent.leadId]);
       const reassigned = recent;
       await db.client!.query("update leads set assigned_to=$1 where id=$2", [
         colleague,
