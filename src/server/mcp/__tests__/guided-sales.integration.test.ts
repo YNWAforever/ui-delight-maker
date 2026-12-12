@@ -1311,6 +1311,25 @@ describe.runIf(hasDatabase)("guided sales", () => {
         "Q202699999-" + quote.slice(0, 6),
         quote,
       ]);
+      const deal = randomUUID();
+      await db().query("insert into deals(id,name,owner,lead_id)values($1,'Lead only',$2,$3)", [
+        deal,
+        actor,
+        lead,
+      ]);
+      try {
+        await db().query("update quotes set deal_id=$1 where id=$2", [deal, quote]);
+        const linked = (await get()).items[0];
+        expect.soft(linked?.label).toContain("Q202699999");
+        const result = await rpc(allowed, "get_client_360", { query: "Scoped quote" });
+        expect.soft(result.quotes).toHaveLength(1);
+        await db().query("update deals set lead_id=null where id=$1", [deal]);
+        const orphan = await rpc(allowed, "get_client_360", { query: "Scoped quote" });
+        expect.soft(orphan.quotes).toEqual([]);
+      } finally {
+        await db().query("update quotes set deal_id=null where id=$1", [quote]);
+        await db().query("delete from deals where id=$1", [deal]);
+      }
       expect.soft((await get()).items[0].label).toContain("Q202699999");
       expect((await get()).items).toMatchObject([
         { kind: "quote", group: "my_actions", reason: "No eligible manager assigned" },

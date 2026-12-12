@@ -48,8 +48,11 @@ export async function ownedQuotes(ctx: RequestAuthorization, id?: string, db?: Q
  left join account_contacts ac on ac.id=q.contact_id left join accounts ca on ca.id=ac.account_id
  left join leads l on l.id=q.lead_id left join clients c on c.id=q.client_id left join accounts a on a.id=q.account_id
  left join deals d on d.id=q.deal_id
- where (q.deal_id is null or (d.owner=$1 and d.account_id=coalesce(q.account_id,l.account_id,c.account_id) and
- (d.lead_id is null or d.lead_id=q.lead_id)))
+ where (q.deal_id is null or (d.owner=$1
+   and (d.lead_id is null or d.lead_id=q.lead_id)
+   and (d.account_id=coalesce(q.account_id,l.account_id,c.account_id)
+     or (d.account_id is null and coalesce(q.account_id,l.account_id,c.account_id) is null
+         and d.lead_id=q.lead_id))))
  and q.created_by=$1 and ($2::uuid is null or q.id=$2)
  and (q.lead_id is null or l.assigned_to=$1) and (q.client_id is null or c.account_owner=$1)
  and (q.account_id is null or a.account_owner=$1)
