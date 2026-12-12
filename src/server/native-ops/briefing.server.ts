@@ -31,6 +31,8 @@ export async function getBriefing(
     const unavailable: string[] = [];
     const candidates: Signal[] = [];
     for (const key of Object.keys(readers) as (keyof typeof readers)[]) {
+      // COMMIT releases this bounded set of savepoints. Reusing the name makes
+      // a rollback target only the latest reader, without a RELEASE round trip per source.
       await db.query("savepoint briefing_source");
       try {
         const rows = await (overrides[key] ?? readers[key])(ctx, day, db);
@@ -39,7 +41,6 @@ export async function getBriefing(
         await db.query("rollback to savepoint briefing_source");
         unavailable.push(key);
       }
-      await db.query("release savepoint briefing_source");
     }
     const all = rankBriefing(candidates);
     const rows = input.reference

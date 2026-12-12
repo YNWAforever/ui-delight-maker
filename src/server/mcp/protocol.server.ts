@@ -469,7 +469,15 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   };
 
   const server = createMcpServer(context);
-  const transport = new McpRequestTransport();
+  // The private briefing assembles six sources across a remote read-only transaction.
+  // Only an actually registered briefing gets this allowance. Clients cannot set it.
+  const briefing =
+    method === "tools/call" &&
+    isRecord(params) &&
+    mcpToolsForContext(context).some(
+      (tool) => tool.oauthReadOnly === "briefing" && tool.definition.name === params.name,
+    );
+  const transport = new McpRequestTransport(briefing ? 20_000 : undefined);
   const startedAt = Date.now();
   let response: JSONRPCMessage | null = null;
   let dispatchFailed = false;

@@ -1436,4 +1436,27 @@ describe.runIf(hasDatabase)("guided sales", () => {
       conn.release();
     }
   });
+  it("allows a slow verified briefing without extending the normal dispatch timeout", async () => {
+    useNativeOAuth();
+    const briefing = await import("../../native-ops/briefing.server");
+    const original = briefing.getBriefing;
+    const delayed = vi.spyOn(briefing, "getBriefing").mockImplementationOnce(async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, 5150));
+      return original(...args);
+    });
+    try {
+      expect((await rpc(sales, "get_daily_sales_briefing")).read_only).toBe(true);
+      expect(delayed).toHaveBeenCalledOnce();
+      const clock = vi.spyOn(globalThis, "setTimeout");
+      try {
+        await rpc(sales, "whoami");
+        expect(clock.mock.calls.some(([, ms]) => ms === 5000)).toBe(true);
+        expect(clock.mock.calls.some(([, ms]) => ms === 20000)).toBe(false);
+      } finally {
+        clock.mockRestore();
+      }
+    } finally {
+      delayed.mockRestore();
+    }
+  }, 30000);
 });

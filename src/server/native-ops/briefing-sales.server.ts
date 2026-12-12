@@ -3,7 +3,7 @@ import { AdminError } from "@/lib/admin/errors";
 import { localDay, type Signal } from "@/lib/sales-briefing";
 import { query } from "@/server/db/neon.server";
 import { salesEnabled } from "@/server/commands/sales-brief.server";
-import { eligibleReviewer } from "@/server/commands/sales-guard.server";
+import { missingReviewerSql } from "./checks.server";
 import { can, permitted } from "./access.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
 import { renewalFindings } from "./renewal.server";
@@ -154,6 +154,12 @@ export const commercial: Reader = async (ctx, day, db) => {
             : "Wait for the reviewer’s decision.",
     });
   }
+  const noManager = new Set(
+    can(ctx, "approvals.view") &&
+      quotes.some((q) => q.guided && (q.status === "draft" || q.status === "revised"))
+      ? (await query<{ id: string }>(missingReviewerSql, [id], db)).map((q) => q.id)
+      : [],
+  );
   for (const q of quotes) {
     const family = q.brief_id ?? q.id;
     if (families.has(family) || q.status === "expired" || q.status === "rejected") continue;
@@ -168,13 +174,7 @@ export const commercial: Reader = async (ctx, day, db) => {
       label: quoteLabel(q.number, displayRef(ctx, "Quote", q.id)),
     };
     if (q.guided && (q.status === "draft" || q.status === "revised")) {
-      if (!can(ctx, "approvals.view")) continue;
-      // A hidden request must never become an apparent missing-manager blocker.
-      const bound = await db.query(
-        "select 1 from human_approvals where status in ('pending','escalated') and superseded_by is null and approval_type='quote_send' and context_data->>'quote_id'=$1",
-        [q.id],
-      );
-      if (bound.rows.length || (await eligibleReviewer(db, id, q.id))) continue;
+      if (!noManager.has(q.id)) continue;
       results.push({
         ...common,
         key: "quote:" + family + ":routing",
