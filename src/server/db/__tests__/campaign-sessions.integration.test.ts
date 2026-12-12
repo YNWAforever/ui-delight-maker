@@ -1,3 +1,6 @@
+import { finalizeAttendance } from "@/server/imports/webinar.server";
+import { createImportService } from "@/server/imports/import-session.server";
+import { productionImportHandler } from "@/server/imports/import-actions.server";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
@@ -77,6 +80,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
   }, 60000);
   afterAll(async () => {
     if (!h.pool) return;
+    await h.pool.query("delete from import_sessions where actor_profile_id=$1", [owner]);
     await h.pool.query("delete from campaign_sessions where campaign_id=$1", [campaign]);
     await h.pool.query("delete from campaign_members where campaign_id=$1", [campaign]);
     await h.pool.query("delete from campaigns where id=$1", [campaign]);
@@ -91,4 +95,75 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
     });
     await expect(getParticipationSummary(ctx(randomUUID()), sid)).rejects.toThrow();
   });
+  it("imports registrants, reconciles reports and requires finalization", async () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    await h.pool!.query(
+      "insert into campaign_pilot_access values($1,true,true,now()+interval '1 day')",
+      [owner],
+    );
+    const service = createImportService({ handler: productionImportHandler });
+    async function load(mode: string, rows: string[]) {
+      const preview = await service.previewImport(ctx(), {
+        kind: "event",
+        campaignId: campaign,
+        sourceNamespace: "webinar:" + sid + ":" + mode,
+        csvText: ["registrant_id,email,status,source_at,consultation", ...rows].join("\n"),
+      });
+      const request = {
+        sessionId: preview.sessionId,
+        previewHash: preview.previewHash,
+        idempotencyKey: randomUUID(),
+      };
+      let result = await service.commitImport(ctx(), request);
+      while (result.state === "paused") result = await service.resumeImport(ctx(), request);
+      expect(
+        result.rows.filter((r) => !["succeeded", "skipped"].includes(String(r.status))),
+      ).toEqual([]);
+    }
+    const records = Array.from(
+      { length: 100 },
+      (_, i) =>
+        i +
+        ",p" +
+        i +
+        "@customer.test," +
+        (i >= 95 ? "cancelled" : "registered") +
+        ",2026-01-01T00:00:00Z," +
+        (i < 8 ? "yes" : ""),
+    );
+    await load("registration", records);
+    await expect(finalizeAttendance(ctx(), sid, 100)).rejects.toThrow();
+    const report = records
+      .slice(0, 95)
+      .map(
+        (_, i) =>
+          i +
+          ",p" +
+          i +
+          "@customer.test," +
+          (i < 70 ? "attended" : i < 90 ? "no_show" : "unknown") +
+          ",2026-01-02T00:00:00Z,",
+      );
+    await load("attendance", [...report, report[0]]);
+    await load("registration", records.slice(0, 2));
+    expect(await getParticipationSummary(ctx(), sid)).toMatchObject({
+      active: 95,
+      attendedRegistered: 70,
+      noShow: 0,
+      consultationRequests: 8,
+    });
+    const { reportVersion } = await getParticipationSummary(ctx(), sid);
+    await expect(finalizeAttendance(ctx(), sid, reportVersion - 1)).rejects.toThrow();
+    await finalizeAttendance(ctx(), sid, reportVersion);
+    expect(await getParticipationSummary(ctx(), sid)).toMatchObject({
+      reportComplete: true,
+      active: 95,
+      noShow: 20,
+      unresolved: 5,
+    });
+    await load("attendance", [report[0]]);
+    expect((await getParticipationSummary(ctx(), sid)).reportComplete).toBe(true);
+    vi.unstubAllEnvs();
+  }, 60000);
 });

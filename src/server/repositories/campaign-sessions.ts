@@ -13,7 +13,6 @@ import { queryOne, query, type Queryable } from "@/server/db/neon.server";
 export function campaignPilotEnabled() {
   return (
     process.env.CLIENTOPS_CAMPAIGN_PILOT === "true" &&
-    process.env.VERCEL_PROJECT_PRODUCTION_URL !== "clientops.fimmick.com" &&
     process.env.APP_BASE_URL === "https://clientops-uat-20260930.vercel.app"
   );
 }

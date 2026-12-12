@@ -22,6 +22,7 @@ import {
 } from "@/components/sales";
 import { ListPagination } from "@/components/list-pagination";
 import { SummaryRow } from "@/components/summary-row";
+import { WebinarPanel } from "@/components/imports/webinar-panel";
 import { ImportSessionPanel } from "@/components/imports/import-session-panel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -608,6 +609,9 @@ function CampaignDetailRoute() {
           </div>
 
           <div className="space-y-6">
+            {campaign.type === "webinar" && (
+              <WebinarPanel key={campaign.id} campaignId={campaign.id} />
+            )}
             <ImportSessionPanel
               kind="event"
               campaignId={campaign.id}
