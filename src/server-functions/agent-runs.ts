@@ -1,3 +1,4 @@
+import { nativeOpsEnabled } from "@/lib/native-ops";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createServerFn } from "@tanstack/react-start";
@@ -82,7 +83,8 @@ export const getAgentDirectoryRead = createServerFn({ method: "GET" }).handler(a
   const { access, rows } = await requirePageAuthorization(["agents.view"], {
     optional: AGENT_SUBJECT_VIEW_CAPABILITIES,
   });
-  return loadAgentDirectoryRead(access, rows);
+  const directory = await loadAgentDirectoryRead(access, rows);
+  return nativeOpsEnabled(process.env) ? { ...directory, nativePilot: true } : directory;
 });
 
 export const getAgentHistoryPage = createServerFn({ method: "GET" })
