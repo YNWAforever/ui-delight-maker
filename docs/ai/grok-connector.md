@@ -20,6 +20,19 @@ decision transaction under the approver's authorization, denies self-approval, a
 The refusal is structural: `src/lib/mcp/__tests__/tools.test.ts` asserts the registry contains no
 approval-deciding tool.
 
+## Native AI Ops from a private Grok chat
+
+An existing read-only UAT OAuth connection can use two additional tools under the native cutover. No additional grant, personal token, model key or interactive ClientOps session is needed for these reads. First-time users authorize their own profile once. An expired or revoked OAuth connection may require reauthorization. Never paste credentials in a chat.
+
+| Tool | First request | Result |
+| --- | --- | --- |
+| `plan_campaign` | `{"campaign_name":"Lantern June Webinar"}` | Select the correct session, then get unsaved channel copy, timing, eligibility counts and exclusions |
+| `check_job_sheet_status` | `{"quote_number":"Q202600001"}` or one `job_number` | Current stage, available job sheet status, verified blockers and next step |
+
+A request without a selector lists choices in pages of 12. Use only the returned IDs for the chosen record and repeat the read when context changes. Campaign planning requires an active campaign preparation grant and the existing audience capabilities. The native checks run in read-only snapshots. These tools do not call a model, write a CRM row, export a roster or trigger delivery. Existing redacted MCP audit and rate limits still apply. Keep the current scheduler, simulation and cutover settings from [the UAT guide](campaign-handoff-uat.md).
+
+Use the [private Campaign Planner](skills/campaign-planner.md) and [Job Sheet Assistant](skills/job-sheet-assistant.md) instructions in Sasha. Check `whoami` and discover the two read-only tools before testing with approved UAT records. If the connector cannot see them, refresh its tool discovery. Stop if identity, scope or access checks fail.
+
 ## Connect Grok Bot to the UAT sandbox
 
 Use Streamable HTTP at the operator-confirmed sandbox `/api/mcp`. For an OAuth read check the target needs migration 034, the audited writer and OAuth enabled. Connect with an invited salesperson's account. ClientOps grants that connector `read`. Use a private personal bearer connector for the draft pilot below. [Grok Bot MCP setup](https://docs.grok.com/grok-bot/mcp.md)
