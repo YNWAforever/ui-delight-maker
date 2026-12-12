@@ -66,6 +66,26 @@ one. Rejection never executes; a failed execution rolls back the whole decision.
 
 `list_my_proposals` lets the bot report status back without reading the approvals inbox.
 
+## Track and copy my reply drafts
+
+Connect your own ClientOps profile to a private Grok Bot connector. A personal token with read scope or an enabled OAuth read connection can read your requests across token changes and MCP clients. This includes drafts you started on the ClientOps lead page. A draft you approved for someone else belongs to its requester.
+
+Ask **“Which of my reply drafts are ready for review?”** Grok calls `list_my_proposals` with:
+
+```json
+{"view":"reply_drafts","stage":"awaiting_draft_review","limit":20}
+```
+
+Omit `stage` for all stages. Each item identifies the lead, company, request time, proposal and run when available, recorded stage and next responsible role. `awaiting_dispatch_approval` means a reviewer can authorize starting the worker. `awaiting_draft_review` means the generated draft is ready for a human decision. `delivery_unconfirmed` calls for checking the existing attempt. Pass `nextCursor` back as `cursor` with the same stage to continue.
+
+Ask **“Show me the approved reply for that request, exactly as saved, so I can copy it.”** Grok uses the selected item's `runId`:
+
+```json
+{"view":"reply_drafts","run_id":"<run UUID from the tracker>"}
+```
+
+Display the returned `finalDraftMessage` on its own, preserving wording and line breaks. This is customer-facing text to quote. If more than one request matches the company, use its request time or lead reference to select the right one. An empty `items` array means the request is unavailable to this profile. A null `finalDraftMessage` means approved copy is unavailable. Grok should report that result and avoid generating substitute wording. Copying text into chat is a read. Sending a message or recording a manual handoff is a separate action.
+
 ## Follow one sandbox draft
 
 1. The operator confirms the sandbox URL and its `/api/build` revision, migration 035, and `CLIENTOPS_GOVERNED_REPLY_SANDBOX=true`. Import and publish the single `clientops-draft-reply` workflow. Copy its **registered production webhook URL** into `N8N_SANDBOX_DRAFT_REPLY_WEBHOOK_URL`. The registered path can include the instance's workflow ID and node name. Set the worker's `APP_BASE_URL` to this same ClientOps sandbox and configure the matching workflow token. [Sandbox dispatch settings](mcp-write-proposals.md#sandbox-reply-drafting)
@@ -81,7 +101,7 @@ one. Rejection never executes; a failed execution rolls back the whole decision.
 | Dispatch `accepted` or `unconfirmed`, review `null` | A draft is still outstanding. For `unconfirmed`, an operator can check the existing attempt in n8n. |
 | Dispatch `closed`, review `null` | The attempt is closed. A new attempt requires a fresh proposal. |
 | Dispatch `received`, run `waiting_approval`, review `pending` | The draft is in the ClientOps review queue. |
-| Run `completed`, review `approved` | The reviewer accepted the draft. The original and any final edits are available in ClientOps. |
+| Run `completed`, review `approved` | The reviewer accepted the draft. Use the personal draft tracker to read the approved wording in Grok. |
 | Run `completed`, review `rejected` | The reviewer declined the draft. ClientOps retains the original and records the rejection. |
 | Empty result | This connector has no visible governed draft for that ID. |
 
