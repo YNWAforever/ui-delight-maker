@@ -3,9 +3,16 @@ import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { getConsultations, confirmCallbacks } from "@/server-functions/webinars";
-export function ConsultationPanel({ sessionId }: { sessionId: string }) {
+export function ConsultationPanel({
+  sessionId,
+  reportVersion,
+}: {
+  sessionId: string;
+  reportVersion: number;
+}) {
   const list = useQuery({
-    queryKey: ["campaign-callbacks", sessionId],
+    // The server binds a selection to this revision, including partial import batches.
+    queryKey: ["campaign-callbacks", sessionId, reportVersion],
     queryFn: () => getConsultations({ data: sessionId }),
     retry: false,
     refetchOnWindowFocus: false,
@@ -25,6 +32,7 @@ export function ConsultationPanel({ sessionId }: { sessionId: string }) {
       !window.confirm("Create " + ids.length + " callback tasks assigned to you, due " + due + "?")
     )
       return;
+    setMessage("");
     setBusy(true);
     try {
       const result = await confirmCallbacks({
@@ -38,7 +46,9 @@ export function ConsultationPanel({ sessionId }: { sessionId: string }) {
           version: batch.version,
         },
       });
-      setMessage(result.created + " callbacks created.");
+      setMessage(
+        result.created === 1 ? "1 callback created." : result.created + " callbacks created.",
+      );
     } catch {
       setMessage("Review the refreshed selection before trying again.");
     } finally {
@@ -76,7 +86,7 @@ export function ConsultationPanel({ sessionId }: { sessionId: string }) {
           disabled={!due || !ids.length || ids.length > 100}
           onClick={() => void submit()}
         >
-          Review {ids.length} callbacks
+          Review {ids.length} {ids.length === 1 ? "callback" : "callbacks"}
         </Button>
         <p role="status">{message}</p>
       </fieldset>

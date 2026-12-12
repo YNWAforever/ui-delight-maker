@@ -213,7 +213,11 @@ export function WebinarPanel({ campaignId }: { campaignId: string }) {
             </>
           )}
           {canEdit && id && data && (
-            <ConsultationPanel key={id + data.reportVersion} sessionId={id} />
+            <ConsultationPanel
+              key={id + data.reportVersion}
+              sessionId={id}
+              reportVersion={data.reportVersion}
+            />
           )}
         </CardContent>
       </Card>
