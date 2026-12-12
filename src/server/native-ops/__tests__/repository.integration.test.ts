@@ -1,3 +1,4 @@
+import { scan } from "../checks.server";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
@@ -89,11 +90,88 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
       setPolicy(actor, "health", true, 0, "Testing unauthorized pause"),
     ).rejects.toThrow();
     const operator = await ctx(admin);
-    await setPolicy(operator, "health", true, 0, "Verify role pause");
+    const version = (
+      await sql().query(
+        "select coalesce(max(version),0) as v from native_ops_policies where role_key='health'",
+      )
+    ).rows[0].v;
+    await setPolicy(operator, "health", true, version, "Verify role pause");
     await expect(
       transaction((db) => enqueueJob(db, { ...request, key: randomUUID() })),
     ).rejects.toThrow();
     await expect(setPolicy(operator, "health", false, 0, "Old version")).rejects.toThrow();
-    await setPolicy(operator, "health", false, 1, "Resume after test");
+    await setPolicy(operator, "health", false, version + 1, "Resume after test");
+  });
+  it("separates a blocked draft, overdue review and requested changes and respects ownership", async () => {
+    const actor = await ctx();
+    const lead = randomUUID(),
+      brief = randomUUID(),
+      quote = randomUUID();
+    await sql().query(
+      "insert into leads(id,company_name,assigned_to,status)values($1,'private test company',$2,'new')",
+      [lead, owner],
+    );
+    await sql().query("insert into sales_briefs(id,lead_id,created_by)values($1,$2,$3)", [
+      brief,
+      lead,
+      owner,
+    ]);
+    await sql().query(
+      "insert into quotes(id,sales_brief_id,lead_id,created_by,status,currency)values($1,$2,$3,$4,'draft','HKD')",
+      [quote, brief, lead, owner],
+    );
+    expect((await scan(actor, "approvals")).map((x) => x.rule)).toEqual(["no_manager"]);
+    expect(await scan(await ctx(other), "approvals")).toEqual([]);
+    await sql().query("update quotes set created_by=$1 where id=$2", [other, quote]);
+    expect(await scan(actor, "approvals")).toEqual([]);
+    await sql().query("update quotes set created_by=$1 where id=$2", [owner, quote]);
+    await sql().query(
+      "insert into human_approvals(approval_type,requested_by,assigned_to,status,context_data,created_at) values('quote_send',$1,$2,'pending',jsonb_build_object('quote_id',$3::text),now()-interval '4 hours')",
+      [owner, admin, quote],
+    );
+    const overdue = await scan(actor, "approvals");
+    expect(overdue.map((x) => x.rule)).toEqual(["overdue"]);
+    expect(JSON.stringify(overdue)).not.toContain("private test company");
+    await sql().query("update human_approvals set status='escalated' where requested_by=$1", [
+      owner,
+    ]);
+    expect((await scan(actor, "approvals")).map((x) => x.rule)).toEqual(["changes"]);
+  });
+  it("detects paused imports, conflicts and repeated joins without exposing recipients or changing evidence", async () => {
+    const actor = await ctx(),
+      s = randomUUID(),
+      imp = randomUUID();
+    await sql().query(
+      "insert into campaign_sessions(id,campaign_id,title,timezone,starts_at,ends_at)values($1,$2,'test','UTC',now(),now()+interval '1 hour')",
+      [s, campaign],
+    );
+    await sql().query(
+      "insert into import_sessions(id,actor_profile_id,kind,source_namespace,campaign_id,preview_hash,state,total,preview_expires_at,retain_until) values($1,$2,'event',$3,$4,'test','paused',1,now()+interval '1 day',now()+interval '7 days')",
+      [imp, owner, "webinar:" + s + ":attendance", campaign],
+    );
+    await sql().query(
+      "insert into import_session_rows(session_id,position,record_index,source_line,values_json,action,status,errors_json)values($1,0,1,2,'{}','skip','skipped','[\"Repeated participant\"]')",
+      [imp],
+    );
+    await sql().query(
+      "insert into campaign_report_issues(import_id,session_id,mode)values($1,$2,'attendance')",
+      [imp, s],
+    );
+    await sql().query(
+      "insert into campaign_members(campaign_id,raw_email) values($1,'same@example.invalid'),($1,'SAME@example.invalid')",
+      [campaign],
+    );
+    expect((await scan(actor, "health")).map((x) => x.rule)).toContain("paused_import");
+    const quality = await scan(actor, "quality");
+    expect(quality.map((x) => x.rule).sort()).toEqual([
+      "repeated_join",
+      "report_issue",
+      "shared_address",
+    ]);
+    expect(JSON.stringify(quality)).not.toContain("@");
+    expect(await scan(await ctx(other), "quality")).toEqual([]);
+    expect(
+      (await sql().query("select state from import_sessions where id=$1", [imp])).rows[0].state,
+    ).toBe("paused");
   });
 });
