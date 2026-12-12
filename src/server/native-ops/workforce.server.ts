@@ -24,6 +24,15 @@ function authorize(ctx: RequestAuthorization, kind: AssistantType) {
     requireResolvedCapability(ctx, "quotes.view", {});
   }
 }
+// Discovery and execution share the same current capabilities. Row decisions remain server-side.
+export function canUseWorkforce(ctx: RequestAuthorization, kind: AssistantType) {
+  try {
+    authorize(ctx, kind);
+    return true;
+  } catch {
+    return false;
+  }
+}
 export async function workChoices(
   ctx: RequestAuthorization,
   kind: AssistantType,
@@ -45,10 +54,11 @@ export async function workChoices(
     session_id: string | null;
     title: string | null;
     starts_at: string | null;
+    local_date: string | null;
     timezone: string | null;
     type: string;
   }>(
-    `select c.id,c.name,c.type,s.id session_id,s.title,s.starts_at,s.timezone
+    `select c.id,c.name,c.type,s.id session_id,s.title,s.starts_at,s.timezone,to_char(s.starts_at at time zone s.timezone,'YYYY-MM-DD') as local_date
  from campaigns c join profiles p on p.id=c.owner and p.status='active'
  join campaign_pilot_access a on a.profile_id=p.id and a.can_prepare and a.expires_at>now()
  left join campaign_sessions s on s.campaign_id=c.id
@@ -61,7 +71,13 @@ export async function workChoices(
     .map((r) => ({
       id: r.id,
       name: r.name,
-      ...(r.session_id ? { sessionId: r.session_id } : {}),
+      ...(r.session_id
+        ? {
+            sessionId: r.session_id,
+            sessionTitle: r.title ?? undefined,
+            localDate: r.local_date ?? undefined,
+          }
+        : {}),
       detail:
         r.title && r.starts_at
           ? r.title +

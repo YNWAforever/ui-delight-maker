@@ -683,6 +683,19 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(plan.steps[0].whatsapp).toBe(0);
       expect(plan.steps[1].email).toBe(0);
       expect(plan.steps[0].subject).toContain("Launch");
+      useNativeOAuth();
+      const fromChat = await rpc(sales, "plan_campaign", {
+        campaign_id: campaignId,
+        session_id: sessionId,
+      });
+      expect(fromChat.steps.map((step: { purpose: string }) => step.purpose)).toEqual([
+        "thanks",
+        "recording",
+      ]);
+      expect(fromChat.steps[0].eligible.email).toBe(1);
+      expect(fromChat.steps[1].eligible.email).toBe(0);
+      expect(fromChat.steps[0].email_body).toBe(plan.steps[0].body);
+      expect(fromChat.steps[0].whatsapp_body).toBe(plan.steps[0].message);
       expect(JSON.stringify(plan)).not.toContain(email);
       expect(JSON.stringify(plan)).not.toContain(memberId);
       await db().query(
@@ -690,6 +703,10 @@ describe.runIf(hasDatabase)("guided sales", () => {
         [email],
       );
       expect((await planCampaign(sales, input)).steps[0].email).toBe(0);
+      expect(
+        (await rpc(sales, "plan_campaign", { campaign_id: campaignId, session_id: sessionId }))
+          .steps[0].eligible.email,
+      ).toBe(0);
       await db().query(
         "update campaign_pilot_access set expires_at=now()-interval '1 day' where profile_id=$1",
         [salesId],
@@ -832,6 +849,21 @@ describe.runIf(hasDatabase)("guided sales", () => {
   it("offers only the two read-only native actions on the existing UAT OAuth path and fails closed", async () => {
     useNativeOAuth();
     const names = ["plan_campaign", "check_job_sheet_status"];
+    for (const [capability, remaining] of [
+      ["agents.run", []],
+      ["agents.view", []],
+      ["contacts.view", ["check_job_sheet_status"]],
+      ["quotes.view", ["plan_campaign"]],
+    ] as const) {
+      const restricted = {
+        ...sales,
+        overrides: [{ profileId: salesId, capability, effect: "deny" as const }],
+      };
+      const advertised = (await rpc(restricted))
+        .map((t: { name: string }) => t.name)
+        .filter((name: string) => names.includes(name));
+      expect.soft(advertised).toEqual(remaining);
+    }
     const listed = (await rpc(sales)).filter((t: { name: string }) => names.includes(t.name));
     expect(listed.map((t: { name: string }) => t.name)).toEqual(names);
     for (const tool of listed) {
@@ -884,7 +916,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
     const extra = randomUUID();
     const outsider = context(otherId, "sales");
     await db().query(
-      "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone)values($1,$2,'Second session',now()+interval '2 days',now()+interval '3 days','Asia/Singapore')",
+      "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone)values($1,$2,'Second session','2099-06-10T17:00:00Z','2099-06-10T18:00:00Z','Asia/Singapore')",
       [extra, campaignId],
     );
     const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No external calls"));
@@ -892,6 +924,16 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const options = await rpc(sales, "plan_campaign", { campaign_name: "Launch" });
       expect(options.status).toBe("choose_session");
       expect(options.choices).toHaveLength(2);
+      const wrongDate = await rpc(sales, "plan_campaign", {
+        campaign_name: "Launch",
+        session: "1 Jun 2099",
+      });
+      expect.soft(wrongDate.status).toBe("unavailable");
+      const exact = await rpc(sales, "plan_campaign", {
+        campaign_name: "Launch",
+        session: "2099-06-11",
+      });
+      expect.soft(exact.session).toBe("Second session");
       expect(options.steps).toBeUndefined();
       const hidden = await rpc(outsider, "plan_campaign", { campaign_name: "Launch" });
       expect(JSON.stringify(hidden)).not.toMatch(/Launch|Second session/);
@@ -930,6 +972,21 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ).toEqual({ error: true });
       expect(network).not.toHaveBeenCalled();
       expect(JSON.stringify(receipts)).not.toMatch(/Second session|registration link|test-oauth/);
+      try {
+        await db().query(
+          "update campaign_pilot_access set expires_at=now()-interval '1 hour' where profile_id=$1",
+          [salesId],
+        );
+        expect(
+          (await rpc(sales, "plan_campaign", { campaign_id: campaignId, session_id: extra }))
+            .status,
+        ).toBe("unavailable");
+      } finally {
+        await db().query(
+          "update campaign_pilot_access set expires_at=now()+interval '1 day' where profile_id=$1",
+          [salesId],
+        );
+      }
     } finally {
       network.mockRestore();
       await db().query("delete from campaign_sessions where id=$1", [extra]);
@@ -974,6 +1031,58 @@ describe.runIf(hasDatabase)("guided sales", () => {
     );
     expect(JSON.stringify(status)).not.toMatch(
       /Private decision reference|href|accounting_owner|snapshot|billing_instructions|accepted_by/,
+    );
+    const portion = (
+      await db().query("select id from job_sheet_portions where job_sheet_id=$1 limit 1", [
+        sheet.id,
+      ])
+    ).rows[0].id;
+    const denyBilling = (resourceType: string, resourceId: string) => ({
+      ...sales,
+      overrides: [
+        {
+          profileId: salesId,
+          capability: "job_sheets.view" as const,
+          effect: "deny" as const,
+          resourceType,
+          resourceId,
+        },
+      ],
+    });
+    const noPortion = denyBilling("job_sheet_portion", portion);
+    const noSheet = denyBilling("job_sheet", sheet.id);
+    const hiddenNumber = await rpc(noSheet, "check_job_sheet_status", { job_number: sheet.number });
+    const absentNumber = await rpc(noSheet, "check_job_sheet_status", {
+      job_number: "JS-UNAVAILABLE",
+    });
+    expect.soft(hiddenNumber).toEqual(absentNumber);
+    for (const name of ["get_sales_handoff", "check_job_sheet_status"]) {
+      const restricted = await rpc(noPortion, name, { quote_id: id });
+      expect.soft(restricted).toEqual({ error: true });
+    }
+    expect.soft(await rpc(noPortion, "get_job_sheet", { id: sheet.id })).toEqual({ error: true });
+    await db().query(
+      "update job_sheets set status='accepted',accounting_owner=$2,po_number='demo',special_billing_instructions='Private billing text',locked_at=now(),accepted_at=now(),accepted_by=$2 where id=$1",
+      [sheet.id, accountingId],
+    );
+    await db().query(
+      "update job_sheet_portions set target_invoice_date=null where job_sheet_id=$1",
+      [sheet.id],
+    );
+    const incomplete = await rpc(sales, "check_job_sheet_status", { quote_id: id });
+    expect.soft(incomplete.status).toBe("Accounting accepted · reconciliation needed");
+    expect.soft(incomplete.next_action).toMatch(/invoice date/i);
+    expect(incomplete.job_sheet?.status).toBe("accepted");
+    await db().query("update job_sheets set accounting_owner=null where id=$1", [sheet.id]);
+    const unassigned = await rpc(sales, "check_job_sheet_status", { job_number: sheet.number });
+    expect(unassigned.status).toBe("Accounting accepted · reconciliation needed");
+    expect(unassigned.next_action).toMatch(/accounting owner/i);
+    expect(JSON.stringify(incomplete)).not.toContain("Private billing text");
+    const currentLead = (await db().query("select lead_id from quotes where id=$1", [id])).rows[0]
+      .lead_id;
+    await db().query("update leads set assigned_to=$1 where id=$2", [otherId, currentLead]);
+    expect((await rpc(sales, "check_job_sheet_status", { quote_number: number })).status).toBe(
+      "unavailable",
     );
     const outside = await rpc(context(otherId, "sales"), "check_job_sheet_status", {
       job_number: sheet.number,

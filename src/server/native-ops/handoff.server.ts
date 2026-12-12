@@ -308,6 +308,13 @@ export async function handoffPlan(
       ownerProfileId: ctx.actor.profileId,
     });
   checks.push(...billingChecks(sheet, portions));
+  const first = checks.find((c) => !c.ok);
+  if (stage === "Accounting accepted" && first)
+    return result(
+      "Accounting accepted · reconciliation needed",
+      "The locked sheet needs Accounting review. " + first.detail,
+      sheet,
+    );
   if (stage === "Accounting accepted")
     return result(
       "Accounting accepted",
@@ -318,7 +325,6 @@ export async function handoffPlan(
     return result("Changes requested", "Review the requested changes with Accounting.", sheet);
   if (stage)
     return result(stage, "Ask Accounting to confirm the handoff status before continuing.", sheet);
-  const first = checks.find((c) => !c.ok);
   if (first) return result("Complete the handoff", first.detail, sheet);
   return result(
     "Ready for Accounting review",
