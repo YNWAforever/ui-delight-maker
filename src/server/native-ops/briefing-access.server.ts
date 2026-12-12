@@ -17,6 +17,9 @@ const special: Record<string, Capability> = {
   project: "engagements.view",
   deal: "accounts.view",
   job_sheet: "job_sheets.view",
+  touchpoint: "engagements.view",
+  success_touchpoint: "engagements.view",
+  client_contact: "contacts.view",
 };
 export function visible(ctx: RequestAuthorization, type: string, id: string) {
   const owner = ctx.actor.profileId;
@@ -85,4 +88,14 @@ export async function eligibleLeadIds(ctx: RequestAuthorization, db: Queryable, 
     [ctx.actor.profileId, ids],
   );
   return new Set(rows.rows.filter((row) => allowedLead(ctx, row, row.id)).map((row) => row.id));
+}
+export function subjectFor(row: {
+  lead_id?: string | null;
+  client_id?: string | null;
+  account_id?: string | null;
+}): import("@/lib/client-360").Subject | undefined {
+  if (row.lead_id) return { kind: "lead", id: row.lead_id };
+  if (row.client_id) return { kind: "client", id: row.client_id };
+  if (row.account_id) return { kind: "account", id: row.account_id };
+  return undefined;
 }

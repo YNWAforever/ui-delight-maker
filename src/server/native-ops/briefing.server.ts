@@ -28,21 +28,7 @@ export async function getBriefing(
     if (!profile) throw new AdminError("FORBIDDEN", "Briefing unavailable");
     const now = new Date(profile.at).toISOString();
     const day = { now, ...briefingDay(now, profile.timezone) };
-    const unavailable: string[] = [];
-    const candidates: Signal[] = [];
-    for (const key of Object.keys(readers) as (keyof typeof readers)[]) {
-      // COMMIT releases this bounded set of savepoints. Reusing the name makes
-      // a rollback target only the latest reader, without a RELEASE round trip per source.
-      await db.query("savepoint briefing_source");
-      try {
-        const rows = await (overrides[key] ?? readers[key])(ctx, day, db);
-        for (const row of rows) candidates.push(row);
-      } catch {
-        await db.query("rollback to savepoint briefing_source");
-        unavailable.push(key);
-      }
-    }
-    const all = rankBriefing(candidates);
+    const { all, unavailable } = await readCurrentSignals(ctx, day, db, overrides);
     const rows = input.reference
       ? all.filter((r) => refFor(actor, r.key) === input.reference)
       : all;
@@ -59,7 +45,11 @@ export async function getBriefing(
       next_page: start + 5 < rows.length ? input.page + 1 : null,
       items: rows
         .slice(start, start + 5)
-        .map(({ key, created, ...item }) => ({ ...item, reference: refFor(actor, key) })),
+        .map(({ key, created, subject, ...item }) => ({
+          ...item,
+          has_client: !!subject,
+          reference: refFor(actor, key),
+        })),
       ...(input.reference && !rows.length
         ? {
             notice: unavailable.length
@@ -69,4 +59,37 @@ export async function getBriefing(
         : {}),
     };
   });
+}
+async function readCurrentSignals(
+  ctx: RequestAuthorization,
+  day: import("@/lib/sales-briefing").BriefingDay,
+  db: import("@/server/db/neon.server").Queryable,
+  overrides: Partial<Record<keyof typeof readers, Reader>> = {},
+) {
+  const unavailable: string[] = [];
+  const candidates: Signal[] = [];
+  for (const key of Object.keys(readers) as (keyof typeof readers)[]) {
+    // COMMIT releases this bounded set of savepoints. Reusing the name makes
+    // a rollback target only the latest reader, without a RELEASE round trip per source.
+    await db.query("savepoint briefing_source");
+    try {
+      const rows = await (overrides[key] ?? readers[key])(ctx, day, db);
+      for (const row of rows) candidates.push(row);
+    } catch {
+      await db.query("rollback to savepoint briefing_source");
+      unavailable.push(key);
+    }
+  }
+  const all = rankBriefing(candidates);
+
+  return { all, unavailable };
+}
+export async function resolveBriefingSubject(
+  ctx: RequestAuthorization,
+  db: import("@/server/db/neon.server").Queryable,
+  day: import("@/lib/sales-briefing").BriefingDay,
+  reference: string,
+) {
+  const { all } = await readCurrentSignals(ctx, day, db);
+  return all.find((r) => refFor(ctx.actor.profileId, r.key) === reference)?.subject;
 }

@@ -4,6 +4,7 @@ import { can, canPreview } from "./access.server";
 import { campaignPilotEnabled } from "@/server/repositories/campaign-sessions";
 import { readyBriefingReplies } from "@/server/read-models/requested-reply-drafts";
 import {
+  subjectFor,
   allowedLead,
   visible,
   stamp,
@@ -76,6 +77,7 @@ export const tasks: Reader = async (ctx, day, db) => {
     return [
       {
         key: "task:" + r.id,
+        subject: subjectFor(r),
         kind: "task",
         group: "my_actions",
         priority: late ? 1 : 2,
@@ -113,6 +115,7 @@ export const leads: Reader = async (ctx, day, db) => {
     )
     .map((r) => ({
       key: "lead:" + r.id,
+      subject: subjectFor({ lead_id: r.id }),
       kind: "lead",
       group: "my_actions",
       priority: 3,
@@ -195,6 +198,7 @@ export const replies: Reader = async (ctx, day, db) => {
     .filter((r) => visible(ctx, "agent_run", r.runId) && linked.has(r.leadId))
     .map((r) => ({
       key: "reply:" + r.requestId + ":" + r.approvalId,
+      subject: subjectFor({ lead_id: r.leadId }),
       kind: "reply",
       priority: 3,
       group: "my_actions",
