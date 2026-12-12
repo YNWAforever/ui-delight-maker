@@ -1,7 +1,11 @@
 import { listConsultations, saveCallbacks } from "@/server/commands/campaign-callbacks.server";
 import { availableMcpTools, executeMcpTool } from "@/lib/mcp/tools.server";
-import { previewAudience, exportAudience } from "@/server/commands/campaign-outreach.server";
-import { finalizeAttendance } from "@/server/imports/webinar.server";
+import {
+  recordDelivery,
+  previewAudience,
+  exportAudience,
+} from "@/server/commands/campaign-outreach.server";
+import { resolveReportIssues, finalizeAttendance } from "@/server/imports/webinar.server";
 import { createImportService } from "@/server/imports/import-session.server";
 import { productionImportHandler } from "@/server/imports/import-actions.server";
 import { randomUUID } from "node:crypto";
@@ -87,6 +91,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
     await h.pool.query("delete from tasks where assigned_to=$1", [owner]);
     await h.pool.query("delete from import_sessions where actor_profile_id=$1", [owner]);
     await h.pool.query("delete from campaign_sessions where campaign_id=$1", [campaign]);
+    await h.pool.query("delete from campaign_delivery_events where campaign_id=$1", [campaign]);
     await h.pool.query("delete from campaign_members where campaign_id=$1", [campaign]);
     await h.pool.query("delete from campaigns where id=$1", [campaign]);
     await h.pool.query("delete from profiles where id=$1", [owner]);
@@ -191,6 +196,13 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
       expect(preview.summary.email).toBe(1);
       expect(JSON.stringify(preview)).not.toContain("eligible@example.org");
       expect(await exportAudience(ctx(), input, preview.version)).toContain("eligible@example.org");
+      await h.pool!.query(
+        "insert into campaign_channel_permissions(endpoint,channel,purpose,permitted,source) values(' Eligible@Example.Org ','email','all',false,'Test')",
+      );
+      expect.soft((await previewAudience(ctx(), input)).summary.email).toBe(0);
+      await h.pool!.query(
+        "delete from campaign_channel_permissions where lower(trim(endpoint))='eligible@example.org' and purpose='all'",
+      );
       await h.pool!.query(
         "update campaign_channel_permissions set permitted=false where endpoint='eligible@example.org'",
       );
@@ -304,6 +316,111 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
       expect(availableMcpTools().some((t) => t.definition.name === "commit_sales_action")).toBe(
         false,
       );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("protects private roster names and emails from legacy campaign readers", async () => {
+    expect(
+      (
+        await h.pool!.query(
+          "select count(*)::int n from campaign_members where campaign_id=$1 and id<>$2 and (raw_email is not null or raw_contact_name is not null)",
+          [campaign, member],
+        )
+      ).rows[0].n,
+    ).toBe(0);
+  });
+  it("uses the same person across sessions and collapses compatible joins", async () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    const second = randomUUID();
+    await h.pool!.query(
+      "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'Second',now()-interval '2 hours',now()-interval '1 hour','Asia/Hong_Kong')",
+      [second, campaign],
+    );
+    const svc = createImportService({ handler: productionImportHandler });
+    async function stage(mode: string, rows: string[]) {
+      const preview = await svc.previewImport(ctx(), {
+        kind: "event",
+        campaignId: campaign,
+        sourceNamespace: "webinar:" + second + ":" + mode,
+        csvText: ["registrant_id,email,status,source_at", ...rows].join("\n"),
+      });
+      return () =>
+        svc.commitImport(ctx(), {
+          sessionId: preview.sessionId,
+          previewHash: preview.previewHash,
+          idempotencyKey: randomUUID(),
+        });
+    }
+    try {
+      await (
+        await stage("registration", ["second,p0@customer.test,registered,2026-01-02T00:00:00Z"])
+      )();
+      const joins = await (
+        await stage("attendance", [
+          "second,p0@customer.test,attended,2026-01-03T00:00:00Z",
+          "second,p0@customer.test,attended,2026-01-03T01:00:00Z",
+        ])
+      )();
+      expect.soft(joins.rows.map((r) => r.status).sort()).toEqual(["skipped", "succeeded"]);
+      expect
+        .soft(
+          (
+            await h.pool!.query(
+              "select count(distinct member_id)::int n from campaign_participation where campaign_id=$1",
+              [campaign],
+            )
+          ).rows[0].n,
+        )
+        .toBe(100);
+      const stale = await stage("registration", [
+        "second,p0@customer.test,cancelled,2026-01-09T00:00:00Z",
+      ]);
+      await (
+        await stage("registration", ["second,p0@customer.test,registered,2026-01-08T00:00:00Z"])
+      )();
+      expect.soft((await stale()).rows[0].status).toBe("stale");
+      await (
+        await stage("attendance", ["second,wrong@customer.test,attended,2026-01-10T00:00:00Z"])
+      )();
+      await (
+        await stage("attendance", ["second,p0@customer.test,attended,2026-01-10T01:00:00Z"])
+      )();
+      await (
+        await stage("registration", ["second,p0@customer.test,registered,2026-01-10T01:01:00Z"])
+      )();
+      const summary = await getParticipationSummary(ctx(), second);
+      expect(summary.openIssues).toBe(2);
+      await expect(resolveReportIssues(ctx(), second, summary.reportVersion - 1)).rejects.toThrow();
+      await expect(finalizeAttendance(ctx(), second, summary.reportVersion)).rejects.toThrow();
+      await resolveReportIssues(ctx(), second, summary.reportVersion);
+      const verified = await getParticipationSummary(ctx(), second);
+      expect(verified.openIssues).toBe(0);
+      await finalizeAttendance(ctx(), second, verified.reportVersion);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("binds delivery evidence to the channel and exported member", async () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    try {
+      const row = {
+        member_id: member,
+        channel: "email" as const,
+        outcome: "delivered" as const,
+        occurred_at: "2026-01-10T10:00:00Z",
+        provider_event_id: randomUUID(),
+      };
+      const submit = (change: Partial<typeof row> = {}) =>
+        recordDelivery(ctx(), { campaignId: campaign, rows: [{ ...row, ...change }] });
+      await expect(
+        recordDelivery(ctx(), { campaignId: campaign, rows: [{ ...row, channel: "whatsapp" }] }),
+      ).rejects.toThrow();
+      expect((await submit()).added).toBe(1);
+      expect((await submit()).added).toBe(0);
+      await expect(submit({ occurred_at: "2026-01-11T10:00:00Z" })).rejects.toThrow();
     } finally {
       vi.unstubAllEnvs();
     }

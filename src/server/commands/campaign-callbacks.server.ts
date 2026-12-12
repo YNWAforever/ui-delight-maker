@@ -32,7 +32,7 @@ async function candidates(ctx: RequestAuthorization, sessionId: string, db?: Que
     ownerProfileId: actor,
   });
   const items = await query<{ id: string; label: string }>(
-    `select m.id,coalesce(nullif(m.raw_contact_name,''),m.raw_email,'Participant '||left(m.id::text,8)) label from campaign_participation p join campaign_members m on m.id=p.member_id
+    `select m.id,coalesce(nullif(person.display_name,''),person.email,'Participant '||left(m.id::text,8)) label from campaign_participation p join campaign_members m on m.id=p.member_id join campaign_private_people person on person.member_id=m.id
  where p.session_id=$1 and p.consultation and not p.unresolved and p.registration<>'cancelled'
  and m.follow_up_status='not_started' and coalesce(m.follow_up_owner,$2)=$2 and m.contact_id is null and m.account_id is null
  order by m.id` + (db ? " for update of m" : ""),

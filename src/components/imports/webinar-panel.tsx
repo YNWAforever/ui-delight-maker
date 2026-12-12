@@ -1,3 +1,4 @@
+import { confirmCorrections } from "@/server-functions/webinars";
 import { ConsultationPanel } from "./consultation-panel";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -127,13 +128,40 @@ export function WebinarPanel({ campaignId }: { campaignId: string }) {
                   </div>
                 ))}
               </dl>
+              {data.openIssues > 0 && canEdit && (
+                <div className="space-y-2">
+                  <p role="alert">
+                    {data.openIssues} imports with conflicts. Import corrected files and review all
+                    affected rows before continuing.
+                  </p>
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          "I reviewed all conflicts and the replacement files supersede the incomplete reports.",
+                        )
+                      )
+                        void act(async () => {
+                          await confirmCorrections({
+                            data: { id, version: data.reportVersion, reviewed: true },
+                          });
+                          await summary.refetch();
+                        });
+                    }}
+                  >
+                    Confirm corrected files
+                  </Button>
+                </div>
+              )}
               {data.reportComplete ? (
                 <p>Report confirmed</p>
               ) : (
                 canEdit && (
                   <Button
                     variant="outline"
-                    disabled={busy || data.reportVersion === 0}
+                    disabled={busy || data.openIssues > 0 || data.reportVersion === 0}
                     onClick={() => {
                       if (
                         window.confirm(

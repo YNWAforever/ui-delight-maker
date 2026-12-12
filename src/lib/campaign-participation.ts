@@ -39,4 +39,5 @@ export function summarizeParticipation(rows: Participant[], reportComplete: bool
 export type ParticipationSummary = ReturnType<typeof summarizeParticipation> & {
   asOf: string;
   reportVersion: number;
+  openIssues: number;
 };

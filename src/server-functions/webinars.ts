@@ -1,3 +1,4 @@
+import { resolveReportIssues } from "@/server/imports/webinar.server";
 import {
   listConsultations,
   saveCallbacks,
@@ -5,7 +6,7 @@ import {
 } from "@/server/commands/campaign-callbacks.server";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { loadRequestAuthorization } from "@/server/auth/authorization.server";
+import { loadRequestAuthorization, requireCapability } from "@/server/auth/authorization.server";
 import { query, transaction } from "@/server/db/neon.server";
 import {
   campaignPilotEnabled,
@@ -20,6 +21,7 @@ export const getWebinars = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     if (!campaignPilotEnabled()) return null;
     const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
     const campaign = await requirePilotCampaign(ctx, data.campaignId);
     const sessions = await query<{
       id: string;
@@ -37,7 +39,9 @@ export const getWebinarSummary = createServerFn({ method: "GET" })
   .validator((v: unknown) => z.uuid().parse(v))
   .handler(async ({ data }) => {
     if (!campaignPilotEnabled()) return unavailable();
-    return getParticipationSummary(await loadRequestAuthorization(), data);
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
+    return getParticipationSummary(ctx, data);
   });
 const createSchema = base.extend({
   id: z.uuid(),
@@ -52,6 +56,7 @@ export const createWebinar = createServerFn({ method: "POST" })
     if (!campaignPilotEnabled()) return unavailable();
     new Intl.DateTimeFormat("en", { timeZone: data.timezone });
     const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
     return transaction(async (db) => {
       await requirePilotCampaign(ctx, data.campaignId, db, "reconcile");
       await db.query(
@@ -71,12 +76,33 @@ export const completeWebinar = createServerFn({ method: "POST" })
       })
       .parse(v),
   )
-  .handler(async ({ data }) =>
-    finalizeAttendance(await loadRequestAuthorization(), data.id, data.version),
-  );
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
+    return finalizeAttendance(ctx, data.id, data.version);
+  });
 export const getConsultations = createServerFn({ method: "GET" })
   .validator((v: unknown) => z.uuid().parse(v))
-  .handler(async ({ data }) => listConsultations(await loadRequestAuthorization(), data));
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
+    return listConsultations(ctx, data);
+  });
 export const confirmCallbacks = createServerFn({ method: "POST" })
   .validator((v: unknown) => callbackRequest.parse(v))
-  .handler(async ({ data }) => saveCallbacks(await loadRequestAuthorization(), data));
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("tasks.create", {}, ctx);
+    return saveCallbacks(ctx, data);
+  });
+export const confirmCorrections = createServerFn({ method: "POST" })
+  .validator((v: unknown) =>
+    z
+      .strictObject({ id: z.uuid(), version: z.int().nonnegative(), reviewed: z.literal(true) })
+      .parse(v),
+  )
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
+    return resolveReportIssues(ctx, data.id, data.version);
+  });

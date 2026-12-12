@@ -47,6 +47,7 @@ function scope(ns: string | null) {
   return { id, mode };
 }
 type Match = {
+  evidence_version: number | null;
   unresolved: boolean;
   member_id: string;
   external_id: string | null;
@@ -58,7 +59,7 @@ type Match = {
   consultation: boolean;
 };
 const lookup =
-  "select p.*,lower(trim(m.raw_email)) email from campaign_participation p join campaign_members m on m.id=p.member_id where p.session_id=$1";
+  "select p.*,m.member_id,m.email from campaign_private_people m join campaign_sessions s on s.campaign_id=m.campaign_id left join campaign_participation p on p.member_id=m.member_id and p.session_id=s.id where s.id=$1";
 type Entry = z.infer<typeof format>;
 function resolve(rows: Match[], input: Entry) {
   const matches = rows.filter(
@@ -90,6 +91,8 @@ export async function prepareWebinar(
   const existing = await query<Match>(lookup, [id]);
   const groups = new Map<string, Set<string>>(),
     seen = new Set<string>();
+  const latest = new Map<string, number>();
+  const identity = (d: Entry) => fingerprint({ ...d, source_at: "", contact_name: undefined });
   const keys = (d: Entry) => [
     ...(d.email ? ["email:" + d.email] : []),
     ...(d.registrant_id ? ["id:" + d.registrant_id] : []),
@@ -99,7 +102,8 @@ export async function prepareWebinar(
     if (!d) continue;
     for (const k of keys(d)) {
       const values = groups.get(k) ?? new Set<string>();
-      values.add(fingerprint(d));
+      values.add(identity(d));
+      latest.set(identity(d), Math.max(latest.get(identity(d)) ?? 0, Date.parse(d.source_at)));
       groups.set(k, values);
     }
   }
@@ -123,12 +127,13 @@ export async function prepareWebinar(
         errors: ["Resolve participant identity before importing"],
       };
     const hash = fingerprint(d);
-    if (seen.has(hash))
+    if (seen.has(hash) || Date.parse(d.source_at) !== latest.get(identity(d)))
       return { action: "skip", status: "skipped", errors: ["Repeated participant"] };
     seen.add(hash);
     return {
       action: match ? "update" : "create",
       targetId: match?.member_id ?? null,
+      expectedVersion: match?.evidence_version ?? null,
       status: null,
       errors: [],
     };
@@ -141,15 +146,21 @@ export const applyWebinar: ImportHandler["applyRow"] = async (ctx, _kind, values
   if (!d || session.campaign_id !== prepared.campaignId) return unavailable();
   const match = resolve(
     await query<Match>(
-      lookup + " and (p.external_id=$2 or lower(trim(m.raw_email))=$3)",
+      lookup + " and (p.external_id=$2 or m.email=$3)",
       [id, d.registrant_id ?? null, d.email ?? null],
       db,
     ),
     d,
   );
-  if (match === false || (match?.member_id ?? null) !== prepared.targetId)
+  if (
+    match === false ||
+    (match?.member_id ?? null) !== prepared.targetId ||
+    (match?.evidence_version ?? null) !== prepared.expectedVersion
+  )
     throw new ImportRowError("stale", "IDENTITY", "Participant changed. Preview again.");
   const isReg = mode === "registration";
+  if (!isReg && d.status === "unknown" && match?.attendance === "attended")
+    return { id: match.member_id, action: "skipped" };
   const prior = match && (isReg ? match.registration_at : match.attendance_at);
   if (match && prior && Date.parse(prior) >= Date.parse(d.source_at)) {
     if (
@@ -164,10 +175,15 @@ export const applyWebinar: ImportHandler["applyRow"] = async (ctx, _kind, values
     match?.member_id ??
     (
       await db.query<{ id: string }>(
-        "insert into campaign_members(campaign_id,raw_contact_name,raw_email,attendee_status,follow_up_owner) values($1,$2,$3,'unknown',$4) returning id",
-        [session.campaign_id, d.contact_name ?? null, d.email ?? null, ctx.actor.profileId],
+        "insert into campaign_members(campaign_id,attendee_status,follow_up_owner) values($1,'unknown',$2) returning id",
+        [session.campaign_id, ctx.actor.profileId],
       )
     ).rows[0].id;
+  if (!match)
+    await db.query(
+      "insert into campaign_private_people(member_id,campaign_id,email,display_name) values($1,$2,$3,$4)",
+      [memberId, session.campaign_id, d.email ?? null, d.contact_name ?? null],
+    );
   const digest = mode + ":" + fingerprint(d);
   await db.query(
     "insert into campaign_session_events(session_id,actor_id,event_type,digest) values($1,$2,$3,$4)",
@@ -178,7 +194,7 @@ export const applyWebinar: ImportHandler["applyRow"] = async (ctx, _kind, values
   await db.query(
     `insert into campaign_participation(session_id,campaign_id,member_id,external_id,registration,attendance,registration_at,attendance_at,consultation,unresolved)
  values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict(session_id,member_id) do update set
- external_id=excluded.external_id,registration=excluded.registration,attendance=excluded.attendance,registration_at=excluded.registration_at,attendance_at=excluded.attendance_at,consultation=excluded.consultation,unresolved=excluded.unresolved`,
+ evidence_version=campaign_participation.evidence_version+1,external_id=excluded.external_id,registration=excluded.registration,attendance=excluded.attendance,registration_at=excluded.registration_at,attendance_at=excluded.attendance_at,consultation=excluded.consultation,unresolved=excluded.unresolved`,
     [
       id,
       session.campaign_id,
@@ -212,12 +228,16 @@ export async function finalizeAttendance(
       s.report_version !== reportVersion
     )
       throw new Error("Review the completed session and current attendance report first");
-    if (s.finalized_at) return { reportVersion };
+
     const pending = await queryOne<{ blocked: boolean }>(
-      `select exists(select 1 from import_sessions i where source_namespace=any($1::text[]) and (state in ('running','paused') or (id=(select id from import_sessions where source_namespace=i.source_namespace and committed_at is not null order by committed_at desc limit 1) and exists(select 1 from import_session_rows r where r.session_id=i.id and r.status not in ('skipped','succeeded'))))) blocked`,
-      [["webinar:" + sessionId + ":attendance", "webinar:" + sessionId + ":registration"]],
+      "select exists(select 1 from campaign_report_issues where session_id=$2 and resolved_at is null) or exists(select 1 from import_sessions where source_namespace=any($1::text[]) and state in ('running','paused')) as blocked",
+      [
+        ["webinar:" + sessionId + ":attendance", "webinar:" + sessionId + ":registration"],
+        sessionId,
+      ],
       db,
     );
+    if (s.finalized_at && !pending?.blocked) return { reportVersion };
     if (pending?.blocked) throw new Error("Resolve import conflicts before confirming attendance");
     await db.query(
       "insert into campaign_session_events(session_id,actor_id,event_type,digest) values($1,$2,'finalize',$3)",
@@ -228,5 +248,32 @@ export async function finalizeAttendance(
       [sessionId, ctx.actor.profileId],
     );
     return { reportVersion };
+  });
+}
+export async function resolveReportIssues(ctx: RequestAuthorization, id: string, version: number) {
+  if (!campaignPilotEnabled()) return unavailable();
+  return transaction(async (db) => {
+    const s = await readSession(ctx, id, db, true);
+    if (s.report_version !== version) throw new Error("Refresh and review the latest report");
+    const issues = await query<{ import_id: string; corrected: boolean }>(
+      `select issue.import_id,exists(
+ select 1 from import_sessions i where i.campaign_id=$2 and i.state='completed' and i.committed_at>issue.recorded_at and i.source_namespace='webinar:'||issue.session_id::text||':'||issue.mode
+ and exists(select 1 from import_session_rows r where r.session_id=i.id and r.status='succeeded')
+ and not exists(select 1 from import_session_rows r where r.session_id=i.id and r.status not in ('succeeded','skipped'))) as corrected
+ from campaign_report_issues issue where session_id=$1 and resolved_at is null for update`,
+      [id, s.campaign_id],
+      db,
+    );
+    if (!issues.length || issues.some((i) => !i.corrected))
+      throw new Error("Import corrected reports before resolving conflicts");
+    await db.query(
+      "update campaign_report_issues set resolved_by=$2,resolved_at=now() where session_id=$1 and resolved_at is null",
+      [id, ctx.actor.profileId],
+    );
+    await db.query(
+      "update campaign_sessions set report_version=report_version+1,updated_at=now() where id=$1",
+      [id],
+    );
+    return { resolved: issues.length };
   });
 }

@@ -37,21 +37,21 @@ async function compute(ctx: RequestAuthorization, input: AudienceInput, db?: Que
   >(
     `
  with contacts as (
- select m.id,m.contact_id,coalesce(c.account_id,m.account_id) account_id,lower(trim(coalesce(c.email,m.raw_email))) email,
- regexp_replace(coalesce(c.whatsapp,m.raw_phone),'[ ()-]','','g') whatsapp,c.preferred_channel preferred,
+ select m.id,m.contact_id,coalesce(c.account_id,m.account_id) account_id,campaign_endpoint('email',coalesce(c.email,private.email,m.raw_email)) email,
+ campaign_endpoint('whatsapp',coalesce(c.whatsapp,m.raw_phone)) whatsapp,c.preferred_channel preferred,
  coalesce(p.registration,'unknown') registration,
  case when p.attendance='attended' then 'attended' when s.finalized_at is not null and p.registration='registered' and not p.unresolved then 'no_show' else 'unknown' end attendance,
  coalesce(p.unresolved,false) or (m.contact_id is not null and not coalesce(c.active,false)) unresolved
- from campaign_members m left join account_contacts c on m.contact_id=c.id
+ from campaign_members m left join campaign_private_people private on private.member_id=m.id left join account_contacts c on m.contact_id=c.id
  left join accounts a on a.id=coalesce(c.account_id,m.account_id)
  left join campaign_participation p on p.member_id=m.id and p.session_id=$2
  left join campaign_sessions s on s.id=p.session_id
  where m.campaign_id=$1 and (a.account_owner=$4 or (m.account_id is null and m.contact_id is null))
  and (m.account_id is null or c.account_id is null or c.account_id=m.account_id)
  )
- select x.*,exists(select 1 from campaign_channel_permissions g where g.endpoint in(x.email,x.whatsapp) and (not g.permitted or g.withdrawn_at is not null) and g.purpose in ('all',$3)) suppressed,
- exists(select 1 from campaign_channel_permissions g where g.endpoint=x.email and g.channel='email' and g.purpose=$3 and g.permitted and g.withdrawn_at is null) "emailAllowed",
- exists(select 1 from campaign_channel_permissions g where g.endpoint=x.whatsapp and g.channel='whatsapp' and g.purpose=$3 and g.permitted and g.withdrawn_at is null) "whatsappAllowed"
+ select x.*,exists(select 1 from campaign_channel_permissions g where campaign_endpoint(g.channel,g.endpoint) in(x.email,x.whatsapp) and (not g.permitted or g.withdrawn_at is not null) and g.purpose in ('all',$3)) suppressed,
+ exists(select 1 from campaign_channel_permissions g where campaign_endpoint(g.channel,g.endpoint)=x.email and g.channel='email' and g.purpose=$3 and g.permitted and g.withdrawn_at is null) "emailAllowed",
+ exists(select 1 from campaign_channel_permissions g where campaign_endpoint(g.channel,g.endpoint)=x.whatsapp and g.channel='whatsapp' and g.purpose=$3 and g.permitted and g.withdrawn_at is null) "whatsappAllowed"
  from contacts x order by x.id`,
     [campaign.id, input.sessionId ?? null, input.purpose, ctx.actor.profileId],
     db,
@@ -88,6 +88,15 @@ export async function exportAudience(
   return transaction(async (db) => {
     const result = await compute(ctx, input, db);
     if (result.version !== version) throw new Error("Audience changed. Preview again.");
+    await db.query(
+      "insert into campaign_reviewed_recipients(campaign_id,member_id,channel,reviewed_by,audience_version) select $1,x.id,x.channel,$2,$3 from jsonb_to_recordset($4::jsonb) as x(id uuid,channel text) on conflict do nothing",
+      [
+        input.campaignId,
+        ctx.actor.profileId,
+        version,
+        JSON.stringify(result.recipients.map(({ id, channel }) => ({ id, channel }))),
+      ],
+    );
     return toCsv(result.recipients, [
       { header: "Member", value: (r) => r.id },
       { header: "Channel", value: (r) => r.channel },
@@ -155,8 +164,8 @@ export async function recordDelivery(
     let added = 0;
     for (const r of input.rows) {
       const found = await queryOne(
-        `select id from campaign_members where id=$1 and campaign_id=$2`,
-        [r.member_id, input.campaignId],
+        `select m.id from campaign_reviewed_recipients r join campaign_members m on m.id=r.member_id left join account_contacts c on c.id=m.contact_id left join accounts a on a.id=coalesce(c.account_id,m.account_id) where r.member_id=$1 and r.campaign_id=$2 and r.channel=$3 and r.reviewed_by=$4 and (a.account_owner=$4 or (m.account_id is null and m.contact_id is null)) limit 1`,
+        [r.member_id, input.campaignId, r.channel, ctx.actor.profileId],
         db,
       );
       if (!found) throw new Error("Unrecognized campaign member");
@@ -164,6 +173,15 @@ export async function recordDelivery(
         `insert into campaign_delivery_events(campaign_id,channel,provider_event_id,member_id,outcome,occurred_at) values($1,$2,$3,$4,$5,$6) on conflict do nothing returning member_id`,
         [input.campaignId, r.channel, r.provider_event_id, r.member_id, r.outcome, r.occurred_at],
       );
+      if (
+        !result.rows.length &&
+        !(await queryOne(
+          "select 1 from campaign_delivery_events where campaign_id=$1 and channel=$2 and provider_event_id=$3 and member_id=$4 and outcome=$5 and occurred_at=$6",
+          [input.campaignId, r.channel, r.provider_event_id, r.member_id, r.outcome, r.occurred_at],
+          db,
+        ))
+      )
+        throw new Error("Conflicting delivery event");
       added += result.rows.length;
     }
     return { added };

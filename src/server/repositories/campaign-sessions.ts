@@ -89,5 +89,13 @@ export async function getParticipationSummary(
     ...summarizeParticipation(people, !!s.finalized_at),
     asOf: new Date(s.updated_at).toISOString(),
     reportVersion: s.report_version,
+    openIssues:
+      (
+        await queryOne<{ n: number }>(
+          "select count(*)::int as n from campaign_report_issues where session_id=$1 and resolved_at is null",
+          [s.id],
+          db,
+        )
+      )?.n ?? 0,
   };
 }

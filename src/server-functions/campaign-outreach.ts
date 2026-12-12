@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { audienceInput } from "@/lib/campaign-audience";
-import { loadRequestAuthorization } from "@/server/auth/authorization.server";
+import { loadRequestAuthorization, requireCapability } from "@/server/auth/authorization.server";
 import { queryOne } from "@/server/db/neon.server";
 import {
   campaignPilotEnabled,
@@ -20,6 +20,7 @@ export const latestOutreach = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     if (!campaignPilotEnabled()) return null;
     const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
     const c = await requirePilotCampaign(ctx, data);
     if (!c.can_prepare) return null;
     return {
@@ -31,17 +32,31 @@ export const latestOutreach = createServerFn({ method: "GET" })
   });
 export const checkAudience = createServerFn({ method: "POST" })
   .validator((v: unknown) => audienceInput.parse(v))
-  .handler(async ({ data }) => previewAudience(await loadRequestAuthorization(), data));
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
+    return previewAudience(ctx, data);
+  });
 export const downloadAudience = createServerFn({ method: "POST" })
   .validator((v: unknown) =>
     z.strictObject({ input: audienceInput, version: z.string().length(64) }).parse(v),
   )
-  .handler(async ({ data }) =>
-    exportAudience(await loadRequestAuthorization(), data.input, data.version),
-  );
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
+    return exportAudience(ctx, data.input, data.version);
+  });
 export const saveOutreach = createServerFn({ method: "POST" })
   .validator((v: unknown) => draftSchema.parse(v))
-  .handler(async ({ data }) => saveOutreachDraft(await loadRequestAuthorization(), data));
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
+    return saveOutreachDraft(ctx, data);
+  });
 export const importDelivery = createServerFn({ method: "POST" })
   .validator((v: unknown) => deliverySchema.parse(v))
-  .handler(async ({ data }) => recordDelivery(await loadRequestAuthorization(), data));
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("campaigns.view", {}, ctx);
+    return recordDelivery(ctx, data);
+  });
