@@ -84,3 +84,31 @@ it("does not offer writes, provider calls or scans to a viewer", async () => {
   fireEvent.click(screen.getByRole("tab", { name: "Agent Workforce" }));
   expect(screen.queryByRole("button", { name: /Run now|Pause|Resume/ })).toBeNull();
 });
+it("never reports an unchecked or failed role as clean", async () => {
+  api.getNativeOps.mockResolvedValue({
+    ...fixture,
+    jobs: [{ ...fixture.jobs[0], state: "failed" }],
+  });
+  await mount();
+  expect(screen.queryByText("No open system findings.")).toBeNull();
+  expect(screen.queryByText("No outstanding reviews found.")).toBeNull();
+});
+it("links to the intended approval even outside the first page", async () => {
+  api.getNativeOps.mockResolvedValue({
+    ...fixture,
+    findings: [
+      ...fixture.findings,
+      {
+        ...fixture.findings[0],
+        rule: "overdue",
+        id: "2",
+        target: "exact-id",
+        label: "Review record",
+      },
+    ],
+  });
+  await mount();
+  expect(screen.getByRole("link", { name: "Review record" }).getAttribute("href")).toBe(
+    "/approvals?reviewId=exact-id",
+  );
+});

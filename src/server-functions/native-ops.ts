@@ -4,7 +4,7 @@ import { checkRole, type CheckRole } from "@/lib/native-ops";
 import { loadRequestAuthorization, requireCapability } from "@/server/auth/authorization.server";
 import { query, queryOne } from "@/server/db/neon.server";
 import { guard, setPolicy, type Job } from "@/server/native-ops/repository.server";
-import { can, isOperator } from "@/server/native-ops/access.server";
+import { can, legacyCounts } from "@/server/native-ops/access.server";
 import {
   visibleFindings,
   recordFindingDecision,
@@ -42,15 +42,7 @@ export const getNativeOps = createServerFn({ method: "GET" }).handler(async () =
  case when count(estimated_micros)=count(*) then sum(estimated_micros)::text end as estimated from native_ops_explanations where actor_id=$1 and created_at>=date_trunc('day',now() at time zone 'UTC') at time zone 'UTC'`,
       [id],
     ),
-    isOperator(ctx)
-      ? queryOne<{
-          total: number;
-          waiting: number;
-          running: number;
-          linked: number;
-        }>(`select count(*)::int as total,count(*) filter(where status='waiting_approval')::int as waiting,
- count(*) filter(where status='running')::int as running,count(*) filter(where status='waiting_approval' and exists(select 1 from human_approvals a where a.agent_run_id=r.id and a.status in ('pending','escalated') and a.superseded_by is null))::int as linked from agent_runs r`)
-      : null,
+    legacyCounts(ctx),
   ]);
   const schedule =
     scheduleReady() &&

@@ -1,3 +1,5 @@
+import { legacyCounts } from "../access.server";
+import { runDueJobs } from "../worker.server";
 import { runJob, requestCheck } from "../worker.server";
 import { visibleFindings, recordFindingDecision } from "../findings.server";
 import { scan } from "../checks.server";
@@ -92,6 +94,8 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
       setPolicy(actor, "health", true, 0, "Testing unauthorized pause"),
     ).rejects.toThrow();
     const operator = await ctx(admin);
+    expect(await legacyCounts(actor)).toBeNull();
+    expect(await legacyCounts(operator)).toMatchObject({ running: expect.any(Number) });
     const version = (
       await sql().query(
         "select coalesce(max(version),0) as v from native_ops_policies where role_key='health'",
@@ -124,6 +128,9 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     );
     expect((await scan(actor, "approvals")).map((x) => x.rule)).toEqual(["no_manager"]);
     expect(await scan(await ctx(other), "approvals")).toEqual([]);
+    await sql().query("update leads set assigned_to=$1 where id=$2", [other, lead]);
+    expect.soft(await scan(actor, "approvals")).toEqual([]);
+    await sql().query("update leads set assigned_to=$1 where id=$2", [owner, lead]);
     await sql().query("update quotes set created_by=$1 where id=$2", [other, quote]);
     expect(await scan(actor, "approvals")).toEqual([]);
     await sql().query("update quotes set created_by=$1 where id=$2", [owner, quote]);
@@ -138,6 +145,33 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
       owner,
     ]);
     expect((await scan(actor, "approvals")).map((x) => x.rule)).toEqual(["changes"]);
+    const run = randomUUID();
+    await sql().query(
+      "insert into agent_runs(id,agent_name,workflow_type,subject_type,subject_id,status,created_at) values($1,'test','qualify_lead','lead',$2,'running',now()-interval '1 day')",
+      [run, lead],
+    );
+    const operator = await ctx(admin);
+    const restricted = {
+      ...operator,
+      overrides: [
+        {
+          profileId: admin,
+          effect: "deny" as const,
+          capability: "leads.view" as const,
+          resourceType: "lead",
+          resourceId: lead,
+        },
+      ],
+    };
+    expect.soft((await scan(restricted, "health")).some((i) => i.subjectId === run)).toBe(false);
+    await sql().query("update agent_runs set status='waiting_approval' where id=$1", [run]);
+    await sql().query(
+      "insert into human_approvals(approval_type,agent_run_id,requested_by,status,context_data,created_at)values('qualification_review',$1,'agent','pending','{}',now()-interval '5 hours')",
+      [run],
+    );
+    expect
+      .soft((await scan(operator, "approvals")).filter((f) => f.rule === "overdue").length)
+      .toBeGreaterThan(0);
   });
   it("detects paused imports, conflicts and repeated joins without exposing recipients or changing evidence", async () => {
     const actor = await ctx(),
@@ -208,6 +242,14 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     );
     await again();
     expect((await visibleFindings(actor)).find((f) => f.id === shared.id)?.state).toBe("open");
+    await sql().query(
+      "insert into campaign_members(campaign_id,raw_email) values($1,'group@example.invalid'),($1,'group@example.invalid')",
+      [campaign],
+    );
+    await again();
+    expect
+      .soft((await visibleFindings(actor)).filter((f) => f.rule === "shared_address"))
+      .toHaveLength(2);
     await sql().query("update campaigns set owner=$1 where id=$2", [other, campaign]);
     expect(await visibleFindings(actor)).toEqual([]);
     await sql().query("update campaigns set owner=$1 where id=$2", [owner, campaign]);
@@ -253,5 +295,62 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
       (await sql().query("select state from import_sessions where campaign_id=$1", [campaign]))
         .rows,
     ).toEqual(before);
+  });
+  it("deduplicates scheduled windows, rejects disabled scheduling and leaves approvals alone", async () => {
+    const before = (
+      await sql().query(
+        "select id,status,row_version from human_approvals where requested_by=$1 order by id",
+        [owner],
+      )
+    ).rows;
+    const now = Date.now();
+    await expect(runDueJobs(5, now)).rejects.toThrow();
+    vi.stubEnv("CLIENTOPS_OPS_SCHEDULE", "true");
+    vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", owner);
+    vi.stubEnv("CLIENTOPS_OPS_TICK_SECRET", "a".repeat(32));
+    try {
+      const simulate = async () => runDueJobs(5, now);
+      await simulate();
+      await simulate();
+      const rows = (
+        await sql().query(
+          "select role_key,state from native_ops_jobs where origin='schedule' and actor_id=$1",
+          [owner],
+        )
+      ).rows;
+      expect(rows).toHaveLength(3);
+      expect(rows.every((row) => row.state === "completed")).toBe(true);
+      const after = (
+        await sql().query(
+          "select id,status,row_version from human_approvals where requested_by=$1 order by id",
+          [owner],
+        )
+      ).rows;
+      expect(after).toEqual(before);
+    } finally {
+      vi.stubEnv("CLIENTOPS_OPS_SCHEDULE", "false");
+    }
+  }, 60000);
+  it("does not clear a finding when an earlier scan finishes late", async () => {
+    const actor = await ctx();
+    const older = await requestCheck(actor, "quality", randomUUID());
+    const outcome = await runJob(older.id, Date.now() + 500, async () => {
+      const newer = await requestCheck(actor, "quality", randomUUID());
+      await runJob(newer.id, Date.now() + 750);
+      return [];
+    });
+    expect(outcome).toBe("blocked");
+    expect((await visibleFindings(actor)).some((r) => r.rule === "report_issue")).toBe(true);
+  }, 30000);
+  it("keeps provider data and legacy activity out of business writes when native mode is disabled", async () => {
+    const actor = await ctx();
+    vi.stubEnv("CLIENTOPS_NATIVE_OPS", "false");
+    try {
+      await expect(requestCheck(actor, "health", randomUUID())).rejects.toThrow();
+      await expect(visibleFindings(actor)).rejects.toThrow();
+      expect(await runJob(randomUUID())).toBe("skipped");
+    } finally {
+      vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+    }
   });
 });

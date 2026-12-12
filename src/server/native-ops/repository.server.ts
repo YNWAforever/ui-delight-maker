@@ -76,7 +76,7 @@ export async function enqueueJob(
   if (p.paused) throw new AdminError("CONFLICT", "This role is paused");
   const id = actor.actor.profileId;
   const job = await queryOne<Job>(
-    "insert into native_ops_jobs(actor_id,role_key,request_key,origin,policy_version) values($1,$2,$3,$4,$5) on conflict(actor_id,request_key) do nothing returning *",
+    "insert into native_ops_jobs(actor_id,role_key,request_key,origin,policy_version,created_at) values($1,$2,$3,$4,$5,greatest(clock_timestamp(),(select max(created_at)+interval '1 microsecond' from native_ops_jobs where actor_id=$1 and role_key=$2))) on conflict(actor_id,request_key) do nothing returning *",
     [id, role, key, origin, p.version],
     db,
   );

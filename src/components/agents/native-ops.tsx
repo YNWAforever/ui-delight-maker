@@ -39,9 +39,9 @@ const sections = [
 ] as const;
 const nameOf = (k: CheckRole) => nativeRoles.find((r) => r.key === k)!.name;
 const tint = {
-  approvals: "bg-orange-500/10 text-orange-700 dark:text-orange-300",
-  health: "bg-sky-500/10 text-sky-700 dark:text-sky-300",
-  quality: "bg-teal-500/10 text-teal-700 dark:text-teal-300",
+  approvals: "bg-warning/10 text-tone-warning-fg",
+  health: "bg-info/10 text-tone-info-fg",
+  quality: "bg-success/10 text-tone-success-fg",
 };
 const icons = { approvals: ClipboardCheck, health: Activity, quality: ShieldCheck };
 function href(f: Finding) {
@@ -53,7 +53,7 @@ function href(f: Finding) {
     case "agents":
       return "/agents?legacy=true&runId=" + f.target;
     case "approvals":
-      return "/approvals";
+      return "/approvals?reviewId=" + encodeURIComponent(f.target);
     default:
       return "/settings";
   }
@@ -256,6 +256,15 @@ export function NativeOps({
   const issues = active.filter((f) => f.role === "health");
   const next = active.filter((f) => !waiting.includes(f) && f.role !== "health");
   const recent = jobs[0];
+  const complete = (...keys: CheckRole[]) =>
+    keys.every((k) => jobs.find((j) => j.role_key === k)?.state === "completed");
+  const coverage = (label: string) =>
+    label === "System issues"
+      ? complete("health")
+      : label === "Waiting on others" || label === "Waiting for review"
+        ? complete("approvals")
+        : complete("quality", "approvals");
+  const missing = enabled.filter((r) => !complete(r));
   async function act(key: string, work: () => Promise<string>) {
     if (lock.current) return;
     lock.current = true;
@@ -294,7 +303,7 @@ export function NativeOps({
         <h2 className="flex items-center gap-2 text-base font-semibold">
           {title}
           <span className="rounded-full bg-muted px-2 py-0.5 text-xs tabular-nums">
-            {items.length}
+            {items.length || coverage(title) ? items.length : "—"}
           </span>
         </h2>
         {items.length ? (
@@ -305,8 +314,14 @@ export function NativeOps({
           </ul>
         ) : (
           <div className="flex items-center gap-2 rounded-xl border bg-card p-4 text-sm text-muted-foreground">
-            <CheckCircle2 className="size-4 shrink-0" aria-hidden />
-            {empty}
+            {coverage(title) ? (
+              <>
+                <CheckCircle2 className="size-4 shrink-0" aria-hidden />
+                {empty}
+              </>
+            ) : (
+              "Check incomplete. Run the relevant check for a current result."
+            )}
           </div>
         )}
       </section>
@@ -372,11 +387,16 @@ export function NativeOps({
               <div key={k} className="p-4">
                 <p className="text-sm text-muted-foreground">{k}</p>
                 <p className="mt-1 text-2xl font-semibold tabular-nums">
-                  {!recent && k !== "Checks enabled" ? "—" : v}
+                  {!v && !coverage(String(k)) ? "—" : v}
                 </p>
               </div>
             ))}
           </div>
+          {recent && missing.length > 0 && (
+            <p className="text-sm text-muted-foreground">
+              Checks incomplete · {missing.map(nameOf).join(", ")}
+            </p>
+          )}
           {!recent ? (
             <div className="rounded-xl border border-dashed p-6">
               <h2 className="font-semibold">No checks run yet</h2>
@@ -436,7 +456,7 @@ export function NativeOps({
                             className={
                               "rounded-full px-2 py-1 text-xs font-medium " +
                               (role && !p?.paused
-                                ? "bg-teal-500/10 text-teal-700 dark:text-teal-300"
+                                ? "bg-success/10 text-tone-success-fg"
                                 : "bg-muted text-muted-foreground")
                             }
                           >

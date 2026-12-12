@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { AdminError } from "@/lib/admin/errors";
 import { type CheckRole, nativeOpsEnabled, runnable, cadence } from "@/lib/native-ops";
 import {
@@ -82,6 +82,7 @@ async function claim(id: string, now: number) {
   });
 }
 // Only three local read operations can reach this worker. Model calls are separate.
+class LostLease extends Error {}
 export async function runJob(id: string, now = Date.now(), execute: typeof scan = scan) {
   if (!nativeOpsEnabled(process.env)) return "skipped";
   const job = await claim(id, now);
@@ -104,6 +105,12 @@ export async function runJob(id: string, now = Date.now(), execute: typeof scan 
     const p = await lockPolicy(db, job.role_key);
     if (p.version !== job.policy_version || p.paused || !nativeOpsEnabled(process.env))
       code = "blocked";
+    const newer = await queryOne(
+      "select 1 from native_ops_jobs n join native_ops_jobs j on j.id=$1 where n.actor_id=j.actor_id and n.role_key=j.role_key and (n.created_at,n.id)>(j.created_at,j.id) and n.state='completed' limit 1",
+      [job.id],
+      db,
+    );
+    if (newer) code = "blocked";
     if (code === "completed" && result) {
       // Only minimal references are published. Every read re-evaluates record visibility.
       const authorized = await queryOne(
@@ -127,11 +134,15 @@ export async function runJob(id: string, now = Date.now(), execute: typeof scan 
       job.attempt_id,
       code,
     ]);
-    await db.query(
-      "update native_ops_jobs set lease_until=null, state=$2, outcome=$3, due_at=case when $2='retry' then $4 else due_at end,finished_at=case when $2='retry' then null else now() end where id=$1",
-      [job.id, state, code, due],
+    const finished = await db.query(
+      "update native_ops_jobs set lease_until=null, state=$2, outcome=$3, due_at=case when $2='retry' then $4 else due_at end,finished_at=case when $2='retry' then null else now() end where id=$1 and attempt_id=$5 and state='running' and lease_until>clock_timestamp() returning id",
+      [job.id, state, code, due, job.attempt_id],
     );
+    if (!finished.rows.length) throw new LostLease();
     return state;
+  }).catch((e) => {
+    if (e instanceof LostLease) return "skipped";
+    throw e;
   });
 }
 export async function runDueJobs(limit: number, now: number) {
@@ -151,9 +162,11 @@ export async function runDueJobs(limit: number, now: number) {
     const width = cadence(role) * 60000,
       window = new Date(Math.floor(now / width) * width);
     // Each scan evaluates current outstanding conditions, including any missed windows.
+    const checkpointKey =
+      role + ":" + createHash("sha256").update(JSON.stringify(owners)).digest("hex");
     const checkpoint = await queryOne<{ last_window: string; last_actor: string | null }>(
       "select * from native_ops_checkpoints where role_key=$1",
-      [role],
+      [checkpointKey],
     );
     const cursor = checkpoint?.last_actor;
     if (checkpoint && !cursor && Date.parse(checkpoint.last_window) >= window.getTime()) continue;
@@ -178,14 +191,14 @@ export async function runDueJobs(limit: number, now: number) {
       await query(
         `insert into native_ops_checkpoints(role_key,last_window,last_actor) values($1,$2,$3)
  on conflict(role_key) do update set last_window=$2,last_actor=$3,updated_at=now()
- where native_ops_checkpoints.last_window<=$2`,
-        [role, due, last],
+ where native_ops_checkpoints.last_window<$2 or (native_ops_checkpoints.last_window=$2 and native_ops_checkpoints.last_actor is not null and ($3::text is null or native_ops_checkpoints.last_actor<$3))`,
+        [checkpointKey, due, last],
       );
     }
   }
   const jobs = await query<{ id: string }>(
-    "select id from native_ops_jobs where (state in ('queued','retry') and due_at<=$1) or (state='running' and lease_until<=$1) order by created_at limit $2",
-    [new Date(now), take],
+    "select id from native_ops_jobs where actor_id=any($3::text[]) and ((state in ('queued','retry') and due_at<=greatest($1,clock_timestamp())) or (state='running' and lease_until<=$1)) order by created_at limit $2",
+    [new Date(now), take, owners],
   );
   let processed = 0;
   for (const job of jobs) {

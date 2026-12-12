@@ -1,3 +1,5 @@
+import { evaluateAuthorization } from "@/lib/admin/policy";
+import { legacyScope } from "./access.server";
 import { createHash } from "node:crypto";
 import { type CheckRole, type Rule } from "@/lib/native-ops";
 import { SLA_HOURS } from "@/lib/approval-sla";
@@ -51,9 +53,10 @@ export async function scan(
     const found = rows.filter((r) => permitted(ctx, "campaign", r.target, id)).map(finding);
     // Operational IDs only. No record contents, summaries or invitation links.
     if (isOperator(ctx)) {
+      const visible = legacyScope(ctx);
       const old = await query<Row>(
-        `select 'stalled' as rule,r.id,r.id as target,'Run '||left(r.id::text,8) label, r.updated_at::text revision from agent_runs r where status='running' and created_at<=now()-($1::integer*interval '1 minute')`,
-        [AGENT_RUN_STUCK_MINUTES],
+        `select 'stalled' as rule,r.id,r.id as target,'Run '||left(r.id::text,8) label, r.updated_at::text revision from agent_runs r where status='running' and ${visible.predicate} and created_at<=now()-($${visible.values.length + 1}::integer*interval '1 minute')`,
+        [...visible.values, AGENT_RUN_STUCK_MINUTES],
         db,
       );
       found.push(...old.filter((r) => permitted(ctx, "agent_run", r.id, id)).map(finding));
@@ -74,54 +77,92 @@ export async function scan(
  union all
  select 'repeated_join',i.id,c.id,c.name,i.preview_hash from owned c join import_sessions i on i.campaign_id=c.id where i.actor_profile_id=$1 and i.state in ('paused','completed') and i.source_namespace like 'webinar:%:attendance' and exists(select from import_session_rows r where r.session_id=i.id and r.status='skipped' and r.errors_json ? 'Repeated participant')
  union all
- select 'shared_address',c.id,c.id,c.name,md5(string_agg(d.members,',' order by d.members)) from owned c join lateral(
- select string_agg(m.id::text||':'||md5(lower(trim(m.raw_email))),',' order by m.id) members from campaign_members m where m.campaign_id=c.id and nullif(trim(m.raw_email),'') is not null and m.account_id is null and m.contact_id is null group by lower(trim(m.raw_email)) having count(*)>1
- )d on true group by c.id,c.name`,
+ select 'shared_address',d.group_id,c.id,c.name,md5(d.members) from owned c join lateral(
+ select md5(c.id::text||':'||lower(trim(m.raw_email)))::uuid as group_id,string_agg(m.id::text||':'||md5(lower(trim(m.raw_email))),',' order by m.id) members from campaign_members m where m.campaign_id=c.id and nullif(trim(m.raw_email),'') is not null and m.account_id is null and m.contact_id is null group by lower(trim(m.raw_email)) having count(*)>1
+ )d on true`,
       [id],
       db,
     );
     return rows.filter((r) => permitted(ctx, "campaign", r.target, id)).map(finding);
   }
   if (role !== "approvals") throw new Error("Unknown operation");
-  const blocked = await query<Row>(
-    `select 'no_manager' as rule,q.id,q.id as target,coalesce(q.number,'Draft quote') as label,q.updated_at::text as revision
- from quotes q join profiles p on p.id=q.created_by left join profiles m on m.id=p.manager_profile_id
- where q.created_by=$1 and q.sales_brief_id is not null and q.status in ('draft','revised')
+  type Subject = {
+    source_role: string | null;
+    source_id: string | null;
+    source_owner: string | null;
+    linked_id: string | null;
+    linked_type: string | null;
+    linked_owner: string | null;
+  };
+  const current = (row: Subject) => {
+    if (!row.source_id || !row.source_role || !row.source_owner) return false;
+    if (!permitted(ctx, row.source_role, row.source_id, row.source_owner)) return false;
+    return (
+      !row.linked_type ||
+      !!(
+        row.linked_id &&
+        row.linked_owner === row.source_owner &&
+        permitted(ctx, row.linked_type, row.linked_id, row.linked_owner)
+      )
+    );
+  };
+  const blocked = await query<Row & Subject>(
+    `select 'no_manager' as rule,q.id,q.id as target,coalesce(q.number,'Draft quote') as label,q.updated_at::text as revision,'quote' as source_role,q.id source_id,q.created_by source_owner,case when b.lead_id is not null then 'lead' else 'client' end linked_type,coalesce(b.lead_id,b.client_id) linked_id,coalesce(l.assigned_to,c.account_owner) linked_owner
+ from quotes q join sales_briefs b on b.id=q.sales_brief_id left join leads l on b.lead_id=l.id and q.lead_id=l.id left join clients c on b.client_id=c.id and q.client_id=c.id
+ join profiles p on p.id=q.created_by left join profiles m on m.id=p.manager_profile_id
+ where q.created_by=$1 and q.status in ('draft','revised')
  and not exists(select 1 from human_approvals a where a.approval_type='quote_send' and a.context_data->>'quote_id'=q.id::text and a.status in ('pending','escalated') and a.superseded_by is null)
  and (m.id is null or m.status<>'active' or m.role<>'manager' or m.id=p.id or exists(
  select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=q.id::text)))`,
     [id],
     db,
   );
-  const reviews = await query<
-    Row & { source_role: string | null; source_id: string | null; source_owner: string | null }
-  >(
+  const reviews = await query<Row & Subject & { requested_by: string; claimable: boolean }>(
     `
- select case when a.status='escalated' then 'changes' else 'overdue' end as rule,a.id,a.id as target,'Review '||left(a.id::text,8) as label,a.row_version::text revision,a.assigned_to as owner,
+ select case when a.status='escalated' then 'changes' else 'overdue' end as rule,a.id,a.id as target,'Review '||left(a.id::text,8) as label,a.row_version::text revision,a.assigned_to as owner,a.requested_by,
+ (r.status='waiting_approval' or (a.agent_run_id is null and a.approval_type='quote_send')) as claimable,
  case when a.approval_type='quote_send' then 'quote' else r.subject_type end source_role,
  case when a.approval_type='quote_send' then q.id else r.subject_id end source_id,
- case when a.approval_type='quote_send' then q.created_by when r.subject_type='lead' then l.assigned_to when r.subject_type='account' then ac.account_owner when r.subject_type='engagement' then e.owner end source_owner
+ case when q.id is not null then q.created_by when r.subject_type='lead' then l.assigned_to when r.subject_type='account' then ac.account_owner when r.subject_type='engagement' then e.owner when r.subject_type='client' then cl.account_owner when r.subject_type='campaign' then c.owner when r.subject_type='task' then t.assigned_to end source_owner,
+ case when b.lead_id is not null then 'lead' when b.client_id is not null then 'client' end linked_type, coalesce(b.lead_id,b.client_id) linked_id,coalesce(bl.assigned_to,bc.account_owner) linked_owner
  from human_approvals a left join agent_runs r on a.agent_run_id=r.id
- left join quotes q on a.approval_type='quote_send' and q.id::text=a.context_data->>'quote_id'
+ left join quotes q on case when a.approval_type='quote_send' then q.id::text=a.context_data->>'quote_id' else (r.subject_type='quote' and q.id=r.subject_id) end
+ left join sales_briefs b on b.id=q.sales_brief_id left join leads bl on bl.id=b.lead_id and bl.id=q.lead_id left join clients bc on bc.id=b.client_id and bc.id=q.client_id
  left join leads l on r.subject_type='lead' and l.id=r.subject_id
  left join accounts ac on r.subject_type='account' and ac.id=r.subject_id
  left join engagements e on r.subject_type='engagement' and e.id=r.subject_id
- where (a.requested_by=$1 or a.assigned_to=$1) and a.superseded_by is null
+ left join clients cl on r.subject_type='client' and cl.id=r.subject_id
+ left join campaigns c on r.subject_type='campaign' and c.id=r.subject_id
+ left join tasks t on r.subject_type='task' and t.id=r.subject_id
+ where (a.requested_by=$1 or a.assigned_to=$1 or a.assigned_to is null) and a.superseded_by is null
  and (a.status='escalated' or (a.status='pending' and a.created_at<=now()-($2::integer*interval '1 hour')))`,
     [id, SLA_HOURS],
     db,
   );
   return [
-    ...blocked.filter((r) => permitted(ctx, "quote", r.id, id)),
-    ...reviews.filter(
-      (r) =>
-        r.source_id &&
-        r.source_role &&
-        r.source_owner &&
-        (r.source_owner === id ||
-          (r.owner === id && ctx.actor.directReportIds.includes(r.source_owner))) &&
-        permitted(ctx, "human_approval", r.id, r.owner ?? "") &&
-        permitted(ctx, r.source_role, r.source_id, r.source_owner),
-    ),
+    ...blocked.filter(current),
+    ...reviews.filter((r) => {
+      if (!current(r) || !r.source_owner) return false;
+      const involved =
+        r.source_owner === id ||
+        (r.owner === id && (isOperator(ctx) || ctx.actor.directReportIds.includes(r.source_owner)));
+      if (r.owner) return involved && permitted(ctx, "human_approval", r.id, r.owner);
+      if (!r.claimable || !(isOperator(ctx) || ctx.actor.directReportIds.includes(r.source_owner)))
+        return false;
+      return (
+        permitted(ctx, "human_approval", r.id, r.source_owner) &&
+        evaluateAuthorization({
+          actor: ctx.actor,
+          capability: "approvals.decide",
+          overrides: ctx.overrides,
+          now: ctx.now,
+          target: {
+            resourceType: "human_approval",
+            resourceId: r.id,
+            ownerProfileId: r.source_owner,
+          },
+        }).allowed
+      );
+    }),
   ].map(finding);
 }
