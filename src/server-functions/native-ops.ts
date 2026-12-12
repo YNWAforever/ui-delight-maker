@@ -1,3 +1,5 @@
+import { briefingInput } from "@/lib/sales-briefing";
+import { getBriefing } from "@/server/native-ops/briefing.server";
 import { assistantInput } from "@/lib/native-workforce";
 import { planCampaign, checkHandoff, workChoices } from "@/server/native-ops/workforce.server";
 import { nativeCutover } from "@/lib/native-cutover";
@@ -119,4 +121,11 @@ export const nativeWorkPreview = createServerFn({ method: "POST" })
       return { kind: "list" as const, choices: await workChoices(ctx, data.kind) };
     if (data.action === "handoff") return checkHandoff(ctx, data.quoteId);
     return planCampaign(ctx, { campaignId: data.campaignId, sessionId: data.sessionId });
+  });
+export const dailySalesBriefing = createServerFn({ method: "POST" })
+  .validator((v: unknown) => briefingInput.parse(v))
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("agents.run", {}, ctx);
+    return getBriefing(ctx, data);
   });

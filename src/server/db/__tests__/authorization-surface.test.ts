@@ -251,7 +251,8 @@ import { describe, expect, it } from "vitest";
 // Guided sales adds seven guarded handlers plus the capability helper import.
 // Native AI Ops adds five guarded endpoints and one capability helper import.
 // Native campaign and handoff previews share one agents.run entry gate. Record grants are checked again per subject.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 277;
+// The daily briefing entry checks agents.run before reading the actor snapshot.
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 278;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {

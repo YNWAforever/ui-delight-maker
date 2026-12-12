@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { it, beforeEach, afterEach, expect, vi } from "vitest";
 import { NativeOps } from "../native-ops";
 import { nativeRoles } from "@/lib/native-ops";
 const api = vi.hoisted(() => ({
+  dailySalesBriefing: vi.fn(),
   getNativeOps: vi.fn(),
   nativeWorkPreview: vi.fn(),
   runNativeOps: vi.fn(),
@@ -277,7 +278,74 @@ it("opens a quote-specific checklist and retains human control of acceptance", a
 it("does not offer assistant controls to a restricted viewer", async () => {
   api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true, canRun: false });
   await mount();
-  expect(screen.queryByRole("button", { name: /Plan campaign|Check handoff/ })).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: /Plan campaign|Check handoff|Daily briefing/ }),
+  ).toBeNull();
   fireEvent.click(screen.getByRole("tab", { name: "Agent Workforce" }));
-  expect(screen.queryByRole("button", { name: /Plan campaign|Check handoff/ })).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: /Plan campaign|Check handoff|Daily briefing/ }),
+  ).toBeNull();
+});
+it("groups the read-only daily briefing, shows partial coverage and rechecks an item", async () => {
+  api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true });
+  const action = {
+    priority: 1,
+    kind: "task",
+    reason: "Overdue task",
+    due: "2026-12-12",
+    owner: "You",
+    next: "Review today",
+    group: "my_actions",
+    label: "Callback",
+    reference: "a".repeat(24),
+  };
+  const first = {
+    local_date: "2026-12-13",
+    as_of: "2026-12-12T20:00:00Z",
+    timezone: "Asia/Hong_Kong",
+    page: 1,
+    partial: true,
+    unavailable_sources: ["renewals"],
+    next_page: 2,
+    total: 7,
+    items: [
+      action,
+      {
+        ...action,
+        group: "waiting_on_others",
+        owner: "Manager",
+        label: "Quote review",
+        reference: "b".repeat(24),
+      },
+    ],
+  };
+  api.dailySalesBriefing.mockImplementation(async ({ data }) =>
+    data.reference
+      ? {
+          ...first,
+          next_page: null,
+          items: [],
+          notice: "This item is no longer available. Refresh your briefing.",
+        }
+      : data.page === 2
+        ? { ...first, page: 2, next_page: null, items: [{ ...action, label: "Second page" }] }
+        : first,
+  );
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Daily briefing" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  await dialog.findByText("Callback");
+  expect(dialog.getByText(/Partial briefing/)).toBeTruthy();
+  expect(dialog.getByText("My actions")).toBeTruthy();
+  expect(dialog.getByText("Waiting on others")).toBeTruthy();
+  expect(dialog.queryByRole("button", { name: /save|approve|send/i })).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Show more" }));
+  await dialog.findByText("Second page");
+  expect(dialog.queryByText("Callback")).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Recheck Second page" }));
+  await dialog.findByText(/no longer available/);
+  expect(dialog.queryByText("Second page")).toBeNull();
+  expect(api.dailySalesBriefing).toHaveBeenLastCalledWith({
+    data: { reference: action.reference },
+  });
 });
