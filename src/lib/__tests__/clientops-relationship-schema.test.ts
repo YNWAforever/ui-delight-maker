@@ -70,6 +70,7 @@ describe("getClientOpsSchemaMigrationDecision", () => {
       "neon/migrations/036_campaign_sessions.sql",
       "neon/migrations/037_campaign_outreach.sql",
       "neon/migrations/038_campaign_evidence.sql",
+      "neon/migrations/039_sales_briefs.sql",
     ]);
   });
 
