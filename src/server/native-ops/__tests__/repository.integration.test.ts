@@ -255,6 +255,26 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     const rows = await visibleFindings(actor);
     const shared = rows.find((r) => r.rule === "shared_address")!;
     expect(shared).toBeTruthy();
+    const { explainFinding } = await import("../deepseek.server");
+    vi.stubEnv("CLIENTOPS_OPS_SIMULATE", "true");
+    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+    try {
+      expect((await explainFinding(actor, shared.id, shared.version)).text).toContain(
+        "Simulated DeepSeek",
+      );
+      expect(
+        (await explainFinding(await ctx(other), shared.id, shared.version)).text,
+      ).toBeUndefined();
+      expect((await explainFinding(actor, shared.id, shared.version + 1)).text).toBeUndefined();
+      expect(network).not.toHaveBeenCalled();
+      expect(
+        (await sql().query("select id from native_ops_explanations where actor_id=$1", [owner]))
+          .rows,
+      ).toEqual([]);
+    } finally {
+      network.mockRestore();
+      vi.stubEnv("CLIENTOPS_OPS_SIMULATE", "false");
+    }
     expect(await visibleFindings(await ctx(other))).toEqual([]);
     await expect(
       recordFindingDecision(await ctx(other), {
@@ -414,6 +434,22 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     expect(outcome).toBe("blocked");
     expect((await visibleFindings(actor)).some((r) => r.rule === "report_issue")).toBe(true);
   }, 30000);
+  it("preserves daily coverage after fifty jobs and restricts technical reports to operators", async () => {
+    const { maintenanceSnapshot } = await import("../maintenance.server");
+    const actor = await ctx();
+    await sql().query(
+      "insert into native_ops_jobs(actor_id,role_key,request_key,origin,policy_version,state,attempts,outcome) select $1,'health','manual-test-'||n,'manual',0,'failed',3,'private@test.invalid' from generate_series(1,51)n",
+      [owner],
+    );
+    vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", owner);
+    const summary = await maintenanceSnapshot(actor);
+    expect(summary.latest.find((r) => r.role_key === "quality")?.state).toBe("completed");
+    expect(summary.reports).toBeNull();
+    const adminSummary = await maintenanceSnapshot(await ctx(admin));
+    expect(adminSummary.reports?.length).toBeGreaterThan(0);
+    expect(JSON.stringify(adminSummary.reports)).not.toMatch(/private|invalid|@/);
+    expect(JSON.stringify(adminSummary.reports)).not.toContain(owner);
+  });
   it("keeps provider data and legacy activity out of business writes when native mode is disabled", async () => {
     const actor = await ctx();
     vi.stubEnv("CLIENTOPS_NATIVE_OPS", "false");
