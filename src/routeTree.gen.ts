@@ -54,6 +54,7 @@ import { Route as QuotesNewRouteImport } from './routes/quotes.new'
 import { Route as AdminPeopleIdRouteImport } from './routes/admin.people.$id'
 import { Route as AdminTeamsIdRouteImport } from './routes/admin.teams.$id'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiNativeOpsTickRouteImport } from './routes/api/native-ops/tick'
 import { Route as ApiOauthConsentRouteImport } from './routes/api/oauth/consent'
 import { Route as ApiOauthContinueRouteImport } from './routes/api/oauth/continue'
 import { Route as ApiWorkflowsApprovalSlaRouteImport } from './routes/api/workflows/approval-sla'
@@ -294,6 +295,11 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiNativeOpsTickRoute = ApiNativeOpsTickRouteImport.update({
+  id: '/api/native-ops/tick',
+  path: '/api/native-ops/tick',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiOauthConsentRoute = ApiOauthConsentRouteImport.update({
   id: '/api/oauth/consent',
   path: '/api/oauth/consent',
@@ -416,6 +422,7 @@ export interface FileRoutesByFullPath {
   '/admin/people/$id': typeof AdminPeopleIdRoute
   '/admin/teams/$id': typeof AdminTeamsIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/native-ops/tick': typeof ApiNativeOpsTickRoute
   '/api/oauth/consent': typeof ApiOauthConsentRoute
   '/api/oauth/continue': typeof ApiOauthContinueRoute
   '/api/workflows/approval-sla': typeof ApiWorkflowsApprovalSlaRoute
@@ -476,6 +483,7 @@ export interface FileRoutesByTo {
   '/admin/people/$id': typeof AdminPeopleIdRoute
   '/admin/teams/$id': typeof AdminTeamsIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/native-ops/tick': typeof ApiNativeOpsTickRoute
   '/api/oauth/consent': typeof ApiOauthConsentRoute
   '/api/oauth/continue': typeof ApiOauthContinueRoute
   '/api/workflows/approval-sla': typeof ApiWorkflowsApprovalSlaRoute
@@ -538,6 +546,7 @@ export interface FileRoutesById {
   '/admin/people/$id': typeof AdminPeopleIdRoute
   '/admin/teams/$id': typeof AdminTeamsIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/native-ops/tick': typeof ApiNativeOpsTickRoute
   '/api/oauth/consent': typeof ApiOauthConsentRoute
   '/api/oauth/continue': typeof ApiOauthContinueRoute
   '/api/workflows/approval-sla': typeof ApiWorkflowsApprovalSlaRoute
@@ -601,6 +610,7 @@ export interface FileRouteTypes {
     | '/admin/people/$id'
     | '/admin/teams/$id'
     | '/api/auth/$'
+    | '/api/native-ops/tick'
     | '/api/oauth/consent'
     | '/api/oauth/continue'
     | '/api/workflows/approval-sla'
@@ -661,6 +671,7 @@ export interface FileRouteTypes {
     | '/admin/people/$id'
     | '/admin/teams/$id'
     | '/api/auth/$'
+    | '/api/native-ops/tick'
     | '/api/oauth/consent'
     | '/api/oauth/continue'
     | '/api/workflows/approval-sla'
@@ -722,6 +733,7 @@ export interface FileRouteTypes {
     | '/admin/people/$id'
     | '/admin/teams/$id'
     | '/api/auth/$'
+    | '/api/native-ops/tick'
     | '/api/oauth/consent'
     | '/api/oauth/continue'
     | '/api/workflows/approval-sla'
@@ -765,6 +777,7 @@ export interface RootRouteChildren {
   AuthConsentRoute: typeof AuthConsentRoute
   InviteTokenRoute: typeof InviteTokenRouteWithChildren
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiNativeOpsTickRoute: typeof ApiNativeOpsTickRoute
   ApiOauthConsentRoute: typeof ApiOauthConsentRoute
   ApiOauthContinueRoute: typeof ApiOauthContinueRoute
   ApiWorkflowsApprovalSlaRoute: typeof ApiWorkflowsApprovalSlaRoute
@@ -1096,6 +1109,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/native-ops/tick': {
+      id: '/api/native-ops/tick'
+      path: '/api/native-ops/tick'
+      fullPath: '/api/native-ops/tick'
+      preLoaderRoute: typeof ApiNativeOpsTickRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/oauth/consent': {
       id: '/api/oauth/consent'
       path: '/api/oauth/consent'
@@ -1377,6 +1397,7 @@ const rootRouteChildren: RootRouteChildren = {
   AuthConsentRoute: AuthConsentRoute,
   InviteTokenRoute: InviteTokenRouteWithChildren,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiNativeOpsTickRoute: ApiNativeOpsTickRoute,
   ApiOauthConsentRoute: ApiOauthConsentRoute,
   ApiOauthContinueRoute: ApiOauthContinueRoute,
   ApiWorkflowsApprovalSlaRoute: ApiWorkflowsApprovalSlaRoute,

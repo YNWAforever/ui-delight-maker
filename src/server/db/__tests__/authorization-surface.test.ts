@@ -249,7 +249,8 @@ import { describe, expect, it } from "vitest";
 // Campaign Planner adds seven webinar guards and five outreach guards, plus one
 // import in each module. Resource-specific authorization still runs in the services.
 // Guided sales adds seven guarded handlers plus the capability helper import.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 270;
+// Native AI Ops adds five guarded endpoints and one capability helper import.
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 276;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {

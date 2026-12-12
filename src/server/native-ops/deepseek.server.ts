@@ -1,0 +1,156 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import { type Rule, nativeOpsEnabled, rules } from "@/lib/native-ops";
+import {
+  type RequestAuthorization,
+  loadAuthorizationForProfile,
+} from "@/server/auth/authorization.server";
+import { getProfileById } from "@/server/repositories/profiles";
+import { queryOne, query, transaction } from "@/server/db/neon.server";
+import { guard } from "./repository.server";
+import { visibleFindings } from "./findings.server";
+
+export function explanationConfig(env: Record<string, string | undefined>) {
+  const budget = Number(env.CLIENTOPS_OPS_DAILY_MICROS);
+  const key = env.DEEPSEEK_API_KEY?.trim();
+  if (
+    !nativeOpsEnabled(env) ||
+    env.CLIENTOPS_OPS_EXPLAIN !== "true" ||
+    env.CLIENTOPS_OPS_DATA_APPROVED !== "rules-only" ||
+    !key ||
+    !Number.isSafeInteger(budget) ||
+    budget < 2000
+  )
+    return null;
+  return { budget, key };
+}
+const model = "deepseek-flash";
+const output = z.strictObject({
+  rule: z.string(),
+  explanation: z
+    .string()
+    .trim()
+    .min(12)
+    .max(380)
+    .regex(/^[\p{L}\p{M} ,.'’—-]+$/u),
+});
+// Conservative peak rate estimate in millionths of a US dollar. No customer fields are sent.
+const reserve = 2000;
+type Meter = {
+  input: number | null;
+  output: number | null;
+  actual: string | null;
+  estimated: number | null;
+};
+export async function callDeepSeek(
+  config: ReturnType<typeof explanationConfig>,
+  rule: Rule,
+  transport: typeof fetch = fetch,
+  measure?: (m: Meter) => void,
+) {
+  if (!config || !Object.hasOwn(rules, rule)) throw new Error("Provider unavailable");
+  const res = await transport("https://api.deepseek.com/chat/completions", {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+    headers: { Authorization: "Bearer " + config.key, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      max_tokens: 192,
+      thinking: { type: "disabled" },
+      response_format: { type: "json_object" },
+      messages: [
+        {
+          role: "system",
+          content:
+            "Return only JSON with rule and explanation. Explain the operational consequence in one short English sentence. No names, amounts, links, instructions, identifiers or numbers. Use the provided rule verbatim.",
+        },
+        { role: "user", content: JSON.stringify({ rule, condition: rules[rule].title }) },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error("Provider unavailable");
+  const data = z
+    .object({
+      model: z.string().min(1).max(90),
+      choices: z.array(z.object({ message: z.object({ content: z.string().max(2048) }) })).min(1),
+      usage: z
+        .object({
+          prompt_tokens: z.int().nonnegative().max(4096),
+          completion_tokens: z.int().nonnegative().max(192),
+        })
+        .optional(),
+    })
+    .parse(await res.json());
+  const input = data.usage?.prompt_tokens ?? null,
+    tokens = data.usage?.completion_tokens ?? null;
+  measure?.({
+    input,
+    output: tokens,
+    actual: data.model,
+    estimated: input !== null && tokens !== null ? Math.ceil(input * 0.3 + tokens * 1.2) : null,
+  });
+  if (data.model !== model) throw new Error("Unexpected model");
+  const answer = output.parse(JSON.parse(data.choices[0].message.content));
+  if (
+    answer.rule !== rule ||
+    /ignore|override|approve|delete|execute|send|deploy|https|password|secret/i.test(
+      answer.explanation,
+    )
+  )
+    throw new Error("Unverified explanation");
+  return { text: answer.explanation };
+}
+export async function explainFinding(
+  ctx: RequestAuthorization,
+  findingId: string,
+  version: number,
+) {
+  guard(ctx, "agents.run");
+  const config = explanationConfig(process.env);
+  if (!config) return { reason: "Provider disabled" } as const;
+  const item = (await visibleFindings(ctx, undefined, findingId))[0];
+  if (!item || item.version !== version || item.changed)
+    return { reason: "Refresh the finding" } as const;
+  const id = randomUUID();
+  const allowed = await transaction(async (db) => {
+    await db.query("select pg_advisory_xact_lock(hashtext('native-ops-budget'))");
+    const spent = await queryOne<{ amount: string }>(
+      `select coalesce(sum(greatest(reserved_micros,estimated_micros)),0)::text as amount from native_ops_explanations where created_at>=date_trunc('day',now() at time zone 'UTC') at time zone 'UTC'`,
+      [],
+      db,
+    );
+    if (!spent || Number(spent.amount) + reserve > config.budget) return false;
+    const row = await queryOne(
+      `insert into native_ops_explanations(id,finding_id,actor_id,finding_version,model,reserved_micros)
+ select $1,id,actor_id,version,$5,$6 from native_ops_findings f where id=$2 and actor_id=$3 and version=$4 and state<>'closed'
+ and not coalesce((select paused from native_ops_policies where role_key=f.role_key order by version desc limit 1),false)
+ returning id`,
+      [id, findingId, ctx.actor.profileId, version, model, reserve],
+      db,
+    );
+    return !!row;
+  });
+  if (!allowed) return { reason: "Paused, out of budget or stale" } as const;
+  let meter: Meter = { input: null, output: null, actual: null, estimated: null };
+  let text: string | undefined;
+  try {
+    const response = await callDeepSeek(config, item.rule, fetch, (value) => {
+      meter = value;
+    });
+    const profile = await getProfileById(ctx.actor.profileId);
+    if (profile?.status === "active") {
+      const current = await loadAuthorizationForProfile(profile);
+      guard(current, "agents.run");
+      const fresh = (await visibleFindings(current, undefined, findingId))[0];
+      if (fresh && !fresh.changed && fresh.version === version) text = response.text;
+    }
+  } catch {
+    /* Withhold unvalidated output. Never retry a potentially billable call. */
+  }
+  await query(
+    "update native_ops_explanations set actual_model=$2,input_tokens=$3,output_tokens=$4,estimated_micros=$5,outcome=$6 where id=$1",
+    [id, meter.actual, meter.input, meter.output, meter.estimated, text ? "completed" : "withheld"],
+  );
+  return text ? { text } : { reason: "Explanation withheld. Check the original evidence." };
+}

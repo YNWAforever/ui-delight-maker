@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import {
   withApprovalActionFlags,
@@ -57,9 +58,22 @@ export const getLastReviewedAtFn = createServerFn({ method: "GET" }).handler(asy
 });
 
 export const getApprovalDetailFn = createServerFn({ method: "GET" })
-  .validator((data: unknown) => parseOperationInput(IdSchema, data))
+  .validator((data: unknown) =>
+    parseOperationInput(IdSchema.extend({ nativeLink: z.boolean().optional() }), data),
+  )
   .handler(async ({ data }) => {
     const context = await loadRequestAuthorization();
+    if (data.nativeLink) {
+      const { scan } = await import("@/server/native-ops/checks.server");
+      const current = await scan(context, "approvals");
+      if (
+        !current.some(
+          (item) =>
+            item.subjectId === data.id && (item.rule === "overdue" || item.rule === "changes"),
+        )
+      )
+        throw new AdminError("FORBIDDEN", "This approval is unavailable");
+    }
     const approval = await getApproval(data.id);
     // The queue also exposes open unassigned work under its persisted linked-subject
     // view and decision grants. Reuse that proof before requiring an assigned owner.

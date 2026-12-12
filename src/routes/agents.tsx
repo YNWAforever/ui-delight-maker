@@ -1,3 +1,4 @@
+import { NativeOps } from "@/components/agents/native-ops";
 import { useMemo, useState } from "react";
 import { z } from "zod";
 import { agentQueueSearchSchema } from "@/lib/agent-queue-input";
@@ -58,7 +59,10 @@ const agentDirectoryQuery = () =>
 
 export const Route = createFileRoute("/agents")({
   validateSearch: agentQueueSearchSchema.merge(
-    z.object({ auxiliaryRun: z.string().uuid().optional().catch(undefined) }),
+    z.object({
+      legacy: z.preprocess((v) => v === true || v === "true", z.boolean()).optional(),
+      auxiliaryRun: z.string().uuid().optional().catch(undefined),
+    }),
   ),
   loader: async ({ context }) => {
     try {
@@ -116,10 +120,32 @@ function AgentsRoute() {
     return (
       <AgentsErrorState error={new AdminError("FORBIDDEN", "You do not have this capability")} />
     );
-  return <AgentsMonitor />;
+  return "nativePilot" in data && data.nativePilot ? <NativeWorkspace /> : <AgentsMonitor />;
+}
+function NativeWorkspace() {
+  const actor = Route.useRouteContext()?.profile?.id ?? "unknown";
+  const filters = Route.useSearch();
+  return (
+    <NativeOps
+      key={actor}
+      actorId={actor}
+      initialLegacy={
+        !!(
+          filters.legacy ||
+          filters.runId ||
+          filters.auxiliaryRun ||
+          filters.workflowType ||
+          filters.status ||
+          filters.cursor ||
+          filters.attention
+        )
+      }
+      legacy={<AgentsMonitor historical />}
+    />
+  );
 }
 
-function AgentsMonitor() {
+function AgentsMonitor({ historical = false }: { historical?: boolean }) {
   const actorId = Route.useRouteContext?.().profile?.id ?? "unknown";
   const queueFilters = agentQueueSearchSchema.parse(Route.useSearch() ?? {});
   const navigate = useNavigate({ from: Route.fullPath });
@@ -249,7 +275,7 @@ function AgentsMonitor() {
 
         <section className="space-y-3">
           <SectionHeader
-            title="Agent workforce"
+            title={historical ? "Legacy Workforce" : "Agent workforce"}
             description="Stored status governs dispatch. Open an agent’s Governance tab for versioned status controls; human approval and model remain read-only. Worker/provider readiness needs separate verification."
           />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">

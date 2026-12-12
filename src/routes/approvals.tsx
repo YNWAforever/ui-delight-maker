@@ -122,6 +122,7 @@ function isApprovalTypeFilter(value: string): value is ApprovalTypeFilter {
 }
 
 const approvalSearchSchema = z.object({
+  reviewId: z.string().uuid().optional(),
   type: z.enum(APPROVAL_TYPE_FILTER_VALUES).default("all").catch("all"),
 });
 
@@ -520,7 +521,7 @@ function ApprovalsInbox() {
   const recordHeadingRef = useRef<HTMLHeadingElement>(null);
   const loadedApprovals = Route.useLoaderData() as ApprovalPage;
   const queryClient = useQueryClient();
-  const { type: typeFilter } = Route.useSearch();
+  const { type: typeFilter, reviewId } = Route.useSearch();
   const approvalsQueryKey = approvalPageKey("pending", typeFilter);
   const historyQueryKey = approvalPageKey("history", typeFilter);
   const pageInput = (group: "pending" | "history", cursor?: string) => ({
@@ -592,7 +593,7 @@ function ApprovalsInbox() {
     navigate({ search: (current) => ({ ...current, type }), replace: true });
   };
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detailOpen, setDetailOpen] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(!!reviewId);
   // Below xl the decided history starts collapsed: under a 50-card queue it made the page
   // 11,056 px tall on a phone and buried nothing useful (UX-28). From xl it is always shown.
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -713,20 +714,30 @@ function ApprovalsInbox() {
    * That is what keeps a just-decided approval on screen carrying its new status, instead of
    * vanishing the instant the optimistic write lands — which read as "did that work?".
    */
-  const selected =
+  const defaultSelection =
     allApprovals.find((approval) => approval.id === selectedId) ??
     pending[0] ??
     escalated[0] ??
     decided[0] ??
     null;
-  const nextPendingId = pending.find((approval) => approval.id !== selected?.id)?.id ?? null;
+  const linkedId = !selectedId ? reviewId : undefined;
+  const detailId = linkedId ?? defaultSelection?.id;
   const detailQuery = useQuery({
     ...routeQueryOptions({
-      queryKey: [...crmQueryKeys.approvals.all(), "detail", selected?.id],
-      queryFn: () => getApprovalDetailFn({ data: { id: selected!.id } }),
+      queryKey: [...crmQueryKeys.approvals.all(), linkedId ? "ops-detail" : "detail", detailId],
+      queryFn: () =>
+        getApprovalDetailFn({ data: { id: detailId!, ...(linkedId ? { nativeLink: true } : {}) } }),
     }),
-    enabled: Boolean(selected),
+    enabled: Boolean(detailId),
+    ...(linkedId ? { staleTime: 0, refetchOnMount: "always" as const, retry: false } : {}),
   });
+  const linked = detailQuery.data;
+  const selected: Approval | null = linkedId
+    ? !detailQuery.isError && !detailQuery.isFetching && linked?.id === linkedId
+      ? { ...linked, quote_id: getQuoteId({ ...linked, quote_id: null }) }
+      : null
+    : defaultSelection;
+  const nextPendingId = pending.find((approval) => approval.id !== selected?.id)?.id ?? null;
   // Detail refresh updates affordances/payload, never revives an optimistic terminal row.
   const detailFlags = detailQuery.isError ? null : (detailQuery.data ?? selected);
   const detailApproval = selected
@@ -1319,6 +1330,13 @@ function ApprovalsInbox() {
 
   return (
     <>
+      {linkedId && !selected && (
+        <p role="status" className="px-6 py-3 text-sm">
+          {detailQuery.isFetching
+            ? "Checking this approval…"
+            : "This approval is unavailable. No other review has been selected."}
+        </p>
+      )}
       <WorkspaceHeader
         context="Convert"
         title="Approval Desk"
