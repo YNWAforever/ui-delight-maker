@@ -68,6 +68,7 @@ describe("getClientOpsSchemaMigrationDecision", () => {
       "neon/migrations/034_mcp_credential_attribution.sql",
       "neon/migrations/035_governed_reply_dispatch.sql",
       "neon/migrations/036_campaign_sessions.sql",
+      "neon/migrations/037_campaign_outreach.sql",
     ]);
   });
 

@@ -23,6 +23,7 @@ import {
 import { ListPagination } from "@/components/list-pagination";
 import { SummaryRow } from "@/components/summary-row";
 import { WebinarPanel } from "@/components/imports/webinar-panel";
+import { OutreachPanel } from "@/components/imports/outreach-panel";
 import { ImportSessionPanel } from "@/components/imports/import-session-panel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -609,6 +610,7 @@ function CampaignDetailRoute() {
           </div>
 
           <div className="space-y-6">
+            <OutreachPanel key={"outreach-" + campaign.id} campaignId={campaign.id} />
             {campaign.type === "webinar" && (
               <WebinarPanel key={campaign.id} campaignId={campaign.id} />
             )}

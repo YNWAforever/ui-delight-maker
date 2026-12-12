@@ -1,3 +1,4 @@
+import { previewAudience, exportAudience } from "@/server/commands/campaign-outreach.server";
 import { finalizeAttendance } from "@/server/imports/webinar.server";
 import { createImportService } from "@/server/imports/import-session.server";
 import { productionImportHandler } from "@/server/imports/import-actions.server";
@@ -166,4 +167,36 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("webinar records", () => 
     expect((await getParticipationSummary(ctx(), sid)).reportComplete).toBe(true);
     vi.unstubAllEnvs();
   }, 60000);
+  it("rechecks channel suppression at export and at read time", async () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    const input = {
+      campaignId: campaign,
+      channels: ["email" as const],
+      purpose: "outreach" as const,
+    };
+    await h.pool!.query(
+      "update campaign_members set raw_email='eligible@example.org' where id=$1",
+      [member],
+    );
+    await h.pool!.query(
+      "insert into campaign_channel_permissions(endpoint,channel,purpose,permitted,source) values('eligible@example.org','email','outreach',true,'Test') on conflict(endpoint,channel,purpose) do update set permitted=true",
+    );
+    try {
+      const preview = await previewAudience(ctx(), input);
+      expect(preview.summary.email).toBe(1);
+      expect(JSON.stringify(preview)).not.toContain("eligible@example.org");
+      expect(await exportAudience(ctx(), input, preview.version)).toContain("eligible@example.org");
+      await h.pool!.query(
+        "update campaign_channel_permissions set permitted=false where endpoint='eligible@example.org'",
+      );
+      await expect(exportAudience(ctx(), input, preview.version)).rejects.toThrow();
+      await expect(previewAudience(ctx(randomUUID()), input)).rejects.toThrow();
+    } finally {
+      await h.pool!.query(
+        "delete from campaign_channel_permissions where endpoint='eligible@example.org'",
+      );
+      vi.unstubAllEnvs();
+    }
+  });
 });
