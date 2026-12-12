@@ -16,13 +16,22 @@
  * hand-off passes `window.location.search.slice(1)` back as `oauth_query`. Only a query that looks
  * like a signed authorization request is treated as one, so ordinary login links are untouched.
  */
-export function readOAuthQuery(): string | null {
-  if (typeof window === "undefined") return null;
-  const search = window.location.search.replace(/^\?/, "");
+export function readOAuthQuery(
+  rawSearch = typeof window === "undefined" ? "" : window.location.search,
+): string | null {
+  const search = rawSearch.replace(/^\?/, "");
   if (!search) return null;
   const params = new URLSearchParams(search);
-  const signed = params.has("sig") || params.has("ba_param") || params.has("ba_iat");
-  return params.has("client_id") && signed ? search : null;
+  const signed = params.get("sig") || params.get("ba_param") || params.get("ba_iat");
+  return params.get("client_id") && signed ? search : null;
+}
+
+// The server and client loaders must both let the provider validate a pending request.
+export function isOAuthLogin(location: { pathname: string; searchStr: string }): boolean {
+  const path = location.pathname.replace(/\/$/, "");
+  return (
+    (path === "/login" || path === "/login/sign-in") && readOAuthQuery(location.searchStr) !== null
+  );
 }
 
 export function oauthSignInBody(query: string | null): Record<string, string> {
