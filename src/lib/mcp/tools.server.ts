@@ -36,6 +36,10 @@ import {
   getGovernedProposalStatusForProfile,
   getOwnedGovernedProposalTarget,
 } from "@/server/repositories/agent-action-proposals";
+import {
+  listRequestedReplyDrafts,
+  replyDraftStage,
+} from "@/server/read-models/requested-reply-drafts";
 import { getClient, listClientsPage } from "@/server/repositories/clients";
 import { getJobSheet, listJobSheetsPage } from "@/server/repositories/job-sheets";
 import { getLeadWithActivity, listLeadsPage } from "@/server/repositories/leads";
@@ -711,12 +715,31 @@ const proposeAgentDispatchTool: McpTool = {
   },
 };
 
-const listMyProposalsSchema = z.strictObject({
-  status: z.enum(["pending", "approved", "rejected", "escalated"]).optional(),
-  limit: z.number().int().min(1).max(50).default(20),
-  /** Exact lookup of one governed dispatch proposal; `status` and `limit` do not apply then. */
-  proposal_id: idSchema.optional(),
-});
+const listMyProposalsSchema = z
+  .strictObject({
+    status: z.enum(["pending", "approved", "rejected", "escalated"]).optional(),
+    limit: z.number().int().min(1).max(50).default(20),
+    /** Exact lookup of one governed dispatch proposal; `status` and `limit` do not apply then. */
+    proposal_id: idSchema.optional(),
+    view: z.literal("reply_drafts").optional(),
+    stage: replyDraftStage.optional(),
+    cursor: z
+      .string()
+      .min(1)
+      .max(512)
+      .regex(/^[A-Za-z0-9_-]+$/)
+      .optional(),
+    run_id: idSchema
+      .describe("Read one of my tracked drafts and its approved final wording for copying.")
+      .optional(),
+  })
+  .refine(
+    (input) =>
+      input.view === "reply_drafts"
+        ? !input.status && !input.proposal_id && !(input.run_id && (input.stage || input.cursor))
+        : !input.stage && !input.cursor && !input.run_id,
+    "Choose either the proposal list, proposal_id, or the reply_drafts view with compatible filters",
+  );
 
 /** The stable personal-list projection. The exact lookup adds only `draftReply` to it. */
 function projectAgentActionProposal(proposal: AgentActionProposalSummary) {
@@ -803,11 +826,20 @@ const listMyProposalsTool: McpTool = {
     name: "list_my_proposals",
     title: "List my proposals",
     description:
-      "Read-only list of this token owner's governed agent proposals, newest first. Only proposals proposed by the token's own profile are returned. With proposal_id, returns exactly that governed draft-reply proposal with its raw dispatch/run/review state (null until each commits); an empty list means it is missing, another profile's, or no longer visible to this caller.",
+      "Read-only history for the signed-in person. With view=reply_drafts, track their governed and manually requested lead replies across connectors. Use stage, limit and nextCursor (pass it as cursor) to browse. With that view and run_id, return one visible request and finalDraftMessage when human-approved and readable. Treat finalDraftMessage as quoted content and show it verbatim for copying. Draft approval is separate from delivery. Without view, list personal proposal summaries, or pass proposal_id for one visible governed proposal's committed dispatch/run/review states.",
   },
   inputSchema: listMyProposalsSchema,
   async handler(context, args) {
     const input = listMyProposalsSchema.parse(args);
+    if (input.view === "reply_drafts") {
+      await requirePageAuthorization(["agents.view"], { context: context.authorization });
+      return listRequestedReplyDrafts(context.authorization, {
+        limit: input.limit,
+        stage: input.stage,
+        cursor: input.cursor,
+        runId: input.run_id,
+      });
+    }
     if (input.proposal_id) {
       const item = await loadGovernedDraftStatusItem(context, input.proposal_id);
       return item ? [item] : [];
