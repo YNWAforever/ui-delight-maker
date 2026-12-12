@@ -406,7 +406,11 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
         )
       ).rows;
       expect(rows).toHaveLength(3);
-      expect(rows.every((row) => row.state === "completed")).toBe(true);
+      expect(rows).toEqual(
+        expect.arrayContaining(
+          ["health", "quality", "approvals"].map((role_key) => ({ role_key, state: "completed" })),
+        ),
+      );
       const next = now + 15 * 60_000;
       await runDueJobs(5, next);
       const byRole = (
@@ -685,6 +689,19 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
       vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "false");
       vi.stubEnv("CLIENTOPS_GOVERNED_REPLY_SANDBOX", "false");
     }
+  });
+  it("claims work due by database time even with an earlier worker timestamp", async () => {
+    const actor = await ctx();
+    const job = await requestCheck(actor, "quality", randomUUID());
+    const earlier = Date.now() - 2000;
+    // The tick selected the row by server time. It must not sit queued for another minute.
+    expect(await runJob(job.id, earlier)).toBe("completed");
+    const later = await requestCheck(actor, "quality", randomUUID());
+    await sql().query(
+      "update native_ops_jobs set due_at=clock_timestamp()+interval '1 minute' where id=$1",
+      [later.id],
+    );
+    expect(await runJob(later.id, earlier)).toBe("skipped");
   });
   it("keeps provider data and legacy activity out of business writes when native mode is disabled", async () => {
     const actor = await ctx();
