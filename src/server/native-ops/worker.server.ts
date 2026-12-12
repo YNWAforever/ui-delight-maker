@@ -12,12 +12,22 @@ import { publishFindings } from "./findings.server";
 import { scan, type FindingInput } from "./checks.server";
 const roles = new Set<CheckRole>(runnable);
 export const retryEnabled = () => process.env.CLIENTOPS_OPS_RETRIES !== "false";
+export function scheduledOwners() {
+  return [
+    ...new Set(
+      (process.env.CLIENTOPS_OPS_OWNER_IDS ?? "")
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean),
+    ),
+  ].sort();
+}
 export function scheduleReady() {
   return (
     nativeOpsEnabled(process.env) &&
     process.env.CLIENTOPS_OPS_SCHEDULE === "true" &&
-    !!process.env.CLIENTOPS_OPS_OWNER_IDS?.trim() &&
-    (process.env.CLIENTOPS_OPS_TICK_SECRET?.length ?? 0) >= 32
+    scheduledOwners().length > 0 &&
+    (process.env.CRON_SECRET?.trim().length ?? 0) >= 32
   );
 }
 export async function requestCheck(actor: RequestAuthorization, role: CheckRole, key: string) {
@@ -148,14 +158,7 @@ export async function runJob(id: string, now = Date.now(), execute: typeof scan 
 export async function runDueJobs(limit: number, now: number) {
   if (!scheduleReady()) throw new AdminError("FORBIDDEN", "Scheduling unavailable");
   const take = Math.max(1, Math.min(limit, 8)),
-    owners = Array.from(
-      new Set(
-        process.env
-          .CLIENTOPS_OPS_OWNER_IDS!.split(",")
-          .map((x) => x.trim())
-          .filter(Boolean),
-      ),
-    ).sort();
+    owners = scheduledOwners();
   const deadline = Date.now() + 40000;
   for (const role of runnable) {
     if (Date.now() >= deadline) break;

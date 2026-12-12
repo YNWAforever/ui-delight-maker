@@ -1,5 +1,6 @@
 import { legacyCounts } from "../access.server";
-import { runDueJobs } from "../worker.server";
+import { tick } from "@/routes/api/native-ops/tick";
+import { runDueJobs, scheduleReady } from "../worker.server";
 import { runJob, requestCheck } from "../worker.server";
 import { visibleFindings, recordFindingDecision } from "../findings.server";
 import { scan } from "../checks.server";
@@ -343,11 +344,22 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     await expect(runDueJobs(5, now)).rejects.toThrow();
     vi.stubEnv("CLIENTOPS_OPS_SCHEDULE", "true");
     vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", owner);
-    vi.stubEnv("CLIENTOPS_OPS_TICK_SECRET", "a".repeat(32));
+    const secret = "a".repeat(32);
+    vi.stubEnv("CRON_SECRET", secret);
+    vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", ", ,");
+    expect(scheduleReady()).toBe(false);
+    vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", owner);
+    const wake = (token: string) =>
+      tick(
+        new Request("https://example.org/api/native-ops/tick", {
+          headers: { authorization: "Bearer " + token },
+        }),
+      );
+    expect((await wake("b".repeat(32))).status).toBe(401);
     try {
-      const simulate = async () => runDueJobs(5, now);
-      await simulate();
-      await simulate();
+      const wakes = await Promise.all([wake(secret), wake(secret)]);
+      expect(wakes.map((r) => r.status)).toEqual([200, 200]);
+      expect(wakes[0].headers.get("cache-control")).toBe("no-store");
       const rows = (
         await sql().query(
           "select role_key,state from native_ops_jobs where origin='schedule' and actor_id=$1",
@@ -356,6 +368,30 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
       ).rows;
       expect(rows).toHaveLength(3);
       expect(rows.every((row) => row.state === "completed")).toBe(true);
+      const next = now + 15 * 60_000;
+      await runDueJobs(5, next);
+      const byRole = (
+        await sql().query(
+          "select role_key,count(*)::int n from native_ops_jobs where origin='schedule' and actor_id=$1 group by role_key order by role_key",
+          [owner],
+        )
+      ).rows;
+      expect(byRole).toEqual([
+        { role_key: "approvals", n: 2 },
+        { role_key: "health", n: 2 },
+        {
+          role_key: "quality",
+          n: new Date(next).getUTCDate() === new Date(now).getUTCDate() ? 1 : 2,
+        },
+      ]);
+      expect(
+        (
+          await sql().query(
+            "select id from native_ops_jobs where origin='schedule' and actor_id=$1",
+            [other],
+          )
+        ).rows,
+      ).toEqual([]);
       const after = (
         await sql().query(
           "select id,status,row_version from human_approvals where requested_by=$1 order by id",

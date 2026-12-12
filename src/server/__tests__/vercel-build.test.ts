@@ -12,6 +12,18 @@ describe("vercel build output", () => {
     expect(scriptSource).not.toMatch(/lastMatchId:"/);
   });
 });
+it("registers one native wake only on the explicitly opted-in isolated UAT build", async () => {
+  const { nativeCrons } = await import("../../../scripts/native-ops-cron.mjs");
+  const env = {
+    VERCEL_PROJECT_ID: "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ",
+    VERCEL_ENV: "production",
+    CLIENTOPS_OPS_SCHEDULE: "true",
+    APP_BASE_URL: "https://clientops-uat-20260930.vercel.app",
+  };
+  expect(nativeCrons(env)).toEqual([{ path: "/api/native-ops/tick", schedule: "* * * * *" }]);
+  for (const key of Object.keys(env)) expect(nativeCrons({ ...env, [key]: "" })).toEqual([]);
+  expect(scriptSource).toContain("crons: nativeCrons(process.env)");
+});
 
 describe("vercel static security headers", () => {
   it("sends the hardening headers on every route", () => {
