@@ -13,6 +13,8 @@ import { eligibleReviewer } from "@/server/commands/sales-guard.server";
 import { permitted, canPreview } from "./access.server";
 
 type Candidate = {
+  updated_at: string;
+  brief_id: string | null;
   id: string;
   number: string | null;
   status: string;
@@ -32,7 +34,7 @@ type Candidate = {
 export async function ownedQuotes(ctx: RequestAuthorization, id?: string, db?: Queryable) {
   const owner = ctx.actor.profileId;
   const rows = await query<Candidate>(
-    `select q.id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
+    `select q.id,q.updated_at,q.sales_brief_id as brief_id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
  q.issued_version_id,q.accepted_version_id,b.issued_quote_id,b.accepted_quote_id,q.sales_brief_id is not null guided
  from quotes q join profiles p on p.id=q.created_by and p.status='active'
  left join sales_briefs b on b.id=q.sales_brief_id

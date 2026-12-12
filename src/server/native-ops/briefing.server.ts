@@ -1,0 +1,67 @@
+import { AdminError } from "@/lib/admin/errors";
+import { nativeCutover } from "@/lib/native-cutover";
+import { briefingDay, briefingInput, rankBriefing, type Signal } from "@/lib/sales-briefing";
+import type { RequestAuthorization } from "@/server/auth/authorization.server";
+import { queryOne, transaction } from "@/server/db/neon.server";
+import { guard } from "./repository.server";
+import { tasks, leads, consultations, replies } from "./briefing-inbox.server";
+import { commercial, renewals } from "./briefing-sales.server";
+import { refFor, type Reader } from "./briefing-access.server";
+const readers = { tasks, commercial, consultations, replies, leads, renewals };
+export async function getBriefing(
+  ctx: RequestAuthorization,
+  raw: unknown,
+  overrides: Partial<Record<keyof typeof readers, Reader>> = {},
+) {
+  const input = briefingInput.parse(raw);
+  if (!nativeCutover()) throw new AdminError("FORBIDDEN", "Briefing unavailable");
+  guard(ctx, "agents.run");
+  const actor = ctx.actor.profileId;
+  if (actor !== ctx.session.profile.id) throw new AdminError("FORBIDDEN", "Briefing unavailable");
+  return transaction(async (db) => {
+    await db.query("set transaction isolation level repeatable read, read only");
+    const profile = await queryOne<{ timezone: string | null; at: string }>(
+      "select timezone,now() as at from profiles where id=$1 and status='active' and role=$2",
+      [actor, ctx.actor.role],
+      db,
+    );
+    if (!profile) throw new AdminError("FORBIDDEN", "Briefing unavailable");
+    const now = new Date(profile.at).toISOString();
+    const day = { now, ...briefingDay(now, profile.timezone) };
+    const unavailable: string[] = [];
+    const candidates: Signal[] = [];
+    for (const key of Object.keys(readers) as (keyof typeof readers)[]) {
+      await db.query("savepoint briefing_source");
+      try {
+        const rows = await (overrides[key] ?? readers[key])(ctx, day, db);
+        for (const row of rows) candidates.push(row);
+      } catch {
+        await db.query("rollback to savepoint briefing_source");
+        unavailable.push(key);
+      }
+      await db.query("release savepoint briefing_source");
+    }
+    const all = rankBriefing(candidates);
+    const rows = input.reference
+      ? all.filter((r) => refFor(actor, r.key) === input.reference)
+      : all;
+    const start = (input.page - 1) * 5;
+    return {
+      read_only: true as const,
+      as_of: now,
+      local_date: day.date,
+      timezone: day.zone,
+      partial: unavailable.length > 0,
+      unavailable_sources: unavailable,
+      total: rows.length,
+      page: input.page,
+      next_page: start + 5 < rows.length ? input.page + 1 : null,
+      items: rows
+        .slice(start, start + 5)
+        .map(({ key, created, ...item }) => ({ ...item, reference: refFor(actor, key) })),
+      ...(input.reference && !rows.length
+        ? { notice: "This item is no longer available. Refresh your briefing." }
+        : {}),
+    };
+  });
+}

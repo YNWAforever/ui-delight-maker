@@ -12,9 +12,10 @@ import { guard } from "./repository.server";
 import { campaignPlan } from "./campaign.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
 
-function authorize(ctx: RequestAuthorization, kind: AssistantType) {
+function authorize(ctx: RequestAuthorization, kind: AssistantType | "briefing") {
   if (!nativeCutover()) unavailable();
   guard(ctx, "agents.run");
+  if (kind === "briefing") return;
   if (kind === "campaign") {
     if (!campaignPilotEnabled()) unavailable();
     for (const capability of ["campaigns.view", "contacts.view", "accounts.view"] as const)
@@ -25,7 +26,7 @@ function authorize(ctx: RequestAuthorization, kind: AssistantType) {
   }
 }
 // Discovery and execution share the same current capabilities. Row decisions remain server-side.
-export function canUseWorkforce(ctx: RequestAuthorization, kind: AssistantType) {
+export function canUseWorkforce(ctx: RequestAuthorization, kind: AssistantType | "briefing") {
   try {
     authorize(ctx, kind);
     return true;

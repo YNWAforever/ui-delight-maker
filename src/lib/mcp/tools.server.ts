@@ -96,7 +96,7 @@ export type McpTool = {
   /** Token scope required to run this tool; defaults to `read` when unspecified. */
   requiredScope?: McpTokenScope;
   /** AI Ops is enabled for verified OAuth reads only. */
-  oauthReadOnly?: "campaign" | "handoff";
+  oauthReadOnly?: "campaign" | "handoff" | "briefing";
   handler: (context: McpToolContext, args: Record<string, unknown>) => Promise<unknown>;
 };
 

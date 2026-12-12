@@ -243,6 +243,47 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
       }
     });
 
+    it("keeps verified current replies in the briefing only until superseded, sent or reassigned", async () => {
+      const { readyBriefingReplies } = await import("@/server/read-models/requested-reply-drafts");
+      const read = () =>
+        readyBriefingReplies(
+          caller.authorization,
+          { zone: "Asia/Singapore", since: "2026-12-11", now: "2026-12-14T04:00:00Z" },
+          db.client!,
+        );
+      const recent = await seed({ time: "2026-12-10T16:00:00.000Z" });
+      const manual = await seed({ manual: true, time: "2026-12-12T16:00:00.000Z" });
+      await seed({ time: "2026-12-10T15:59:59.999Z" });
+      await seed({ time: "2026-12-13T15:59:59.999Z", finalText: null });
+      const rows = await read();
+      expect(rows.map((r) => r.runId).sort()).toEqual([recent.runId, manual.runId].sort());
+      expect(JSON.stringify(rows)).not.toContain(final);
+      await db.client!.query(
+        "update approval_message_handoffs set handoff_status='manual_send_recorded',recorded_at=now(),recorded_by=$1,sent_reference='test' where approval_id=$2",
+        [author, manual.reviewId],
+      );
+      await db.client!.query(
+        "update agent_runs set outcome_code='manual_send_recorded',output_data=output_data||jsonb_build_object('handoff_status','manual_send_recorded') where id=$1",
+        [manual.runId],
+      );
+      expect(await read()).toHaveLength(1);
+      const open = await seed({
+        review: "pending",
+        run: "waiting_approval",
+        time: "2026-12-13T15:59:59.999Z",
+      });
+      await db.client!.query(
+        "update human_approvals set status='superseded',superseded_by=$1 where id=$2",
+        [recent.reviewId, open.reviewId],
+      );
+      expect(await read()).toHaveLength(1);
+      const reassigned = recent;
+      await db.client!.query("update leads set assigned_to=$1 where id=$2", [
+        colleague,
+        reassigned.leadId,
+      ]);
+      expect(await read()).toEqual([]);
+    });
     it("lists my proposals across credentials and my direct requests, and copies only the reviewed wording", async () => {
       const governed = await seed();
       const manual = await seed({ manual: true });
