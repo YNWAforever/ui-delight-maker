@@ -75,6 +75,7 @@ function downloadFailures(result: ImportResult, kind: ImportKind) {
 }
 
 type ImportSessionPanelProps = {
+  fixedNamespace?: string;
   kind: ImportKind;
   campaignId?: string;
   title?: string;
@@ -103,13 +104,14 @@ export function ImportSessionPanel(props: ImportSessionPanelProps) {
 }
 
 function ImportSessionPanelContent({
+  fixedNamespace,
   kind,
   campaignId,
   title,
   onProgress,
 }: ImportSessionPanelProps) {
-  const storageKey = `clientops-import:${kind}:${campaignId ?? ""}`;
-  const [sourceNamespace, setSourceNamespace] = useState("");
+  const storageKey = `clientops-import:${kind}:${campaignId ?? ""}${fixedNamespace ? ":" + fixedNamespace : ""}`;
+  const [sourceNamespace, setSourceNamespace] = useState(fixedNamespace ?? "");
   const [fileName, setFileName] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [result, setResult] = useState<ImportResult | null>(null);
@@ -263,16 +265,18 @@ function ImportSessionPanelContent({
           Preview every row before writing. Each request processes at most 20 rows. Closing this
           page pauses the import; return here to check or continue it.
         </p>
-        <label className="block space-y-1 text-sm">
-          <span>Source system ID namespace (required with external_id)</span>
-          <Input
-            value={sourceNamespace}
-            onChange={(event) => setSourceNamespace(event.target.value)}
-            placeholder="For example: legacy-crm"
-            disabled={busy || !canStartNew}
-            maxLength={100}
-          />
-        </label>
+        {!fixedNamespace && (
+          <label className="block space-y-1 text-sm">
+            <span>Source system ID namespace (required with external_id)</span>
+            <Input
+              value={sourceNamespace}
+              onChange={(event) => setSourceNamespace(event.target.value)}
+              placeholder="For example: legacy-crm"
+              disabled={busy || !canStartNew}
+              maxLength={100}
+            />
+          </label>
+        )}
         <label className="block space-y-1 text-sm">
           <span>CSV file (up to 5 MiB and 5,000 rows)</span>
           <Input

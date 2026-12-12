@@ -18,7 +18,7 @@ import {
 import { toolArgumentDigest } from "@/lib/tool-call-digest";
 import {
   executeMcpTool,
-  MCP_TOOLS,
+  availableMcpTools,
   mcpToolsForContext,
   toolErrorCodeFromResult,
   type McpToolContext,
@@ -291,7 +291,7 @@ async function recordToolCall(
   // raw values never reach the audit record or the trace writer.
   const args = isRecord(params) && "arguments" in params ? params.arguments : undefined;
   const digest = toolArgumentDigest("mcp", tool, args);
-  const known = MCP_TOOLS.some((entry) => entry.definition.name === tool);
+  const known = availableMcpTools().some((entry) => entry.definition.name === tool);
   let errorCode: McpErrorCode | null = null;
   if (!known) errorCode = MCP_ERROR_CODES.invalidInput;
   else if (!response) errorCode = MCP_ERROR_CODES.internal;

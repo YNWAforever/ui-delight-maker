@@ -192,9 +192,12 @@ async function prepareRow(
   return { status: null, action: "create", errors: [] };
 }
 
+import { prepareWebinar, applyWebinar } from "./webinar.server";
 export const productionImportHandler: ImportHandler = {
   prepareRow: (_context, kind, values, input) => prepareRow(kind, values, input),
   async prepareBatch(_context, kind, rows, input) {
+    if (kind === "event" && input.sourceNamespace?.startsWith("webinar:"))
+      return prepareWebinar(_context, rows, input);
     const lookups = await loadPreviewLookups(kind, rows, {
       namespace: identityNamespace(kind, input.sourceNamespace, input.campaignId),
       campaignId: input.campaignId && UUID.test(input.campaignId) ? input.campaignId : null,
@@ -206,6 +209,8 @@ export const productionImportHandler: ImportHandler = {
   },
 
   async applyRow(context, kind, values, prepared, db) {
+    if (kind === "event" && prepared.sourceNamespace?.startsWith("webinar:"))
+      return applyWebinar(context, kind, values, prepared, db);
     const externalId = text(values, "external_id");
     const namespace = identityNamespace(kind, prepared.sourceNamespace, prepared.campaignId);
     const resourceType = kindResource(kind);
