@@ -1,5 +1,6 @@
 import { legacyCounts } from "../access.server";
-import { runDueJobs } from "../worker.server";
+import { tick } from "@/routes/api/native-ops/tick";
+import { runDueJobs, scheduleReady } from "../worker.server";
 import { runJob, requestCheck } from "../worker.server";
 import { visibleFindings, recordFindingDecision } from "../findings.server";
 import { scan } from "../checks.server";
@@ -87,6 +88,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     try {
       await clean.query("begin");
       for (const statement of [
+        "delete from native_ops_explanations where actor_id=any($1::text[])",
         "delete from native_ops_decisions where actor_id=any($1::text[])",
         "delete from native_ops_findings where actor_id=any($1::text[])",
         "delete from native_ops_attempts where job_id in(select id from native_ops_jobs where actor_id=any($1::text[]))",
@@ -254,6 +256,37 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     const rows = await visibleFindings(actor);
     const shared = rows.find((r) => r.rule === "shared_address")!;
     expect(shared).toBeTruthy();
+    const { explainFinding } = await import("../deepseek.server");
+    vi.stubEnv("CLIENTOPS_OPS_SIMULATE", "true");
+    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+    try {
+      expect((await explainFinding(actor, shared.id, shared.version, "simulate")).text).toContain(
+        "Simulated DeepSeek",
+      );
+      expect(
+        (await explainFinding(await ctx(other), shared.id, shared.version, "simulate")).text,
+      ).toBeUndefined();
+      expect(
+        (await explainFinding(actor, shared.id, shared.version + 1, "simulate")).text,
+      ).toBeUndefined();
+      vi.stubEnv("CLIENTOPS_OPS_SIMULATE", "false");
+      vi.stubEnv("CLIENTOPS_OPS_EXPLAIN", "true");
+      vi.stubEnv("CLIENTOPS_OPS_DATA_APPROVED", "rules-only");
+      vi.stubEnv("CLIENTOPS_OPS_DAILY_MICROS", "5000");
+      vi.stubEnv("DEEPSEEK_API_KEY", "test-only");
+      expect((await explainFinding(actor, shared.id, shared.version, "simulate")).reason).toMatch(
+        /refresh/i,
+      );
+      expect(network).not.toHaveBeenCalled();
+      expect(
+        (await sql().query("select id from native_ops_explanations where actor_id=$1", [owner]))
+          .rows,
+      ).toEqual([]);
+    } finally {
+      network.mockRestore();
+      vi.stubEnv("CLIENTOPS_OPS_EXPLAIN", "false");
+      vi.stubEnv("CLIENTOPS_OPS_SIMULATE", "false");
+    }
     expect(await visibleFindings(await ctx(other))).toEqual([]);
     await expect(
       recordFindingDecision(await ctx(other), {
@@ -343,11 +376,29 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     await expect(runDueJobs(5, now)).rejects.toThrow();
     vi.stubEnv("CLIENTOPS_OPS_SCHEDULE", "true");
     vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", owner);
-    vi.stubEnv("CLIENTOPS_OPS_TICK_SECRET", "a".repeat(32));
+    const secret = "a".repeat(32);
+    vi.stubEnv("CRON_SECRET", secret);
+    vi.stubEnv("VERCEL_ENV", "preview");
+    vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+    vi.stubEnv("CLIENTOPS_OPS_OWNER_SHA256", createHash("sha256").update(owner).digest("hex"));
+    expect(scheduleReady()).toBe(false);
+    vi.stubEnv("VERCEL_ENV", "production");
+    vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", other);
+    expect(scheduleReady()).toBe(false);
+    vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", ", ,");
+    expect(scheduleReady()).toBe(false);
+    vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", owner);
+    const wake = (token: string) =>
+      tick(
+        new Request("https://example.org/api/native-ops/tick", {
+          headers: { authorization: "Bearer " + token },
+        }),
+      );
+    expect((await wake("b".repeat(32))).status).toBe(401);
     try {
-      const simulate = async () => runDueJobs(5, now);
-      await simulate();
-      await simulate();
+      const wakes = await Promise.all([wake(secret), wake(secret)]);
+      expect(wakes.map((r) => r.status)).toEqual([200, 200]);
+      expect(wakes[0].headers.get("cache-control")).toBe("no-store");
       const rows = (
         await sql().query(
           "select role_key,state from native_ops_jobs where origin='schedule' and actor_id=$1",
@@ -356,6 +407,30 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
       ).rows;
       expect(rows).toHaveLength(3);
       expect(rows.every((row) => row.state === "completed")).toBe(true);
+      const next = now + 15 * 60_000;
+      await runDueJobs(5, next);
+      const byRole = (
+        await sql().query(
+          "select role_key,count(*)::int n from native_ops_jobs where origin='schedule' and actor_id=$1 group by role_key order by role_key",
+          [owner],
+        )
+      ).rows;
+      expect(byRole).toEqual([
+        { role_key: "approvals", n: 2 },
+        { role_key: "health", n: 2 },
+        {
+          role_key: "quality",
+          n: new Date(next).getUTCDate() === new Date(now).getUTCDate() ? 1 : 2,
+        },
+      ]);
+      expect(
+        (
+          await sql().query(
+            "select id from native_ops_jobs where origin='schedule' and actor_id=$1",
+            [other],
+          )
+        ).rows,
+      ).toEqual([]);
       const after = (
         await sql().query(
           "select id,status,row_version from human_approvals where requested_by=$1 order by id",
@@ -378,6 +453,42 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
     expect(outcome).toBe("blocked");
     expect((await visibleFindings(actor)).some((r) => r.rule === "report_issue")).toBe(true);
   }, 30000);
+  it("blocks a result when a campaign changes owner during execution", async () => {
+    const actor = await ctx();
+    const job = await requestCheck(actor, "quality", randomUUID());
+    try {
+      const result = await runJob(job.id, Date.now() + 500, async () => {
+        const read = await scan(actor, "quality");
+        expect(read.length).toBeGreaterThan(0);
+        await sql().query("update campaigns set owner=$1 where id=$2", [other, campaign]);
+        return read;
+      });
+      expect(result).toBe("blocked");
+      expect(
+        (await sql().query("select id from native_ops_findings where job_id=$1", [job.id])).rows,
+      ).toEqual([]);
+    } finally {
+      await sql().query("update campaigns set owner=$1 where id=$2", [owner, campaign]);
+    }
+  });
+  it("preserves daily coverage after fifty jobs and restricts technical reports to operators", async () => {
+    const { maintenanceSnapshot } = await import("../maintenance.server");
+    const actor = await ctx();
+    const daily = await requestCheck(actor, "quality", randomUUID());
+    expect(await runJob(daily.id, Date.now() + 500)).toBe("completed");
+    await sql().query(
+      "insert into native_ops_jobs(actor_id,role_key,request_key,origin,policy_version,state,attempts,outcome) select $1,'health','manual-test-'||n,'manual',0,'failed',3,'private@test.invalid' from generate_series(1,51)n",
+      [owner],
+    );
+    vi.stubEnv("CLIENTOPS_OPS_OWNER_IDS", owner);
+    const summary = await maintenanceSnapshot(actor);
+    expect(summary.latest.find((r) => r.role_key === "quality")?.state).toBe("completed");
+    expect(summary.reports).toBeNull();
+    const adminSummary = await maintenanceSnapshot(await ctx(admin));
+    expect(adminSummary.reports?.length).toBeGreaterThan(0);
+    expect(JSON.stringify(adminSummary.reports)).not.toMatch(/private|invalid|@/);
+    expect(JSON.stringify(adminSummary.reports)).not.toContain(owner);
+  });
   it("keeps provider data and legacy activity out of business writes when native mode is disabled", async () => {
     const actor = await ctx();
     vi.stubEnv("CLIENTOPS_NATIVE_OPS", "false");

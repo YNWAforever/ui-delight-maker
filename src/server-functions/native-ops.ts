@@ -10,20 +10,20 @@ import {
   recordFindingDecision,
   decisionSchema,
 } from "@/server/native-ops/findings.server";
+import { runJob, requestCheck, retryEnabled } from "@/server/native-ops/worker.server";
+import { maintenanceSnapshot } from "@/server/native-ops/maintenance.server";
 import {
-  runJob,
-  requestCheck,
-  scheduleReady,
-  retryEnabled,
-} from "@/server/native-ops/worker.server";
-import { explanationConfig, explainFinding } from "@/server/native-ops/deepseek.server";
+  explanationConfig,
+  explainFinding,
+  simulationEnabled,
+} from "@/server/native-ops/deepseek.server";
 
 export const getNativeOps = createServerFn({ method: "GET" }).handler(async () => {
   const ctx = await loadRequestAuthorization();
   await requireCapability("agents.view", {}, ctx);
   guard(ctx);
   const id = ctx.actor.profileId;
-  const [policies, jobs, findings, usage, legacy] = await Promise.all([
+  const [policies, jobs, findings, usage, legacy, maintenance] = await Promise.all([
     query<{ role_key: CheckRole; version: number; paused: boolean }>(
       "select distinct on (role_key) role_key,version,paused from native_ops_policies order by role_key,version desc",
     ),
@@ -43,12 +43,9 @@ export const getNativeOps = createServerFn({ method: "GET" }).handler(async () =
       [id],
     ),
     legacyCounts(ctx),
+    maintenanceSnapshot(ctx),
   ]);
-  const schedule =
-    scheduleReady() &&
-    !!process.env.CLIENTOPS_OPS_OWNER_IDS?.split(",")
-      .map((v) => v.trim())
-      .includes(id);
+  const schedule = maintenance.schedule.length > 0;
   return {
     jobs,
     policies,
@@ -59,6 +56,8 @@ export const getNativeOps = createServerFn({ method: "GET" }).handler(async () =
     canConfigure: can(ctx, "agents.configure"),
     explain: !!explanationConfig(process.env),
     schedule,
+    maintenance,
+    simulation: simulationEnabled(process.env),
     retries: retryEnabled(),
   };
 });
@@ -93,9 +92,17 @@ export const changeNativePolicy = createServerFn({ method: "POST" })
     return setPolicy(ctx, data.role, data.paused, data.version, data.reason);
   });
 export const explainNativeFinding = createServerFn({ method: "POST" })
-  .validator((v: unknown) => z.strictObject({ id: z.uuid(), version: z.int().positive() }).parse(v))
+  .validator((v: unknown) =>
+    z
+      .strictObject({
+        id: z.uuid(),
+        version: z.int().positive(),
+        mode: z.enum(["simulate", "billable"]),
+      })
+      .parse(v),
+  )
   .handler(async ({ data }) => {
     const ctx = await loadRequestAuthorization();
     await requireCapability("agents.run", {}, ctx);
-    return explainFinding(ctx, data.id, data.version);
+    return explainFinding(ctx, data.id, data.version, data.mode);
   });
