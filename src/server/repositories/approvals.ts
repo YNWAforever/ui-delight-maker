@@ -1,3 +1,4 @@
+import { legacyWorkflowsRetired } from "@/lib/native-cutover";
 import { createHash } from "node:crypto";
 import { buildFilters } from "@/server/db/query-builders";
 import { AdminError } from "@/lib/admin/errors";
@@ -391,6 +392,13 @@ export async function createApproval(
   );
 
   if (!approval) throw new Error("Failed to create approval");
+  if (
+    legacyWorkflowsRetired() &&
+    (input.approval_type === "reply_draft_review" ||
+      (input.approval_type === "agent_action" &&
+        (input.context_data as { action?: string } | null)?.action === "propose_agent_dispatch"))
+  )
+    return approval;
 
   const approverIds = await listApproverProfileIds();
   for (const userId of approverIds) {

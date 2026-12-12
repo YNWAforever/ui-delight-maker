@@ -586,6 +586,9 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
       const read = async () =>
         (await scan(actor, "health")).filter((f) => f.subjectId === engagement);
       expect((await read()).map((i) => i.rule).sort()).toEqual(["inactive_touch", "renewal_60"]);
+      await sql().query("update clients set account_owner=$1 where id=$2", [other, client]);
+      expect.soft(await read()).toEqual([]);
+      await sql().query("update clients set account_owner=$1 where id=$2", [owner, client]);
       expect((await scan(await ctx(other), "health")).some((f) => f.subjectId === engagement)).toBe(
         false,
       );
@@ -646,7 +649,15 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("native AI Ops", () => {
           proposal,
           owner,
           admin,
-          { action: "propose_agent_dispatch", workflow_type: "draft_reply", lead_id: lead },
+          {
+            action: "propose_agent_dispatch",
+            workflow_type: "draft_reply",
+            lead_id: lead,
+            lead_owner_id: owner,
+            lead_version: (
+              await db.query("select row_version::text v from leads where id=$1", [lead])
+            ).rows[0].v,
+          },
         ],
       );
       await queueGovernedReply(db, reviewer, proposal, lead);

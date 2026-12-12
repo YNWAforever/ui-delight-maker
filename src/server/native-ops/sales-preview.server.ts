@@ -188,6 +188,19 @@ export async function salesPreview(
         "Identify the decision maker and agree on what success looks like before qualifying.",
       ],
     };
+  if (op === "draft_reply") {
+    const busy = await queryOne(
+      `select 1 from leads l where l.id=$1 and (
+       exists(select 1 from agent_runs r where r.subject_type='lead' and r.subject_id=l.id and r.workflow_type='draft_reply' and r.status in ('running','waiting_approval'))
+       or exists(select 1 from human_approvals a where a.context_data->>'lead_id'=l.id::text and a.status in ('pending','escalated') and a.superseded_by is null and (a.approval_type='reply_draft_review' or (a.approval_type='agent_action' and a.context_data->>'action'='propose_agent_dispatch' and a.context_data->>'workflow_type'='draft_reply')))
+       or exists(select 1 from governed_reply_dispatches d join agent_runs r on r.id=d.agent_run_id where r.subject_id=l.id and d.state in ('queued','dispatching','accepted','unconfirmed'))
+    )`,
+      [id],
+      db,
+    );
+    if (busy)
+      throw new AdminError("CONFLICT", "A reply is already in progress. Check its review status.");
+  }
   if (op === "draft_reply")
     return {
       title: "Reply draft",

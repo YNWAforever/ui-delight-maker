@@ -1,3 +1,4 @@
+import { checkWordingAccess } from "@/server/native-ops/reply-scope.server";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import {
@@ -88,6 +89,7 @@ export const getApprovalDetailFn = createServerFn({ method: "GET" })
         context,
       );
     }
+    await checkWordingAccess(context, approval);
     const [actions] = await withApprovalActionFlags(context, [serializeHumanApproval(approval)]);
     return { ...actions, can_claim: canClaim };
   });
@@ -211,6 +213,7 @@ export const getReplyDraftReviewFn = createServerFn({ method: "GET" })
         context,
       );
     }
+    await checkWordingAccess(context, approval);
     const evidence = await loadReplyDraftReviewEvidence(approval);
     if (!evidence) throw new AdminError("CONFLICT", "Reply draft review is unavailable");
     return evidence;

@@ -34,7 +34,7 @@ export async function renewalFindings(ctx: RequestAuthorization, db?: Queryable)
   for (const e of rows) {
     if (
       !permitted(ctx, "engagement", e.id, owner) ||
-      !e.client_owner ||
+      e.client_owner !== owner ||
       !permitted(ctx, "client", e.client_id, e.client_owner)
     )
       continue;

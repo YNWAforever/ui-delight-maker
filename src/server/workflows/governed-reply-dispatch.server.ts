@@ -1,3 +1,4 @@
+import { requireCurrentReply } from "@/server/native-ops/reply-scope.server";
 import { nativeCutover, legacyWorkflowsRetired } from "@/lib/native-cutover";
 import { isGovernedReplyEnabled } from "./governed-reply-config.server";
 import { createApproval } from "@/server/repositories/approvals";
@@ -71,22 +72,8 @@ export async function queueGovernedReply(
     run.id,
   ]);
   if (local) {
-    const bound = await queryOne<{ enquiry_text: string | null; assigned_to: string | null }>(
-      `select l.enquiry_text,l.assigned_to from human_approvals a join leads l on l.id=$2
-       where a.id=$1 and a.approval_type='agent_action' and a.status='approved'
-       and a.requested_by_profile_id<>$3 and a.context_data->>'action'='propose_agent_dispatch'
-       and a.context_data->>'workflow_type'='draft_reply' and a.context_data->>'lead_id'=l.id::text
-       and a.superseded_by is null for share of a,l`,
-      [proposalId, leadId, context.actor.profileId],
-      db,
-    );
-    if (!bound || !bound.assigned_to || run.retry_of)
-      throw new AdminError("CONFLICT", "Review the proposal and original lead before drafting");
-    requireResolvedCapability(context, "leads.view", {
-      resourceType: "lead",
-      resourceId: leadId,
-      ownerProfileId: bound.assigned_to,
-    });
+    if (run.retry_of) throw new AdminError("CONFLICT", "A prior retry needs review");
+    const bound = await requireCurrentReply(db, context, proposalId, leadId);
     const draft = replyText(bound.enquiry_text ?? "");
     const summary = "Local reply draft. Human wording review required.";
     const review = await createApproval(
@@ -111,7 +98,12 @@ export async function queueGovernedReply(
       {
         status: "waiting_approval",
         output_summary: summary,
-        output_data: { approval_id: review.id, draft_message: draft },
+        output_data: {
+          approval_id: review.id,
+          draft_message: draft,
+          attempt_id: run.attempt_id,
+          governed_reply_proposal_id: proposalId,
+        },
         human_review_required: true,
       },
       db,

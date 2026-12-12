@@ -644,5 +644,95 @@ describe.skipIf(!process.env.DATABASE_TEST_URL)(
           .rowCount,
       ).toBe(0);
     });
+    it("keeps local generation and exact approved wording in the personal tracker with no automatic notifications", async () => {
+      vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+      vi.stubEnv("VERCEL_ENV", "production");
+      vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+      vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+      vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+      const lead = await makeLead();
+      const { salesPreview } = await import("../../native-ops/sales-preview.server");
+      const id = await propose(lead);
+      await expect.soft(salesPreview(author, "draft_reply", lead)).rejects.toThrow();
+      await decideApprovalCommand(reviewer, decide(id));
+      const run = await delivery(id);
+      const reviewId = run.output_data!.approval_id as string;
+      expect
+        .soft(
+          (
+            await db().query("select id from notifications where object_id=any($1::uuid[])", [
+              [id, reviewId],
+            ])
+          ).rowCount,
+        )
+        .toBe(0);
+      await expect.soft(salesPreview(author, "draft_reply", lead)).rejects.toThrow();
+      expect
+        .soft(await readTrackedDraft(run.run_id))
+        .toMatchObject({ stage: "awaiting_draft_review", finalDraftMessage: null });
+      const edited = "Thanks for your note.\n\nCould we speak on Tuesday?";
+      await decideApprovalCommand(reviewer, { ...decide(reviewId), finalDraftMessage: edited });
+      expect(await readTrackedDraft(run.run_id)).toMatchObject({
+        proposalId: id,
+        stage: "draft_approved",
+        finalDraftMessage: edited,
+      });
+      expect(deliveries).toHaveLength(0);
+    });
+    it("refuses reassigned local generation and a suspended requester", async () => {
+      vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+      vi.stubEnv("VERCEL_ENV", "production");
+      vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+      vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+      vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+      const lead = await makeLead(),
+        id = await propose(lead);
+      await db().query("update leads set assigned_to=$1 where id=$2", [
+        reviewer.actor.profileId,
+        lead,
+      ]);
+      await expect.soft(decideApprovalCommand(reviewer, decide(id))).rejects.toThrow();
+      const another = await makeLead(),
+        next = await propose(another);
+      try {
+        await db().query("update profiles set status='suspended' where id=$1", [
+          author.actor.profileId,
+        ]);
+        await expect(decideApprovalCommand(reviewer, decide(next))).rejects.toThrow();
+      } finally {
+        await db().query("update profiles set status='active' where id=$1", [
+          author.actor.profileId,
+        ]);
+      }
+    });
+    it("fails closed if policy or ownership changes between the two decisions", async () => {
+      vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+      vi.stubEnv("VERCEL_ENV", "production");
+      vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+      vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+      vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+      const lead = await makeLead(),
+        id = await propose(lead);
+      await decideApprovalCommand(reviewer, decide(id));
+      const run = await delivery(id),
+        reviewId = run.output_data!.approval_id as string;
+      const policy = (status: string) =>
+        db().query(
+          "insert into agent_policy_versions(workflow_type,status,human_approval,changed_by) values('draft_reply',$1,true,$2)",
+          [status, reviewer.actor.profileId],
+        );
+      try {
+        await policy("inactive");
+        await expect.soft(decideApprovalCommand(reviewer, decide(reviewId))).rejects.toThrow();
+      } finally {
+        await policy("active");
+      }
+      await db().query("update leads set assigned_to=$1 where id=$2", [
+        reviewer.actor.profileId,
+        lead,
+      ]);
+      await expect(decideApprovalCommand(reviewer, decide(reviewId))).rejects.toThrow();
+      expect((await delivery(id)).status).toBe("waiting_approval");
+    });
   },
 );

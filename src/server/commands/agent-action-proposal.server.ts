@@ -1,3 +1,4 @@
+import { nativeCutover } from "@/lib/native-cutover";
 import {
   AGENT_ACTION_IDEMPOTENCY_KEY_MAX_LENGTH,
   AGENT_ACTION_IDEMPOTENCY_KEY_MIN_LENGTH,
@@ -407,6 +408,15 @@ async function proposeAgentDispatch(
   // `requireResolvedCapability` evaluates the policy with this locked owner and spends no second
   // ownership query. The lock is released with the transaction when anything below throws.
   const lookup = await loadLeadDispatchTargetForUpdate(db, validated.leadId);
+  if (nativeCutover()) {
+    if (lookup.kind !== "ready" || lookup.target.assignedToProfileId !== context.actor.profileId)
+      throw new AdminError("FORBIDDEN", "Use a lead you own for this request");
+    requireResolvedCapability(context, "leads.view", {
+      resourceType: "lead",
+      resourceId: validated.leadId,
+      ownerProfileId: context.actor.profileId,
+    });
+  }
   if (lookup.kind !== "ready") {
     throw new AdminError("VALIDATION_FAILED", "The lead does not exist");
   }
@@ -429,6 +439,17 @@ async function proposeAgentDispatch(
     contextData: {
       action: validated.action,
       lead_id: lookup.target.leadId,
+      ...(nativeCutover()
+        ? {
+            lead_owner_id: lookup.target.assignedToProfileId,
+            lead_version: (
+              await db.query<{ version: string }>(
+                "select row_version::text as version from leads where id=$1",
+                [lookup.target.leadId],
+              )
+            ).rows[0].version,
+          }
+        : {}),
       workflow_type: validated.workflowType,
       proposal_key: proposalKey,
       proposed_by_profile_id: context.actor.profileId,
