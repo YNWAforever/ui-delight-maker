@@ -25,6 +25,13 @@ import {
 } from "@/lib/mcp/tools.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { McpRequestTransport } from "./transport.server";
+import {
+  registerCallbackCard,
+  cardMode,
+  cardResource,
+  openCard,
+  useCard,
+} from "./callback-card.server";
 
 /** Implementation-defined JSON-RPC server error used for auth and rate-limit failures. */
 const SERVER_ERROR_CODE = -32000;
@@ -265,6 +272,7 @@ export function createMcpServer(context: McpToolContext): McpServer {
     );
   }
 
+  registerCallbackCard(server, context);
   return server;
 }
 
@@ -275,13 +283,13 @@ function readBearerToken(request: Request): string | null {
   return match?.[1] ?? null;
 }
 
-function handleInitialize(id: RequestId | null, params: unknown): Response {
+function handleInitialize(id: RequestId | null, params: unknown, card = false): Response {
   if (!isRecord(params) || typeof params.protocolVersion !== "string") {
     return rpcError(id, MCP_JSON_RPC_ERRORS.invalidParams, "Invalid params");
   }
   return rpcResult(id, {
     protocolVersion: negotiateMcpProtocolVersion(params.protocolVersion),
-    capabilities: { tools: {} },
+    capabilities: { tools: {}, ...(card ? { resources: {} } : {}) },
     serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
     // Optional per the MCP spec; without it clients never see the server guidance, because this
     // handler (not the SDK server) owns the initialize reply.
@@ -300,8 +308,11 @@ async function recordToolCall(
   // Arguments live only long enough to be digested; the canary in the protocol tests proves the
   // raw values never reach the audit record or the trace writer.
   const args = isRecord(params) && "arguments" in params ? params.arguments : undefined;
-  const digest = toolArgumentDigest("mcp", tool, args);
-  const known = availableMcpTools().some((entry) => entry.definition.name === tool);
+  const digest = toolArgumentDigest("mcp", tool, tool === useCard ? {} : args);
+  const known =
+    tool === useCard ||
+    tool === openCard ||
+    availableMcpTools().some((entry) => entry.definition.name === tool);
   let errorCode: McpErrorCode | null = null;
   if (!known) errorCode = MCP_ERROR_CODES.invalidInput;
   else if (!response) errorCode = MCP_ERROR_CODES.internal;
@@ -445,17 +456,6 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
     return rpcError(null, MCP_JSON_RPC_ERRORS.invalidRequest, "Unsupported protocol version", 400);
   }
 
-  if (method === "initialize") return handleInitialize(id, params);
-  if (method === "ping") return rpcResult(id, {});
-  if (method.startsWith("notifications/")) {
-    // Stateless: the initialized notification has no state to record, and nothing else here
-    // subscribes to client notifications.
-    return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
-  }
-  if (method !== "tools/list" && method !== "tools/call") {
-    return rpcError(id, MCP_JSON_RPC_ERRORS.methodNotFound, "Method not found");
-  }
-
   const context: McpToolContext = {
     authorization: tokenContext.authorization,
     session: tokenContext.authorization.session,
@@ -467,6 +467,24 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
         : undefined,
     scopes: tokenContext.token.scopes,
   };
+  const card = cardMode(context);
+  if (method === "initialize") return handleInitialize(id, params, !!card);
+  if (method === "resources/read" && card) {
+    const resource = cardResource(params);
+    return resource
+      ? rpcResult(id, resource)
+      : rpcError(id, MCP_JSON_RPC_ERRORS.invalidParams, "Resource unavailable");
+  }
+  if (method === "resources/list" && card) return rpcResult(id, { resources: [] });
+  if (method === "ping") return rpcResult(id, {});
+  if (method.startsWith("notifications/")) {
+    // Stateless: the initialized notification has no state to record, and nothing else here
+    // subscribes to client notifications.
+    return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
+  }
+  if (method !== "tools/list" && method !== "tools/call") {
+    return rpcError(id, MCP_JSON_RPC_ERRORS.methodNotFound, "Method not found");
+  }
 
   const server = createMcpServer(context);
   // The private briefing assembles six sources across a remote read-only transaction.
@@ -474,13 +492,14 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   const multiSourceRead =
     method === "tools/call" &&
     isRecord(params) &&
-    mcpToolsForContext(context).some(
-      (tool) =>
-        (tool.oauthReadOnly === "briefing" ||
-          tool.oauthReadOnly === "client360" ||
-          tool.oauthReadOnly === "callback") &&
-        tool.definition.name === params.name,
-    );
+    ((card && (params.name === openCard || params.name === useCard)) ||
+      mcpToolsForContext(context).some(
+        (tool) =>
+          (tool.oauthReadOnly === "briefing" ||
+            tool.oauthReadOnly === "client360" ||
+            tool.oauthReadOnly === "callback") &&
+          tool.definition.name === params.name,
+      ));
   const transport = new McpRequestTransport(multiSourceRead ? 20_000 : undefined);
   const startedAt = Date.now();
   let response: JSONRPCMessage | null = null;
