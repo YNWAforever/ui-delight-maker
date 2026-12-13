@@ -98,12 +98,19 @@ export function verifiedTestFrame(ctx: McpToolContext, params: unknown) {
   );
 }
 export function cardResource(params: unknown, ctx: McpToolContext) {
-  if (!params || typeof params !== "object" || !("uri" in params) || params.uri !== uri)
-    return null;
+  if (!params || typeof params !== "object" || !("uri" in params)) return null;
+  // The host caches tool discovery separately from the review itself. Serve
+  // the new test document for the last catalog, never a previous save UI.
+  const previous =
+    params.uri === "ui://clientops/callback-review-v4.html" &&
+    process.env.CLIENTOPS_CALLBACK_SAVES === "false" &&
+    cardMode(ctx) === "test";
+  if (params.uri !== uri && !previous) return null;
+  if (previous) console.info("[mcp] previous callback catalog");
   return {
     contents: [
       {
-        uri,
+        uri: params.uri as string,
         mimeType: "text/html;profile=mcp-app",
         text: frameDocument(ctx),
         _meta: {

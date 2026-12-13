@@ -99,6 +99,23 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 describe("Grok callback card", () => {
+  it("serves the updated rehearsal to a verified host using the previous catalog URI only in no-save mode", async () => {
+    const old = "ui://clientops/callback-review-v4.html";
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
+    const legacy = await call("resources/read", { uri: old });
+    expect(legacy.result?.contents[0]).toMatchObject({
+      uri: old,
+      mimeType: "text/html;profile=mcp-app",
+    });
+    expect(legacy.result.contents[0].text).toBe(
+      (await call("resources/read", { uri: "ui://clientops/callback-review-v5.html" })).result
+        .contents[0].text,
+    );
+    expect((await call("resources/read", { uri: old + "?x" })).error).toBeTruthy();
+    expect((await call("resources/read", { uri: old }, "other")).error).toBeTruthy();
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+    expect((await call("resources/read", { uri: old })).error).toBeTruthy();
+  });
   it("offers the review request during separate tool discovery but never accepts a click from an unnegotiated session", async () => {
     vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
     const name = "request_callback_confirmation";
