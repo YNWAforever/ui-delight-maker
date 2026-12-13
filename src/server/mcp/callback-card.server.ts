@@ -6,7 +6,7 @@ import { previewCallback } from "@/server/native-ops/callback-preview.server";
 import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import { callbackHTML } from "./callback-card-html";
 
-const uri = "ui://clientops/callback-review-v2.html";
+const uri = "ui://clientops/callback-review-v3.html";
 export const callbackDescriptor = {
   uri,
   name: "ClientOps callback rehearsal",
@@ -25,10 +25,13 @@ const selection = z.strictObject({
   due_date: z.iso.date(),
 });
 const decision = z.strictObject({
-  handle: z.string().min(32).max(1024),
+  handle: z.string().min(32).max(4096),
   action: z.enum(["confirm", "cancel", "edit"]),
 });
+// Test only. An instance change or eviction must fail closed and require a new card.
+const pending = new Map<string, number>();
 const probe = z.strictObject({
+  fields: z.record(z.string(), z.string()),
   reference: selection.shape.reference,
   due_date: selection.shape.due_date,
   expires: z.int(),
@@ -121,12 +124,16 @@ async function start(ctx: McpToolContext, input: CardInput) {
   const expires = Date.now() + 10 * 60_000;
   const challenge = {
     ...input,
+    fields,
     expires,
     nonce: randomBytes(12).toString("hex"),
     digest: hash(JSON.stringify(fields)),
   };
   const payload = Buffer.from(JSON.stringify(challenge)).toString("base64url");
   const handle = payload + "." + tag(ctx, payload);
+  for (const [key, until] of pending) if (until <= Date.now()) pending.delete(key);
+  if (pending.size >= 512) return refused();
+  pending.set(hash(handle), expires);
   return {
     ...response({
       ...fields,
@@ -152,7 +159,7 @@ async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
   )
     return refused();
   const challenge = probe.parse(JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")));
-  if (Date.now() >= challenge.expires) return refused();
+  if (!pending.delete(hash(raw.handle)) || Date.now() >= challenge.expires) return refused();
   if (raw.action === "confirm") {
     const fields = await fresh(ctx, {
       reference: challenge.reference,
@@ -165,10 +172,13 @@ async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
     )
       return refused();
   }
-  return response({
-    status: raw.action === "confirm" ? "tested" : raw.action === "edit" ? "edit" : "cancelled",
-    saved: false,
-  });
+  return {
+    ...response({
+      status: raw.action === "confirm" ? "tested" : raw.action === "edit" ? "edit" : "cancelled",
+      saved: false,
+    }),
+    _meta: { review: challenge.nonce },
+  };
 }
 
 export function registerCallbackCard(server: McpServer, ctx: McpToolContext) {

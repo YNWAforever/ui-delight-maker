@@ -32,10 +32,17 @@ button:first-of-type{background:#006654;color:white;border-color:#006654;font-we
  const show=card=>{
   if(used||review||!ready||!card||card.mode!=="test"||typeof card.handle!=="string"||!card.handle||!card.fields||!Number.isSafeInteger(card.expires))return;
   if(Date.now()>=card.expires)return expired();
-  const f=card.fields;
+  let challenge;
+  try{
+   const data=card.handle.split(".")[0].replaceAll("-","+").replaceAll("_","/");
+   challenge=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(data),c=>c.charCodeAt(0))));
+  }catch{return unverified()}
+  const f=challenge?.fields;
+  if(!f||!/^([a-f0-9]{24})$/.test(challenge.nonce)||challenge.expires!==card.expires||f.due_date!==challenge.due_date||
+     Object.keys(f).length!==9||Object.entries(f).some(([key,value])=>value!==card.fields[key]))return unverified();
   const fields=[["Campaign",f.campaign],["Session",f.session],["Event date",f.session_date],["Task",f.title],["Owner",f.owner],["Priority",f.priority],["Due",f.due_date],["Timezone",f.timezone]];
   if(fields.some(row=>typeof row[1]!=="string"||!row[1])||!/^CB-[A-F0-9]{10}$/.test(f.code))return;
-  review=card;
+  review={nonce:challenge.nonce,handle:card.handle,expires:challenge.expires};
   el("title").textContent="Test a callback";
   el("code").textContent=f.code;el("code").hidden=false;
   for(const [label,value] of fields){
@@ -47,13 +54,14 @@ button:first-of-type{background:#006654;color:white;border-color:#006654;font-we
  };
  window.addEventListener("message",event=>{
   const msg=event.data;if(event.source!==host||!msg||msg.jsonrpc!=="2.0")return;
-  if(msg.id===1&&msg.result&&!ready){
+  if(msg.id===1&&!ready&&!msg.error&&msg.result?.protocolVersion==="2026-01-26"&&msg.result?.hostCapabilities?.serverTools){
     ready=true;send({method:"ui/notifications/initialized",params:{}});size();return;
   }
   if(msg.method==="ui/notifications/tool-result"&&!msg.params?.isError){show(msg.params?._meta?.callback);return}
   if(msg.method==="ui/notifications/tool-cancelled"){end("Review closed.");return}
   if(inflight&&msg.id===inflight.id){
-    if(msg.error||!msg.result||msg.result.isError)return unverified();
+    if(Date.now()>=review.expires)return expired();
+    if(msg.error||!msg.result||msg.result.isError||msg.result._meta?.review!==review.nonce)return unverified();
     try{
       const r=JSON.parse(msg.result.content[0].text);
       if(inflight.action==="cancel"&&r.status==="cancelled"&&r.saved===false)return end("Cancelled. Nothing was saved.");
@@ -67,9 +75,9 @@ button:first-of-type{background:#006654;color:white;border-color:#006654;font-we
   if(!e.isTrusted||!ready||used||!review||inflight||buttons.hidden)return;
   if(Date.now()>=review.expires)return expired();
   const action=button.dataset.action;
-  clearTimeout(expiry);inflight={id:2,action};buttons.hidden=true;state.textContent="Checking the request…";
+  inflight={id:review.nonce,action};buttons.hidden=true;state.textContent="Checking the request…";
   timeout=setTimeout(unverified,30000);
-  send({id:2,method:"tools/call",params:{name:"callback_card_action",arguments:{handle:review.handle,action}}});
+  send({id:inflight.id,method:"tools/call",params:{name:"callback_card_action",arguments:{handle:review.handle,action}}});
  });
  if(host!==window)send({id:1,method:"ui/initialize",params:{appInfo:{name:"ClientOps callback review",version:"1.0.0"},appCapabilities:{availableDisplayModes:["inline"]},protocolVersion:"2026-01-26"}});
 })();

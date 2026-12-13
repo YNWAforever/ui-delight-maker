@@ -7,7 +7,7 @@ The existing UAT OAuth connector can test an interactive review card without a C
 1. In a private Sasha chat, select one eligible test request through `preview_consultation_callback`. Verify the code and choose a local due date.
 2. Call `review_consultation_callback` with just the current reference and date. A fresh check must succeed before the server provides the card. Do not paste tokens or request handles into chat.
 3. Check the campaign, session, request code, proposed owner, due date and timezone. Only the card should receive its temporary rehearsal challenge. Use **Test confirmation** on the card. The result must explicitly say that no task was created. A text reply or a tool status alone does not verify a click.
-4. Edit and Cancel close this local rehearsal. A date change requires a fresh preview. A rehearsal response has no authority to write or prove user consent. A real save would need a separate grant, single-use state and a committed receipt.
+4. Edit and Cancel retire the server challenge and close this rehearsal. Each test challenge expires in ten minutes and is usable once on its originating instance. A restart or a different server instance requires another preview. A date change requires a fresh preview. A rehearsal response has no authority to write or prove user consent. A real save would need a separate grant, single-use state and a committed receipt.
 
 ## Operator checks
 

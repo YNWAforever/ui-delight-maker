@@ -146,10 +146,22 @@ describe("Grok callback card", () => {
     expect(JSON.parse(passed.content[0].text)).toMatchObject({ status: "tested", saved: false });
     expect(JSON.stringify(log)).not.toContain(handle);
     expect(log.at(-1)?.status).toBe("ok");
+    const stale = (await invoke(modelTool, selection)).result._meta.callback.handle;
     preview.mockResolvedValueOnce({ ...checked, status: "unavailable" });
-    expect((await invoke(appTool, { handle, action: "confirm" })).result.isError).toBe(true);
+    expect((await invoke(appTool, { handle: stale, action: "confirm" })).result.isError).toBe(true);
+    const expiring = (await invoke(modelTool, selection)).result._meta.callback.handle;
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 610000);
-    expect((await invoke(appTool, { handle, action: "confirm" })).result.isError).toBe(true);
+    expect((await invoke(appTool, { handle: expiring, action: "confirm" })).result.isError).toBe(
+      true,
+    );
+  });
+  it("retires the rehearsal challenge on cancellation and after one successful round trip", async () => {
+    for (const action of ["cancel", "edit", "confirm"]) {
+      const handle = (await invoke(modelTool, selection)).result._meta.callback.handle;
+      const first = (await invoke(appTool, { handle, action })).result;
+      expect(first.isError).not.toBe(true);
+      expect((await invoke(appTool, { handle, action: "confirm" })).result.isError).toBe(true);
+    }
   });
   it("never issues a private challenge on a stale request or without a valid dedicated canary key", async () => {
     preview.mockResolvedValueOnce({ status: "unavailable" });
