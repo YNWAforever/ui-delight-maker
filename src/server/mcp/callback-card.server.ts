@@ -6,7 +6,18 @@ import { previewCallback } from "@/server/native-ops/callback-preview.server";
 import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import { callbackHTML } from "./callback-card-html";
 
-const uri = "ui://clientops/callback-review-v1.html";
+const uri = "ui://clientops/callback-review-v2.html";
+export const callbackDescriptor = {
+  uri,
+  name: "ClientOps callback rehearsal",
+  mimeType: "text/html;profile=mcp-app",
+};
+const outputMeta = {
+  ui: { resourceUri: uri },
+  "ui/resourceUri": uri,
+  "openai/outputTemplate": uri,
+  "openai/widgetAccessible": true,
+};
 export const openCard = "review_consultation_callback";
 export const useCard = "callback_card_action";
 const selection = z.strictObject({
@@ -123,7 +134,11 @@ async function start(ctx: McpToolContext, input: CardInput) {
       saved: false,
       message: "Test card only. Nothing saved. Wait for the salesperson to use the card.",
     }),
-    _meta: { callback: { fields, expires, handle, mode: "test", visibilityTest: true } },
+    structuredContent: { ...fields, status: "rehearsal", saved: false },
+    _meta: {
+      ...outputMeta,
+      callback: { fields, expires, handle, mode: "test", visibilityTest: true },
+    },
   };
 }
 
@@ -166,11 +181,7 @@ export function registerCallbackCard(server: McpServer, ctx: McpToolContext) {
         "Display a no-save test card in private Grok for one selected consultation. Use only the reference returned by preview_consultation_callback and its explicit due_date. Wait for the user to click. Never simulate confirmation.",
       inputSchema: selection,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-      _meta: {
-        ui: { resourceUri: uri, visibility: ["model"] },
-        "ui/resourceUri": uri,
-        "openai/outputTemplate": uri,
-      },
+      _meta: outputMeta,
     },
     async (raw) => {
       try {

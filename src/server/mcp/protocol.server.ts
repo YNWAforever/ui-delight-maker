@@ -29,6 +29,7 @@ import {
   registerCallbackCard,
   cardMode,
   cardResource,
+  callbackDescriptor,
   openCard,
   useCard,
 } from "./callback-card.server";
@@ -471,11 +472,13 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   if (method === "initialize") return handleInitialize(id, params, !!card);
   if (method === "resources/read" && card) {
     const resource = cardResource(params);
+    if (resource) console.info("[mcp] UAT callback rehearsal document requested");
     return resource
       ? rpcResult(id, resource)
       : rpcError(id, MCP_JSON_RPC_ERRORS.invalidParams, "Resource unavailable");
   }
-  if (method === "resources/list" && card) return rpcResult(id, { resources: [] });
+  if (method === "resources/list" && card)
+    return rpcResult(id, { resources: [callbackDescriptor] });
   if (method === "ping") return rpcResult(id, {});
   if (method.startsWith("notifications/")) {
     // Stateless: the initialized notification has no state to record, and nothing else here

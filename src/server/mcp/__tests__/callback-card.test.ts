@@ -112,6 +112,9 @@ describe("Grok callback card", () => {
     expect(
       (await call("initialize", { protocolVersion: "2025-06-18" })).result.capabilities.resources,
     ).toBeDefined();
+    expect((await call("resources/list")).result.resources).toMatchObject([
+      { uri, mimeType: "text/html;profile=mcp-app" },
+    ]);
     const resource = (await call("resources/read", { uri })).result.contents[0];
     expect(resource.mimeType).toBe("text/html;profile=mcp-app");
     expect(resource.text).toContain("ui/initialize");
@@ -127,6 +130,8 @@ describe("Grok callback card", () => {
     const out = (await invoke(modelTool, selection)).result;
     expect(out?._meta?.callback?.handle).toBeTruthy();
     const handle = out._meta.callback.handle;
+    expect(out.structuredContent).toMatchObject({ code: "CB-A123456789", saved: false });
+    expect(JSON.stringify(out.structuredContent)).not.toContain(handle);
     expect(out._meta.callback.mode).toBe("test");
     expect(JSON.stringify(out.content)).not.toContain(handle);
     expect(JSON.stringify(out.content)).toContain("CB-A123456789");
