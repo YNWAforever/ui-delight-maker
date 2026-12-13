@@ -4,11 +4,17 @@ import { runInNewContext } from "node:vm";
 import { callbackHTML } from "../callback-card-html";
 import { TextDecoder } from "node:util";
 
-function frame() {
+function frame(privateFrame = "") {
   const host = { postMessage: vi.fn() };
   const view = new EventTarget();
   Object.assign(view, { parent: host });
-  const page = new DOMParser().parseFromString(callbackHTML, "text/html");
+  const page = new DOMParser().parseFromString(
+    callbackHTML.replace(
+      'name="callback-frame" content=""',
+      'name="callback-frame" content="' + privateFrame + '"',
+    ),
+    "text/html",
+  );
   const msg = (data: object, source: unknown = host) => {
     const e = new Event("message");
     Object.assign(e, { source, data: { jsonrpc: "2.0", ...data } });
@@ -121,3 +127,12 @@ it.each(["late", "different", "matching"])(
     );
   },
 );
+it("passes the private frame proof only through the actual review button", () => {
+  const proof = "1".repeat(13) + "." + "f".repeat(32) + "." + "e".repeat(64);
+  const f = frame(proof);
+  f.ready();
+  f.msg(f.result);
+  expect(f.page.body.textContent).not.toContain(proof);
+  expect(JSON.stringify(f.host.postMessage.mock.calls)).not.toContain(proof);
+  expect(f.press().params.arguments.frame).toBe(proof);
+});

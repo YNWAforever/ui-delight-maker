@@ -7,7 +7,7 @@ import type { McpToolContext } from "@/lib/mcp/tools.server";
 import { previewCallback } from "@/server/native-ops/callback-preview.server";
 import { callbackHTML } from "./callback-card-html";
 
-const uri = "ui://clientops/callback-review-v4.html";
+const uri = "ui://clientops/callback-review-v5.html";
 export const callbackDescriptor = {
   uri,
   name: "ClientOps callback rehearsal",
@@ -28,6 +28,7 @@ const selection = z.strictObject({
 const decision = z.strictObject({
   handle: z.string().min(32).max(4096),
   action: z.enum(["confirm", "cancel", "edit"]),
+  frame: z.string().max(128).optional(),
 });
 // Test only. An instance change or eviction must fail closed and require a new card.
 const pending = new Map<string, number>();
@@ -53,7 +54,50 @@ export function cardMode(ctx: McpToolContext) {
   return testReader(ctx) ? ("test" as const) : null;
 }
 
-export function cardResource(params: unknown) {
+// A no-save rehearsal can span a resource request and a separate tool call.
+// The authenticated document can correlate these for a test only. This proof
+// never sets callbackUiVerified or qualifies a request for a CRM change.
+function testFrameAllowed(ctx: McpToolContext) {
+  return (
+    process.env.CLIENTOPS_CALLBACK_HOST_PROMPT === "true" &&
+    process.env.CLIENTOPS_CALLBACK_SAVES === "false" &&
+    !!ctx.callbackGrant &&
+    !!currentGrant(ctx) &&
+    cardMode(ctx) === "test"
+  );
+}
+function frameSignature(ctx: McpToolContext, data: string) {
+  return tag(ctx, "frame-v1:" + uri + ":" + data);
+}
+function frameDocument(ctx: McpToolContext) {
+  if (!testFrameAllowed(ctx)) return callbackHTML;
+  const session = Date.now() + 600000 + "." + randomBytes(16).toString("hex");
+  const proof = session + "." + frameSignature(ctx, session);
+  return callbackHTML.replace(
+    'name="callback-frame" content=""',
+    'name="callback-frame" content="' + proof + '"',
+  );
+}
+export function verifiedTestFrame(ctx: McpToolContext, params: unknown) {
+  if (
+    !testFrameAllowed(ctx) ||
+    !params ||
+    typeof params !== "object" ||
+    !("name" in params) ||
+    params.name !== useCard ||
+    !("arguments" in params)
+  )
+    return false;
+  const args = decision.safeParse(params.arguments);
+  if (!args.success || !args.data.frame) return false;
+  const match = /^(\d{13}\.[a-f0-9]{32})\.([a-f0-9]{64})$/.exec(args.data.frame);
+  if (!match || Number(match[1].slice(0, 13)) <= Date.now()) return false;
+  return timingSafeEqual(
+    Buffer.from(frameSignature(ctx, match[1]), "hex"),
+    Buffer.from(match[2], "hex"),
+  );
+}
+export function cardResource(params: unknown, ctx: McpToolContext) {
   if (!params || typeof params !== "object" || !("uri" in params) || params.uri !== uri)
     return null;
   return {
@@ -61,7 +105,7 @@ export function cardResource(params: unknown) {
       {
         uri,
         mimeType: "text/html;profile=mcp-app",
-        text: callbackHTML,
+        text: frameDocument(ctx),
         _meta: {
           ui: {
             prefersBorder: true,
@@ -220,7 +264,7 @@ async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
   };
 }
 
-export function registerCallbackCard(server: McpServer, ctx: McpToolContext) {
+export function registerCallbackCard(server: McpServer, ctx: McpToolContext, testFrame = false) {
   if (!cardMode(ctx)) return;
   server.registerTool(
     openCard,
@@ -246,7 +290,7 @@ export function registerCallbackCard(server: McpServer, ctx: McpToolContext) {
       }
     },
   );
-  if (ctx.callbackGrant && !ctx.callbackUiVerified) return;
+  if (ctx.callbackGrant && !ctx.callbackUiVerified && !(testFrame && testFrameAllowed(ctx))) return;
   server.registerTool(
     useCard,
     {
@@ -263,6 +307,7 @@ export function registerCallbackCard(server: McpServer, ctx: McpToolContext) {
     },
     async (raw) => {
       try {
+        if (testFrame && !testFrameAllowed(ctx)) return refused();
         return await act(ctx, decision.parse(raw));
       } catch {
         return refused();

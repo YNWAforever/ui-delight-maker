@@ -1,7 +1,8 @@
-// Static MCP App. Only the private tool result supplies a review. No external scripts or network.
+// The private document session and tool result travel separately. No external scripts or network.
 export const callbackHTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="callback-frame" content="">
 <title>Review callback</title>
 <style>
 :root{color-scheme:light dark;--muted:#5a6879;--line:#dce2eb;--accent:#006654;--tint:#e4f7f0}
@@ -23,6 +24,7 @@ button:first-of-type{background:#006654;color:white;border-color:#006654;font-we
  const el=id=>document.getElementById(id);
  const buttons=document.querySelector("footer"),list=document.querySelector("dl");
  const state=el("state"),host=window.parent;
+ const frame=document.querySelector('meta[name="callback-frame"]')?.content;
  let ready=false,used=false,review=null,inflight=null,timeout,expiry;
  const send=data=>host.postMessage({jsonrpc:"2.0",...data},"*");
  const size=()=>send({method:"ui/notifications/size-changed",params:{height:Math.ceil(document.querySelector("main").getBoundingClientRect().height)}});
@@ -79,7 +81,7 @@ button:first-of-type{background:#006654;color:white;border-color:#006654;font-we
   const action=button.dataset.action;
   inflight={id:review.nonce,action};buttons.hidden=true;state.textContent="Checking the request…";
   timeout=setTimeout(unverified,30000);
-  send({id:inflight.id,method:"tools/call",params:{name:"callback_card_action",arguments:{handle:review.handle,action}}});
+  send({id:inflight.id,method:"tools/call",params:{name:"callback_card_action",arguments:{handle:review.handle,action,...(frame?{frame}:{})}}});
  });
  if(host!==window)send({id:1,method:"ui/initialize",params:{appInfo:{name:"ClientOps callback review",version:"1.0.0"},appCapabilities:{availableDisplayModes:["inline"]},protocolVersion:"2026-01-26"}});
 })();

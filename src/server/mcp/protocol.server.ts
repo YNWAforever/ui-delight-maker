@@ -39,6 +39,7 @@ import {
   registerCallbackCard,
   cardMode,
   cardResource,
+  verifiedTestFrame,
   callbackDescriptor,
   openCard,
   useCard,
@@ -247,7 +248,11 @@ export function negotiateMcpProtocolVersion(requested: string): McpProtocolVersi
  * Each HTTP request gets a fresh server: the endpoint is stateless, so there is no initialize
  * handshake state to carry between POSTs and no session to leak across tokens.
  */
-export function createMcpServer(context: McpToolContext, allowForm = false): McpServer {
+export function createMcpServer(
+  context: McpToolContext,
+  allowForm = false,
+  testFrame = false,
+): McpServer {
   const server = new McpServer(
     { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
     { instructions: MCP_SERVER_INSTRUCTIONS },
@@ -309,7 +314,7 @@ export function createMcpServer(context: McpToolContext, allowForm = false): Mcp
         isError: true,
       }),
     );
-  registerCallbackCard(server, context);
+  registerCallbackCard(server, context, testFrame);
   return server;
 }
 
@@ -523,6 +528,7 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   const id =
     typeof body.id === "string" || typeof body.id === "number" ? (body.id as RequestId) : null;
   const params = body.params;
+  const testFrame = method === "tools/call" && verifiedTestFrame(context, params);
   if (
     context.callbackGrant &&
     method === "tools/call" &&
@@ -532,7 +538,9 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
     console.info(
       context.callbackUiVerified
         ? "[mcp] callback UI session verified"
-        : "[mcp] callback UI session unavailable",
+        : testFrame
+          ? "[mcp] authenticated no-save frame"
+          : "[mcp] callback UI session unavailable",
     );
   }
 
@@ -562,7 +570,7 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
     return init;
   }
   if (method === "resources/read" && card) {
-    const resource = cardResource(params);
+    const resource = cardResource(params, context);
     if (resource) console.info("[mcp] UAT callback rehearsal document requested");
     return resource
       ? rpcResult(id, resource)
@@ -623,7 +631,7 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   // Grok can list tools in one session and run them in a different UI-capable session.
   // Discovery offers only the request. The actual prompt and its reply still need the signed session.
   const advertiseRequest = !!card && process.env.CLIENTOPS_CALLBACK_HOST_PROMPT === "true";
-  const server = createMcpServer(context, advertiseRequest);
+  const server = createMcpServer(context, advertiseRequest, testFrame);
   // The private briefing assembles six sources across a remote read-only transaction.
   // Only registered multi-source read tools get this allowance. Clients cannot set it.
   const multiSourceRead =

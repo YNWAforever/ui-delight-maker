@@ -2091,6 +2091,10 @@ describe.runIf(hasDatabase)("guided sales", () => {
       binding: "c".repeat(64),
       check: async () => active,
     };
+    // This combined integration matrix exercises more than 60 separate requests in a
+    // few seconds. Give it a test-only limiter. Production quotas are tested in protocol.test.
+    const { McpRateLimiter } = await import("../protocol.server");
+    const rateLimiter = new McpRateLimiter({ max: 100 });
     let appSession = "";
     const call = async (name: string, args: Record<string, unknown> = {}, granted = true) => {
       const req = new Request(resource, {
@@ -2108,6 +2112,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         }),
       });
       const res = await handleMcpRequest(req, {
+        rateLimiter,
         resolveToken: async () => null,
         resolveOAuthToken: async () => ({
           token: {
@@ -2123,6 +2128,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           receipts.push(row);
         },
       });
+      expect(res.status).not.toBe(429);
       const data = await res.json();
       return data.result ?? { isError: true };
     };
@@ -2194,6 +2200,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           body: JSON.stringify(body),
         });
         return handleMcpRequest(req, {
+          rateLimiter,
           resolveToken: async () => null,
           resolveOAuthToken: async () => ({
             token: {
@@ -2230,7 +2237,11 @@ describe.runIf(hasDatabase)("guided sales", () => {
         },
       });
       appSession = uiInit.headers.get("mcp-session-id") ?? "";
-      const visible = (await call("")).tools.map((t: { name: string }) => t.name);
+      const advertised = (await call("")).tools;
+      const reviewUri = advertised.find(
+        (t: { name: string }) => t.name === "review_consultation_callback",
+      )._meta.ui.resourceUri;
+      const visible = advertised.map((t: { name: string }) => t.name);
       expect(visible.sort()).toEqual(
         [
           "whoami",
@@ -2260,6 +2271,48 @@ describe.runIf(hasDatabase)("guided sales", () => {
       appSession = "";
       expect((await click(rehearsal.handle)).isError).toBe(true);
       expect(await reviews()).toEqual([{ state: "pending", receipt_id: null }]);
+      const receiveFrame = async (expectProof = true) => {
+        const data = await host({
+          id: 20,
+          jsonrpc: "2.0",
+          method: "resources/read",
+          params: { uri: reviewUri },
+        });
+        const page = (await data.json()).result.contents[0].text as string;
+        const marker = page.match(/<meta name="callback-frame" content="([a-f0-9.]+)">/)?.[1];
+        if (expectProof) expect(marker).toBeTruthy();
+        else expect.soft(marker).toBeUndefined();
+        return marker!;
+      };
+      const pressViaFrame = (handle: string, frame: string) =>
+        call("callback_card_action", { handle, action: "confirm", frame });
+      const testProof = await receiveFrame();
+      expect(JSON.stringify(rehearsal)).not.toContain(testProof);
+      expect((await pressViaFrame(rehearsal.handle, testProof + "a")).isError).toBe(true);
+      const priorGrant = grant.binding;
+      grant.binding = "d".repeat(64);
+      expect((await pressViaFrame(rehearsal.handle, testProof)).isError).toBe(true);
+      grant.binding = priorGrant;
+      expect(await reviews()).toEqual([{ state: "pending", receipt_id: null }]);
+      vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "false");
+      await receiveFrame(false);
+      expect.soft((await pressViaFrame(rehearsal.handle, testProof)).isError).toBe(true);
+      vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
+      const confirmedViaFrame = await pressViaFrame(rehearsal.handle, testProof);
+      expect(confirmedViaFrame.isError).not.toBe(true);
+      expect(JSON.parse(confirmedViaFrame.content[0].text)).toMatchObject({
+        saved: false,
+        status: "tested",
+      });
+      expect((await pressViaFrame(rehearsal.handle, testProof)).isError).toBe(true);
+      expect(JSON.stringify(receipts)).not.toContain(testProof);
+      expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      const followUp = (
+        await call("review_consultation_callback", {
+          reference: (await select()).choices[0].reference,
+          due_date: "2099-04-20",
+        })
+      )._meta.callback;
       const nextUi = await host({
         id: 13,
         jsonrpc: "2.0",
@@ -2275,10 +2328,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
       });
       appSession = nextUi.headers.get("mcp-session-id") ?? "";
       expect(appSession).not.toEqual(previousSession);
-      const tested = await click(rehearsal.handle);
+      const tested = await click(followUp.handle);
       expect(JSON.parse(tested.content[0].text)).toMatchObject({ status: "tested", saved: false });
-      expect(await reviews()).toEqual([{ state: "tested", receipt_id: null }]);
-      expect((await click(rehearsal.handle)).isError).toBe(true);
+      expect(await reviews()).toEqual([
+        { state: "tested", receipt_id: null },
+        { state: "tested", receipt_id: null },
+      ]);
+      expect((await click(followUp.handle)).isError).toBe(true);
       expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
       const init = await host({
         id: 1,
@@ -2389,7 +2445,18 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect((await click(paused)).isError).toBe(true);
       vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
       const valid = await open();
+      const verifiedAppSession = appSession;
+      appSession = "";
+      expect((await click(valid)).isError).toBe(true);
+      expect((await pressViaFrame(valid, testProof)).isError).toBe(true);
+      await receiveFrame(false);
+      const unsupported = await call("review_consultation_callback", {
+        reference: (await select()).choices[0].reference,
+        due_date: "2099-04-22",
+      });
+      expect(unsupported._meta?.callback?.mode).not.toBe("save");
       expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      appSession = verifiedAppSession;
       const result = await Promise.all([click(valid), click(valid)]);
       for (const r of result) expect(r.isError).not.toBe(true);
       const [first, retry] = result.map((r) => JSON.parse(r.content[0].text));
