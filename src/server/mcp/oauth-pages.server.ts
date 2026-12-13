@@ -1,5 +1,5 @@
 ﻿import { readOAuthMcpConfig, type OAuthMcpConfig } from "@/server/mcp/oauth-access.server";
-import { callbackProvider, CALLBACK_RESOURCE } from "./callback-oauth.server";
+import { callbackProvider, CALLBACK_RESOURCE, isGrokCallback } from "./callback-oauth.server";
 
 /**
  * Browser-facing OAuth page transitions.
@@ -62,7 +62,8 @@ export async function forwardOAuthPageAction(
   if (action === "consent" && payload.accept === true) {
     const query = new URLSearchParams(oauthQuery);
     const clients = query.getAll("client_id"),
-      resources = query.getAll("resource");
+      resources = query.getAll("resource"),
+      redirects = query.getAll("redirect_uri");
     const dedicated = process.env.CLIENTOPS_CALLBACK_WRITE_CLIENT;
     if (resources.includes(CALLBACK_RESOURCE) || (dedicated && clients.includes(dedicated))) {
       if (
@@ -70,7 +71,9 @@ export async function forwardOAuthPageAction(
         clients.length !== 1 ||
         clients[0] !== dedicated ||
         resources.length !== 1 ||
-        resources[0] !== CALLBACK_RESOURCE
+        resources[0] !== CALLBACK_RESOURCE ||
+        redirects.length !== 1 ||
+        !isGrokCallback(redirects[0])
       ) {
         throw new OAuthPageError(400, "Start again from the dedicated callback connection.");
       }

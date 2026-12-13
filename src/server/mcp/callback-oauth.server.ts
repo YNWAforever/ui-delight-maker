@@ -11,6 +11,17 @@ import type { McpTokenContext } from "./protocol.server";
 
 export const CALLBACK_RESOURCE = "https://clientops-uat-20260930.vercel.app/api/mcp-callbacks";
 export const CALLBACK_METADATA = CALLBACK_RESOURCE + "-metadata";
+
+// Grok Bot's cloud and bot sessions can use different return paths. Treat each
+// path (including a trailing slash) as an exact OAuth redirect, never a prefix.
+const grokReturns: ReadonlySet<string> = new Set([
+  "https://www.cursor.com/agents/mcp/oauth/callback",
+  "https://www.cursor.com/bot/mcp/oauth/callback",
+  "https://grok.com/connectors-oauth-exchange-code/",
+]);
+export function isGrokCallback(value: unknown): value is string {
+  return typeof value === "string" && grokReturns.has(value);
+}
 export type CallbackGrant = {
   owner: string;
   clientId: string;
@@ -99,17 +110,16 @@ export function callbackProvider() {
 // No custom JWT scope is inferred from OIDC fields. Only this dedicated audience, registered
 // Grok client, named Sales user and current resource consent can authorize a callback.
 async function consent(owner: string, client: string, db?: Queryable) {
-  const row = await queryOne<{ binding: string; pinned: boolean }>(
+  const row = await queryOne<{ binding: string; pinned: boolean; redirects: unknown }>(
     `
- select jsonb_build_array(g.id,g."updatedAt",c.id,c."updatedAt",r.id,r."updatedAt")::text as binding,
+ select c."redirectUris" as redirects, jsonb_build_array(g.id,g."updatedAt",c.id,c."updatedAt",r.id,r."updatedAt")::text as binding,
  (current_database()='clientops_uat' and current_setting('neon.branch_id',true)=$4 and current_setting('neon.endpoint_id',true)=$5) as pinned
  from neon_auth."oauthConsent" g
  join neon_auth."oauthClient" c on c."clientId"=g."clientId"
  join neon_auth."oauthResource" r on r.identifier=$3
  where g."userId"=$1::uuid and g."clientId"=$2 and g.resources=jsonb_build_array($3::text)
  and c."requirePKCE" is true and c.disabled is not true and c."skipConsent" is not true and c."clientDiscoveryId" is null
- and jsonb_array_length(c."redirectUris")>0
- and c."redirectUris" <@ '["https://www.cursor.com/bot/mcp/oauth/callback","https://grok.com/connectors-oauth-exchange-code/"]'::jsonb
+
  and r.disabled is not true
  ` + (db ? " for share of g,c,r" : ""),
     [
@@ -121,7 +131,14 @@ async function consent(owner: string, client: string, db?: Queryable) {
     ],
     db,
   );
-  return row?.pinned === true ? digest(row.binding) : null;
+  if (
+    !row?.pinned ||
+    !Array.isArray(row.redirects) ||
+    row.redirects.length === 0 ||
+    !row.redirects.every(isGrokCallback)
+  )
+    return null;
+  return digest(row.binding);
 }
 export async function resolveCallbackOAuth(raw: string): Promise<McpTokenContext | null> {
   const config = callbackProvider();

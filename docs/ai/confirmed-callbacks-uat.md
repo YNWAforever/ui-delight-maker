@@ -2,6 +2,16 @@
 
 The normal ClientOps connection at `/api/mcp` always stays read-only for Grok. A separate public PKCE client uses the single resource `https://clientops-uat-20260930.vercel.app/api/mcp-callbacks`. It cannot access general CRM tools. The registered client, exact audience, UAT issuer, database, branch, compute, service role, pilot profile, active grant, record access and current consultation evidence are checked independently. The separate connection can operate with saving off.
 
+## Registered Grok redirects
+
+Keep the UAT public client's redirect list aligned with `isGrokCallback` in `src/server/mcp/callback-oauth.server.ts`. Check all three exact HTTPS returns with PKCE before handing off for sign-in. The [cloud MCP callback](https://docs.grok.com/build/agents-window/mcp) and bot callback have different paths.
+
+- `https://www.cursor.com/agents/mcp/oauth/callback`
+- `https://www.cursor.com/bot/mcp/oauth/callback`
+- `https://grok.com/connectors-oauth-exchange-code/`
+
+No wildcards or loopback addresses are permitted. If the provider returns `invalid_redirect`, start a new authorization through the existing connector once the exact return is registered. The previous error page cannot resume consent.
+
 ## Connect and rehearse
 
 1. In Grok Bot, open **Connect apps**, then **Add custom connector**. Keep the existing ClientOps reader. Name the second connection **ClientOps UAT Callbacks**. Select remote HTTPS, use the callback resource above and enter the pre-registered public client ID in the client ID field. Leave HTTP headers and client secret empty.
