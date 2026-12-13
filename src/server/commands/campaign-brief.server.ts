@@ -66,9 +66,14 @@ async function source(db: Queryable, a: Access, selector: { receipt: string } | 
     lead_receipt: string;
   }>(
     `select d.id,d.company_name as company,d.enquiry_text as enquiry,d.next_step,d.receipt_id as lead_receipt ${leads}
-     where d.owner_id=$1 and lr.client_digest=$2 and lr.consent_digest=$3
+     where d.owner_id=$1 and lr.client_digest=$2 and lr.consent_digest=any($3::text[])
      and ${"receipt" in selector ? "d.receipt_id" : "d.id"}=$4 for share of d,lr,lc`,
-    [a.c.owner, a.c.client, a.binding, "receipt" in selector ? selector.receipt : selector.draft],
+    [
+      a.c.owner,
+      a.c.client,
+      a.savedBindings,
+      "receipt" in selector ? selector.receipt : selector.draft,
+    ],
     db,
   );
   if (!row) return denied();
@@ -126,7 +131,7 @@ export async function prepareCampaignBrief(owner: string, raw: Input) {
 const confirmed = `join sales_campaign_briefs b on b.draft_id=d.id and b.owner_id=d.owner_id and b.brief->>'lead_receipt'=d.receipt_id::text
  join sales_campaign_brief_reviews r on r.id=b.review_id and r.owner_id=b.owner_id and r.draft_id=b.draft_id and r.state='saved'
  join command_receipts cr on cr.id=b.receipt_id and cr.actor_id=b.owner_id and cr.scope='sales.campaign.brief' and cr.idempotency_key=r.id::text and cr.result->>'id'=b.id::text
- where d.owner_id=$1 and lr.client_digest=$2 and lr.consent_digest=$3 and r.client_digest=$2 and r.consent_digest=$3`;
+ where d.owner_id=$1 and lr.client_digest=$2 and lr.consent_digest=any($5::text[]) and r.client_digest=$2 and r.consent_digest=$3`;
 export async function reviewCampaignBrief(
   owner: string,
   id: string,
@@ -150,7 +155,7 @@ export async function reviewCampaignBrief(
     if (r.state === "saved") {
       const receipt = await queryOne<{ id: string }>(
         `select cr.id ${leads} ${confirmed} and r.id=$4`,
-        [owner, a.c.client, a.binding, id],
+        [owner, a.c.client, a.binding, id, a.savedBindings],
         db,
       );
       if (!receipt) return denied();
@@ -207,7 +212,7 @@ export async function myCampaignBriefs(owner: string, company?: string) {
     const rows = await query<{ brief: unknown; receipt: string; created_at: Date }>(
       `select b.brief,cr.id as receipt,b.created_at ${leads} ${confirmed}
    and ($4::text is null or strpos(lower(d.company_name),lower($4))>0) order by b.created_at desc,b.id limit 5`,
-      [owner, a.c.client, a.binding, company ?? null],
+      [owner, a.c.client, a.binding, company ?? null, a.savedBindings],
       db,
     );
     return {

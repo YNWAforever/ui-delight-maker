@@ -59,7 +59,13 @@ export async function draftAccess(owner: string, db: Queryable) {
   if (!profile) return denied();
   const auth = await loadAuthorizationForProfile(profile, db);
   leadPermission(auth);
-  return { c, binding, auth };
+  // Existing saved drafts may predate the stable grant fingerprint. A pinned
+  // mapping applies only to this verified grant, never to a pending decision.
+  const legacy = /^([a-f0-9]{64}):([a-f0-9]{64})$/.exec(
+    process.env.CLIENTOPS_LEAD_SAVED_BINDINGS ?? "",
+  );
+  const savedBindings = legacy && legacy[1] === binding ? [binding, legacy[2]] : [binding];
+  return { c, binding, auth, savedBindings };
 }
 function cipherKey(c: Config, id: string, binding: string) {
   return previewKey(c.key, ["lead-preview-v1", c.owner, c.client, binding, id]);
@@ -118,12 +124,13 @@ export async function reviewLeadDraft(
   action?: "save" | "cancel" | "receipt",
 ): Promise<Review> {
   return transaction(async (db) => {
-    const { c, binding } = await draftAccess(owner, db);
+    const { c, binding, savedBindings } = await draftAccess(owner, db);
     const r = await queryOne<{ sealed: string | null; state: string; expires_at: string }>(
       `select sealed,state,expires_at from sales_lead_reviews
-  where id=$1 and owner_id=$2 and client_digest=$3 and consent_digest=$4
-   and (state='saved' or (state='pending' and expires_at>clock_timestamp())) for update`,
-      [id, owner, c.client, binding],
+  where id=$1 and owner_id=$2 and client_digest=$3
+   and ((state='saved' and consent_digest=any($5::text[])) or
+        (state='pending' and consent_digest=$4 and expires_at>clock_timestamp())) for update`,
+      [id, owner, c.client, binding, savedBindings],
       db,
     );
     if (!r) return denied();
@@ -189,14 +196,14 @@ export async function reviewLeadDraft(
 }
 export async function myLeadDrafts(owner: string, company?: string) {
   return transaction(async (db) => {
-    const { c, binding } = await draftAccess(owner, db);
+    const { c, savedBindings } = await draftAccess(owner, db);
     const items = await query(
       `select d.company_name as company,d.source,d.enquiry_text as enquiry,d.next_step,d.created_at,d.receipt_id as receipt,'draft' as status
  from sales_lead_drafts d join sales_lead_reviews r on r.id=d.review_id and r.owner_id=d.owner_id
  join command_receipts cr on cr.id=d.receipt_id and cr.actor_id=d.owner_id and cr.scope=$5 and cr.idempotency_key=r.id::text and cr.result->>'id'=d.id::text
- where d.owner_id=$1 and r.client_digest=$2 and r.consent_digest=$3 and r.state='saved'
+ where d.owner_id=$1 and r.client_digest=$2 and r.consent_digest=any($3::text[]) and r.state='saved'
  and ($4::text is null or strpos(lower(d.company_name),lower($4))>0) order by d.created_at desc,d.id limit 10`,
-      [owner, c.client, binding, company ?? null, scope],
+      [owner, c.client, savedBindings, company ?? null, scope],
       db,
     );
     return { items };

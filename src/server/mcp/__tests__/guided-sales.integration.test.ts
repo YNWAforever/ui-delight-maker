@@ -2839,6 +2839,25 @@ describe.runIf(hasDatabase)("guided sales", () => {
       });
       const leadId = new URL(leadLink.review_url).searchParams.get("id")!;
       const savedLead = await lead.reviewLeadDraft(actor, leadId, "save");
+      // A client timestamp refresh must not strand an already committed draft.
+      // The previous version is for saved reads under one exact current grant.
+      const oldVersion = "a".repeat(64),
+        stable = "d".repeat(64);
+      const unconfirmed = await lead.prepareLeadDraft(actor, {
+        company: "Older unsaved",
+        source: "email",
+        enquiry: "Other enquiry",
+        next_step: "Check details",
+      });
+      const staleId = new URL(unconfirmed.review_url).searchParams.get("id")!;
+      consent.mockResolvedValue(stable);
+      expect((await lead.myLeadDrafts(actor)).items).toHaveLength(0);
+      vi.stubEnv("CLIENTOPS_LEAD_SAVED_BINDINGS", stable + ":" + oldVersion);
+      expect((await lead.myLeadDrafts(actor)).items).toHaveLength(1);
+      expect((await lead.reviewLeadDraft(actor, leadId)).receipt).toBe(savedLead.receipt);
+      await expect(lead.reviewLeadDraft(actor, staleId, "save")).rejects.toThrow();
+      consent.mockResolvedValueOnce("f".repeat(64));
+      expect((await lead.myLeadDrafts(actor)).items).toHaveLength(0);
       const payload = {
         lead_receipt: savedLead.receipt,
         ...{
