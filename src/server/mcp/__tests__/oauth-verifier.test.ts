@@ -69,6 +69,36 @@ describe("OAuth access token verifier", () => {
       { profileId: "profile-1" },
     );
   });
+  it("accepts only this issuer's UserInfo alongside the dedicated resource for openid", async () => {
+    const strict = verifier({ exclusiveAudience: true });
+    const userinfo = ISSUER + "/oauth2/userinfo";
+    for (const aud of [
+      [userinfo, RESOURCE],
+      [RESOURCE, userinfo],
+    ]) {
+      await expect(strict.verify(makeToken(validClaims({ aud })))).resolves.toMatchObject({
+        clientId: "client-1",
+        profileId: "profile-1",
+      });
+    }
+    for (const aud of [
+      [userinfo],
+      [userinfo, RESOURCE, RESOURCE],
+      [RESOURCE, RESOURCE],
+      [RESOURCE, userinfo + "/"],
+      [RESOURCE, "https://another.neon.tech/clientops_uat/auth/oauth2/userinfo"],
+      [RESOURCE, userinfo, "https://app.example.test/api/mcp"],
+    ]) {
+      await expect(strict.verify(makeToken(validClaims({ aud })))).rejects.toMatchObject({
+        code: "invalid_token",
+      });
+    }
+    for (const scope of ["profile email offline_access", "openid-extra", "", undefined]) {
+      await expect(
+        strict.verify(makeToken(validClaims({ aud: [userinfo, RESOURCE], scope }))),
+      ).rejects.toMatchObject({ code: "invalid_token" });
+    }
+  });
   it("accepts a valid EdDSA token and reports identity and scopes", async () => {
     const claims = await verifier().verify(makeToken(validClaims()));
     expect(claims).toMatchObject({
