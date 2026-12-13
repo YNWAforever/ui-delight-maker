@@ -24,6 +24,16 @@ export async function campaignBriefPage(request: Request) {
     if (action === "cancel" && cancelled)
       return page(200, "Review cancelled", "<p>No campaign brief was saved.</p>");
     if (action || !f || !expires) return denied();
+    const deadline = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Singapore",
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).format(expires);
     const details = (rows: string[][]) =>
       "<dl>" +
       rows.map(([k, v]) => "<dt>" + escape(k) + "</dt><dd>" + escape(v) + "</dd>").join("") +
@@ -55,7 +65,7 @@ export async function campaignBriefPage(request: Request) {
     ["Attendance", f.attendance_plan],
     ["To confirm", f.open_questions],
   ])}
-  <p>Confirm by ${escape(new Date(expires).toLocaleTimeString("en-GB", { timeZone: "Asia/Singapore" }))} Singapore time. For changes, ask Sasha for a new preview.</p>
+  <p>Confirm by <strong>${escape(deadline)} Singapore time</strong>. For changes, ask Sasha for a new preview.</p>
   <form method="post"><button type="submit" name="action" value="save">Save campaign brief</button><button type="submit" name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
     );
   } catch {

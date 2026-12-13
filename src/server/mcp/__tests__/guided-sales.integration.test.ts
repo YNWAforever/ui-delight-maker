@@ -2880,11 +2880,22 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const data = await import("@/server/commands/campaign-brief.server");
       const open = async () => {
         const response = await rpc(person, prep, payload);
+        const reviewId = new URL(response.review_url).searchParams.get("id")!;
+        const timing = (
+          await sql(
+            "select expires_at, extract(epoch from expires_at-clock_timestamp())::int as remaining from sales_campaign_brief_reviews where id=$1",
+            [reviewId],
+          )
+        ).rows[0];
+        expect(timing.remaining).toBeGreaterThan(3540);
+        expect(timing.remaining).toBeLessThanOrEqual(3600);
+        expect(response.expires_at).toBe(timing.expires_at.toISOString());
+        expect(response.message).toContain("60 minutes");
         expect(response).toMatchObject({ status: "awaiting_browser", saved: false });
         expect(response.review_url).toMatch(
           /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/campaign-brief-review\?id=[a-f0-9-]{36}$/,
         );
-        return new URL(response.review_url).searchParams.get("id")!;
+        return reviewId;
       };
       const save = (id: string) => data.reviewCampaignBrief(actor, id, "save");
       expect(await rpc(person, prep, { ...payload, lead_receipt: randomUUID() })).toEqual({

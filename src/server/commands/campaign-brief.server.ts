@@ -36,6 +36,7 @@ type Brief = z.infer<typeof snapshot>;
 type Input = z.infer<typeof briefFields>;
 type Result = { fields?: Brief; expires?: number; cancelled?: boolean; receipt?: string };
 const scope = "sales.campaign.brief";
+const reviewMinutes = 60;
 export function campaignBriefAllowed(auth: RequestAuthorization) {
   if (process.env.CLIENTOPS_CAMPAIGN_BRIEFS !== "true") return false;
   try {
@@ -111,8 +112,16 @@ export async function prepareCampaignBrief(owner: string, raw: Input) {
     );
     const row = await queryOne<{ expires_at: Date }>(
       `insert into sales_campaign_brief_reviews(id,owner_id,draft_id,client_digest,consent_digest,sealed,expires_at)
-    values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '15 minutes') returning expires_at`,
-      [id, owner, draft, a.c.client, a.binding, sealPreview(key(a, id, draft), fields)],
+    values($1,$2,$3,$4,$5,$6,clock_timestamp()+make_interval(mins => $7::int)) returning expires_at`,
+      [
+        id,
+        owner,
+        draft,
+        a.c.client,
+        a.binding,
+        sealPreview(key(a, id, draft), fields),
+        reviewMinutes,
+      ],
       db,
     );
     if (!row) return denied();
@@ -123,8 +132,7 @@ export async function prepareCampaignBrief(owner: string, raw: Input) {
       title: fields.title,
       expires_at: row.expires_at,
       review_url: a.c.origin + "/api/campaign-brief-review?id=" + id,
-      message:
-        "Show the exact review_url as a clickable Review campaign brief link. Only the signed-in salesperson can save the private brief within 15 minutes. Never open it yourself. This does not activate a lead, schedule or send messages, or create a quote.",
+      message: `Show the exact review_url as a clickable Review campaign brief link. The signed-in salesperson has ${reviewMinutes} minutes to save the private brief. Use expires_at for the exact deadline. Never open it yourself. This does not activate a lead, schedule or send messages, or create a quote.`,
     };
   });
 }

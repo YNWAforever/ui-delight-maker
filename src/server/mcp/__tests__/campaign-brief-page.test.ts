@@ -53,7 +53,7 @@ beforeEach(() => {
         open_questions: "Date, budget and target",
       },
     },
-    expires: Date.now() + 10000,
+    expires: Date.parse("2030-09-30T16:12:34Z"),
   });
 });
 afterEach(() => {
@@ -78,6 +78,7 @@ it("campaign brief preview requires the matching sales browser and never saves o
   expect(response.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
   expect(html).toContain("&lt;script&gt;");
   expect(html).toContain("Save campaign brief");
+  expect(html).toContain("1 Oct 2030, 00:12:34 Singapore time");
   expect(html).toContain("Join our webinar\n\nReserve your place at [registration link]");
   expect(html).toContain("Reply STOP");
   expect(html).toContain("Registration");
