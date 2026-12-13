@@ -35,6 +35,8 @@ export class McpRequestTransport implements Transport {
   private readonly pending = new Map<string, PendingResponse>();
   private closed = false;
 
+  constructor(private readonly responseTimeoutMs = DISPATCH_TIMEOUT_MS) {}
+
   async start(): Promise<void> {
     // Nothing to open: the message arrives through `dispatch`, not through a connection.
   }
@@ -75,7 +77,7 @@ export class McpRequestTransport implements Transport {
       const timer = setTimeout(() => {
         this.pending.delete(key);
         reject(new Error("MCP server did not respond in time"));
-      }, DISPATCH_TIMEOUT_MS);
+      }, this.responseTimeoutMs);
       this.pending.set(key, { resolve, reject, timer });
       try {
         this.onmessage?.(message);

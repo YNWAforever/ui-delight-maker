@@ -1,3 +1,5 @@
+import { briefingInput } from "@/lib/sales-briefing";
+import { getBriefing } from "@/server/native-ops/briefing.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Choice } from "@/lib/native-workforce";
 import { z } from "zod";
@@ -244,7 +246,26 @@ const handoff: McpTool = {
     });
   },
 };
+const briefing: McpTool = {
+  oauthReadOnly: "briefing",
+  definition: {
+    name: "get_daily_sales_briefing",
+    title: "Daily Sales Briefing · my priorities",
+    description:
+      "Read-only personal briefing for today. No arguments for the five highest priorities. Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. " +
+      instructions,
+  },
+  inputSchema: briefingInput,
+  async handler(ctx, args) {
+    requireOAuth(ctx, true);
+    return getBriefing(ctx.authorization, args);
+  },
+};
 export function availableWorkforceTools(): readonly McpTool[] {
   if (!enabled()) return [];
-  return [...(campaignPilotEnabled() ? [campaign] : []), ...(salesEnabled() ? [handoff] : [])];
+  return [
+    ...(campaignPilotEnabled() ? [campaign] : []),
+    ...(salesEnabled() ? [handoff] : []),
+    briefing,
+  ];
 }

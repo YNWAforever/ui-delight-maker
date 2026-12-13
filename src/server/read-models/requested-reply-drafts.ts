@@ -4,7 +4,7 @@ import { AdminError } from "@/lib/admin/errors";
 import { GOVERNED_REPLY_PROPOSAL_INPUT_KEY, normalizeReplyDraft } from "@/lib/reply-draft-review";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { buildVisibilityScope } from "@/server/auth/visibility-scope.server";
-import { query } from "@/server/db/neon.server";
+import { query, type Queryable } from "@/server/db/neon.server";
 
 export const replyDraftStage = z.enum([
   "awaiting_dispatch_approval",
@@ -71,6 +71,8 @@ type DraftRow = {
   runId: string | null;
   stage: Stage;
   copyEvidence?: CopyEvidence | null;
+  approvalId: string;
+  decidedAt: string;
 };
 
 const nextActor: Record<Stage, "reviewer" | "worker" | "operator" | null> = {
@@ -136,7 +138,12 @@ function copyProjection(context: RequestAuthorization, values: unknown[]) {
   end as "copyEvidence"`;
 }
 
-export async function listRequestedReplyDrafts(context: RequestAuthorization, input: TrackerInput) {
+type BriefingWindow = { since: string; zone: string; now: string; db: Queryable };
+async function draftRows(
+  context: RequestAuthorization,
+  input: TrackerInput,
+  window?: BriefingWindow,
+) {
   const leadScope = buildVisibilityScope(context, "lead", "l");
   const values = [...leadScope.values];
   const bind = (value: unknown) => "$" + values.push(value);
@@ -152,8 +159,13 @@ export async function listRequestedReplyDrafts(context: RequestAuthorization, in
     conditions.push(`(q.requested_at,q.source,q.request_id) <
       (${bind(cursor.requestedAt)}::timestamptz,${bind(cursor.source)}::text,${bind(cursor.id)}::uuid)`);
   }
-  const copy = input.runId ? copyProjection(context, values) : "";
-  const limit = bind(input.limit + 1);
+  if (window) {
+    conditions.push(`l.assigned_to=${profile} and rv.superseded_by is null and rv.decided_at>=(${bind(window.since)}::date::timestamp at time zone ${bind(window.zone)}) and rv.decided_at<=${bind(window.now)}::timestamptz
+      and r.outcome_code is distinct from 'manual_send_recorded'
+      and not exists(select 1 from approval_message_handoffs h where h.approval_id=rv.id and (h.recorded_at is not null or h.handoff_status<>'awaiting_manual_send'))`);
+  }
+  const copy = input.runId || window ? copyProjection(context, values) : "";
+  const limit = window ? "all" : bind(input.limit + 1);
   // The manual path records its requester on the run. Governed runs record the approver there.
   const rows = await query<DraftRow>(
     `with requests as (
@@ -184,7 +196,7 @@ export async function listRequestedReplyDrafts(context: RequestAuthorization, in
      )
      select q.request_id as "requestId",q.source,
             to_char(q.requested_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "requestedAt",
-            l.id as "leadId",l.company_name as "companyName",r.id as "runId",s.stage${copy}
+            l.id as "leadId",l.company_name as "companyName",r.id as "runId",rv.id as "approvalId",rv.decided_at as "decidedAt",s.stage${copy}
        from requests q join leads l on l.id=q.lead_id
        left join agent_runs r on r.id=q.run_id and r.workflow_type='draft_reply'
         and r.subject_type='lead' and r.subject_id=l.id
@@ -201,7 +213,33 @@ export async function listRequestedReplyDrafts(context: RequestAuthorization, in
       where ${conditions.join(" and ")}
       order by q.requested_at desc,q.source desc,q.request_id desc limit ${limit}`,
     values,
+    window?.db,
   );
+  return { rows, signature };
+}
+export async function readyBriefingReplies(
+  ctx: RequestAuthorization,
+  day: Omit<BriefingWindow, "db">,
+  db: Queryable,
+) {
+  const { rows } = await draftRows(ctx, { limit: 0, stage: "draft_approved" }, { ...day, db });
+  return rows.flatMap((r) =>
+    r.runId && verifiedCopy(r.copyEvidence)
+      ? [
+          {
+            runId: r.runId,
+            requestId: r.requestId,
+            approvalId: r.approvalId,
+            decidedAt: r.decidedAt,
+            leadId: r.leadId,
+            companyName: r.companyName,
+          },
+        ]
+      : [],
+  );
+}
+export async function listRequestedReplyDrafts(context: RequestAuthorization, input: TrackerInput) {
+  const { rows, signature } = await draftRows(context, input);
   const page = rows.slice(0, input.limit);
   const last = page.at(-1);
   return {

@@ -1,3 +1,4 @@
+import { DailyBriefing } from "./sales-briefing";
 import { WorkforceAssistant } from "./workforce-assistant";
 import { type ReactNode, useState, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -534,6 +535,7 @@ export function NativeOps({
           </div>
           {view.cutover && view.canRun && (
             <div className="flex flex-wrap items-center gap-2">
+              <DailyBriefing actorId={actorId} />
               <WorkforceAssistant actorId={actorId} kind="campaign" />
               <WorkforceAssistant actorId={actorId} kind="handoff" />
             </div>
@@ -666,6 +668,9 @@ export function NativeOps({
                         </div>
                         {assistant && view.canRun && (
                           <WorkforceAssistant actorId={actorId} kind={assistant} />
+                        )}
+                        {view.cutover && view.canRun && r.key === "followup" && (
+                          <DailyBriefing actorId={actorId} />
                         )}
                         {location && view.canRun && (
                           <a

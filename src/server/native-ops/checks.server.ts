@@ -109,17 +109,7 @@ export async function scan(
       )
     );
   };
-  const blocked = await query<Row & Subject>(
-    `select 'no_manager' as rule,q.id,q.id as target,coalesce(q.number,'Draft quote') as label,q.updated_at::text as revision,'quote' as source_role,q.id source_id,q.created_by source_owner,case when b.lead_id is not null then 'lead' else 'client' end linked_type,coalesce(b.lead_id,b.client_id) linked_id,coalesce(l.assigned_to,c.account_owner) linked_owner
- from quotes q join sales_briefs b on b.id=q.sales_brief_id left join leads l on b.lead_id=l.id and q.lead_id=l.id left join clients c on b.client_id=c.id and q.client_id=c.id
- join profiles p on p.id=q.created_by left join profiles m on m.id=p.manager_profile_id
- where q.created_by=$1 and q.status in ('draft','revised')
- and not exists(select 1 from human_approvals a where a.approval_type='quote_send' and a.context_data->>'quote_id'=q.id::text and a.status in ('pending','escalated') and a.superseded_by is null)
- and (m.id is null or m.status<>'active' or m.role<>'manager' or m.id=p.id or exists(
- select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=q.id::text)))`,
-    [id],
-    db,
-  );
+  const blocked = await query<Row & Subject>(missingReviewerSql, [id], db);
   const reviews = await query<Row & Subject & { requested_by: string; claimable: boolean }>(
     `
  select case when a.status='escalated' then 'changes' else 'overdue' end as rule,a.id,a.id as target,'Review '||left(a.id::text,8) as label,a.row_version::text revision,a.assigned_to as owner,a.requested_by,
@@ -169,3 +159,12 @@ export async function scan(
     }),
   ].map(finding);
 }
+
+// Shared by the approval scan and the briefing. Both apply the current actor's record gates.
+export const missingReviewerSql = `select 'no_manager' as rule,q.id,q.id as target,coalesce(q.number,'Draft quote') as label,q.updated_at::text as revision,'quote' as source_role,q.id source_id,q.created_by source_owner,case when b.lead_id is not null then 'lead' else 'client' end linked_type,coalesce(b.lead_id,b.client_id) linked_id,coalesce(l.assigned_to,c.account_owner) linked_owner
+ from quotes q join sales_briefs b on b.id=q.sales_brief_id left join leads l on b.lead_id=l.id and q.lead_id=l.id left join clients c on b.client_id=c.id and q.client_id=c.id
+ join profiles p on p.id=q.created_by left join profiles m on m.id=p.manager_profile_id
+ where q.created_by=$1 and q.status in ('draft','revised')
+ and not exists(select 1 from human_approvals a where a.approval_type='quote_send' and a.context_data->>'quote_id'=q.id::text and a.status in ('pending','escalated') and a.superseded_by is null)
+ and (m.id is null or m.status<>'active' or m.role<>'manager' or m.id=p.id or exists(
+ select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=q.id::text)))`;

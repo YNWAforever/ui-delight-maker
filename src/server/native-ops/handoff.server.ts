@@ -1,6 +1,7 @@
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
 import type { JsonValue } from "@/lib/types";
 import { isDeepStrictEqual } from "node:util";
+import { evaluateAuthorization } from "@/lib/admin/policy";
 import { canAcceptJobSheet } from "@/lib/quote-to-cash";
 import type { HandoffPlan, Check } from "@/lib/native-workforce";
 import {
@@ -13,6 +14,8 @@ import { eligibleReviewer } from "@/server/commands/sales-guard.server";
 import { permitted, canPreview } from "./access.server";
 
 type Candidate = {
+  updated_at: string;
+  brief_id: string | null;
   id: string;
   number: string | null;
   status: string;
@@ -20,6 +23,7 @@ type Candidate = {
   client_id: string | null;
   account_id: string | null;
   contact_id: string | null;
+  contact_account: string | null;
   line_items: JsonValue;
   issued_version_id: string | null;
   accepted_version_id: string | null;
@@ -32,14 +36,16 @@ type Candidate = {
 export async function ownedQuotes(ctx: RequestAuthorization, id?: string, db?: Queryable) {
   const owner = ctx.actor.profileId;
   const rows = await query<Candidate>(
-    `select q.id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
+    `select q.id,q.updated_at,q.sales_brief_id as brief_id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,ac.account_id contact_account,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
  q.issued_version_id,q.accepted_version_id,b.issued_quote_id,b.accepted_quote_id,q.sales_brief_id is not null guided
  from quotes q join profiles p on p.id=q.created_by and p.status='active'
  left join sales_briefs b on b.id=q.sales_brief_id
+ left join account_contacts ac on ac.id=q.contact_id left join accounts ca on ca.id=ac.account_id
  left join leads l on l.id=q.lead_id left join clients c on c.id=q.client_id left join accounts a on a.id=q.account_id
  where q.created_by=$1 and ($2::uuid is null or q.id=$2)
  and (q.lead_id is null or l.assigned_to=$1) and (q.client_id is null or c.account_owner=$1)
  and (q.account_id is null or a.account_owner=$1)
+ and (q.contact_id is null or (ca.account_owner=$1 and (q.account_id is null or q.account_id=ca.id)))
  and (q.sales_brief_id is null or (b.created_by=$1 and
  ((b.lead_id is not null and b.lead_id=q.lead_id) or (b.client_id is not null and b.client_id=q.client_id))))
  order by q.updated_at desc,q.id`,
@@ -49,6 +55,19 @@ export async function ownedQuotes(ctx: RequestAuthorization, id?: string, db?: Q
   return rows.filter(
     (q) =>
       canPreview(ctx, "quote", q.id) &&
+      (!q.contact_account || permitted(ctx, "account", q.contact_account, owner)) &&
+      (!q.contact_id ||
+        evaluateAuthorization({
+          actor: ctx.actor,
+          overrides: ctx.overrides,
+          now: ctx.now,
+          capability: "contacts.view",
+          target: {
+            resourceType: "account_contact",
+            resourceId: q.contact_id,
+            ownerProfileId: owner,
+          },
+        }).allowed) &&
       (!q.lead_id || permitted(ctx, "lead", q.lead_id, owner)) &&
       (!q.client_id || permitted(ctx, "client", q.client_id, owner)) &&
       (!q.account_id || permitted(ctx, "account", q.account_id, owner)),

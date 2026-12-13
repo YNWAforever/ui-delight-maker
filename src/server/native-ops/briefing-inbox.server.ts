@@ -1,0 +1,209 @@
+import { query } from "@/server/db/neon.server";
+import type { Signal } from "@/lib/sales-briefing";
+import { can, canPreview } from "./access.server";
+import { campaignPilotEnabled } from "@/server/repositories/campaign-sessions";
+import { readyBriefingReplies } from "@/server/read-models/requested-reply-drafts";
+import {
+  allowedLead,
+  visible,
+  stamp,
+  displayRef,
+  eligibleLeadIds,
+  ownedLeadLinks,
+  leadColumns,
+  leadScope,
+  type Reader,
+  type LeadLinks,
+} from "./briefing-access.server";
+
+export const tasks: Reader = async (ctx, day, db) => {
+  if (!can(ctx, "tasks.view")) return [];
+  const rows = await query<
+    LeadLinks & {
+      id: string;
+      created: string;
+      due: string;
+      lead_id: string | null;
+      account_id: string | null;
+      client_id: string | null;
+      contact_id: string | null;
+      deal_id: string | null;
+      project_id: string | null;
+      callback: boolean;
+      mid: string | null;
+      campaign: string | null;
+      accounts: (string | null)[];
+    }
+  >(
+    `
+ select t.id,t.created_at created,t.due_date::date::text due,t.lead_id,t.account_id,t.client_id,t.contact_id,t.deal_id,t.project_id,
+ x.member_id is not null as callback,m.id mid,c.id campaign,array[cl.account_id,tc.account_id,d.account_id,p.account_id] accounts,${leadColumns}
+ from tasks t left join leads l on t.lead_id=l.id ${ownedLeadLinks}
+ left join clients cl on t.client_id=cl.id left join accounts a on a.id=t.account_id
+ left join account_contacts tc on tc.id=t.contact_id left join accounts ca on ca.id=tc.account_id
+ left join deals d on d.id=t.deal_id left join accounts da on da.id=d.account_id
+ left join projects p on p.id=t.project_id left join accounts pa on pa.id=p.account_id
+ left join accounts cla on cla.id=cl.account_id
+ cross join lateral (select substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})') member_id) x
+ left join campaign_members m on m.id::text=x.member_id left join campaigns c on c.id=m.campaign_id
+ where t.assigned_to=$1 and t.status<>'done' and t.due_date<=$2::date
+ and (t.lead_id is null or (l.assigned_to=$1 and ${leadScope}))
+ and (t.client_id is null or (cl.account_owner=$1 and (cl.account_id is null or cla.account_owner=$1)))
+ and (t.account_id is null or a.account_owner=$1) and (t.contact_id is null or ca.account_owner=$1)
+ and (t.deal_id is null or coalesce(da.account_owner,d.owner)=$1) and (t.project_id is null or coalesce(pa.account_owner,p.owner)=$1)
+ and (x.member_id is null or (c.owner=$1 and m.follow_up_owner=$1))`,
+    [ctx.actor.profileId, day.date],
+    db,
+  );
+  return rows.flatMap<Signal>((r) => {
+    if (
+      !visible(ctx, "task", r.id) ||
+      (r.lead_id && !allowedLead(ctx, r, r.lead_id)) ||
+      (r.client_id && !visible(ctx, "client", r.client_id)) ||
+      (r.account_id && !visible(ctx, "account", r.account_id)) ||
+      r.accounts.some((id) => id && !visible(ctx, "account", id)) ||
+      (r.contact_id && !visible(ctx, "account_contact", r.contact_id)) ||
+      (r.deal_id && !visible(ctx, "deal", r.deal_id)) ||
+      (r.project_id && !visible(ctx, "project", r.project_id)) ||
+      (r.callback &&
+        (!r.mid ||
+          !r.campaign ||
+          !visible(ctx, "campaign", r.campaign) ||
+          !visible(ctx, "campaign_member", r.mid)))
+    )
+      return [];
+    const late = r.due < day.date;
+    return [
+      {
+        key: "task:" + r.id,
+        kind: "task",
+        group: "my_actions",
+        priority: late ? 1 : 2,
+        due: r.due,
+        created: stamp(r.created),
+        label: displayRef(ctx, r.callback ? "Consultation callback" : "Follow-up task", r.id),
+        reason: late ? "Overdue task" : "Task due today",
+        next: "Review the task and record the outcome after completing it.",
+        owner: "You",
+      },
+    ];
+  });
+};
+
+export const leads: Reader = async (ctx, day, db) => {
+  if (!can(ctx, "leads.view") || !can(ctx, "tasks.view")) return [];
+  const rows = await query<
+    LeadLinks & { id: string; created: string; tasks: string[]; quotes: string[] }
+  >(
+    `
+ select l.id,l.created_at created,${leadColumns},
+ array(select t.id from tasks t where t.lead_id=l.id and t.assigned_to=$1 and t.status<>'done') tasks,
+ array(select q.id from quotes q where q.lead_id=l.id and q.created_by=$1 and q.status not in ('expired','rejected')) quotes
+ from leads l ${ownedLeadLinks} where l.assigned_to=$1 and l.status not in ('won','lost')
+ and nullif(trim(l.qualification_data->>'next_action'),'') is null and ${leadScope}`,
+    [ctx.actor.profileId],
+    db,
+  );
+  return rows
+    .filter(
+      (r) =>
+        allowedLead(ctx, r, r.id) &&
+        !r.tasks.some((id) => visible(ctx, "task", id)) &&
+        !r.quotes.some((id) => canPreview(ctx, "quote", id)),
+    )
+    .map((r) => ({
+      key: "lead:" + r.id,
+      kind: "lead",
+      group: "my_actions",
+      priority: 3,
+      due: null,
+      created: stamp(r.created),
+      label: displayRef(ctx, "Open enquiry", r.id),
+      reason: "No recorded next step",
+      next: "Check the latest conversation and agree on a next step.",
+      owner: "You",
+    }));
+};
+
+export const consultations: Reader = async (ctx, day, db) => {
+  if (!campaignPilotEnabled() || !can(ctx, "campaigns.view") || !can(ctx, "tasks.create"))
+    return [];
+  const rows = await query<{
+    linked: string | null;
+    campaign: string;
+    mid: string;
+    session: string;
+    created: string;
+  }>(
+    `
+ select distinct on (m.id) c.id campaign,link.lead_id linked,m.id mid,s.id session,coalesce(p.registration_at,m.created_at) created
+ from campaign_participation p join campaign_sessions s on s.id=p.session_id and s.campaign_id=p.campaign_id
+ join campaigns c on c.id=s.campaign_id join campaign_members m on m.id=p.member_id and m.campaign_id=c.id
+ join campaign_private_people pp on pp.member_id=m.id and pp.campaign_id=c.id
+ left join sales_consultation_leads link on link.member_id=m.id
+ join campaign_pilot_access grant_row on grant_row.profile_id=c.owner and grant_row.can_reconcile and grant_row.expires_at>now()
+ where c.owner=$1 and coalesce(m.follow_up_owner,$1)=$1 and p.consultation and not p.unresolved and (p.registration='registered' or (p.registration='unknown' and p.attendance='attended'))
+ and m.follow_up_status='not_started' and m.contact_id is null and m.account_id is null
+ order by m.id,s.starts_at desc,s.id`,
+    [ctx.actor.profileId],
+    db,
+  );
+  const allowedLinks = await eligibleLeadIds(
+    ctx,
+    db,
+    rows.flatMap((r) => (r.linked ? [r.linked] : [])),
+  );
+  const groups = new Map<string, typeof rows>();
+  for (const r of rows) {
+    if (
+      (r.linked && !allowedLinks.has(r.linked)) ||
+      !canPreview(ctx, "campaign", r.campaign) ||
+      !visible(ctx, "campaign_member", r.mid)
+    )
+      continue;
+    const entries = groups.get(r.campaign) ?? [];
+    entries.push(r);
+    groups.set(r.campaign, entries);
+  }
+  return Array.from(groups.entries()).map(([id, items]) => ({
+    key: "consultation:" + id,
+    priority: 3,
+    kind: "consultation",
+    group: "my_actions",
+    due: null,
+    created: items.map((x) => stamp(x.created)).sort()[0],
+    label: displayRef(ctx, "Consultations", id),
+    reason:
+      items.length +
+      " consultation request" +
+      (items.length === 1 ? "" : "s") +
+      " awaiting follow-up",
+    next: "Check the selected requests and permission before arranging callbacks.",
+    owner: "You",
+  }));
+};
+
+export const replies: Reader = async (ctx, day, db) => {
+  if (!can(ctx, "leads.view") || !can(ctx, "approvals.view")) return [];
+  const rows = await readyBriefingReplies(ctx, day, db);
+  const linked = await eligibleLeadIds(
+    ctx,
+    db,
+    rows.map((r) => r.leadId),
+  );
+  return rows
+    .filter((r) => visible(ctx, "agent_run", r.runId) && linked.has(r.leadId))
+    .map((r) => ({
+      key: "reply:" + r.requestId + ":" + r.approvalId,
+      kind: "reply",
+      priority: 3,
+      group: "my_actions",
+      due: null,
+      created: stamp(r.decidedAt),
+      reply_run_id: r.runId,
+      label: displayRef(ctx, "Approved reply", r.requestId),
+      reason: "Human-approved reply available",
+      next: "Retrieve the exact approved wording before copying. Delivery is separate.",
+      owner: "You",
+    }));
+};
