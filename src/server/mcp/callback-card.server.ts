@@ -129,8 +129,11 @@ async function fresh(ctx: McpToolContext, input: CardInput) {
 async function start(ctx: McpToolContext, input: CardInput) {
   const mode = cardMode(ctx);
   if (!mode) return refused();
-  const ticket = mode === "save" ? await issueReview(ctx, input, "card") : null;
-  if (ticket && ticket.mode !== "save") return refused();
+  // A connector can render a review on one serverless instance and send the
+  // button response to another. The dedicated grant always uses the shared
+  // one-use store, even for a no-save rehearsal. The reader never writes here.
+  const ticket = ctx.callbackGrant ? await issueReview(ctx, input, "card") : null;
+  if (ticket && ticket.mode !== mode) return refused();
   const fields = ticket?.fields ?? (await fresh(ctx, input));
   if (!fields) return refused();
   const expires = ticket?.expires ?? Date.now() + 10 * 60_000;
@@ -146,20 +149,25 @@ async function start(ctx: McpToolContext, input: CardInput) {
   const payload = Buffer.from(JSON.stringify(challenge)).toString("base64url");
   const handle = payload + "." + tag(ctx, payload);
   for (const [key, until] of pending) if (until <= Date.now()) pending.delete(key);
-  if (mode === "test") {
+  if (!ticket) {
     if (pending.size >= 512) return refused();
     pending.set(hash(handle), expires);
   }
   return {
     ...response({
       ...fields,
-      status: ticket ? "awaiting_click" : "rehearsal",
+      status: mode === "save" ? "awaiting_click" : "rehearsal",
       saved: false,
-      message: ticket
-        ? "No task created yet. Wait for the person to use Confirm on the private card."
-        : "Test card only. Nothing saved. Wait for the salesperson to use the card.",
+      message:
+        mode === "save"
+          ? "No task created yet. Wait for the person to use Confirm on the private card."
+          : "Test card only. Nothing saved. Wait for the salesperson to use the card.",
     }),
-    structuredContent: { ...fields, status: ticket ? "awaiting_click" : "rehearsal", saved: false },
+    structuredContent: {
+      ...fields,
+      status: mode === "save" ? "awaiting_click" : "rehearsal",
+      saved: false,
+    },
     _meta: {
       ...outputMeta,
       callback: { fields, expires, handle, mode, visibilityTest: mode === "test" },
@@ -179,12 +187,18 @@ async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
     return refused();
   const challenge = probe.parse(JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")));
   if (challenge.mode !== mode || Date.now() >= challenge.expires) return refused();
-  if (mode === "save") {
+  if (ctx.callbackGrant) {
     if (!challenge.reviewHandle) return refused();
     const result = await decideReview(ctx, raw.action, challenge.reviewHandle, "card");
     return { ...response(result), _meta: { review: challenge.nonce } };
   }
-  if (!pending.delete(hash(raw.handle)) || Date.now() >= challenge.expires) return refused();
+  if (
+    mode !== "test" ||
+    challenge.reviewHandle ||
+    !pending.delete(hash(raw.handle)) ||
+    Date.now() >= challenge.expires
+  )
+    return refused();
   if (raw.action === "confirm") {
     const fields = await fresh(ctx, {
       reference: challenge.reference,

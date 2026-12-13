@@ -2240,6 +2240,46 @@ describe.runIf(hasDatabase)("guided sales", () => {
           "callback_card_action",
         ].sort(),
       );
+      // A Grok card and its private click can reach different serverless workers.
+      const rehearsal = (
+        await call("review_consultation_callback", {
+          reference: (await select()).choices[0].reference,
+          due_date: "2099-04-20",
+        })
+      )._meta.callback;
+      expect(rehearsal.mode).toBe("test");
+      const reviews = async () =>
+        (
+          await sql(
+            "select state,receipt_id from callback_reviews where actor_id=$1 and mode='test' and channel='card'",
+            [actor],
+          )
+        ).rows;
+      expect(await reviews()).toEqual([{ state: "pending", receipt_id: null }]);
+      const previousSession = appSession;
+      appSession = "";
+      expect((await click(rehearsal.handle)).isError).toBe(true);
+      expect(await reviews()).toEqual([{ state: "pending", receipt_id: null }]);
+      const nextUi = await host({
+        id: 13,
+        jsonrpc: "2.0",
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {
+            extensions: {
+              "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+            },
+          },
+        },
+      });
+      appSession = nextUi.headers.get("mcp-session-id") ?? "";
+      expect(appSession).not.toEqual(previousSession);
+      const tested = await click(rehearsal.handle);
+      expect(JSON.parse(tested.content[0].text)).toMatchObject({ status: "tested", saved: false });
+      expect(await reviews()).toEqual([{ state: "tested", receipt_id: null }]);
+      expect((await click(rehearsal.handle)).isError).toBe(true);
+      expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
       const init = await host({
         id: 1,
         jsonrpc: "2.0",

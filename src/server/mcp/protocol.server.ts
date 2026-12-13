@@ -523,6 +523,18 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   const id =
     typeof body.id === "string" || typeof body.id === "number" ? (body.id as RequestId) : null;
   const params = body.params;
+  if (
+    context.callbackGrant &&
+    method === "tools/call" &&
+    isRecord(params) &&
+    (params.name === useCard || params.name === openCard)
+  ) {
+    console.info(
+      context.callbackUiVerified
+        ? "[mcp] callback UI session verified"
+        : "[mcp] callback UI session unavailable",
+    );
+  }
 
   // 2025-06-18 clients repeat the negotiated version in a header; reject an unsupported value
   // rather than silently serving a different revision. `initialize` itself negotiates below.
