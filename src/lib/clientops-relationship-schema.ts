@@ -48,6 +48,7 @@ export const CLIENTOPS_MIGRATION_PATHS = [
   "neon/migrations/041_native_ai_ops.sql",
   "neon/migrations/042_callback_reviews.sql",
   "neon/migrations/043_sales_lead_drafts.sql",
+  "neon/migrations/044_sales_campaign_briefs.sql",
 ] as const;
 
 export const CLIENTOPS_REQUIRED_TABLES = [
