@@ -17,6 +17,9 @@ vi.mock("@/server/auth/authorization.server", () => ({
 }));
 const client = "new-grant";
 function enable() {
+  vi.stubEnv("CLIENTOPS_CALLBACK_ISSUER_PIN", "https://uat.neon.tech/clientops_uat/auth");
+  vi.stubEnv("CLIENTOPS_CALLBACK_BRANCH_PIN", "br-uat-test");
+  vi.stubEnv("CLIENTOPS_CALLBACK_ENDPOINT_PIN", "ep-uat-test");
   vi.stubEnv("CLIENTOPS_CALLBACK_CONNECT", "true");
   for (const key of [
     "CALLBACK_CARD",
@@ -49,11 +52,11 @@ it("binds the callback audience to one consent and refuses a changed consent or 
   mocks.profile.mockResolvedValue({ id: "person", role: "sales", status: "active" });
   mocks.consent.mockResolvedValue(null);
   expect(await resolveCallbackOAuth("token")).toBeNull();
-  mocks.consent.mockResolvedValue({ binding: "test1" });
+  mocks.consent.mockResolvedValue({ binding: "test1", pinned: true });
   const access = await resolveCallbackOAuth("token");
   expect(access?.callbackGrant?.clientId).toBe(client);
   expect(await access?.callbackGrant?.check({ query: vi.fn() })).toBe(true);
-  mocks.consent.mockResolvedValue({ binding: "test2" });
+  mocks.consent.mockResolvedValue({ binding: "test2", pinned: true });
   expect(await access?.callbackGrant?.check({ query: vi.fn() })).toBe(false);
   mocks.verify.mockResolvedValue({ ...claims, clientId: "existing-reader" });
   expect(await resolveCallbackOAuth("token")).toBeNull();
@@ -83,4 +86,18 @@ it("refuses mismatched or ambiguous consent prompts for the callback audience", 
   expect(fetch).not.toHaveBeenCalled();
   await allow("client_id=new-grant&resource=" + CALLBACK_RESOURCE);
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+it("rejects an issuer or database from another branch even with copied consent", async () => {
+  enable();
+  vi.stubEnv("NEON_AUTH_URL", "https://other.neon.tech/clientops_uat/auth");
+  expect.soft(callbackProvider()).toBeNull();
+  vi.stubEnv("NEON_AUTH_URL", "https://uat.neon.tech/clientops_uat/auth");
+  mocks.verify.mockResolvedValue({
+    profileId: "person",
+    clientId: client,
+    expiresAt: Date.now() / 1000 + 1000,
+  });
+  mocks.consent.mockResolvedValue({ binding: "copied", pinned: false });
+  mocks.profile.mockResolvedValue({ id: "person", role: "sales", status: "active" });
+  expect(await resolveCallbackOAuth("token")).toBeNull();
 });

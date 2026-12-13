@@ -154,10 +154,13 @@ export async function consultationRequests(ctx: Parameters<Reader>[0], db: Param
     evidence: string;
     distinguishable: boolean;
     pending: boolean;
+    eligible: boolean;
   }>(
     `
  select distinct on (m.id) c.id campaign,l.id linked,m.id mid,s.id session,coalesce(p.registration_at,m.created_at) created,
  c.name campaign_name,s.title session_title,s.starts_at,
+ (p.consultation and not p.unresolved and (p.registration='registered' or (p.registration='unknown' and p.attendance='attended'))
+ and count(*) over (partition by m.id,s.starts_at)=1) eligible,
  (nullif(trim(pp.display_name),'') is not null and trim(pp.display_name) not like '%@%' and nullif(trim(pp.email),'') is not null
    and not exists (
      select 1 from campaign_private_people other
@@ -178,8 +181,7 @@ export async function consultationRequests(ctx: Parameters<Reader>[0], db: Param
  left join sales_consultation_leads link on link.member_id=m.id
  left join leads l on l.id=link.lead_id or (link.lead_id is null and l.campaign_member_id=m.id)
  join campaign_pilot_access grant_row on grant_row.profile_id=c.owner and grant_row.can_reconcile and grant_row.expires_at>now()
- where c.owner=$1 and c.type='webinar' and coalesce(m.follow_up_owner,$1)=$1 and p.consultation and not p.unresolved
- and (p.registration='registered' or (p.registration='unknown' and p.attendance='attended'))
+ where c.owner=$1 and c.type='webinar' and coalesce(m.follow_up_owner,$1)=$1
  and m.follow_up_status='not_started' and m.contact_id is null and m.account_id is null
  and (l.campaign_member_id is null or l.campaign_member_id=m.id) and (l.source_campaign_id is null or l.source_campaign_id=c.id)
  and not exists(select 1 from leads other where other.campaign_member_id=m.id and other.id is distinct from l.id)
@@ -196,6 +198,7 @@ export async function consultationRequests(ctx: Parameters<Reader>[0], db: Param
   // Apply session checks after selecting the latest request. Do not fall back to an older session.
   return rows.filter(
     (r) =>
+      r.eligible &&
       !r.pending &&
       (!r.linked || allowedLinks.has(r.linked)) &&
       canPreview(ctx, "campaign", r.campaign) &&

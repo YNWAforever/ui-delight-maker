@@ -75,6 +75,7 @@ const idSchema = z.string().uuid();
 
 /** Everything the protocol layer knows about the caller of one tools/call. */
 export type McpToolContext = {
+  callbackUiVerified?: boolean;
   callbackGrant?: import("@/server/mcp/callback-oauth.server").CallbackGrant;
   authorization: RequestAuthorization;
   session: AppSession;

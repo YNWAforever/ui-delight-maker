@@ -85,6 +85,7 @@ export function issueReview(
   input: Selection,
   channel: ReviewChannel,
   binding = "",
+  formId?: string,
 ) {
   return transaction(async (db) => {
     const { grant, authorization } = await reauthorize(db, ctx);
@@ -100,9 +101,9 @@ export function issueReview(
       [grant.owner, target.member, mode],
     );
     const row = await queryOne<{ expires: string }>(
-      `insert into callback_reviews(actor_id,client_digest,consent_digest,handle_digest,preview_digest,
+      `insert into callback_reviews(id,actor_id,client_digest,consent_digest,handle_digest,preview_digest,
      selection_ref,campaign_id,session_id,member_id,due_date,expires_at,mode,channel)
-     values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(clock_timestamp()+case when $13='form' then interval '45 seconds' else interval '5 minutes' end,to_timestamp($11)),$12,$13)
+     values(coalesce($14::uuid,gen_random_uuid()),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(clock_timestamp()+case when $13='form' then interval '45 seconds' else interval '5 minutes' end,to_timestamp($11)),$12,$13)
      returning expires_at as expires`,
       [
         grant.owner,
@@ -118,6 +119,7 @@ export function issueReview(
         grant.expiresAt,
         mode,
         channel,
+        formId ?? null,
       ],
       db,
     );
@@ -225,5 +227,24 @@ export function decideReview(
     );
     if (!saved || !canSave(ctx, channel)) return unavailable();
     return { status: "saved", saved: true, receipt };
+  }).catch(async (error) => {
+    // A failed check rolls back every change, then retires only this matching pending review.
+    // Committed receipts remain available to the original, still-authorized grant.
+    if (
+      ctx.credential.kind === "oauth" &&
+      ctx.credential.clientId &&
+      /^[0-9a-f]{64}$/.test(handle)
+    ) {
+      await queryOne(
+        "update callback_reviews set state='cancelled' where actor_id=$1 and client_digest=$2 and handle_digest=$3 and channel=$4 and state='pending' returning id",
+        [
+          ctx.authorization.actor.profileId,
+          digest(ctx.credential.clientId),
+          digest(binding + ":" + handle),
+          channel,
+        ],
+      );
+    }
+    throw error;
   });
 }

@@ -1,18 +1,21 @@
-# Private Grok callback rehearsal
+# Confirmed callback pilot on isolated UAT
 
-The existing UAT OAuth connector can test an interactive review card without a CRM write. This branch cannot commit a callback from Grok. Keep manual review in ClientOps for any real task.
+The normal ClientOps connection at `/api/mcp` always stays read-only for Grok. A separate public PKCE client uses the single resource `https://clientops-uat-20260930.vercel.app/api/mcp-callbacks`. It cannot access general CRM tools. The registered client, exact audience, UAT issuer, database, branch, compute, service role, pilot profile, active grant, record access and current consultation evidence are checked independently. The separate connection can operate with saving off.
 
-## Run the rehearsal
+## Connect and rehearse
 
-1. In a private Sasha chat, select one eligible test request through `preview_consultation_callback`. Verify the code and choose a local due date.
-2. Call `review_consultation_callback` with just the current reference and date. A fresh check must succeed before the server provides the card. Do not paste tokens or request handles into chat.
-3. Check the campaign, session, request code, proposed owner, due date and timezone. Only the card should receive its temporary rehearsal challenge. Use **Test confirmation** on the card. The result must explicitly say that no task was created. A text reply or a tool status alone does not verify a click.
-4. Edit and Cancel retire the server challenge and close this rehearsal. Each test challenge expires in ten minutes and is usable once on its originating instance. A restart or a different server instance requires another preview. A date change requires a fresh preview. A rehearsal response has no authority to write or prove user consent. A real save would need a separate grant, single-use state and a committed receipt.
+1. In Grok Bot, open **Connect apps**, then **Add custom connector**. Keep the existing ClientOps reader. Name the second connection **ClientOps UAT Callbacks**. Select remote HTTPS, use the callback resource above and enter the pre-registered public client ID in the client ID field. Leave HTTP headers and client secret empty.
+2. Authorize with the matching UAT Sales account. Read the single-purpose consent page. Stop if it requests generic write access, targets another account or offers to skip consent. Only the account owner may authorize it.
+3. Call `whoami` on the selected connector. Ask Sasha to list consultation requests using `preview_consultation_callback`. Pick one code and an explicit due date. No personal contact list is returned. Select only the current reference for a single code.
+4. When the host supports native forms, use `request_callback_confirmation`. For a host supporting an MCP App, use `review_consultation_callback`. A rehearsal is labelled **Test only**. Check campaign, session, request code, title, owner, priority and local due date. A positive test result requires an actual user interaction. A rehearsal never creates a task.
+5. If the host only renders text, do not rely on chat approval. Match the code in **Campaigns → webinar → session → Consultation requests** for separate manual review. Never create an additional task to resolve an uncertain response.
 
-## Operator checks
+## Activation and rollback
 
-The server requires native UAT, the existing campaign and callback pilot flags, OAuth read access and a Sales profile. Set `CLIENTOPS_CALLBACK_CARD` only for the verified UAT pilot. `CLIENTOPS_CALLBACK_PILOT_OWNER` must match that profile. `CLIENTOPS_CALLBACK_REHEARSAL_CLIENT` is the SHA-256 hex digest of the verified client identifier. `CLIENTOPS_CALLBACK_REHEARSAL_KEY` is a separate ephemeral 32-byte random value encoded as hex, rotated per deployment. It signs a no-save test and never authorizes access to ClientOps. Disable the card flag to remove card discovery and retain the existing preview.
+- Keep the UAT project, operator, existing worker and simulation-only provider settings. Apply `042_callback_reviews.sql` through the migration ledger. No raw approval handle, address or customer content is retained in this table.
+- `CLIENTOPS_CALLBACK_CONNECT` enables the dedicated resource. Configure `CLIENTOPS_CALLBACK_WRITE_CLIENT`, `CLIENTOPS_CALLBACK_PILOT_OWNER`, `CLIENTOPS_CALLBACK_ISSUER_PIN`, `CLIENTOPS_CALLBACK_BRANCH_PIN` and `CLIENTOPS_CALLBACK_ENDPOINT_PIN` for exactly this UAT deployment. The existing read client is identified separately by its digest. Keep the rehearsal signing key private. Rotate it on redeployment.
+- `CLIENTOPS_CALLBACK_HOST_PROMPT` allows a supported MCP client to negotiate forms or app UI. Only the authenticated session can answer an outstanding form. It expires in 45 seconds. Closing or editing requires another preview. A test card is valid for up to ten minutes on its issuing instance. A different instance fails closed. A save card requires a current private challenge and expires in at most five minutes.
+- Default `CLIENTOPS_CALLBACK_SAVES=false` and `CLIENTOPS_CALLBACK_CLICK_VERIFIED=none`. Do not enable a real save until separately consented, the target client has passed a live rehearsal and the exact interaction channel has been verified. Only the verified channel (form or card) may be enabled with a separate save key. The other remains a rehearsal. A committed command receipt is required before reporting success.
+- Disable saving to remove write access immediately on the next deployed build. Disable the separate OAuth client or revoke its consent to block subsequent authorized operations. Leave the read client registered. No token sharing or fallback to static bearer credentials.
 
-[Grok Bot documents its supported MCP App lifecycle and click requirements](https://docs.grok.com/grok-bot/mcp). Check the actual host separately. The static resource uses the [MCP Apps protocol](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx). It makes no external network requests. Resource discovery, rendering, private delivery and click status are separate checks. An authenticated document request emits a fixed diagnostic message without parameters. Inspect only that message and the redacted tool status. A verified click must not reach the app action through model-visible inputs.
-
-If no card appears, do not fall back to a typed confirmation. Do not widen the current read grant, replace it with a token or expose the app-only tool to the model.
+See [Grok Bot MCP support](https://docs.grok.com/grok-bot/mcp), [MCP elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation) and [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).

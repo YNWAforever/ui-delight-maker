@@ -232,6 +232,7 @@ export function registerCallbackCard(server: McpServer, ctx: McpToolContext) {
       }
     },
   );
+  if (ctx.callbackGrant && !ctx.callbackUiVerified) return;
   server.registerTool(
     useCard,
     {

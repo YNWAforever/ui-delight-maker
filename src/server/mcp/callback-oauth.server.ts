@@ -41,6 +41,7 @@ export function canSave(ctx: McpToolContext, channel: ReviewChannel) {
     process.env.CLIENTOPS_CALLBACK_SAVES === "true" &&
     process.env.CLIENTOPS_CALLBACK_CLICK_VERIFIED === channel &&
     !!currentGrant(ctx) &&
+    (channel === "form" || ctx.callbackUiVerified === true) &&
     /^[0-9a-f]{64}$/i.test(process.env.CLIENTOPS_CALLBACK_SAVE_KEY ?? "") &&
     process.env.CLIENTOPS_CALLBACK_SAVE_KEY !== process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY
   );
@@ -87,6 +88,9 @@ export function callbackProvider() {
     !connectionOn() ||
     !config ||
     config.baseUrl + "/api/mcp-callbacks" !== CALLBACK_RESOURCE ||
+    config.issuer !== process.env.CLIENTOPS_CALLBACK_ISSUER_PIN ||
+    !process.env.CLIENTOPS_CALLBACK_BRANCH_PIN ||
+    !process.env.CLIENTOPS_CALLBACK_ENDPOINT_PIN ||
     !/^https:\/\/[a-z0-9.-]+\.neon\.tech\/clientops_uat\/auth$/.test(config.issuer)
   )
     return null;
@@ -95,22 +99,29 @@ export function callbackProvider() {
 // No custom JWT scope is inferred from OIDC fields. Only this dedicated audience, registered
 // Grok client, named Sales user and current resource consent can authorize a callback.
 async function consent(owner: string, client: string, db?: Queryable) {
-  const row = await queryOne<{ binding: string }>(
+  const row = await queryOne<{ binding: string; pinned: boolean }>(
     `
- select jsonb_build_array(g.id,g."updatedAt",c.id,c."updatedAt",r.id,r."updatedAt")::text as binding
+ select jsonb_build_array(g.id,g."updatedAt",c.id,c."updatedAt",r.id,r."updatedAt")::text as binding,
+ (current_database()='clientops_uat' and current_setting('neon.branch_id',true)=$4 and current_setting('neon.endpoint_id',true)=$5) as pinned
  from neon_auth."oauthConsent" g
  join neon_auth."oauthClient" c on c."clientId"=g."clientId"
  join neon_auth."oauthResource" r on r.identifier=$3
  where g."userId"=$1::uuid and g."clientId"=$2 and g.resources=jsonb_build_array($3::text)
- and c.disabled is not true and c."skipConsent" is not true and c."clientDiscoveryId" is null
+ and c."requirePKCE" is true and c.disabled is not true and c."skipConsent" is not true and c."clientDiscoveryId" is null
  and jsonb_array_length(c."redirectUris")>0
  and c."redirectUris" <@ '["https://www.cursor.com/bot/mcp/oauth/callback","https://grok.com/connectors-oauth-exchange-code/"]'::jsonb
  and r.disabled is not true
  ` + (db ? " for share of g,c,r" : ""),
-    [owner, client, CALLBACK_RESOURCE],
+    [
+      owner,
+      client,
+      CALLBACK_RESOURCE,
+      process.env.CLIENTOPS_CALLBACK_BRANCH_PIN,
+      process.env.CLIENTOPS_CALLBACK_ENDPOINT_PIN,
+    ],
     db,
   );
-  return row ? digest(row.binding) : null;
+  return row?.pinned === true ? digest(row.binding) : null;
 }
 export async function resolveCallbackOAuth(raw: string): Promise<McpTokenContext | null> {
   const config = callbackProvider();

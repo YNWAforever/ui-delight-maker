@@ -44,20 +44,31 @@ export function formSession(ctx: McpToolContext, params: unknown) {
   )
     return null;
   const support = params.capabilities.elicitation;
-  if (!object(support) || (Object.keys(support).length > 0 && !object(support.form))) return null;
-  const data = Date.now() + 60 * 60_000 + "." + randomBytes(16).toString("hex");
+  const form = object(support) && (Object.keys(support).length === 0 || object(support.form));
+  const ext = params.capabilities.extensions;
+  const ui = object(ext) ? ext["io.modelcontextprotocol/ui"] : undefined;
+  const app =
+    object(ui) && Array.isArray(ui.mimeTypes) && ui.mimeTypes.includes("text/html;profile=mcp-app");
+  if (!form && !app) return null;
+  const kind = form ? (app ? "b" : "f") : "a";
+  const data = kind + "." + (Date.now() + 60 * 60_000) + "." + randomBytes(16).toString("hex");
   const tag = sign(ctx, data);
   return tag ? data + "." + tag : null;
 }
-export function validFormSession(ctx: McpToolContext, key: string | null): key is string {
+export function validFormSession(
+  ctx: McpToolContext,
+  key: string | null,
+  purpose: "form" | "app" = "form",
+): key is string {
   if (
     process.env.CLIENTOPS_CALLBACK_HOST_PROMPT !== "true" ||
     !key ||
-    !/^\d{13}\.[0-9a-f]{32}\.[0-9a-f]{64}$/.test(key)
+    !/^[fab]\.\d{13}\.[0-9a-f]{32}\.[0-9a-f]{64}$/.test(key)
   )
     return false;
-  const [deadline, nonce, tag] = key.split(".");
-  const expected = sign(ctx, deadline + "." + nonce);
+  const [kind, deadline, nonce, tag] = key.split(".");
+  if (kind !== "b" && kind !== (purpose === "form" ? "f" : "a")) return false;
+  const expected = sign(ctx, kind + "." + deadline + "." + nonce);
   return (
     !!expected &&
     Date.now() < Number(deadline) &&
@@ -105,6 +116,29 @@ function event(value: unknown) {
   return new TextEncoder().encode("event: message\ndata: " + JSON.stringify(value) + "\n\n");
 }
 type PublicOutcome = { status: string; saved: boolean; receipt?: string; message?: string };
+// Session keys contain random server nonces. MCP request IDs are unique within the session.
+function formReviewId(session: string, id: string | number) {
+  const d = digest(JSON.stringify(["prompt", session, id]));
+  return [
+    d.slice(0, 8),
+    d.slice(8, 12),
+    "4" + d.slice(13, 16),
+    "8" + d.slice(17, 20),
+    d.slice(20, 32),
+  ].join("-");
+}
+export async function cancelForm(ctx: McpToolContext, session: string, params: unknown) {
+  if (
+    !validFormSession(ctx, session) ||
+    !object(params) ||
+    !(typeof params.requestId === "string" || typeof params.requestId === "number")
+  )
+    return;
+  await queryOne(
+    "update callback_reviews set state='cancelled' where id=$1 and actor_id=$2 and channel='form' and state='pending' returning id",
+    [formReviewId(session, params.requestId), ctx.authorization.actor.profileId],
+  );
+}
 export async function promptForm(
   ctx: McpToolContext,
   session: string,
@@ -114,7 +148,7 @@ export async function promptForm(
 ) {
   const input = formSelection.parse(args);
   if (!validFormSession(ctx, session)) throw new Error("Unavailable");
-  const review = await issueReview(ctx, input, "form", session);
+  const review = await issueReview(ctx, input, "form", session, formReviewId(session, id));
   const f = review.fields;
   const label =
     review.mode === "save"

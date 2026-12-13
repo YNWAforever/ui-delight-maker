@@ -4,6 +4,7 @@ import {
   formTool,
   formSelection,
   answerForm,
+  cancelForm,
   promptForm,
 } from "./callback-elicitation.server";
 import { canSave } from "./callback-oauth.server";
@@ -496,6 +497,11 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
     scopes: tokenContext.token.scopes,
     callbackGrant: tokenContext.callbackGrant,
   };
+  context.callbackUiVerified = validFormSession(
+    context,
+    request.headers.get("mcp-session-id"),
+    "app",
+  );
   const card = cardMode(context);
   if (context.callbackGrant && !card) return unauthorized("Callback authorization unavailable");
   const formKey = request.headers.get("mcp-session-id");
@@ -531,7 +537,14 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
       const key = formSession(context, params);
       if (key) init.headers.set("Mcp-Session-Id", key);
       console.info(
-        key ? "[mcp] callback host offered form" : "[mcp] callback host did not offer form",
+        validFormSession(context, key, "app")
+          ? "[mcp] host offered MCP Apps"
+          : "[mcp] host omitted MCP Apps",
+      );
+      console.info(
+        validFormSession(context, key)
+          ? "[mcp] callback host offered form"
+          : "[mcp] callback host did not offer form",
       );
     }
     return init;
@@ -547,8 +560,8 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
     return rpcResult(id, { resources: [callbackDescriptor] });
   if (method === "ping") return rpcResult(id, {});
   if (method.startsWith("notifications/")) {
-    // Stateless: the initialized notification has no state to record, and nothing else here
-    // subscribes to client notifications.
+    if (method === "notifications/cancelled" && isForm) await cancelForm(context, formKey, params);
+    // Other notifications require only an acknowledgement.
     return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
   }
   if (method !== "tools/list" && method !== "tools/call") {

@@ -1408,6 +1408,23 @@ describe.runIf(hasDatabase)("guided sales", () => {
       );
       expect(await get()).toMatchObject([{ reason: "1 consultation request awaiting follow-up" }]);
       expect.soft(JSON.stringify(await get())).not.toMatch(/Pilot guest|@example|Launch/);
+      await conn.query("update campaign_participation set consultation=false where session_id=$1", [
+        another,
+      ]);
+      expect.soft(await get(), "newer withdrawal").toEqual([]);
+      await conn.query(
+        "update campaign_participation set consultation=true,registration='cancelled' where session_id=$1",
+        [another],
+      );
+      expect.soft(await get(), "newer cancellation").toEqual([]);
+      await conn.query(
+        "update campaign_participation set registration='registered',unresolved=true where session_id=$1",
+        [another],
+      );
+      expect.soft(await get(), "newer unresolved").toEqual([]);
+      await conn.query("update campaign_participation set unresolved=false where session_id=$1", [
+        another,
+      ]);
       const linked = randomUUID();
       await conn.query(
         "insert into leads(id,company_name,assigned_to,status) values($1,'Moved',$2,'new')",
@@ -2074,10 +2091,15 @@ describe.runIf(hasDatabase)("guided sales", () => {
       binding: "c".repeat(64),
       check: async () => active,
     };
+    let appSession = "";
     const call = async (name: string, args: Record<string, unknown> = {}, granted = true) => {
       const req = new Request(resource, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: "Bearer test-grant" },
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-grant",
+          ...(appSession ? { "mcp-session-id": appSession } : {}),
+        },
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
@@ -2157,15 +2179,6 @@ describe.runIf(hasDatabase)("guided sales", () => {
         "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)values($1,$2,$3,'registered','attended',true)",
         [session, campaign, member],
       );
-      const visible = (await call("")).tools.map((t: { name: string }) => t.name);
-      expect(visible.sort()).toEqual(
-        [
-          "whoami",
-          "preview_consultation_callback",
-          "review_consultation_callback",
-          "callback_card_action",
-        ].sort(),
-      );
       vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
       vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "false");
       vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
@@ -2197,6 +2210,35 @@ describe.runIf(hasDatabase)("guided sales", () => {
           },
         });
       };
+      expect
+        .soft(
+          (await call("")).tools.map((t: { name: string }) => t.name),
+          "unnegotiated host",
+        )
+        .not.toContain("callback_card_action");
+      const uiInit = await host({
+        id: 12,
+        jsonrpc: "2.0",
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {
+            extensions: {
+              "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+            },
+          },
+        },
+      });
+      appSession = uiInit.headers.get("mcp-session-id") ?? "";
+      const visible = (await call("")).tools.map((t: { name: string }) => t.name);
+      expect(visible.sort()).toEqual(
+        [
+          "whoami",
+          "preview_consultation_callback",
+          "review_consultation_callback",
+          "callback_card_action",
+        ].sort(),
+      );
       const init = await host({
         id: 1,
         jsonrpc: "2.0",
@@ -2205,11 +2247,11 @@ describe.runIf(hasDatabase)("guided sales", () => {
       });
       const sessionId = init.headers.get("mcp-session-id");
       expect(sessionId).toBeTruthy();
-      const runForm = async () => {
+      const runForm = async (cancel = false, requestId = cancel ? 3 : 2) => {
         const reference = (await select()).choices[0].reference;
         const req = await host(
           {
-            id: 2,
+            id: requestId,
             jsonrpc: "2.0",
             method: "tools/call",
             params: {
@@ -2242,13 +2284,26 @@ describe.runIf(hasDatabase)("guided sales", () => {
           result: { action: "accept", content: { choice: "Confirm" } },
         };
         expect((await host(reply, sessionId + "bad")).status).not.toBe(202);
-        expect((await host(reply, sessionId!)).status).toBe(202);
+        if (cancel) {
+          expect(
+            (
+              await host(
+                { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 3 } },
+                sessionId!,
+              )
+            ).status,
+          ).toBe(202);
+          expect.soft((await host(reply, sessionId!)).status, "late approval").not.toBe(202);
+        } else expect((await host(reply, sessionId!)).status).toBe(202);
         const final = await read();
-        expect(final.id).toBe(2);
+        expect(final.id).toBe(requestId);
         expect(JSON.stringify(receipts)).not.toContain(event.id);
         return JSON.parse(final.result.content[0].text);
       };
       expect(await runForm()).toMatchObject({ status: "tested", saved: false });
+      expect
+        .soft(await runForm(true), "cancelled stream")
+        .toMatchObject({ status: "cancelled", saved: false });
       expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
       vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
       vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "card");
@@ -2280,13 +2335,19 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await sql("update campaign_members set follow_up_owner=$1 where id=$2", [other, member]);
       expect((await click(moved)).isError).toBe(true);
       await sql("update campaign_members set follow_up_owner=$1 where id=$2", [actor, member]);
-      const valid = await open();
+      const revoked = await open();
       active = false;
-      expect((await click(valid)).isError).toBe(true);
+      expect((await click(revoked)).isError).toBe(true);
       active = true;
+      expect
+        .soft((await click(revoked)).isError, "restored grant must require a fresh preview")
+        .toBe(true);
+      expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      const paused = await open();
       vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
-      expect((await click(valid)).isError).toBe(true);
+      expect((await click(paused)).isError).toBe(true);
       vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+      const valid = await open();
       expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
       const result = await Promise.all([click(valid), click(valid)]);
       for (const r of result) expect(r.isError).not.toBe(true);
@@ -2305,6 +2366,32 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect((await select()).status).toBe("unavailable");
       active = false;
       expect((await click(valid)).isError).toBe(true);
+      active = true;
+      // A second isolated member proves the negotiated form can save via its own channel.
+      const second = randomUUID();
+      try {
+        await sql(
+          "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+          [second, campaign, actor],
+        );
+        await sql(
+          "insert into campaign_private_people(member_id,campaign_id,email,display_name)values($1,$2,'form@example.invalid','Form participant')",
+          [second, campaign],
+        );
+        await sql(
+          "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)values($1,$2,$3,'registered','attended',true)",
+          [session, campaign, second],
+        );
+        vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "form");
+        expect(await runForm(false, 4)).toMatchObject({
+          status: "saved",
+          saved: true,
+          receipt: expect.any(String),
+        });
+        expect(await effects()).toEqual({ tasks: 2, receipts: 2 });
+      } finally {
+        await sql("delete from campaign_members where id=$1", [second]);
+      }
     } finally {
       if ((await sql("select to_regclass('callback_reviews') as exists")).rows[0].exists)
         await sql("delete from callback_reviews where actor_id=$1", [actor]);
