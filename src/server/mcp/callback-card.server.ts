@@ -302,7 +302,7 @@ export function registerCallbackCard(server: McpServer, ctx: McpToolContext, tes
             saved: false,
             review_url: new URL("/api/callback-review?id=" + ticket.id, CALLBACK_RESOURCE).href,
             message:
-              "No task created yet. Show the exact review_url as a clickable Review one callback link. It expires within five minutes. Only the signed-in salesperson can create one internal task. No client contact. Never submit on their behalf.",
+              "No task created yet. Show the exact review_url as a clickable Review one callback link. The signed-in salesperson has up to five minutes to create one internal task. After saving, this same link shows the original receipt. Reuse it to check the result. No client contact. Never submit on their behalf.",
           };
           return { ...response(value), structuredContent: value };
         } catch {

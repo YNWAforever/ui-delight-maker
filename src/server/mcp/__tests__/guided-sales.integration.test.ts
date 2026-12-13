@@ -2595,6 +2595,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         await expect(use(expired, "create")).rejects.toThrow();
         appSession = "";
         const target = await newLink();
+        await expect(browser.browserReview(actor, target, "receipt")).rejects.toThrow();
         expect((await use(target)).fields?.due_date).toBe("2099-04-21");
         vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "ce".repeat(32));
         await expect(use(target, "create")).rejects.toThrow();
@@ -2614,6 +2615,32 @@ describe.runIf(hasDatabase)("guided sales", () => {
           [target],
         );
         expect(evidence.rows).toEqual([{ state: "saved", created: "1" }]);
+        // Once committed, the actor can still read the same receipt after the
+        // pending approval deadline and deployment key have both changed.
+        await sql("update callback_reviews set expires_at=now()-interval '1 second' where id=$1", [
+          target,
+        ]);
+        expect((await use(target)).receipt).toBe(created.receipt);
+        expect((await use(target, "create")).receipt).toBe(created.receipt);
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "ce".repeat(32));
+        expect((await use(target)).receipt).toBe(created.receipt);
+        expect((await use(target, "create")).receipt).toBe(created.receipt);
+        expect((await browser.browserReview(actor, target, "receipt")).receipt).toBe(
+          created.receipt,
+        );
+        await expect(browser.browserReview(other, target, "receipt")).rejects.toThrow();
+        consentMock.mockResolvedValueOnce("b".repeat(64));
+        await expect(use(target, "create")).rejects.toThrow();
+        consentMock.mockResolvedValueOnce(null);
+        await expect(use(target)).rejects.toThrow();
+        await sql("update campaign_members set follow_up_owner=$2 where id=$1", [third, other]);
+        await expect(use(target)).rejects.toThrow();
+        await sql("update campaign_members set follow_up_owner=$2 where id=$1", [third, actor]);
+        await sql("update command_receipts set idempotency_key='mismatch' where id=$1", [
+          created.receipt,
+        ]);
+        await expect(use(target)).rejects.toThrow();
+        expect(await effects()).toEqual({ tasks: 3, receipts: 3 });
       } finally {
         consentMock.mockRestore();
         await sql("delete from campaign_members where id=$1", [third]);

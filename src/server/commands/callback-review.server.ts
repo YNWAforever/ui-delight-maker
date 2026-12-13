@@ -282,7 +282,7 @@ async function completeReview(
 export async function browserReview(
   owner: string,
   id: string,
-  action?: "confirm" | "create" | "cancel",
+  action?: "confirm" | "create" | "cancel" | "receipt",
 ) {
   return transaction(async (db) => {
     const client = process.env.CLIENTOPS_CALLBACK_WRITE_CLIENT;
@@ -293,7 +293,10 @@ export async function browserReview(
       owner !== process.env.CLIENTOPS_CALLBACK_PILOT_OWNER ||
       (!key && process.env.CLIENTOPS_CALLBACK_SAVES !== "false") ||
       process.env.CLIENTOPS_CALLBACK_HOST_PROMPT !== "true" ||
-      (action && action !== "cancel" && action !== (key ? "create" : "confirm"))
+      (action &&
+        action !== "receipt" &&
+        action !== "cancel" &&
+        action !== (key ? "create" : "confirm"))
     )
       return unavailable();
     const binding = await browserConsent(owner, client, db);
@@ -309,16 +312,26 @@ export async function browserReview(
     const row = await queryOne<Row & { expires_at: string; handle_digest: string }>(
       `select id,selection_ref,campaign_id,session_id,member_id,due_date::text,preview_digest,expires_at,handle_digest,state,receipt_id
        from callback_reviews where id=$1 and actor_id=$2 and client_digest=$3 and consent_digest=$4
-       and channel='card' and mode=$5 and state in ('pending','saved') and expires_at>clock_timestamp() for update`,
+       and channel='card' and mode=$5
+       and ((state='pending' and expires_at>clock_timestamp()) or (state='saved' and mode='save' and receipt_id is not null)) for update`,
       [id, owner, digest(client), binding, mode],
       db,
     );
+    if (!row) return unavailable();
+    const expires = new Date(row.expires_at).getTime();
+    // The deadline and deployment signature authorize a pending decision. A
+    // committed receipt belongs to the current actor and consent, and survives
+    // key rotation. Only the locked, matching command result is returned.
+    if (row.state === "saved") {
+      const saved = await completeReview(db, authorization, row, owner, mode, () => false);
+      if (!saved.saved || !saved.receipt) return unavailable();
+      return { expires, receipt: saved.receipt };
+    }
     if (
-      !row ||
+      action === "receipt" ||
       (key && row.handle_digest !== browserDigest(key, row.id, owner, binding, row.preview_digest))
     )
       return unavailable();
-    const expires = new Date(row.expires_at).getTime();
     if (action === "cancel") {
       if (row.state !== "pending") return unavailable();
       await db.query(
@@ -327,7 +340,7 @@ export async function browserReview(
       );
       return { expires };
     }
-    if (action || row.state === "saved") {
+    if (action) {
       const result = await completeReview(
         db,
         authorization,

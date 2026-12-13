@@ -94,7 +94,7 @@ export async function callbackPage(request: Request) {
         ]),
       )
       .digest("hex");
-    let action: "confirm" | "create" | "cancel" | undefined;
+    let action: "confirm" | "create" | "cancel" | "receipt" | undefined;
     if (request.method === "POST") {
       if (
         request.headers.get("origin") !== origin ||
@@ -112,21 +112,35 @@ export async function callbackPage(request: Request) {
         form.size !== 2 ||
         !proof ||
         !/^[a-f0-9]{64}$/.test(proof) ||
-        !timingSafeEqual(Buffer.from(csrf), Buffer.from(proof)) ||
         (choice !== (saveKey ? "create" : "confirm") && choice !== "cancel")
       )
         return denied();
-      action = choice === "cancel" ? "cancel" : saveKey ? "create" : "confirm";
+      if (!timingSafeEqual(Buffer.from(csrf), Buffer.from(proof))) {
+        // A stale page cannot make any decision. It may only recover an
+        // existing receipt under the current authenticated browser session.
+        if (!saveKey || choice !== "create") return denied();
+        action = "receipt";
+      } else action = choice === "cancel" ? "cancel" : saveKey ? "create" : "confirm";
     } else if (request.method !== "GET") return denied();
     const { fields: f, expires, receipt } = await browserReview(owner, id, action);
     if (saveKey && receipt && /^[0-9a-f-]{36}$/.test(receipt)) {
+      // Post/Redirect/Get keeps refresh and Back from submitting a second decision.
+      if (request.method === "POST")
+        return new Response(null, {
+          status: 303,
+          headers: {
+            location: origin + "/api/callback-review?id=" + id,
+            "cache-control": "private, no-store",
+            "referrer-policy": "same-origin",
+          },
+        });
       return page(
         200,
         "Callback task created",
-        `<p>One internal task was assigned to you. No client was contacted.</p><dl><dt>Audit receipt</dt><dd>${escape(receipt)}</dd></dl><p>You may return to Sasha.</p>`,
+        `<p>One internal task was assigned to you. No client was contacted.</p><dl><dt>Audit receipt</dt><dd>${escape(receipt)}</dd></dl><p>Reopen this link to view the same receipt. No further action is needed.</p>`,
       );
     }
-    if (action === "create") return denied();
+    if (action === "create" || action === "receipt") return denied();
     if (action)
       return page(
         200,
@@ -150,7 +164,7 @@ export async function callbackPage(request: Request) {
       200,
       "Review one callback",
       `<p>${escape(f.title)}</p><dl>${rows.map(([label, value]) => "<dt>" + label + "</dt><dd>" + escape(value) + "</dd>").join("")}</dl>
-  <p><strong>${saveKey ? "Create one internal task assigned to you. No client will be contacted." : "No task will be created."}</strong> This review expires at ${escape(time)} (${escape(f.timezone)}). For a different date, ask Sasha for a new preview.</p>
+  <p><strong>${saveKey ? "Create one internal task assigned to you. No client will be contacted." : "No task will be created."}</strong> The deadline to confirm is ${escape(time)} (${escape(f.timezone)}). For a different date, ask Sasha for a new preview.</p>
   <form method="post"><button type="submit" name="action" value="${saveKey ? "create" : "confirm"}">${saveKey ? "Create one task" : "Test confirmation"}</button><button type="submit" name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
     );
   } catch {
