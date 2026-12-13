@@ -153,11 +153,23 @@ export async function consultationRequests(ctx: Parameters<Reader>[0], db: Param
     starts_at: string;
     evidence: string;
     distinguishable: boolean;
+    pending: boolean;
   }>(
     `
  select distinct on (m.id) c.id campaign,l.id linked,m.id mid,s.id session,coalesce(p.registration_at,m.created_at) created,
  c.name campaign_name,s.title session_title,s.starts_at,
- (nullif(trim(pp.display_name),'') is not null and trim(pp.display_name) not like '%@%' and nullif(trim(pp.email),'') is not null) distinguishable,
+ (nullif(trim(pp.display_name),'') is not null and trim(pp.display_name) not like '%@%' and nullif(trim(pp.email),'') is not null
+   and not exists (
+     select 1 from campaign_private_people other
+     where other.campaign_id=c.id and nullif(trim(other.display_name),'') is not null
+     and ((other.member_id<>m.id and lower(regexp_replace(trim(other.display_name),'[[:space:]]+',' ','g'))
+       =lower(regexp_replace(trim(pp.display_name),'[[:space:]]+',' ','g')))
+       or position(lower(regexp_replace(trim(other.display_name),'[[:space:]]+','','g'))
+         in lower(regexp_replace(c.name||' '||s.title,'[[:space:]]+','','g')))>0)
+   )) distinguishable,
+ (exists(select 1 from campaign_report_issues issue where issue.session_id=s.id and issue.resolved_at is null)
+   or exists(select 1 from import_sessions i where i.state in ('running','paused')
+     and i.source_namespace in ('webinar:'||s.id::text||':registration','webinar:'||s.id::text||':attendance'))) pending,
  md5(jsonb_build_array(p.evidence_version,p.registration,p.attendance,p.registration_at,p.attendance_at,s.report_version,s.updated_at,
  m.follow_up_owner,m.updated_at,l.updated_at,grant_row.expires_at,pp.display_name,pp.email)::text) evidence
  from campaign_participation p join campaign_sessions s on s.id=p.session_id and s.campaign_id=p.campaign_id
@@ -181,8 +193,10 @@ export async function consultationRequests(ctx: Parameters<Reader>[0], db: Param
     db,
     rows.flatMap((r) => (r.linked ? [r.linked] : [])),
   );
+  // Apply session checks after selecting the latest request. Do not fall back to an older session.
   return rows.filter(
     (r) =>
+      !r.pending &&
       (!r.linked || allowedLinks.has(r.linked)) &&
       canPreview(ctx, "campaign", r.campaign) &&
       visible(ctx, "campaign_member", r.mid) &&

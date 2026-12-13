@@ -73,6 +73,7 @@ export type LeadLinks = {
 export function allowedLead(ctx: RequestAuthorization, row: LeadLinks, id: string) {
   return (
     visible(ctx, "lead", id) &&
+    (!row.linked_account || !row.contact_account || row.linked_account === row.contact_account) &&
     (!row.linked_account || visible(ctx, "account", row.linked_account)) &&
     (!row.linked_contact || visible(ctx, "account_contact", row.linked_contact)) &&
     (!row.contact_account || visible(ctx, "account", row.contact_account)) &&

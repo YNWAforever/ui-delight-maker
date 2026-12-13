@@ -1893,6 +1893,93 @@ describe.runIf(hasDatabase)("guided sales", () => {
         };
         expect((await run(preview, blocked)).status).toBe("unavailable");
       }
+      for (const capability of ["tasks.create", "contacts.view"] as const) {
+        const blocked = {
+          ...auth,
+          overrides: [
+            {
+              profileId: owner,
+              capability,
+              effect: "deny" as const,
+              resourceType: "campaign_session",
+              resourceId: session,
+            },
+          ],
+        };
+        expect.soft((await run({}, blocked)).status, "session " + capability).toBe("unavailable");
+        expect
+          .soft((await run(preview, blocked)).status, "date edit " + capability)
+          .toBe("unavailable");
+      }
+      const noChoice = async (reason: string) => {
+        expect.soft((await run()).status, reason + " discovery").toBe("unavailable");
+        expect.soft((await run(preview)).status, reason + " date edit").toBe("unavailable");
+      };
+      const duplicate = randomUUID(),
+        importId = randomUUID(),
+        a = randomUUID(),
+        b = randomUUID(),
+        contact = randomUUID();
+      try {
+        await sql(
+          "insert into campaign_report_issues(import_id,session_id,mode)values($1,$2,'registration')",
+          [importId, session],
+        );
+        await noChoice("conflicting import");
+        await sql("delete from campaign_report_issues where import_id=$1", [importId]);
+        await sql(
+          "insert into import_sessions(id,actor_profile_id,kind,source_namespace,campaign_id,preview_hash,state,total,preview_expires_at,retain_until) values($1,$2,'event',$3,$4,'test','paused',1,now()+interval '1 day',now()+interval '7 days')",
+          [importId, owner, "webinar:" + session + ":attendance", c],
+        );
+        await noChoice("partial report");
+        await sql("delete from import_sessions where id=$1", [importId]);
+        await sql(
+          "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+          [duplicate, c, owner],
+        );
+        await sql(
+          "insert into campaign_private_people(member_id,campaign_id,email,display_name)values($1,$2,'another@example.invalid','  Private  Person ')",
+          [duplicate, c],
+        );
+        await sql(
+          "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)values($1,$2,$3,'registered','attended',true)",
+          [session, c, duplicate],
+        );
+        await noChoice("indistinguishable participants");
+        await sql("delete from campaign_members where id=$1", [duplicate]);
+        for (const title of [
+          "Example 61234567",
+          "Example ６１２３ ４５６７",
+          "Private Person consultation",
+        ]) {
+          await sql("update campaign_sessions set title=$1 where id=$2", [title, session]);
+          await noChoice("unsafe title " + title);
+        }
+        await sql("update campaign_sessions set title='New session' where id=$1", [session]);
+        await sql(
+          "insert into accounts(id,name,account_owner)values($1,'Company A',$3),($2,'Company B',$3)",
+          [a, b, owner],
+        );
+        await sql("insert into account_contacts(id,account_id,name)values($1,$2,'Example')", [
+          contact,
+          b,
+        ]);
+        await sql("update leads set account_id=$1,contact_id=$2 where id=$3", [a, contact, lead]);
+        await noChoice("conflicting client links");
+        const account = await rpc(auth, "get_client_360", { query: "Company A" });
+        expect
+          .soft(
+            (await run({ client_reference: account.reference })).status,
+            "wrong client selection",
+          )
+          .toBe("unavailable");
+      } finally {
+        await sql("update leads set account_id=null,contact_id=null where id=$1", [lead]);
+        await sql("delete from account_contacts where id=$1", [contact]);
+        await sql("delete from accounts where account_owner=$1", [owner]);
+        await sql("delete from import_sessions where id=$1", [importId]);
+        await sql("delete from campaign_members where id=$1", [duplicate]);
+      }
       expect(await counts()).toEqual(before);
       await sql("update campaign_sessions set report_version=report_version+1 where id=$1", [
         session,
@@ -1931,13 +2018,14 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await sql("update leads set assigned_to=$1 where id=$2", [otherId, lead]);
       expect((await run()).status).toBe("unavailable");
       await sql("update leads set assigned_to=$1 where id=$2", [owner, lead]);
+      const identityRef = { reference: (await run()).choices[0].reference };
       await sql("update campaign_private_people set display_name=null where member_id=$1", [m]);
       expect((await run()).status).toBe("unavailable");
       await sql(
         "update campaign_private_people set display_name='Another person' where member_id=$1",
         [m],
       );
-      expect((await run(newRef)).status).toBe("unavailable");
+      expect((await run(identityRef)).status).toBe("unavailable");
       const current = (await run()).choices[0].reference;
       await sql(
         "update campaign_pilot_access set expires_at=now()-interval '1 second' where profile_id=$1",

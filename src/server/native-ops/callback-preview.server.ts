@@ -86,6 +86,8 @@ export function previewCallback(ctx: RequestAuthorization, raw: unknown): Promis
           target: { resourceType, resourceId, ownerProfileId: actor },
         }).allowed;
       if (
+        !allowed("campaign_session", r.session, "tasks.create") ||
+        !allowed("campaign_session", r.session, "contacts.view") ||
         !allowed("campaign", r.campaign, "tasks.create") ||
         !allowed("campaign_member", r.mid, "tasks.create") ||
         !allowed("campaign_member", r.mid, "contacts.view") ||
@@ -95,8 +97,12 @@ export function previewCallback(ctx: RequestAuthorization, raw: unknown): Promis
 
       const campaign = displayName(r.campaign_name, "");
       const session = displayName(r.session_title, "");
+      // A title may include local phone numbers, including full-width digits and separators.
+      const unsafe = (title: string) => title.normalize("NFKC").replace(/\P{Nd}/gu, "").length >= 8;
       if (
         !campaign ||
+        unsafe(campaign) ||
+        unsafe(session) ||
         !session ||
         campaign !== r.campaign_name.trim() ||
         session !== r.session_title.trim()
