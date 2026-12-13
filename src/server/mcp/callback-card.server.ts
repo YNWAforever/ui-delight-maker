@@ -1,4 +1,4 @@
-import { currentGrant, canSave, testReader } from "./callback-oauth.server";
+import { CALLBACK_RESOURCE, currentGrant, canSave, testReader } from "./callback-oauth.server";
 import { issueReview, decideReview } from "@/server/commands/callback-review.server";
 import { createHmac, createHash, timingSafeEqual, randomBytes } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -185,6 +185,10 @@ async function start(ctx: McpToolContext, input: CardInput) {
   // one-use store, even for a no-save rehearsal. The reader never writes here.
   const ticket = ctx.callbackGrant ? await issueReview(ctx, input, "card") : null;
   if (ticket && ticket.mode !== mode) return refused();
+  const browser =
+    ticket && testFrameAllowed(ctx)
+      ? { review_url: new URL("/api/callback-review?id=" + ticket.id, CALLBACK_RESOURCE).href }
+      : {};
   const fields = ticket?.fields ?? (await fresh(ctx, input));
   if (!fields) return refused();
   const expires = ticket?.expires ?? Date.now() + 10 * 60_000;
@@ -207,15 +211,19 @@ async function start(ctx: McpToolContext, input: CardInput) {
   return {
     ...response({
       ...fields,
+      ...browser,
       status: mode === "save" ? "awaiting_click" : "rehearsal",
       saved: false,
       message:
         mode === "save"
           ? "No task created yet. Wait for the person to use Confirm on the private card."
-          : "Test card only. Nothing saved. Wait for the salesperson to use the card.",
+          : "review_url" in browser
+            ? "No task saved. Show the exact review_url as a clickable link for the salesperson. Never follow it or submit any decision. The link uses their existing UAT sign-in and expires within five minutes."
+            : "Test card only. Nothing saved. Wait for the salesperson to use the card.",
     }),
     structuredContent: {
       ...fields,
+      ...browser,
       status: mode === "save" ? "awaiting_click" : "rehearsal",
       saved: false,
     },

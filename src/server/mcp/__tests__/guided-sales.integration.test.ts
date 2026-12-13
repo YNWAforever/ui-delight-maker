@@ -2336,6 +2336,47 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ]);
       expect((await click(followUp.handle)).isError).toBe(true);
       expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      const webReview = await call("review_consultation_callback", {
+        reference: (await select()).choices[0].reference,
+        due_date: "2099-04-21",
+      });
+      const webLink = JSON.parse(webReview.content[0].text).review_url;
+      expect(webLink).toMatch(
+        /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/callback-review\?id=[a-f0-9-]{36}$/,
+      );
+      expect(webLink).not.toContain(webReview._meta.callback.handle);
+      const { browserRehearsal } = await import("@/server/commands/callback-review.server");
+      const id = new URL(webLink).searchParams.get("id")!;
+      const linkReview = (owner = actor, decision?: "confirm" | "cancel") =>
+        browserRehearsal(owner, id, decision);
+      const grants = await import("../callback-oauth.server");
+      const grantCheck = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
+      try {
+        expect((await linkReview()).fields.due_date).toEqual("2099-04-21");
+        await expect(linkReview(other)).rejects.toThrow();
+        const permissions = await import("@/server/native-ops/workforce.server");
+        const disabled = vi.spyOn(permissions, "canUseWorkforce").mockReturnValue(false);
+        try {
+          await expect(linkReview(actor, "confirm")).rejects.toThrow();
+        } finally {
+          disabled.mockRestore();
+        }
+        grantCheck.mockResolvedValueOnce(null);
+        await expect(linkReview(actor, "confirm")).rejects.toThrow();
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+        await expect(linkReview(actor, "confirm")).rejects.toThrow();
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
+        const pair = await Promise.allSettled([
+          linkReview(actor, "confirm"),
+          linkReview(actor, "confirm"),
+        ]);
+        expect(pair.filter((v) => v.status === "fulfilled")).toHaveLength(1);
+        await expect(linkReview()).rejects.toThrow();
+        expect((await click(webReview._meta.callback.handle)).isError).toBe(true);
+        expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      } finally {
+        grantCheck.mockRestore();
+      }
       const init = await host({
         id: 1,
         jsonrpc: "2.0",

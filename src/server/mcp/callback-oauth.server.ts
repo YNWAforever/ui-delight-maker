@@ -177,3 +177,13 @@ export async function resolveCallbackOAuth(raw: string): Promise<McpTokenContext
     },
   };
 }
+
+export async function browserConsent(owner: string, client: string, db: Queryable) {
+  if (
+    !callbackProvider() ||
+    client !== process.env.CLIENTOPS_CALLBACK_WRITE_CLIENT ||
+    owner !== process.env.CLIENTOPS_CALLBACK_PILOT_OWNER
+  )
+    return null;
+  return consent(owner, client, db);
+}

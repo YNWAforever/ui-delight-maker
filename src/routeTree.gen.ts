@@ -38,9 +38,10 @@ import { Route as AdminQuoteTemplatesRouteImport } from './routes/admin.quote-te
 import { Route as AdminTeamsRouteImport } from './routes/admin.teams'
 import { Route as AgentsNameRouteImport } from './routes/agents.$name'
 import { Route as ApiBuildRouteImport } from './routes/api/build'
+import { Route as ApiCallbackReviewRouteImport } from './routes/api/callback-review'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
-import { Route as ApiMcpCallbacksMetadataRouteImport } from './routes/api/mcp-callbacks-metadata'
 import { Route as ApiMcpCallbacksRouteImport } from './routes/api/mcp-callbacks'
+import { Route as ApiMcpCallbacksMetadataRouteImport } from './routes/api/mcp-callbacks-metadata'
 import { Route as ApiMcpMetadataRouteImport } from './routes/api/mcp-metadata'
 import { Route as AuthConsentRouteImport } from './routes/auth.consent'
 import { Route as CampaignsIdRouteImport } from './routes/campaigns.$id'
@@ -217,19 +218,24 @@ const ApiBuildRoute = ApiBuildRouteImport.update({
   path: '/api/build',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiCallbackReviewRoute = ApiCallbackReviewRouteImport.update({
+  id: '/api/callback-review',
+  path: '/api/callback-review',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiMcpRoute = ApiMcpRouteImport.update({
   id: '/api/mcp',
   path: '/api/mcp',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ApiMcpCallbacksMetadataRoute = ApiMcpCallbacksMetadataRouteImport.update({
-  id: '/api/mcp-callbacks-metadata',
-  path: '/api/mcp-callbacks-metadata',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const ApiMcpCallbacksRoute = ApiMcpCallbacksRouteImport.update({
   id: '/api/mcp-callbacks',
   path: '/api/mcp-callbacks',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiMcpCallbacksMetadataRoute = ApiMcpCallbacksMetadataRouteImport.update({
+  id: '/api/mcp-callbacks-metadata',
+  path: '/api/mcp-callbacks-metadata',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiMcpMetadataRoute = ApiMcpMetadataRouteImport.update({
@@ -417,9 +423,10 @@ export interface FileRoutesByFullPath {
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
+  '/api/callback-review': typeof ApiCallbackReviewRoute
   '/api/mcp': typeof ApiMcpRoute
-  '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
+  '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
@@ -480,9 +487,10 @@ export interface FileRoutesByTo {
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
+  '/api/callback-review': typeof ApiCallbackReviewRoute
   '/api/mcp': typeof ApiMcpRoute
-  '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
+  '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
@@ -545,9 +553,10 @@ export interface FileRoutesById {
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
+  '/api/callback-review': typeof ApiCallbackReviewRoute
   '/api/mcp': typeof ApiMcpRoute
-  '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
+  '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
@@ -611,9 +620,10 @@ export interface FileRouteTypes {
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
+    | '/api/callback-review'
     | '/api/mcp'
-    | '/api/mcp-callbacks-metadata'
     | '/api/mcp-callbacks'
+    | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
     | '/auth/consent'
     | '/campaigns/$id'
@@ -674,9 +684,10 @@ export interface FileRouteTypes {
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
+    | '/api/callback-review'
     | '/api/mcp'
-    | '/api/mcp-callbacks-metadata'
     | '/api/mcp-callbacks'
+    | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
     | '/auth/consent'
     | '/campaigns/$id'
@@ -738,9 +749,10 @@ export interface FileRouteTypes {
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
+    | '/api/callback-review'
     | '/api/mcp'
-    | '/api/mcp-callbacks-metadata'
     | '/api/mcp-callbacks'
+    | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
     | '/auth/consent'
     | '/campaigns/$id'
@@ -796,9 +808,10 @@ export interface RootRouteChildren {
   SettingsRoute: typeof SettingsRoute
   TasksRoute: typeof TasksRoute
   ApiBuildRoute: typeof ApiBuildRoute
+  ApiCallbackReviewRoute: typeof ApiCallbackReviewRoute
   ApiMcpRoute: typeof ApiMcpRoute
-  ApiMcpCallbacksMetadataRoute: typeof ApiMcpCallbacksMetadataRoute
   ApiMcpCallbacksRoute: typeof ApiMcpCallbacksRoute
+  ApiMcpCallbacksMetadataRoute: typeof ApiMcpCallbacksMetadataRoute
   ApiMcpMetadataRoute: typeof ApiMcpMetadataRoute
   AuthConsentRoute: typeof AuthConsentRoute
   InviteTokenRoute: typeof InviteTokenRouteWithChildren
@@ -1023,6 +1036,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiBuildRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/callback-review': {
+      id: '/api/callback-review'
+      path: '/api/callback-review'
+      fullPath: '/api/callback-review'
+      preLoaderRoute: typeof ApiCallbackReviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/mcp': {
       id: '/api/mcp'
       path: '/api/mcp'
@@ -1030,18 +1050,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiMcpRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/api/mcp-callbacks-metadata': {
-      id: '/api/mcp-callbacks-metadata'
-      path: '/api/mcp-callbacks-metadata'
-      fullPath: '/api/mcp-callbacks-metadata'
-      preLoaderRoute: typeof ApiMcpCallbacksMetadataRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/api/mcp-callbacks': {
       id: '/api/mcp-callbacks'
       path: '/api/mcp-callbacks'
       fullPath: '/api/mcp-callbacks'
       preLoaderRoute: typeof ApiMcpCallbacksRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/mcp-callbacks-metadata': {
+      id: '/api/mcp-callbacks-metadata'
+      path: '/api/mcp-callbacks-metadata'
+      fullPath: '/api/mcp-callbacks-metadata'
+      preLoaderRoute: typeof ApiMcpCallbacksMetadataRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/mcp-metadata': {
@@ -1432,9 +1452,10 @@ const rootRouteChildren: RootRouteChildren = {
   SettingsRoute: SettingsRoute,
   TasksRoute: TasksRoute,
   ApiBuildRoute: ApiBuildRoute,
+  ApiCallbackReviewRoute: ApiCallbackReviewRoute,
   ApiMcpRoute: ApiMcpRoute,
-  ApiMcpCallbacksMetadataRoute: ApiMcpCallbacksMetadataRoute,
   ApiMcpCallbacksRoute: ApiMcpCallbacksRoute,
+  ApiMcpCallbacksMetadataRoute: ApiMcpCallbacksMetadataRoute,
   ApiMcpMetadataRoute: ApiMcpMetadataRoute,
   AuthConsentRoute: AuthConsentRoute,
   InviteTokenRoute: InviteTokenRouteWithChildren,

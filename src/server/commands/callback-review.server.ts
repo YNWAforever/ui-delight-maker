@@ -5,6 +5,7 @@ import type { Profile } from "@/lib/types";
 import { loadAuthorizationForProfile } from "@/server/auth/authorization.server";
 import {
   currentGrant,
+  browserConsent,
   canSave,
   testReader,
   digest,
@@ -12,6 +13,7 @@ import {
   type CallbackGrant,
 } from "@/server/mcp/callback-oauth.server";
 import { readCallback, type CallbackTarget } from "@/server/native-ops/callback-preview.server";
+import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import { visible } from "@/server/native-ops/briefing-access.server";
 import { saveOneCallback } from "./campaign-callbacks.server";
 import { unavailable } from "@/server/repositories/campaign-sessions";
@@ -100,11 +102,11 @@ export function issueReview(
       "update callback_reviews set state='superseded' where actor_id=$1 and member_id=$2 and mode=$3 and state='pending'",
       [grant.owner, target.member, mode],
     );
-    const row = await queryOne<{ expires: string }>(
+    const row = await queryOne<{ id: string; expires: string }>(
       `insert into callback_reviews(id,actor_id,client_digest,consent_digest,handle_digest,preview_digest,
      selection_ref,campaign_id,session_id,member_id,due_date,expires_at,mode,channel)
      values(coalesce($14::uuid,gen_random_uuid()),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(clock_timestamp()+case when $13='form' then interval '45 seconds' else interval '5 minutes' end,to_timestamp($11)),$12,$13)
-     returning expires_at as expires`,
+     returning id,expires_at as expires`,
       [
         grant.owner,
         digest(grant.clientId),
@@ -124,7 +126,7 @@ export function issueReview(
       db,
     );
     if (!row || Date.parse(row.expires) <= Date.now()) return unavailable();
-    return { fields, handle, expires: new Date(row.expires).getTime(), mode };
+    return { id: row.id, fields, handle, expires: new Date(row.expires).getTime(), mode };
   });
 }
 export function decideReview(
@@ -246,5 +248,59 @@ export function decideReview(
       );
     }
     throw error;
+  });
+}
+
+// The browser rehearsal cannot save tasks. The public UUID identifies a row,
+// never a secret or an approval. Recheck the owner, consent and preview on both requests.
+export async function browserRehearsal(owner: string, id: string, action?: "confirm" | "cancel") {
+  return transaction(async (db) => {
+    const client = process.env.CLIENTOPS_CALLBACK_WRITE_CLIENT;
+    if (
+      !client ||
+      owner !== process.env.CLIENTOPS_CALLBACK_PILOT_OWNER ||
+      process.env.CLIENTOPS_CALLBACK_SAVES !== "false" ||
+      process.env.CLIENTOPS_CALLBACK_HOST_PROMPT !== "true"
+    )
+      return unavailable();
+    const binding = await browserConsent(owner, client, db);
+    if (!binding) return unavailable();
+    const profile = await queryOne<Profile>(
+      "select * from profiles where id=$1 and status='active' and role='sales' for update",
+      [owner],
+      db,
+    );
+    if (!profile) return unavailable();
+    const authorization = await loadAuthorizationForProfile(profile, db);
+    if (!canUseWorkforce(authorization, "callback")) return unavailable();
+    const row = await queryOne<Row & { expires_at: string }>(
+      `select id,selection_ref,campaign_id,session_id,member_id,due_date::text,preview_digest,expires_at
+       from callback_reviews where id=$1 and actor_id=$2 and client_digest=$3 and consent_digest=$4
+       and channel='card' and mode='test' and state='pending' and expires_at>clock_timestamp() for update`,
+      [id, owner, digest(client), binding],
+      db,
+    );
+    if (!row) return unavailable();
+    const checked = await evidence(db, authorization, {
+      reference: row.selection_ref,
+      due_date: row.due_date,
+    });
+    if (
+      checked.hash !== row.preview_digest ||
+      checked.target.campaign !== row.campaign_id ||
+      checked.target.session !== row.session_id ||
+      checked.target.member !== row.member_id
+    )
+      return unavailable();
+    if (action) {
+      const updated = await queryOne<{ id: string }>(
+        `update callback_reviews set state=$2 where id=$1 and state='pending' and mode='test' and channel='card'
+          and expires_at>clock_timestamp() returning id`,
+        [id, action === "confirm" ? "tested" : "cancelled"],
+        db,
+      );
+      if (!updated) return unavailable();
+    }
+    return { fields: checked.fields, expires: new Date(row.expires_at).getTime() };
   });
 }
