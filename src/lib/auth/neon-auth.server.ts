@@ -125,7 +125,7 @@ export async function requireNeonAuthIdentity(): Promise<AuthIdentity> {
   return identity;
 }
 
-function sessionIsRevoked(identity: AuthIdentity, profile: Profile) {
+export function sessionIsRevoked(identity: AuthIdentity, profile: Profile) {
   if (!profile.session_invalid_before) return false;
   if (!identity.session.createdAt) return true;
 

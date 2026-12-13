@@ -45,6 +45,8 @@ import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiMcpCallbacksRouteImport } from './routes/api/mcp-callbacks'
 import { Route as ApiMcpCallbacksMetadataRouteImport } from './routes/api/mcp-callbacks-metadata'
 import { Route as ApiMcpMetadataRouteImport } from './routes/api/mcp-metadata'
+import { Route as ApiQuotationApprovalRouteImport } from './routes/api/quotation-approval'
+import { Route as ApiQuotationReviewRouteImport } from './routes/api/quotation-review'
 import { Route as AuthConsentRouteImport } from './routes/auth.consent'
 import { Route as CampaignsIdRouteImport } from './routes/campaigns.$id'
 import { Route as ClientsIdRouteImport } from './routes/clients.$id'
@@ -255,6 +257,16 @@ const ApiMcpMetadataRoute = ApiMcpMetadataRouteImport.update({
   path: '/api/mcp-metadata',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiQuotationApprovalRoute = ApiQuotationApprovalRouteImport.update({
+  id: '/api/quotation-approval',
+  path: '/api/quotation-approval',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiQuotationReviewRoute = ApiQuotationReviewRouteImport.update({
+  id: '/api/quotation-review',
+  path: '/api/quotation-review',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AuthConsentRoute = AuthConsentRouteImport.update({
   id: '/auth/consent',
   path: '/auth/consent',
@@ -442,6 +454,8 @@ export interface FileRoutesByFullPath {
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/api/quotation-approval': typeof ApiQuotationApprovalRoute
+  '/api/quotation-review': typeof ApiQuotationReviewRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
@@ -508,6 +522,8 @@ export interface FileRoutesByTo {
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/api/quotation-approval': typeof ApiQuotationApprovalRoute
+  '/api/quotation-review': typeof ApiQuotationReviewRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
@@ -576,6 +592,8 @@ export interface FileRoutesById {
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/api/quotation-approval': typeof ApiQuotationApprovalRoute
+  '/api/quotation-review': typeof ApiQuotationReviewRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
@@ -645,6 +663,8 @@ export interface FileRouteTypes {
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
+    | '/api/quotation-approval'
+    | '/api/quotation-review'
     | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
@@ -711,6 +731,8 @@ export interface FileRouteTypes {
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
+    | '/api/quotation-approval'
+    | '/api/quotation-review'
     | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
@@ -778,6 +800,8 @@ export interface FileRouteTypes {
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
+    | '/api/quotation-approval'
+    | '/api/quotation-review'
     | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
@@ -839,6 +863,8 @@ export interface RootRouteChildren {
   ApiMcpCallbacksRoute: typeof ApiMcpCallbacksRoute
   ApiMcpCallbacksMetadataRoute: typeof ApiMcpCallbacksMetadataRoute
   ApiMcpMetadataRoute: typeof ApiMcpMetadataRoute
+  ApiQuotationApprovalRoute: typeof ApiQuotationApprovalRoute
+  ApiQuotationReviewRoute: typeof ApiQuotationReviewRoute
   AuthConsentRoute: typeof AuthConsentRoute
   InviteTokenRoute: typeof InviteTokenRouteWithChildren
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
@@ -1109,6 +1135,20 @@ declare module '@tanstack/react-router' {
       path: '/api/mcp-metadata'
       fullPath: '/api/mcp-metadata'
       preLoaderRoute: typeof ApiMcpMetadataRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/quotation-approval': {
+      id: '/api/quotation-approval'
+      path: '/api/quotation-approval'
+      fullPath: '/api/quotation-approval'
+      preLoaderRoute: typeof ApiQuotationApprovalRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/quotation-review': {
+      id: '/api/quotation-review'
+      path: '/api/quotation-review'
+      fullPath: '/api/quotation-review'
+      preLoaderRoute: typeof ApiQuotationReviewRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/auth/consent': {
@@ -1499,6 +1539,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiMcpCallbacksRoute: ApiMcpCallbacksRoute,
   ApiMcpCallbacksMetadataRoute: ApiMcpCallbacksMetadataRoute,
   ApiMcpMetadataRoute: ApiMcpMetadataRoute,
+  ApiQuotationApprovalRoute: ApiQuotationApprovalRoute,
+  ApiQuotationReviewRoute: ApiQuotationReviewRoute,
   AuthConsentRoute: AuthConsentRoute,
   InviteTokenRoute: InviteTokenRouteWithChildren,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
