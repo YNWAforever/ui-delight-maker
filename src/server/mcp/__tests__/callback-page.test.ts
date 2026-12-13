@@ -88,7 +88,7 @@ it("escapes task details, keeps the session private and never changes a review o
   expect(html).not.toContain("<script");
   expect(r.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
   expect(r.headers.get("cache-control")).toContain("no-store");
-  expect(r.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(r.headers.get("referrer-policy")).toBe("same-origin");
   expect(mocks.review.mock.calls).toEqual([["owner", id, undefined]]);
 });
 it("binds a same-origin POST to the displayed review and the same browser session", async () => {
@@ -96,6 +96,7 @@ it("binds a same-origin POST to the displayed review and the same browser sessio
   mocks.review.mockClear();
   for (const bad of [
     post(key, "confirm", "https://wrong.example"),
+    post(key, "confirm", "null"),
     post(key, "save"),
     post("0".repeat(64)),
     post(key, "confirm", origin, url.replace("41de", "51de")),

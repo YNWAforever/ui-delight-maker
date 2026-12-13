@@ -35,7 +35,9 @@ button:hover{box-shadow:0 0 0 3px #00665426}button:focus-visible{outline:3px sol
       headers: {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "private, no-store",
-        "referrer-policy": "no-referrer",
+        // A no-referrer HTML form sends Origin: null. Retain the origin only
+        // for our own POST and withhold the review URL from external sites.
+        "referrer-policy": "same-origin",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
         "x-robots-tag": "noindex, nofollow",
