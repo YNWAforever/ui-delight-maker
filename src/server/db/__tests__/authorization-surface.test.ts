@@ -253,7 +253,8 @@ import { describe, expect, it } from "vitest";
 // Native campaign and handoff previews share one agents.run entry gate. Record grants are checked again per subject.
 // The daily briefing entry checks agents.run before reading the actor snapshot.
 // Client 360 uses the same agents.run gate before checking individual records.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 279;
+// The callback preview requires agents.run before validating the current campaign and member.
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 280;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {

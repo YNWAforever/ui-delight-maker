@@ -7,6 +7,7 @@ import { nativeRoles } from "@/lib/native-ops";
 const api = vi.hoisted(() => ({
   dailySalesBriefing: vi.fn(),
   client360Preview: vi.fn(),
+  callbackPreview: vi.fn(),
   getNativeOps: vi.fn(),
   nativeWorkPreview: vi.fn(),
   runNativeOps: vi.fn(),
@@ -280,11 +281,15 @@ it("does not offer assistant controls to a restricted viewer", async () => {
   api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true, canRun: false });
   await mount();
   expect(
-    screen.queryByRole("button", { name: /Plan campaign|Check handoff|Daily briefing|Client 360/ }),
+    screen.queryByRole("button", {
+      name: /Plan campaign|Check handoff|Daily briefing|Client 360|Prepare callback/,
+    }),
   ).toBeNull();
   fireEvent.click(screen.getByRole("tab", { name: "Agent Workforce" }));
   expect(
-    screen.queryByRole("button", { name: /Plan campaign|Check handoff|Daily briefing|Client 360/ }),
+    screen.queryByRole("button", {
+      name: /Plan campaign|Check handoff|Daily briefing|Client 360|Prepare callback/,
+    }),
   ).toBeNull();
 });
 it("groups the read-only daily briefing, shows partial coverage and rechecks an item", async () => {
@@ -440,5 +445,117 @@ it("resolves Client 360 from a daily item without a name search", async () => {
   expect(api.client360Preview).toHaveBeenCalledTimes(1);
   expect(api.client360Preview).toHaveBeenLastCalledWith({
     data: { briefing_reference: "a".repeat(24), page: 1 },
+  });
+});
+const request = {
+  reference: "d".repeat(24),
+  code: "CB-307129864A",
+  campaign: "Launch",
+  session: "Workshop",
+  session_date: "2026-12-11",
+};
+const details = {
+  read_only: true,
+  owner: "You",
+  local_date: "2026-12-13",
+  timezone: "Asia/Hong_Kong",
+  request,
+  saved: false,
+  next_action: "Check the request code in Consultation requests.",
+};
+const available = { ...details, status: "choose", choices: [request], more: false, page: 1 };
+it("reviews one callback, rechecks the date, clears stale details and cancels without writes", async () => {
+  api.getNativeOps.mockResolvedValue({ ...fixture, canCallback: true, cutover: true });
+  api.callbackPreview.mockImplementation(async ({ data }) =>
+    !data.reference
+      ? available
+      : !data.due_date
+        ? { ...details, status: "needs_date" }
+        : data.due_date === "2026-12-14"
+          ? {
+              ...details,
+              status: "preview",
+              due_date: data.due_date,
+              title: "Consultation · Workshop",
+              priority: "medium",
+            }
+          : { status: "unavailable", next_action: "Request no longer available." },
+  );
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Prepare callback" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.click(await dialog.findByRole("button", { name: /CB-307129864A/ }));
+  const due = await dialog.findByLabelText("Due date");
+  expect(dialog.getByText("You")).toBeTruthy();
+  expect(dialog.queryByRole("button", { name: /confirm|save|send|create/i })).toBeNull();
+  fireEvent.change(due, { target: { value: "2026-12-14" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Preview" }));
+  await dialog.findByText("Consultation · Workshop");
+  expect(dialog.getByText("2026-12-14")).toBeTruthy();
+  expect(dialog.getByText(/No task was created/)).toBeTruthy();
+  expect(dialog.getByRole("link", { name: "Open campaigns" }).getAttribute("href")).toBe(
+    "/campaigns",
+  );
+  expect(api.callbackPreview).toHaveBeenLastCalledWith({
+    data: { reference: request.reference, page: 1, due_date: "2026-12-14" },
+  });
+  fireEvent.click(dialog.getByRole("button", { name: "Edit date" }));
+  fireEvent.change(await dialog.findByLabelText("Due date"), { target: { value: "2026-12-15" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Preview" }));
+  await dialog.findByText("Request no longer available.");
+  expect(dialog.queryByText(request.code)).toBeNull();
+  expect(dialog.queryByRole("link", { name: "Open campaigns" })).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(api.runNativeOps).not.toHaveBeenCalled();
+});
+it("carries the verified daily consultation reference into the callback picker", async () => {
+  api.getNativeOps.mockResolvedValue({ ...fixture, canCallback: true, cutover: true });
+  api.callbackPreview.mockResolvedValue(available);
+  const reference = "1".repeat(24);
+  api.dailySalesBriefing.mockResolvedValue({
+    as_of: summary.as_of,
+    timezone: "UTC",
+    total: 1,
+    page: 1,
+    next_page: null,
+    items: [
+      {
+        reference,
+        kind: "consultation",
+        priority: 3,
+        group: "my_actions",
+        label: "Consultations",
+        owner: "You",
+        reason: "2 requests",
+        next: "Review",
+      },
+    ],
+  });
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Daily briefing" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.click(await dialog.findByRole("button", { name: "Prepare callback" }));
+  await screen.findByText(request.code);
+  expect(api.callbackPreview).toHaveBeenCalledWith({
+    data: { briefing_reference: reference, page: 1 },
+  });
+});
+it("scopes callback choices to the selected Client 360 record", async () => {
+  api.getNativeOps.mockResolvedValue({
+    ...fixture,
+    cutover: true,
+    canClient360: true,
+    canCallback: true,
+  });
+  api.client360Preview.mockResolvedValue(summary);
+  api.callbackPreview.mockResolvedValue(available);
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Client 360" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.click(await dialog.findByRole("button", { name: "Prepare callback" }));
+  await screen.findByText(request.code);
+  expect(api.callbackPreview).toHaveBeenCalledWith({
+    data: { client_reference: summary.reference, page: 1 },
   });
 });

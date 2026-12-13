@@ -1,3 +1,4 @@
+import { CallbackPreview } from "./callback-preview";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -101,8 +102,8 @@ function ClientSummary({ brief }: { brief: ClientBrief }) {
     </div>
   );
 }
-type Props = { actorId: string; briefingReference?: string };
-function ClientLookup({ actorId, briefingReference }: Props) {
+type Props = { actorId: string; briefingReference?: string; canCallback?: boolean };
+function ClientLookup({ actorId, briefingReference, canCallback }: Props) {
   const [name, setName] = useState("");
   const [selection, select] = useState<ClientSelection>(
     briefingReference ? { briefing_reference: briefingReference } : {},
@@ -183,7 +184,10 @@ function ClientLookup({ actorId, briefingReference }: Props) {
           {data.next_action}
         </p>
       ) : data.status === "brief" ? (
-        <ClientSummary brief={data} />
+        <>
+          <ClientSummary brief={data} />
+          {canCallback && <CallbackPreview actorId={actorId} clientReference={data.reference} />}
+        </>
       ) : (
         <>
           <p className="text-sm font-medium">

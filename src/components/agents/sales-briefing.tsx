@@ -1,3 +1,4 @@
+import { CallbackPreview } from "./callback-preview";
 import { Client360 } from "./client-360";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -25,7 +26,8 @@ const groups = [
   ["waiting_on_others", "Waiting on others"],
 ] as const;
 
-function BriefingBody({ actorId, canClient360 }: { actorId: string; canClient360: boolean }) {
+type Props = { actorId: string; canClient360: boolean; canCallback?: boolean };
+function BriefingBody({ actorId, canClient360, canCallback }: Props) {
   const [page, showPage] = useState(1);
   const [item, select] = useState<string | null>(null);
   const result = useQuery({
@@ -140,8 +142,15 @@ function BriefingBody({ actorId, canClient360 }: { actorId: string; canClient360
                       <span className="text-xs text-muted-foreground">
                         Next owner · {row.owner}
                       </span>
+                      {canCallback && row.kind === "consultation" && (
+                        <CallbackPreview actorId={actorId} briefingReference={row.reference} />
+                      )}
                       {canClient360 && row.has_client && (
-                        <Client360 actorId={actorId} briefingReference={row.reference} />
+                        <Client360
+                          actorId={actorId}
+                          briefingReference={row.reference}
+                          canCallback={canCallback}
+                        />
                       )}
                       {!item && (
                         <Button
@@ -197,13 +206,7 @@ function BriefingBody({ actorId, canClient360 }: { actorId: string; canClient360
     </>
   );
 }
-export function DailyBriefing({
-  actorId,
-  canClient360,
-}: {
-  actorId: string;
-  canClient360: boolean;
-}) {
+export function DailyBriefing({ actorId, canClient360, canCallback }: Props) {
   return (
     <Dialog>
       <DialogTrigger asChild>
@@ -220,7 +223,12 @@ export function DailyBriefing({
           </DialogTitle>
           <DialogDescription>Your priorities and who can move them forward.</DialogDescription>
         </DialogHeader>
-        <BriefingBody key={actorId} actorId={actorId} canClient360={canClient360} />
+        <BriefingBody
+          key={actorId}
+          actorId={actorId}
+          canClient360={canClient360}
+          canCallback={canCallback}
+        />
       </DialogContent>
     </Dialog>
   );

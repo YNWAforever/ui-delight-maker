@@ -1,3 +1,4 @@
+import { CallbackPreview } from "./callback-preview";
 import { Client360 } from "./client-360";
 import { DailyBriefing } from "./sales-briefing";
 import { WorkforceAssistant } from "./workforce-assistant";
@@ -536,9 +537,14 @@ export function NativeOps({
           </div>
           {view.cutover && view.canRun && (
             <div className="flex flex-wrap items-center gap-2">
-              <DailyBriefing actorId={actorId} canClient360={view.canClient360} />
-              {view.canClient360 && <Client360 actorId={actorId} />}
+              <DailyBriefing
+                actorId={actorId}
+                canClient360={view.canClient360}
+                canCallback={view.canCallback}
+              />
+              {view.canClient360 && <Client360 actorId={actorId} canCallback={view.canCallback} />}
               <WorkforceAssistant actorId={actorId} kind="campaign" />
+              {view.canCallback && <CallbackPreview actorId={actorId} />}
               <WorkforceAssistant actorId={actorId} kind="handoff" />
             </div>
           )}
@@ -672,12 +678,22 @@ export function NativeOps({
                           <WorkforceAssistant actorId={actorId} kind={assistant} />
                         )}
                         {view.cutover && view.canRun && r.key === "followup" && (
-                          <DailyBriefing actorId={actorId} canClient360={view.canClient360} />
+                          <DailyBriefing
+                            actorId={actorId}
+                            canClient360={view.canClient360}
+                            canCallback={view.canCallback}
+                          />
                         )}
                         {view.cutover &&
                           view.canRun &&
                           view.canClient360 &&
-                          r.key === "relationships" && <Client360 actorId={actorId} />}
+                          r.key === "relationships" && (
+                            <Client360 actorId={actorId} canCallback={view.canCallback} />
+                          )}
+                        {view.cutover &&
+                          view.canRun &&
+                          view.canCallback &&
+                          r.key === "campaign" && <CallbackPreview actorId={actorId} />}
                         {location && view.canRun && (
                           <a
                             className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"

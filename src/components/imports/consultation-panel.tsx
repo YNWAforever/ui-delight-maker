@@ -73,7 +73,12 @@ export function ConsultationPanel({
                   select(e.target.checked ? [...ids, p.id] : ids.filter((id) => id !== p.id))
                 }
               />
-              {p.label}
+              <span>{p.label}</span>
+              {p.code && (
+                <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground">
+                  {p.code}
+                </span>
+              )}
             </label>
           ))}
         </div>

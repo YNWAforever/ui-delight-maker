@@ -1,3 +1,5 @@
+import { callbackInput } from "@/lib/callback-preview";
+import { previewCallback } from "@/server/native-ops/callback-preview.server";
 import { client360Input } from "@/lib/client-360";
 import { client360 } from "@/server/native-ops/client-360.server";
 import { briefingInput } from "@/lib/sales-briefing";
@@ -65,6 +67,7 @@ export const getNativeOps = createServerFn({ method: "GET" }).handler(async () =
     usage,
     legacy,
     cutover: nativeCutover(),
+    canCallback: canUseWorkforce(ctx, "callback"),
     canClient360: canUseWorkforce(ctx, "client360"),
     canRun: can(ctx, "agents.run"),
     canConfigure: can(ctx, "agents.configure"),
@@ -143,4 +146,11 @@ export const client360Preview = createServerFn({ method: "POST" })
     const ctx = await loadRequestAuthorization();
     await requireCapability("agents.run", {}, ctx);
     return client360(ctx, data);
+  });
+export const callbackPreview = createServerFn({ method: "POST" })
+  .validator((v: unknown) => callbackInput.parse(v))
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("agents.run", {}, ctx);
+    return previewCallback(ctx, data);
   });
