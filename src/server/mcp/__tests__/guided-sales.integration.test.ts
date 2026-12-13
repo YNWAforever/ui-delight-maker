@@ -2662,4 +2662,126 @@ describe.runIf(hasDatabase)("guided sales", () => {
         vi.stubEnv("CLIENTOPS_" + key, "false");
     }
   }, 60000);
+  it("keeps lead drafts behind the signed-in browser, with one receipt and no active lead", async () => {
+    useNativeOAuth();
+    vi.stubEnv("CLIENTOPS_SALES_PILOT", "true");
+    const actor = randomUUID(),
+      other = randomUUID();
+    const person = context(actor, "sales");
+    const { createHash } = await import("node:crypto");
+    const salesClient = createHash("sha256").update("grok-uat").digest("hex");
+    const input = {
+      company: "Example Studio",
+      source: "email",
+      enquiry: "Plan a private webinar",
+      next_step: "Review the brief",
+      contact_email: "pilot@example.invalid",
+    };
+    const request = "prepare_lead_draft",
+      list = "list_my_lead_drafts";
+    const query = (sql: string, values: unknown[] = [actor]) => db().query(sql, values);
+    const counts = async () =>
+      (
+        await query(
+          `select (select count(*)::int from leads where assigned_to=$1) live,(select count(*)::int from sales_lead_drafts where owner_id=$1) drafts,(select count(*)::int from command_receipts where actor_id=$1) receipts`,
+        )
+      ).rows[0];
+    expect((await rpc(person)).map((t: { name: string }) => t.name)).not.toContain(request);
+    const gate = await import("../lead-draft-access.server");
+    const command = await import("@/server/commands/lead-draft.server");
+    const consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
+    const prepare = async (data: Record<string, unknown> = input) => {
+      const r = await rpc(person, request, data);
+      expect(r).toMatchObject({ status: "awaiting_browser", saved: false });
+      expect(r.review_url).toMatch(
+        /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/lead-draft-review\?id=[a-f0-9-]{36}$/,
+      );
+      expect(JSON.stringify(r)).not.toContain(input.contact_email);
+      return new URL(r.review_url).searchParams.get("id")!;
+    };
+    try {
+      await query(
+        "insert into profiles(id,name,email,status,role,timezone)values($1,'Draft Pilot',$2,'active','sales','Asia/Hong_Kong')",
+        [actor, actor + "@example.invalid"],
+      );
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFTS", "true");
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", actor);
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_CLIENT", salesClient);
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_KEY", "cd".repeat(32));
+      vi.stubEnv("NEON_AUTH_URL", "https://uat.neon.tech/clientops_uat/auth");
+      vi.stubEnv("CLIENTOPS_CALLBACK_ISSUER_PIN", "https://uat.neon.tech/clientops_uat/auth");
+      vi.stubEnv("CLIENTOPS_CALLBACK_BRANCH_PIN", "br-local");
+      vi.stubEnv("CLIENTOPS_CALLBACK_ENDPOINT_PIN", "ep-local");
+      const names = async (auth = person, kind: "personal" | "oauth" = "oauth") =>
+        (await rpc(auth, undefined, undefined, kind)).map((t: { name: string }) => t.name);
+      expect(await names()).toEqual(expect.arrayContaining([request, list]));
+      expect(await names(context(other, "sales"))).not.toContain(request);
+      expect(await names(person, "personal")).not.toContain(request);
+      expect(await names(context(actor, "manager"))).not.toContain(request);
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_CLIENT", "e".repeat(64));
+      expect(await names()).not.toContain(request);
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_CLIENT", salesClient);
+      expect(await rpc(person, request, { ...input, assigned_to: other, confirm: true })).toEqual({
+        error: true,
+      });
+      const abandoned = await prepare();
+      expect((await command.reviewLeadDraft(actor, abandoned)).fields?.company).toBe(input.company);
+      await command.reviewLeadDraft(actor, abandoned, "cancel");
+      await expect(command.reviewLeadDraft(actor, abandoned, "save")).rejects.toThrow();
+      const expired = await prepare();
+      await query(
+        "update sales_lead_reviews set expires_at=now()-interval '1 second' where id=$1",
+        [expired],
+      );
+      await expect(command.reviewLeadDraft(actor, expired, "save")).rejects.toThrow();
+      const old = await prepare(),
+        id = await prepare();
+      await expect(command.reviewLeadDraft(actor, old, "save")).rejects.toThrow();
+      await expect(command.reviewLeadDraft(other, id, "save")).rejects.toThrow();
+      consent.mockResolvedValueOnce("b".repeat(64));
+      await expect(command.reviewLeadDraft(actor, id, "save")).rejects.toThrow();
+      await expect(command.reviewLeadDraft(actor, id, "receipt")).rejects.toThrow();
+      expect(await counts()).toEqual({ live: 0, drafts: 0, receipts: 0 });
+      const preview = await command.reviewLeadDraft(actor, id);
+      expect(preview.fields).toMatchObject(input);
+      const [first, replay] = await Promise.all([
+        command.reviewLeadDraft(actor, id, "save"),
+        command.reviewLeadDraft(actor, id, "save"),
+      ]);
+      expect(first.receipt).toBeTruthy();
+      expect(replay.receipt).toBe(first.receipt);
+      expect(await counts()).toEqual({ live: 0, drafts: 1, receipts: 1 });
+      expect(await rpc(person, request, { ...input, company: " EXAMPLE studio " })).toEqual({
+        error: true,
+      });
+      expect(await rpc(person, request, { ...input, company: "Other Studio" })).toEqual({
+        error: true,
+      });
+      const drafts = await rpc(person, list, {});
+      expect(drafts.items).toEqual([
+        expect.objectContaining({
+          company: input.company,
+          status: "draft",
+          receipt: first.receipt,
+        }),
+      ]);
+      expect(JSON.stringify(drafts)).not.toContain(input.contact_email);
+      await query(
+        "update sales_lead_reviews set expires_at=now()-interval '1 second' where id=$1",
+        [id],
+      );
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_KEY", "ef".repeat(32));
+      expect((await command.reviewLeadDraft(actor, id, "receipt")).receipt).toBe(first.receipt);
+      await query("update profiles set status='suspended' where id=$1");
+      await expect(command.reviewLeadDraft(actor, id)).rejects.toThrow();
+      expect(JSON.stringify(receipts)).not.toContain(input.contact_email);
+    } finally {
+      consent.mockRestore();
+      await query("delete from sales_lead_drafts where owner_id=$1");
+      await query("delete from sales_lead_reviews where owner_id=$1");
+      await query("delete from command_receipts where actor_id=$1");
+      await query("delete from profiles where id=$1");
+      vi.unstubAllEnvs();
+    }
+  }, 60000);
 });

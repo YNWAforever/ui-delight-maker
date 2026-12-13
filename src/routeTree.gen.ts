@@ -39,6 +39,7 @@ import { Route as AdminTeamsRouteImport } from './routes/admin.teams'
 import { Route as AgentsNameRouteImport } from './routes/agents.$name'
 import { Route as ApiBuildRouteImport } from './routes/api/build'
 import { Route as ApiCallbackReviewRouteImport } from './routes/api/callback-review'
+import { Route as ApiLeadDraftReviewRouteImport } from './routes/api/lead-draft-review'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiMcpCallbacksRouteImport } from './routes/api/mcp-callbacks'
 import { Route as ApiMcpCallbacksMetadataRouteImport } from './routes/api/mcp-callbacks-metadata'
@@ -221,6 +222,11 @@ const ApiBuildRoute = ApiBuildRouteImport.update({
 const ApiCallbackReviewRoute = ApiCallbackReviewRouteImport.update({
   id: '/api/callback-review',
   path: '/api/callback-review',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiLeadDraftReviewRoute = ApiLeadDraftReviewRouteImport.update({
+  id: '/api/lead-draft-review',
+  path: '/api/lead-draft-review',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiMcpRoute = ApiMcpRouteImport.update({
@@ -424,6 +430,7 @@ export interface FileRoutesByFullPath {
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
   '/api/callback-review': typeof ApiCallbackReviewRoute
+  '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
@@ -488,6 +495,7 @@ export interface FileRoutesByTo {
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
   '/api/callback-review': typeof ApiCallbackReviewRoute
+  '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
@@ -554,6 +562,7 @@ export interface FileRoutesById {
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
   '/api/callback-review': typeof ApiCallbackReviewRoute
+  '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
@@ -621,6 +630,7 @@ export interface FileRouteTypes {
     | '/agents/$name'
     | '/api/build'
     | '/api/callback-review'
+    | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
@@ -685,6 +695,7 @@ export interface FileRouteTypes {
     | '/agents/$name'
     | '/api/build'
     | '/api/callback-review'
+    | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
@@ -750,6 +761,7 @@ export interface FileRouteTypes {
     | '/agents/$name'
     | '/api/build'
     | '/api/callback-review'
+    | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
@@ -809,6 +821,7 @@ export interface RootRouteChildren {
   TasksRoute: typeof TasksRoute
   ApiBuildRoute: typeof ApiBuildRoute
   ApiCallbackReviewRoute: typeof ApiCallbackReviewRoute
+  ApiLeadDraftReviewRoute: typeof ApiLeadDraftReviewRoute
   ApiMcpRoute: typeof ApiMcpRoute
   ApiMcpCallbacksRoute: typeof ApiMcpCallbacksRoute
   ApiMcpCallbacksMetadataRoute: typeof ApiMcpCallbacksMetadataRoute
@@ -1041,6 +1054,13 @@ declare module '@tanstack/react-router' {
       path: '/api/callback-review'
       fullPath: '/api/callback-review'
       preLoaderRoute: typeof ApiCallbackReviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/lead-draft-review': {
+      id: '/api/lead-draft-review'
+      path: '/api/lead-draft-review'
+      fullPath: '/api/lead-draft-review'
+      preLoaderRoute: typeof ApiLeadDraftReviewRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/mcp': {
@@ -1453,6 +1473,7 @@ const rootRouteChildren: RootRouteChildren = {
   TasksRoute: TasksRoute,
   ApiBuildRoute: ApiBuildRoute,
   ApiCallbackReviewRoute: ApiCallbackReviewRoute,
+  ApiLeadDraftReviewRoute: ApiLeadDraftReviewRoute,
   ApiMcpRoute: ApiMcpRoute,
   ApiMcpCallbacksRoute: ApiMcpCallbacksRoute,
   ApiMcpCallbacksMetadataRoute: ApiMcpCallbacksMetadataRoute,
