@@ -139,7 +139,7 @@ export const leads: Reader = async (ctx, day, db) => {
     }));
 };
 
-export const consultations: Reader = async (ctx, day, db) => {
+export async function consultationRequests(ctx: Parameters<Reader>[0], db: Parameters<Reader>[2]) {
   if (!campaignPilotEnabled() || !can(ctx, "campaigns.view") || !can(ctx, "tasks.create"))
     return [];
   const rows = await query<{
@@ -148,16 +148,42 @@ export const consultations: Reader = async (ctx, day, db) => {
     mid: string;
     session: string;
     created: string;
+    campaign_name: string;
+    session_title: string;
+    starts_at: string;
+    evidence: string;
+    distinguishable: boolean;
+    pending: boolean;
   }>(
     `
- select distinct on (m.id) c.id campaign,link.lead_id linked,m.id mid,s.id session,coalesce(p.registration_at,m.created_at) created
+ select distinct on (m.id) c.id campaign,l.id linked,m.id mid,s.id session,coalesce(p.registration_at,m.created_at) created,
+ c.name campaign_name,s.title session_title,s.starts_at,
+ (nullif(trim(pp.display_name),'') is not null and trim(pp.display_name) not like '%@%' and nullif(trim(pp.email),'') is not null
+   and not exists (
+     select 1 from campaign_private_people other
+     where other.campaign_id=c.id and nullif(trim(other.display_name),'') is not null
+     and ((other.member_id<>m.id and lower(regexp_replace(trim(other.display_name),'[[:space:]]+',' ','g'))
+       =lower(regexp_replace(trim(pp.display_name),'[[:space:]]+',' ','g')))
+       or position(lower(regexp_replace(trim(other.display_name),'[[:space:]]+','','g'))
+         in lower(regexp_replace(c.name||' '||s.title,'[[:space:]]+','','g')))>0)
+   )) distinguishable,
+ (exists(select 1 from campaign_report_issues issue where issue.session_id=s.id and issue.resolved_at is null)
+   or exists(select 1 from import_sessions i where i.state in ('running','paused')
+     and i.source_namespace in ('webinar:'||s.id::text||':registration','webinar:'||s.id::text||':attendance'))) pending,
+ md5(jsonb_build_array(p.evidence_version,p.registration,p.attendance,p.registration_at,p.attendance_at,s.report_version,s.updated_at,
+ m.follow_up_owner,m.updated_at,l.updated_at,grant_row.expires_at,pp.display_name,pp.email)::text) evidence
  from campaign_participation p join campaign_sessions s on s.id=p.session_id and s.campaign_id=p.campaign_id
  join campaigns c on c.id=s.campaign_id join campaign_members m on m.id=p.member_id and m.campaign_id=c.id
  join campaign_private_people pp on pp.member_id=m.id and pp.campaign_id=c.id
  left join sales_consultation_leads link on link.member_id=m.id
+ left join leads l on l.id=link.lead_id or (link.lead_id is null and l.campaign_member_id=m.id)
  join campaign_pilot_access grant_row on grant_row.profile_id=c.owner and grant_row.can_reconcile and grant_row.expires_at>now()
- where c.owner=$1 and coalesce(m.follow_up_owner,$1)=$1 and p.consultation and not p.unresolved and (p.registration='registered' or (p.registration='unknown' and p.attendance='attended'))
+ where c.owner=$1 and c.type='webinar' and coalesce(m.follow_up_owner,$1)=$1 and p.consultation and not p.unresolved
+ and (p.registration='registered' or (p.registration='unknown' and p.attendance='attended'))
  and m.follow_up_status='not_started' and m.contact_id is null and m.account_id is null
+ and (l.campaign_member_id is null or l.campaign_member_id=m.id) and (l.source_campaign_id is null or l.source_campaign_id=c.id)
+ and not exists(select 1 from leads other where other.campaign_member_id=m.id and other.id is distinct from l.id)
+ and not exists(select 1 from tasks t where substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})')=m.id::text)
  order by m.id,s.starts_at desc,s.id`,
     [ctx.actor.profileId],
     db,
@@ -167,14 +193,21 @@ export const consultations: Reader = async (ctx, day, db) => {
     db,
     rows.flatMap((r) => (r.linked ? [r.linked] : [])),
   );
+  // Apply session checks after selecting the latest request. Do not fall back to an older session.
+  return rows.filter(
+    (r) =>
+      !r.pending &&
+      (!r.linked || allowedLinks.has(r.linked)) &&
+      canPreview(ctx, "campaign", r.campaign) &&
+      visible(ctx, "campaign_member", r.mid) &&
+      visible(ctx, "campaign_session", r.session),
+  );
+}
+
+export const consultations: Reader = async (ctx, _day, db) => {
+  const rows = await consultationRequests(ctx, db);
   const groups = new Map<string, typeof rows>();
   for (const r of rows) {
-    if (
-      (r.linked && !allowedLinks.has(r.linked)) ||
-      !canPreview(ctx, "campaign", r.campaign) ||
-      !visible(ctx, "campaign_member", r.mid)
-    )
-      continue;
     const entries = groups.get(r.campaign) ?? [];
     entries.push(r);
     groups.set(r.campaign, entries);

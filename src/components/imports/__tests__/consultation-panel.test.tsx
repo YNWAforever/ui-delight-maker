@@ -46,3 +46,19 @@ it("loads the new selection after an import even inside the CRM freshness window
   expect(await screen.findByText("1 callback created.")).toBeTruthy();
   client.clear();
 });
+it("matches the preview code to an unchecked manual row without saving", async () => {
+  const client = createAppQueryClient();
+  api.getConsultations.mockResolvedValue({
+    items: [{ id: "one", label: "Guest", code: "CB-ABCDEF0123" }],
+  });
+  api.confirmCallbacks.mockClear();
+  render(
+    <QueryClientProvider client={client}>
+      <ConsultationPanel sessionId="one" reportVersion={1} />
+    </QueryClientProvider>,
+  );
+  await screen.findByText("CB-ABCDEF0123");
+  expect((screen.getByLabelText(/Guest/) as HTMLInputElement).checked).toBe(false);
+  expect(api.confirmCallbacks).not.toHaveBeenCalled();
+  client.clear();
+});

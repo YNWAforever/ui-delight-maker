@@ -1,3 +1,4 @@
+import { callbackCode, callbackPreviewEnabled } from "@/server/native-ops/callback-code.server";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { query, transaction, type Queryable } from "@/server/db/neon.server";
@@ -45,7 +46,15 @@ async function candidates(ctx: RequestAuthorization, sessionId: string, db?: Que
   return { items, version, ownerId: actor, campaignId: s.campaign_id, title: s.title };
 }
 export async function listConsultations(ctx: RequestAuthorization, sessionId: string) {
-  return candidates(ctx, sessionId);
+  const batch = await candidates(ctx, sessionId);
+  const showCode = callbackPreviewEnabled() && ctx.actor.role === "sales";
+  return {
+    ...batch,
+    items: batch.items.map((row) => ({
+      ...row,
+      code: showCode ? callbackCode(batch.ownerId, sessionId, row.id) : null,
+    })),
+  };
 }
 export async function saveCallbacks(
   ctx: RequestAuthorization,

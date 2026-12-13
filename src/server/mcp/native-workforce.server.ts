@@ -1,3 +1,6 @@
+import { callbackInput } from "@/lib/callback-preview";
+import { previewCallback } from "@/server/native-ops/callback-preview.server";
+import { callbackPreviewEnabled } from "@/server/native-ops/callback-code.server";
 import { client360Input } from "@/lib/client-360";
 import { client360 } from "@/server/native-ops/client-360.server";
 import { briefingInput } from "@/lib/sales-briefing";
@@ -278,11 +281,27 @@ const clientView: McpTool = {
     return client360(ctx.authorization, args);
   },
 };
+const callback: McpTool = {
+  oauthReadOnly: "callback",
+  definition: {
+    name: "preview_consultation_callback",
+    title: "Preview a consultation callback",
+    description:
+      "Read-only, unsaved preview of one internal callback for you. List eligible request codes with no input or one of campaign_name, briefing_reference for a consultation group, client_reference from Client 360. Ask which request and date, then pass only its latest reference and due_date (YYYY-MM-DD). Recheck on edits. Show the code, owner, date and manual handoff. No save, confirmation, scheduling or contacting anyone. " +
+      instructions,
+  },
+  inputSchema: callbackInput,
+  async handler(ctx, args) {
+    requireOAuth(ctx, callbackPreviewEnabled());
+    return previewCallback(ctx.authorization, args);
+  },
+};
 export function availableWorkforceTools(): readonly McpTool[] {
   if (!enabled()) return [];
   return [
     ...(campaignPilotEnabled() ? [campaign] : []),
     ...(salesEnabled() ? [handoff, clientView] : []),
     briefing,
+    ...(callbackPreviewEnabled() ? [callback] : []),
   ];
 }
