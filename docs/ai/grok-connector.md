@@ -143,3 +143,7 @@ The [private UAT campaign brief pilot](campaign-briefs-uat.md) adds a browser-co
 ### Private quotation pilot
 
 Use [browser-confirmed quotation drafts](quotation-drafts-uat.md) for a saved private campaign brief. Sales confirms pricing and submits from their browser. A different authorized manager reviews the exact draft through a separate link. No customer-facing actions are enabled.
+
+### Official quotation PDFs
+
+Use [the official quotation workflow](official-quotation-uat.md) on the isolated Sales pilot. Only the signed-in salesperson confirms conversion. An existing matching approval is sufficient. The MCP tool can check the decision and retrieve a link, and has no issuance or delivery action.

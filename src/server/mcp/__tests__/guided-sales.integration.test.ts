@@ -3087,6 +3087,21 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(firstQuote.receipt).toEqual(secondQuote.receipt);
         expect(firstQuote.status).toBe("pending_manager");
         const quoteId = firstQuote.quotationId!;
+        vi.stubEnv("CLIENTOPS_OFFICIAL_QUOTATIONS", "true");
+        const official = await import("@/server/commands/official-quotation.server");
+        const lookup = async (receipt: string) =>
+          rpc(person, "get_quotation_conversion", { draft_receipt: receipt });
+        expect((await lookup(firstQuote.receipt!)).status).toBe("pending_manager");
+        expect((await lookup(firstQuote.receipt!)).conversion_url).toBeUndefined();
+        await expect(official.conversion(actor, quoteId)).rejects.toThrow();
+        expect((await lookup(saved.receipt!)).status).toBe("rejected");
+        expect(
+          await rpc(person, "get_quotation_conversion", {
+            draft_receipt: firstQuote.receipt,
+            convert: true,
+          }),
+        ).toEqual({ error: true });
+        expect(await names(person, "personal")).not.toContain("get_quotation_conversion");
         expect(await number()).toEqual({ drafts: 2, receipts: 2, active: 0 });
         expect(await rpc(person, draftTool, proposal)).toEqual({ error: true });
         expect(
@@ -3138,7 +3153,161 @@ describe.runIf(hasDatabase)("guided sales", () => {
           decision_receipt: one.decisionReceipt,
         });
         expect(await number()).toEqual({ drafts: 2, receipts: 2, active: 0 });
+        const ready = await lookup(firstQuote.receipt!);
+        expect(ready).toMatchObject({
+          status: "approved",
+          total: 6000,
+          currency: "HKD",
+          decision_receipt: one.decisionReceipt,
+        });
+        expect(ready.conversion_url).toContain("/api/quotation-conversion?id=" + quoteId);
+        expect(ready.pdf_url).toBeUndefined();
+        const viewConversion = await official.conversion(actor, quoteId);
+        expect(viewConversion.status).toBe("ready");
+        expect(viewConversion.pdf).toBeUndefined();
+        expect(await number()).toEqual({ drafts: 2, receipts: 2, active: 0 });
+        const conversionProof = { digest: viewConversion.digest, expires: Date.now() + 180000 };
+        const convert = () => official.conversion(actor, quoteId, conversionProof);
+        await expect(official.conversion(other, quoteId, conversionProof)).rejects.toThrow();
+        await expect(
+          official.conversion(actor, quoteId, { ...conversionProof, digest: "a".repeat(64) }),
+        ).rejects.toThrow();
+        await expect(
+          official.conversion(actor, quoteId, { ...conversionProof, expires: Date.now() - 1 }),
+        ).rejects.toThrow();
+        consent.mockResolvedValueOnce("e".repeat(64));
+        await expect(convert()).rejects.toThrow();
+        await sql(
+          "update sales_quotation_drafts set offer=jsonb_set(offer,'{total}','6001'::jsonb) where id=$1",
+          [quoteId],
+        );
+        await expect(convert()).rejects.toThrow();
+        await sql(
+          "update sales_quotation_drafts set offer=jsonb_set(offer,'{total}','6000'::jsonb) where id=$1",
+          [quoteId],
+        );
+        await sql("update profiles set status='suspended' where id=$1", [reviewer]);
+        await expect(convert()).rejects.toThrow();
+        await sql("update profiles set status='active' where id=$1", [reviewer]);
+        await sql(
+          "insert into leads(company_name,assigned_to,source,status) values('Brief Example',$1,'email','new')",
+        );
+        await expect(convert()).rejects.toThrow();
+        await sql("delete from leads where assigned_to=$1");
+        const [conversionA, conversionB] = await Promise.all([convert(), convert()]);
+        expect(conversionA.status).toBe("converted");
+        expect(conversionA.number).toMatch(/^Q[0-9]{9}$/);
+        expect(conversionA.receipt).toBeTruthy();
+        expect(conversionB.receipt).toBe(conversionA.receipt);
+        expect(conversionB.number).toBe(conversionA.number);
+        const pdf = await official.conversion(actor, quoteId, undefined, true);
+        expect(pdf.pdf?.subarray(0, 5).toString()).toBe("%PDF-");
+        expect((await official.conversion(actor, quoteId, undefined, true)).pdf).toEqual(pdf.pdf);
+        const listed = await lookup(firstQuote.receipt!);
+        expect(listed).toMatchObject({
+          status: "converted",
+          number: conversionA.number,
+          conversion_receipt: conversionA.receipt,
+          decision_receipt: one.decisionReceipt,
+        });
+        expect(listed.pdf_url).toContain("/api/quotation-pdf?id=" + quoteId);
+        expect(listed.conversion_url).toBeUndefined();
+        expect(listed).toMatchObject({ issued: false, official_status: "approved" });
+        await expect(
+          sql("update quotes set business_unit='eldage' where created_by=$1"),
+        ).rejects.toThrow();
+        await sql(
+          "update official_quotation_conversions set snapshot=jsonb_set(snapshot,'{total}','1'::jsonb) where owner_id=$1",
+        );
+        await expect(official.conversion(actor, quoteId, undefined, true)).rejects.toThrow();
+        await sql(
+          "update official_quotation_conversions set snapshot=jsonb_set(snapshot,'{total}','6000'::jsonb) where owner_id=$1",
+        );
+        const records = await sql(
+          `select q.status,q.issued_version_id,q.approved_by,q.total_value,q.number,l.company_name,l.contact_email,
+          (select count(*)::int from quote_versions v where v.quote_id=q.id) issued,
+          (select count(*)::int from human_approvals a where a.context_data->>'quote_id'=q.id::text) approvals,
+          (select count(*)::int from command_receipts c where c.actor_id=q.created_by and c.scope='sales.quotation.convert') conversions,
+          (select count(*)::int from command_receipts c where c.actor_id=q.approved_by and c.scope='sales.quotation.decision' and c.idempotency_key=$2) decisions
+          from quotes q join leads l on l.id=q.lead_id where q.created_by=$1`,
+          [actor, quoteId],
+        );
+        expect(records.rows).toEqual([
+          expect.objectContaining({
+            status: "approved",
+            issued_version_id: null,
+            approved_by: reviewer,
+            total_value: 6000,
+            number: conversionA.number,
+            company_name: "Brief Example",
+            contact_email: null,
+            issued: 0,
+            approvals: 0,
+            conversions: 1,
+            decisions: 1,
+          }),
+        ]);
+        expect((await counts()).live).toBe(1);
+        const issuedKey = await sql("select id from quotes where created_by=$1", [actor]);
+        const generatedId = issuedKey.rows[0].id;
+        const proofRow = await sql(
+          "select snapshot,decision_receipt from official_quotation_conversions where draft_id=$1",
+          [quoteId],
+        );
+        expect(proofRow.rows[0].decision_receipt).toBe(one.decisionReceipt);
+        const publicText = JSON.stringify(proofRow.rows[0].snapshot);
+        expect(publicText).not.toMatch(
+          /Unlisted pilot price|Reviewer|Approved test scope|private@example|registration_plan|budget|offer|digest|receipt/,
+        );
+        expect(publicText).toContain("Email copy");
+        // Exercise the independent issue permission only inside a rolled-back fixture.
+        const client = await db().connect();
+        try {
+          await client.query("begin");
+          const connection = client as unknown as Queryable;
+          expect(await official.verifiedConversionForIssue(connection, generatedId)).toBe(
+            "Brief Example",
+          );
+          const lifecycle = await import("@/server/commands/quote-lifecycle.server");
+          await expect(
+            lifecycle.issueQuoteInTransaction(connection, person, { id: generatedId }),
+          ).rejects.toThrow();
+          const issued = await lifecycle.issueQuoteInTransaction(
+            connection,
+            context(actorId, "admin"),
+            { id: generatedId },
+          );
+          expect(issued.version.reason).toBe("issued");
+          expect((issued.version.snapshot as { customer_name: string }).customer_name).toBe(
+            "Brief Example",
+          );
+        } finally {
+          await client.query("rollback");
+          client.release();
+        }
+        await sql("update leads set assigned_to=$2 where assigned_to=$1", [actor, salesId]);
+        await expect(official.conversion(actor, quoteId, undefined, true)).rejects.toThrow();
+        await sql(
+          "update leads set assigned_to=$2 where assigned_to=$1 and company_name='Brief Example'",
+          [salesId, actor],
+        );
+        await sql(
+          "update sales_quotation_drafts set offer=jsonb_set(offer,'{total}','6002'::jsonb) where id=$1",
+          [quoteId],
+        );
+        await expect(official.conversion(actor, quoteId, undefined, true)).rejects.toThrow();
+        expect(await number()).toEqual({ drafts: 2, receipts: 2, active: 1 });
       } finally {
+        if (
+          (await sql("select to_regclass('official_quotation_conversions') as tbl", [])).rows[0].tbl
+        ) {
+          await sql("delete from official_quotation_conversions where owner_id=$1");
+          await sql("delete from quotes where created_by=$1");
+          await sql("delete from leads where assigned_to=$1");
+          await sql(
+            "delete from command_receipts where actor_id=$1 and scope='sales.quotation.convert'",
+          );
+        }
         await sql("delete from sales_quotation_drafts where owner_id=$1");
         await sql("delete from sales_quotation_reviews where owner_id=$1");
         await sql(

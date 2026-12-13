@@ -199,10 +199,18 @@ export async function issueQuoteInTransaction(
         [quote.id],
       )
     ).rows;
-    if (approvals.length !== 1) {
+    // A converted quote carries the original manager decision. Issuance
+    // still requires quotes.issue above and a matching commercial snapshot.
+    const convertedName =
+      approvals.length === 0 && process.env.CLIENTOPS_OFFICIAL_QUOTATIONS === "true"
+        ? await (
+            await import("./official-quotation.server")
+          ).verifiedConversionForIssue(db, quote.id)
+        : null;
+    if (approvals.length !== 1 && !convertedName) {
       throw new OperationError("INVALID_STATE", "Approved quote history needs reconciliation");
     }
-    const customerName = await registerIssue(db, quote);
+    const customerName = convertedName ?? (await registerIssue(db, quote));
     const priorIssued = (
       await db.query<{ id: string }>(
         "select id from quote_versions where quote_id=$1 and reason='issued' limit 1",

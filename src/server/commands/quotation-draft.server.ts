@@ -211,6 +211,44 @@ export async function prepareQuotation(owner: string, raw: Proposal) {
     };
   });
 }
+
+export function officialEnabled() {
+  return (
+    process.env.CLIENTOPS_OFFICIAL_QUOTATIONS === "true" &&
+    process.env.CLIENTOPS_QUOTATION_DRAFTS === "true" &&
+    !!leadConfig()
+  );
+}
+// Reuse the live owner, current campaign, version digest and manager receipt checks.
+export async function conversionSource(
+  db: Queryable,
+  owner: string,
+  id: string,
+  byReceipt = false,
+) {
+  if (!officialEnabled()) return denied();
+  const a = await access(db, owner);
+  const draftId = byReceipt
+    ? (
+        await queryOne<{ id: string }>(
+          "select id from sales_quotation_drafts where receipt_id=$1 and owner_id=$2",
+          [id, owner],
+          db,
+        )
+      )?.id
+    : id;
+  if (!draftId) return denied();
+  const q = await getDraft(db, a, draftId);
+  if (
+    q.status === "approved" &&
+    (!q.decision_receipt ||
+      !q.reviewer_id ||
+      q.reviewer_id === owner ||
+      (await reviewer(db, a, q.brief_id, q.id))?.id !== q.reviewer_id)
+  )
+    return denied();
+  return { q, auth: a.auth, origin: a.c.origin };
+}
 type Status = "draft" | "pending_manager" | "approved" | "rejected";
 type Draft = {
   id: string;
