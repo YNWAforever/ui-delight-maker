@@ -1748,4 +1748,213 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await db().query("delete from campaign_members where id=$1", [mid]);
     }
   }, 30000);
+  it("callback preview is a switchable, strictly read-only Sales OAuth tool", async () => {
+    useNativeOAuth();
+    const key = "preview_consultation_callback";
+    vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "false");
+    const offered = async (ctx = sales) =>
+      (await rpc(ctx)).find((t: { name: string }) => t.name === key);
+    expect(await offered()).toBeUndefined();
+    vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
+    const entry = await offered();
+    expect(entry?.annotations.readOnlyHint).toBe(true);
+    expect(await offered(context(managerId, "manager"))).toBeUndefined();
+    expect(await rpc(sales, key, {}, "personal")).toEqual({ error: true });
+    expect(await rpc(sales, key, { confirm: true })).toEqual({ error: true });
+    expect(await rpc(sales, key, { owner: otherId })).toEqual({ error: true });
+    expect(await rpc(sales, key, { due_date: "2026-12-14" })).toEqual({ error: true });
+    expect(
+      await rpc(sales, key, { campaign_name: "Launch", client_reference: "b".repeat(24) }),
+    ).toEqual({ error: true });
+    vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "false");
+    expect(await rpc(sales, key)).toEqual({ error: true });
+    expect((await rpc(sales)).map((x: { name: string }) => x.name)).toEqual(
+      expect.arrayContaining(["get_daily_sales_briefing", "get_client_360"]),
+    );
+  });
+  it("callback preview rechecks the consultation, keeps one request per member and never creates a task or receipt", async () => {
+    useNativeOAuth();
+    vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
+    const owner = "callback-" + randomUUID(),
+      auth = context(owner, "sales"),
+      c = randomUUID(),
+      m = randomUUID(),
+      session = randomUUID(),
+      earlier = randomUUID(),
+      lead = randomUUID(),
+      task = randomUUID();
+    const key = "preview_consultation_callback";
+    const run = (data: Record<string, unknown> = {}, ctx = auth) => rpc(ctx, key, data);
+    const sql = (s: string, params: unknown[] = []) => db().query(s, params);
+    const counts = async () =>
+      (
+        await sql(
+          "select (select count(*) from tasks where assigned_to=$1) tasks, (select count(*) from command_receipts where actor_id=$1) receipts,(select follow_up_status from campaign_members where id=$2) state",
+          [owner, m],
+        )
+      ).rows[0];
+    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+    try {
+      await sql(
+        "insert into profiles(id,name,email,status,role,timezone) values($1,'Caller',$2,'active','sales','Asia/Hong_Kong')",
+        [owner, owner + "@example.invalid"],
+      );
+      await sql("insert into campaign_pilot_access values($1,true,true,now()+interval '1 day')", [
+        owner,
+      ]);
+      await sql("insert into campaigns(id,name,type,owner)values($1,'Summit','webinar',$2)", [
+        c,
+        owner,
+      ]);
+      await sql(
+        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$3,'New session',now()-interval '3 hours',now()-interval '1 hour','Asia/Hong_Kong'),($2,$3,'Earlier session',now()-interval '3 days',now()-interval '2 days','Asia/Hong_Kong')",
+        [session, earlier, c],
+      );
+      await sql(
+        "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+        [m, c, owner],
+      );
+      await sql(
+        "insert into campaign_private_people(member_id,campaign_id,email,display_name) values($1,$2,'guest@example.invalid','PRIVATE PERSON')",
+        [m, c],
+      );
+      await sql(
+        "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$3,$4,'registered','attended',true),($2,$3,$4,'registered','attended',true)",
+        [session, earlier, c, m],
+      );
+      await sql(
+        "insert into leads(id,company_name,status,assigned_to,campaign_member_id,source_campaign_id)values($1,'Sample 360','new',$2,$3,$4)",
+        [lead, owner, m, c],
+      );
+      await sql(
+        "insert into sales_consultation_leads(member_id,session_id,lead_id,created_by)values($1,$2,$3,$4)",
+        [m, earlier, lead, owner],
+      );
+      const before = await counts();
+      const list = await run({ campaign_name: "Summit" });
+      expect(list).toMatchObject({ status: "choose", read_only: true, saved: false, more: false });
+      expect(list.choices).toHaveLength(1);
+      const choice = list.choices[0];
+      expect(choice).toMatchObject({
+        campaign: "Summit",
+        session: "New session",
+        code: expect.stringMatching(/^CB-[0-9A-F]{10}$/),
+      });
+      const { listConsultations } = await import("../../commands/campaign-callbacks.server");
+      expect((await listConsultations(auth, session)).items[0]).toMatchObject({
+        code: choice.code,
+      });
+      const item = (await rpc(auth, "get_daily_sales_briefing")).items.find(
+        (r: { kind: string }) => r.kind === "consultation",
+      );
+      expect((await run({ briefing_reference: item.reference })).choices).toEqual(list.choices);
+      const client = await rpc(auth, "get_client_360", { query: "Sample 360" });
+      expect((await run({ client_reference: client.reference })).choices).toEqual(list.choices);
+      expect((await run({ client_reference: "a".repeat(24) })).status).toBe("unavailable");
+      const ref = { reference: choice.reference };
+      const selected = await run(ref);
+      expect(selected).toMatchObject({
+        status: "needs_date",
+        saved: false,
+        owner: "You",
+        request: choice,
+      });
+      const preview = { ...ref, due_date: "2099-02-28" };
+      expect(await run({ ...ref, due_date: "2000-01-01" })).toEqual({ error: true });
+      expect(await run({ ...ref, due_date: "2099-02-29" })).toEqual({ error: true });
+      const ready = await run(preview);
+      expect(ready).toMatchObject({
+        status: "preview",
+        read_only: true,
+        owner: "You",
+        due_date: "2099-02-28",
+        timezone: "Asia/Hong_Kong",
+        saved: false,
+        sent: false,
+        scheduled: false,
+        request: choice,
+      });
+      expect((await run({ ...preview, due_date: "2099-03-01" })).due_date).toBe("2099-03-01");
+      expect(JSON.stringify([list, ready])).not.toMatch(
+        /PRIVATE|@example|[0-9a-f]{8}-[0-9a-f]{4}-/,
+      );
+      expect((await run(preview, sales)).status).toBe("unavailable");
+      for (const [resourceType, resourceId, capability] of [
+        ["campaign_member", m, "campaigns.view"],
+        ["campaign", c, "tasks.create"],
+        ["lead", lead, "leads.view"],
+        ["campaign_session", session, "campaigns.view"],
+      ] as const) {
+        const blocked = {
+          ...auth,
+          overrides: [
+            { profileId: owner, resourceType, resourceId, capability, effect: "deny" as const },
+          ],
+        };
+        expect((await run(preview, blocked)).status).toBe("unavailable");
+      }
+      expect(await counts()).toEqual(before);
+      await sql("update campaign_sessions set report_version=report_version+1 where id=$1", [
+        session,
+      ]);
+      expect((await run(preview)).status).toBe("unavailable");
+      const newRef = { reference: (await run()).choices[0].reference };
+      await sql("update campaign_members set follow_up_owner=$1 where id=$2", [otherId, m]);
+      expect((await run(newRef)).status).toBe("unavailable");
+      await sql(
+        "update campaign_members set follow_up_owner=$1,follow_up_status='task_created' where id=$2",
+        [owner, m],
+      );
+      expect((await run()).status).toBe("unavailable");
+      await sql("update campaign_members set follow_up_status='not_started' where id=$1", [m]);
+      await sql(
+        "insert into tasks(id,title,description,assigned_to,status) values($1,'Past','Campaign member: '||$2::text,$3,'done')",
+        [task, m, owner],
+      );
+      expect((await run()).status).toBe("unavailable");
+      await sql("delete from tasks where id=$1", [task]);
+      await sql("update campaign_participation set registration='cancelled' where member_id=$1", [
+        m,
+      ]);
+      expect((await run()).status).toBe("unavailable");
+      await sql(
+        "update campaign_participation set registration='registered',unresolved=true where member_id=$1",
+        [m],
+      );
+      expect((await run()).status).toBe("unavailable");
+      await sql(
+        "update campaign_participation set unresolved=false,consultation=false where member_id=$1",
+        [m],
+      );
+      expect((await run()).status).toBe("unavailable");
+      await sql("update campaign_participation set consultation=true where member_id=$1", [m]);
+      await sql("update leads set assigned_to=$1 where id=$2", [otherId, lead]);
+      expect((await run()).status).toBe("unavailable");
+      await sql("update leads set assigned_to=$1 where id=$2", [owner, lead]);
+      await sql("update campaign_private_people set display_name=null where member_id=$1", [m]);
+      expect((await run()).status).toBe("unavailable");
+      await sql(
+        "update campaign_private_people set display_name='Another person' where member_id=$1",
+        [m],
+      );
+      expect((await run(newRef)).status).toBe("unavailable");
+      const current = (await run()).choices[0].reference;
+      await sql(
+        "update campaign_pilot_access set expires_at=now()-interval '1 second' where profile_id=$1",
+        [owner],
+      );
+      expect((await run({ reference: current })).status).toBe("unavailable");
+      expect(await counts()).toEqual(before);
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      network.mockRestore();
+      await sql("delete from tasks where assigned_to=$1", [owner]);
+      await sql("delete from sales_consultation_leads where member_id=$1", [m]);
+      await sql("delete from leads where id=$1", [lead]);
+      await sql("delete from campaign_members where id=$1", [m]);
+      await sql("delete from campaigns where id=$1", [c]);
+      await sql("delete from profiles where id=$1", [owner]);
+      vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "false");
+    }
+  }, 45000);
 });

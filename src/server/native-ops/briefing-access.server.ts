@@ -14,6 +14,7 @@ export type Reader = (
 const special: Record<string, Capability> = {
   account_contact: "contacts.view",
   campaign_member: "campaigns.view",
+  campaign_session: "campaigns.view",
   project: "engagements.view",
   deal: "accounts.view",
   job_sheet: "job_sheets.view",

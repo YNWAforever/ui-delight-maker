@@ -1,3 +1,4 @@
+import { callbackPreviewEnabled } from "./callback-code.server";
 import { nativeCutover } from "@/lib/native-cutover";
 import type { AssistantType, Choice } from "@/lib/native-workforce";
 import {
@@ -12,10 +13,24 @@ import { guard } from "./repository.server";
 import { campaignPlan } from "./campaign.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
 
-function authorize(ctx: RequestAuthorization, kind: AssistantType | "briefing" | "client360") {
+function authorize(
+  ctx: RequestAuthorization,
+  kind: AssistantType | "briefing" | "client360" | "callback",
+) {
   if (!nativeCutover()) unavailable();
   guard(ctx, "agents.run");
   if (kind === "briefing") return;
+  if (kind === "callback") {
+    if (!callbackPreviewEnabled() || ctx.actor.role !== "sales") return unavailable();
+    for (const capability of [
+      "campaigns.view",
+      "contacts.view",
+      "tasks.view",
+      "tasks.create",
+    ] as const)
+      requireResolvedCapability(ctx, capability, {});
+    return;
+  }
   if (kind === "client360") {
     if (!salesEnabled()) unavailable();
     requireResolvedCapability(ctx, "leads.view", {});
@@ -33,7 +48,7 @@ function authorize(ctx: RequestAuthorization, kind: AssistantType | "briefing" |
 // Discovery and execution share the same current capabilities. Row decisions remain server-side.
 export function canUseWorkforce(
   ctx: RequestAuthorization,
-  kind: AssistantType | "briefing" | "client360",
+  kind: AssistantType | "briefing" | "client360" | "callback",
 ) {
   try {
     authorize(ctx, kind);
@@ -108,7 +123,7 @@ export async function workChoices(
 // Resolve chat labels and read the exact authorized result from a single snapshot.
 export async function withWorkSnapshot<T>(
   ctx: RequestAuthorization,
-  kind: AssistantType | "client360",
+  kind: AssistantType | "client360" | "callback",
   read: (db: Queryable) => Promise<T>,
 ) {
   authorize(ctx, kind);
