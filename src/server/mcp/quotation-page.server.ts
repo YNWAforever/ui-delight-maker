@@ -1,0 +1,154 @@
+import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { receiptRedirect } from "./sales-review-request.server";
+import { managerQuotation, reviewQuotation } from "@/server/commands/quotation-draft.server";
+import { quotationRequest } from "./quotation-request.server";
+type Offer = Awaited<ReturnType<typeof managerQuotation>>["offer"];
+const page = (code: number, title: string, body: string) =>
+  reviewPage(code, title, body, "Internal quotation");
+const denied = (manager = false) =>
+  page(
+    403,
+    "Quotation unavailable",
+    manager
+      ? "<p>Sign in separately as the assigned UAT manager, then reopen this review. Sales cannot approve this quotation.</p><p><a href='/login' target='_blank' rel='noreferrer'>Sign in to UAT</a></p>"
+      : "<p>Use your signed-in UAT Sales browser. Check saved quotations with Sasha before asking for a fresh review.</p>",
+  );
+const money = (n: number) =>
+  n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const date = (n: number) =>
+  new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Singapore",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).format(n);
+const details = (rows: string[][]) =>
+  "<dl>" +
+  rows.map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("") +
+  "</dl>";
+function show(o: Offer) {
+  const currency = esc(o.currency);
+  return `<h2>${esc(o.company)}</h2><p>${esc(o.title)} · ${esc(o.business_unit)}</p>
+ <p><strong>Internal UAT draft.</strong> Approval does not issue or send a quotation.</p>
+ ${details([
+   ["Scope", o.deliverables],
+   ["Timeline", o.timeline],
+   ["Budget", o.budget],
+   ["To confirm", o.open_questions ?? "To confirm"],
+ ])}
+ <h2>Proposed fees · ${currency}</h2>
+ ${o.lines
+   .map(
+     (l) => `<section class="message"><strong>${esc(l.service)}</strong><p>${esc(l.description)}</p>
+ <div>${l.quantity} × ${money(l.gross)} · ${l.discount}% discount</div>
+ <div>Net unit ${money(l.net)} · Line total <strong>${money(l.total)}</strong></div>
+ <p>${l.standard === null ? "Unlisted price" : "Standard rate " + money(l.standard)}${l.exception ? " · Manager review required" : ""}</p>
+ ${l.reason ? "<p>Internal reason — " + esc(l.reason) + "</p>" : ""}</section>`,
+   )
+   .join("")}
+ <h2>Total · ${currency} ${money(o.total)}</h2>
+ ${details([
+   ["Usage", o.rights],
+   ["Exclusions", o.exclusions],
+   ["Payment", o.payment_terms],
+   ["Validity", o.valid_days + " days from issue"],
+   ["Reviewer", o.reviewer ?? "Unassigned"],
+ ])}`;
+}
+const state = (s: string) =>
+  ({
+    draft: "Draft only",
+    pending_manager: "Awaiting manager approval",
+    approved: "Approved internally",
+    rejected: "Rejected",
+  })[s] ?? "Unconfirmed";
+export async function quotationPage(request: Request) {
+  try {
+    const { actor, id, form, verify, proof, c } = await quotationRequest(request, false);
+    const csrf = proof("sales");
+    let action: "save" | "submit" | "cancel" | undefined;
+    if (form) {
+      const choice = form.get("action");
+      if (choice !== "save" && choice !== "submit" && choice !== "cancel") return denied();
+      verify(csrf);
+      action = choice;
+    }
+    const r = await reviewQuotation(actor, id, action);
+    if (r.cancelled) return page(200, "Review cancelled", "<p>No quotation draft was saved.</p>");
+    if (!r.offer || !r.status) return denied();
+    const f = `<input type="hidden" name="csrf" value="${csrf}">`;
+    if (r.receipt && r.quotationId) {
+      if (form) return receiptRedirect(request);
+      const link = c.origin + "/api/quotation-approval?id=" + r.quotationId;
+      const pending = r.status === "pending_manager";
+      const requestAgain =
+        r.status === "draft" && r.offer.reviewer && r.expires && r.expires > Date.now();
+      return page(
+        200,
+        "Quotation draft saved",
+        `<p><strong>${state(r.status)}</strong></p>
+    ${details([["Draft receipt", r.receipt], ...(r.decisionReceipt ? [["Decision receipt", r.decisionReceipt]] : []), ...(r.notes ? [["Manager notes", r.notes]] : [])])}
+    ${pending ? `<p>Share this link with the assigned manager for a separate sign-in. No message has been sent.</p><a href="${esc(link)}">Manager review</a>` : ""}
+    ${show(r.offer)}
+    ${requestAgain ? `<form method="post"><button name="action" value="submit">Request manager approval</button>${f}</form>` : ""}`,
+      );
+    }
+    if (form || !r.expires) return denied();
+    return page(
+      200,
+      "Review quotation draft",
+      `${show(r.offer)}
+    <p>Confirm by <strong>${esc(date(r.expires))} Singapore time</strong>. The campaign and lead stay private. No client contact or job creation.</p>
+    <form method="post">${r.offer.reviewer ? '<button name="action" value="submit">Save and request approval</button>' : ""}
+    <button name="action" value="save">Save draft only</button><button name="action" value="cancel">Cancel</button>${f}</form>`,
+    );
+  } catch {
+    return denied();
+  }
+}
+export async function managerPage(request: Request) {
+  try {
+    const { id, actor, form, proof, verify, pilot } = await quotationRequest(request, true);
+    const view = await managerQuotation(actor, id, undefined, pilot);
+    const csrf = proof(view.digest);
+    if (form) {
+      verify(csrf);
+      const action = form.get("action");
+      if (action !== "approve" && action !== "reject") return denied(true);
+      const notes = (form.get("notes") ?? "").trim();
+      if (action === "reject" && !notes)
+        return page(
+          400,
+          "Reason required",
+          "<p>Return to the quotation and give the salesperson a reason for rejection.</p>",
+        );
+      const done = await managerQuotation(actor, id, { action, digest: view.digest, notes }, pilot);
+      if (!done.decisionReceipt) return denied(true);
+      return receiptRedirect(request);
+    }
+    if (view.decisionReceipt)
+      return page(
+        200,
+        state(view.status ?? ""),
+        details([
+          ["Decision receipt", view.decisionReceipt],
+          ["Notes", view.notes || "None"],
+        ]) + "<p>No client quotation was issued or sent.</p>",
+      );
+    if (view.status !== "pending_manager") return denied(true);
+    return page(
+      200,
+      "Manager review",
+      `${show(view.offer)}
+   <p>Check the custom prices, discounts and scope. This decision applies only to this internal version.</p>
+   <form method="post"><label>Manager notes (required for rejection)<textarea name="notes" maxlength="800" rows="3"></textarea></label>
+   <button name="action" value="approve">Approve draft</button><button name="action" value="reject">Reject draft</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
+    );
+  } catch {
+    return denied(true);
+  }
+}

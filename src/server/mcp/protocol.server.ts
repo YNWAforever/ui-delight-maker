@@ -1,3 +1,4 @@
+import { registerQuotationTools, isQuotationTool } from "./quotation-drafts.server";
 import { registerBriefTools, isBriefTool } from "./campaign-brief.server";
 import { registerLeadTools, isLeadTool } from "./lead-drafts.server";
 import { browserSaveKey } from "./callback-browser-mode.server";
@@ -321,6 +322,7 @@ export function createMcpServer(
   registerCallbackCard(server, context, testFrame);
   registerLeadTools(server, context);
   registerBriefTools(server, context);
+  registerQuotationTools(server, context);
   return server;
 }
 
@@ -366,9 +368,10 @@ async function recordToolCall(
   const digest = toolArgumentDigest(
     "mcp",
     tool,
-    tool === useCard || isLeadTool(tool) || isBriefTool(tool) ? {} : args,
+    tool === useCard || isLeadTool(tool) || isBriefTool(tool) || isQuotationTool(tool) ? {} : args,
   );
   const known =
+    isQuotationTool(tool) ||
     isBriefTool(tool) ||
     isLeadTool(tool) ||
     tool === formTool ||
@@ -653,7 +656,8 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   const multiSourceRead =
     method === "tools/call" &&
     isRecord(params) &&
-    (isBriefTool(params.name) ||
+    (isQuotationTool(params.name) ||
+      isBriefTool(params.name) ||
       isLeadTool(params.name) ||
       (card && (params.name === openCard || params.name === useCard)) ||
       mcpToolsForContext(context).some(

@@ -139,3 +139,7 @@ An operator qualifies one selected consultation in the webinar, or starts with a
 ### Campaign briefs from saved drafts
 
 The [private UAT campaign brief pilot](campaign-briefs-uat.md) adds a browser-confirmed planning step for the lead draft owner. Use the Sales connector in private chat. The preview and receipt are separate from active campaigns and delivery.
+
+### Private quotation pilot
+
+Use [browser-confirmed quotation drafts](quotation-drafts-uat.md) for a saved private campaign brief. Sales confirms pricing and submits from their browser. A different authorized manager reviews the exact draft through a separate link. No customer-facing actions are enabled.

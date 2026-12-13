@@ -136,6 +136,21 @@ export async function prepareCampaignBrief(owner: string, raw: Input) {
     };
   });
 }
+
+// Private quotation drafts must resolve the original tenant, consent and both receipts.
+export async function quotationSource(db: Queryable, a: Access, receipt: string) {
+  const row = await queryOne<{ id: string; brief: unknown; hash: string }>(
+    `select b.id,b.brief,
+   encode(sha256(convert_to(b.brief::text,'UTF8')),'hex') as hash
+   ${leads} ${confirmed} and b.receipt_id=$4
+   and b.brief->>'company'=d.company_name and b.brief->>'enquiry'=d.enquiry_text
+   and b.brief->>'next_step'=d.next_step for share of d,lr,lc,b,r,cr`,
+    [a.c.owner, a.c.client, a.binding, receipt, a.savedBindings],
+    db,
+  );
+  if (!row) return denied();
+  return { id: row.id, fields: snapshot.parse(row.brief), hash: row.hash };
+}
 const confirmed = `join sales_campaign_briefs b on b.draft_id=d.id and b.owner_id=d.owner_id and b.brief->>'lead_receipt'=d.receipt_id::text
  join sales_campaign_brief_reviews r on r.id=b.review_id and r.owner_id=b.owner_id and r.draft_id=b.draft_id and r.state='saved'
  join command_receipts cr on cr.id=b.receipt_id and cr.actor_id=b.owner_id and cr.scope='sales.campaign.brief' and cr.idempotency_key=r.id::text and cr.result->>'id'=b.id::text

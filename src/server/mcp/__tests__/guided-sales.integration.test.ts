@@ -2953,6 +2953,203 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.stubEnv("CLIENTOPS_LEAD_DRAFT_KEY", "a7".repeat(32));
       expect((await save(id)).receipt).toBe(a.receipt);
       expect(await counts()).toEqual({ briefs: 1, receipts: 1, live: 0, campaigns: 0, drafts: 1 });
+      // Private quotation review is an independent command from saving the campaign.
+      const draftTool = "prepare_quotation_draft",
+        statusTool = "list_my_quotation_drafts";
+      expect(await names()).not.toContain(draftTool);
+      vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "true");
+      const reviewer = randomUUID();
+      const q = await import("@/server/commands/quotation-draft.server");
+      const proposal = {
+        campaign_receipt: a.receipt,
+        business_unit: "fimmick",
+        currency: "HKD",
+        valid_days: 30,
+        payment_terms: "To confirm before issue",
+        exclusions: "No sending or media",
+        rights: "One webinar",
+        lines: [
+          {
+            service: "Email copy",
+            description: "One email invitation",
+            quantity: 1,
+            unit_price: 3000,
+            discount: 0,
+            reason: "Unlisted pilot price",
+          },
+          {
+            service: "WhatsApp copy",
+            description: "One WhatsApp invitation",
+            quantity: 1,
+            unit_price: 1500,
+            discount: 0,
+            reason: "Unlisted pilot price",
+          },
+          {
+            service: "Reminders",
+            description: "Draft reminders",
+            quantity: 1,
+            unit_price: 1500,
+            discount: 0,
+            reason: "Unlisted pilot price",
+          },
+        ],
+      };
+      const start = async () => {
+        const v = await rpc(person, draftTool, proposal);
+        expect(v).toMatchObject({ status: "awaiting_browser", saved: false, total: 6000 });
+        expect(v.review_url).toMatch(
+          /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/quotation-review\?id=/,
+        );
+        return new URL(v.review_url).searchParams.get("id")!;
+      };
+      const submit = (id: string) => q.reviewQuotation(actor, id, "submit");
+      const number = async () =>
+        (
+          await sql(`select
+      (select count(*)::int from sales_quotation_drafts where owner_id=$1) drafts,
+      (select count(*)::int from command_receipts where actor_id=$1 and scope='sales.quotation.draft') receipts,
+      (select count(*)::int from quotes where created_by=$1) active`)
+        ).rows[0];
+
+      try {
+        await sql(
+          "insert into profiles(id,name,email,status,role,timezone)values($1,'UAT manager',$2,'active','manager','Asia/Hong_Kong')",
+          [reviewer, reviewer + "@example.invalid"],
+        );
+        expect(await names()).toEqual(expect.arrayContaining([draftTool, statusTool]));
+        expect(await names(context(other, "sales"))).not.toContain(draftTool);
+        expect(await names(person, "personal")).not.toContain(draftTool);
+        expect(
+          await rpc(person, draftTool, { ...proposal, campaign_receipt: randomUUID() }),
+        ).toEqual({ error: true });
+        expect(await rpc(person, draftTool, { ...proposal, approve: true })).toEqual({
+          error: true,
+        });
+        expect(
+          await rpc(person, draftTool, {
+            ...proposal,
+            lines: [{ ...proposal.lines[0], reason: "" }],
+          }),
+        ).toEqual({ error: true });
+        const unassigned = await start();
+        await expect(submit(unassigned)).rejects.toThrow();
+        expect(await number()).toEqual({ drafts: 0, receipts: 0, active: 0 });
+        vi.stubEnv("CLIENTOPS_QUOTATION_REVIEWER", reviewer);
+        const pilotBrief = (await sql("select id from sales_campaign_briefs where owner_id=$1"))
+          .rows[0].id;
+        vi.stubEnv("CLIENTOPS_QUOTATION_PILOT_BRIEF", pilotBrief);
+        const cancelled = await start();
+        await q.reviewQuotation(actor, cancelled, "cancel");
+        await expect(submit(cancelled)).rejects.toThrow();
+        const superseded = await start(),
+          expired = await start();
+        await expect(submit(superseded)).rejects.toThrow();
+        await sql(
+          "update sales_quotation_reviews set expires_at=now()-interval '1 second' where id=$1",
+          [expired],
+        );
+        await expect(submit(expired)).rejects.toThrow();
+        const revise = await start();
+        const saved = await q.reviewQuotation(actor, revise, "save");
+        expect(saved.status).toBe("draft");
+        await expect(q.managerQuotation(reviewer, saved.quotationId!)).rejects.toThrow();
+        const requested = await submit(revise);
+        expect(requested.status).toBe("pending_manager");
+        expect(requested.receipt).toBe(saved.receipt);
+        const original = await q.managerQuotation(reviewer, saved.quotationId!);
+        const rejection = await q.managerQuotation(reviewer, saved.quotationId!, {
+          digest: original.digest,
+          action: "reject",
+          notes: "Revise scope",
+        });
+        expect(rejection.status).toBe("rejected");
+        expect(rejection.decisionReceipt).toBeTruthy();
+        expect((await rpc(person, statusTool, {})).items[0].notes).toBe("Revise scope");
+        const target = await start();
+        const preview = await q.reviewQuotation(actor, target);
+        expect(preview.offer?.total).toBe(6000);
+        await expect(q.reviewQuotation(other, target, "submit")).rejects.toThrow();
+        await expect(q.reviewQuotation(actor, target, "receipt")).rejects.toThrow();
+        consent.mockResolvedValueOnce("1".repeat(64));
+        await expect(submit(target)).rejects.toThrow();
+        await sql(
+          "update sales_campaign_briefs set brief=jsonb_set(brief,'{deliverables}',to_jsonb('New scope'::text)) where owner_id=$1",
+        );
+        await expect(submit(target)).rejects.toThrow();
+        await sql(
+          "update sales_campaign_briefs set brief=jsonb_set(brief,'{deliverables}',to_jsonb($2::text)) where owner_id=$1",
+          [actor, payload.deliverables],
+        );
+        expect(await number()).toEqual({ drafts: 1, receipts: 1, active: 0 });
+        const [firstQuote, secondQuote] = await Promise.all([submit(target), submit(target)]);
+        expect(firstQuote.receipt).toBeTruthy();
+        expect(firstQuote.receipt).toEqual(secondQuote.receipt);
+        expect(firstQuote.status).toBe("pending_manager");
+        const quoteId = firstQuote.quotationId!;
+        expect(await number()).toEqual({ drafts: 2, receipts: 2, active: 0 });
+        expect(await rpc(person, draftTool, proposal)).toEqual({ error: true });
+        expect(
+          (await rpc(person, statusTool, { company: "Brief Example" })).items[0],
+        ).toMatchObject({ status: "pending_manager", receipt: firstQuote.receipt, total: 6000 });
+        await expect(q.managerQuotation(actor, quoteId)).rejects.toThrow();
+        await expect(q.managerQuotation(other, quoteId)).rejects.toThrow();
+        await expect(
+          q.managerQuotation(reviewer, quoteId, undefined, randomUUID()),
+        ).rejects.toThrow();
+        const view = await q.managerQuotation(reviewer, quoteId, undefined, pilotBrief);
+        expect(view.offer.lines[0].reason).toBe("Unlisted pilot price");
+        const approve = () =>
+          q.managerQuotation(reviewer, quoteId, {
+            action: "approve",
+            digest: view.digest,
+            notes: "Approved test scope",
+          });
+        await expect(
+          q.managerQuotation(reviewer, quoteId, {
+            action: "approve",
+            digest: "a".repeat(64),
+            notes: "",
+          }),
+        ).rejects.toThrow();
+        await expect(
+          q.managerQuotation(reviewer, quoteId, {
+            action: "reject",
+            digest: view.digest,
+            notes: "",
+          }),
+        ).rejects.toThrow();
+        await sql("update profiles set status='suspended' where id=$1", [reviewer]);
+        await expect(approve()).rejects.toThrow();
+        await sql("update profiles set status='active' where id=$1", [reviewer]);
+        const [one, two] = await Promise.all([approve(), approve()]);
+        expect(one.status).toBe("approved");
+        expect(one.decisionReceipt).toBeTruthy();
+        expect(two.decisionReceipt).toBe(one.decisionReceipt);
+        await expect(
+          q.managerQuotation(reviewer, quoteId, {
+            action: "reject",
+            digest: view.digest,
+            notes: "Late rejection",
+          }),
+        ).rejects.toThrow();
+        expect((await rpc(person, statusTool, {})).items[0]).toMatchObject({
+          status: "approved",
+          decision_receipt: one.decisionReceipt,
+        });
+        expect(await number()).toEqual({ drafts: 2, receipts: 2, active: 0 });
+      } finally {
+        await sql("delete from sales_quotation_drafts where owner_id=$1");
+        await sql("delete from sales_quotation_reviews where owner_id=$1");
+        await sql(
+          "delete from command_receipts where actor_id=$1 and scope='sales.quotation.decision'",
+          [reviewer],
+        );
+        await sql(
+          "delete from command_receipts where actor_id=$1 and scope='sales.quotation.draft'",
+        );
+        await sql("delete from profiles where id=$1", [reviewer]);
+      }
       vi.stubEnv("CLIENTOPS_CAMPAIGN_BRIEFS", "false");
       await expect(save(id)).rejects.toThrow();
     } finally {
