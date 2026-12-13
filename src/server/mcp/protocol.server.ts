@@ -586,7 +586,15 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
         },
         started,
       );
-    if (id !== null && isForm && request.headers.get("accept")?.includes("text/event-stream")) {
+    const acceptsStream = request.headers.get("accept")?.includes("text/event-stream");
+    console.info(
+      !isForm
+        ? "[mcp] callback request missing negotiated form"
+        : !acceptsStream
+          ? "[mcp] callback request missing event stream"
+          : "[mcp] callback request negotiated stream",
+    );
+    if (id !== null && isForm && acceptsStream) {
       try {
         return await promptForm(context, formKey, params.arguments, id, finish);
       } catch {
@@ -600,7 +608,10 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
       "A current request and a negotiated private prompt are required.",
     );
   }
-  const server = createMcpServer(context, isForm);
+  // Grok can list tools in one session and run them in a different UI-capable session.
+  // Discovery offers only the request. The actual prompt and its reply still need the signed session.
+  const advertiseRequest = !!card && process.env.CLIENTOPS_CALLBACK_HOST_PROMPT === "true";
+  const server = createMcpServer(context, advertiseRequest);
   // The private briefing assembles six sources across a remote read-only transaction.
   // Only registered multi-source read tools get this allowance. Clients cannot set it.
   const multiSourceRead =

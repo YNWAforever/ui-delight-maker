@@ -2236,6 +2236,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           "whoami",
           "preview_consultation_callback",
           "review_consultation_callback",
+          "request_callback_confirmation",
           "callback_card_action",
         ].sort(),
       );

@@ -99,6 +99,15 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 describe("Grok callback card", () => {
+  it("offers the review request during separate tool discovery but never accepts a click from an unnegotiated session", async () => {
+    vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
+    const name = "request_callback_confirmation";
+    expect((await tools()).map((t) => t.name)).toContain(name);
+    expect((await tools("different")).map((t) => t.name)).not.toContain(name);
+    expect((await invoke(name, selection)).error).toMatchObject({ code: -32602 });
+    expect((await invoke(name, { ...selection, confirm: true })).error).toBeDefined();
+    expect(preview).not.toHaveBeenCalled();
+  });
   it("discovers the card over the existing OAuth connection and isolates the app-only round trip", async () => {
     const list = await tools();
     const review = list.find((t) => t.name === modelTool);
