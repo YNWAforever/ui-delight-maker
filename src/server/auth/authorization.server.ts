@@ -11,7 +11,7 @@ import type {
 import { requireNeonAuthSession, type AppSession } from "@/lib/auth/neon-auth.server";
 import type { Profile } from "@/lib/types";
 import { resolveOwnerProfileId, resolveOwnerProfileIds } from "@/server/auth/resource-ownership";
-import { query } from "@/server/db/neon.server";
+import { query, type Queryable } from "@/server/db/neon.server";
 
 type IdRow = { id: string };
 
@@ -54,41 +54,54 @@ function sessionForProfile(profile: Profile): AppSession {
  * `loadRequestAuthorization`; both share this body so the two entry points cannot disagree
  * about what a profile is allowed to see.
  */
-export async function loadAuthorizationForProfile(profile: Profile): Promise<RequestAuthorization> {
-  return buildAuthorization(sessionForProfile(profile));
+export async function loadAuthorizationForProfile(
+  profile: Profile,
+  db?: Queryable,
+): Promise<RequestAuthorization> {
+  return buildAuthorization(sessionForProfile(profile), db);
 }
 
-async function buildAuthorization(session: AppSession): Promise<RequestAuthorization> {
+async function buildAuthorization(
+  session: AppSession,
+  db?: Queryable,
+): Promise<RequestAuthorization> {
   const actorId = session.profile.id;
-  const [departments, teams, reports, overrideRows] = await Promise.all([
-    query<IdRow>(
-      `
+  const reads = [
+    () =>
+      query<IdRow>(
+        `
         select id
         from departments
         where status = 'active'
           and (head_profile_id = $1 or deputy_profile_id = $1)
       `,
-      [actorId],
-    ),
-    query<IdRow>(
-      `
+        [actorId],
+        db,
+      ),
+    () =>
+      query<IdRow>(
+        `
         select id
         from teams
         where status = 'active'
           and (lead_profile_id = $1 or deputy_profile_id = $1)
       `,
-      [actorId],
-    ),
-    query<IdRow>(
-      `
+        [actorId],
+        db,
+      ),
+    () =>
+      query<IdRow>(
+        `
         select id
         from profiles
         where manager_profile_id = $1
       `,
-      [actorId],
-    ),
-    query<PermissionOverrideRow>(
-      `
+        [actorId],
+        db,
+      ),
+    () =>
+      query<PermissionOverrideRow>(
+        `
         select
           profile_id, capability, effect, department_id, team_id,
           resource_type, resource_id, expires_at, revoked_at
@@ -97,9 +110,13 @@ async function buildAuthorization(session: AppSession): Promise<RequestAuthoriza
           and revoked_at is null
           and (expires_at is null or expires_at > now())
       `,
-      [actorId],
-    ),
-  ]);
+        [actorId],
+        db,
+      ),
+  ] as const;
+  const [departments, teams, reports, overrideRows] = db
+    ? ([await reads[0](), await reads[1](), await reads[2](), await reads[3]()] as const)
+    : await Promise.all([reads[0](), reads[1](), reads[2](), reads[3]()] as const);
 
   return {
     session,

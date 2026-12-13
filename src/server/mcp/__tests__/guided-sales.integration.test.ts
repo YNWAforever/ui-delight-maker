@@ -1408,6 +1408,23 @@ describe.runIf(hasDatabase)("guided sales", () => {
       );
       expect(await get()).toMatchObject([{ reason: "1 consultation request awaiting follow-up" }]);
       expect.soft(JSON.stringify(await get())).not.toMatch(/Pilot guest|@example|Launch/);
+      await conn.query("update campaign_participation set consultation=false where session_id=$1", [
+        another,
+      ]);
+      expect.soft(await get(), "newer withdrawal").toEqual([]);
+      await conn.query(
+        "update campaign_participation set consultation=true,registration='cancelled' where session_id=$1",
+        [another],
+      );
+      expect.soft(await get(), "newer cancellation").toEqual([]);
+      await conn.query(
+        "update campaign_participation set registration='registered',unresolved=true where session_id=$1",
+        [another],
+      );
+      expect.soft(await get(), "newer unresolved").toEqual([]);
+      await conn.query("update campaign_participation set unresolved=false where session_id=$1", [
+        another,
+      ]);
       const linked = randomUUID();
       await conn.query(
         "insert into leads(id,company_name,assigned_to,status) values($1,'Moved',$2,'new')",
@@ -2045,4 +2062,604 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "false");
     }
   }, 45000);
+  it("confirmed callback requires the separate grant, one current card and one transaction receipt", async () => {
+    useNativeOAuth();
+    const actor = randomUUID(),
+      other = randomUUID(),
+      campaign = randomUUID(),
+      member = randomUUID(),
+      session = randomUUID();
+    const auth = context(actor, "sales");
+    const client = "callback-client-uat";
+    vi.stubEnv("CLIENTOPS_CALLBACK_CARD", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_PILOT_OWNER", actor);
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_WRITE_CLIENT", client);
+    vi.stubEnv("CLIENTOPS_CALLBACK_REHEARSAL_CLIENT", "ab".repeat(32));
+    vi.stubEnv("CLIENTOPS_CALLBACK_CONNECT", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_REHEARSAL_KEY", "bc".repeat(32));
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "dd".repeat(32));
+    vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "card");
+    const resource = "https://clientops-uat-20260930.vercel.app/api/mcp-callbacks";
+    let active = true;
+    const grant = {
+      clientId: client,
+      owner: actor,
+      resource,
+      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      binding: "c".repeat(64),
+      check: async () => active,
+    };
+    // This combined integration matrix exercises more than 60 separate requests in a
+    // few seconds. Give it a test-only limiter. Production quotas are tested in protocol.test.
+    const { McpRateLimiter } = await import("../protocol.server");
+    const rateLimiter = new McpRateLimiter({ max: 100 });
+    let appSession = "";
+    const call = async (name: string, args: Record<string, unknown> = {}, granted = true) => {
+      const req = new Request(resource, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-grant",
+          ...(appSession ? { "mcp-session-id": appSession } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: name ? "tools/call" : "tools/list",
+          params: name ? { name, arguments: args } : {},
+        }),
+      });
+      const res = await handleMcpRequest(req, {
+        rateLimiter,
+        resolveToken: async () => null,
+        resolveOAuthToken: async () => ({
+          token: {
+            profileId: actor,
+            tokenName: "callback",
+            credential: { kind: "oauth", clientId: client },
+            scopes: ["read"],
+          },
+          authorization: auth,
+          ...(granted ? { callbackGrant: grant } : {}),
+        }),
+        recordToolCall: async (row) => {
+          receipts.push(row);
+        },
+      });
+      expect(res.status).not.toBe(429);
+      const data = await res.json();
+      return data.result ?? { isError: true };
+    };
+    const select = async () =>
+      JSON.parse(
+        (await call("preview_consultation_callback", { campaign_name: "Call test" })).content[0]
+          .text,
+      );
+    const open = async () => {
+      const selection = await select();
+      const data = { reference: selection.choices[0].reference, due_date: "2099-04-20" };
+      const review = await call("review_consultation_callback", data);
+      expect(review._meta?.callback?.mode).toBe("save");
+      const handle = review._meta.callback.handle as string;
+      expect(JSON.stringify(review.content)).not.toContain(handle);
+      return handle;
+    };
+    const click = (handle: string, action = "confirm", granted = true) =>
+      call("callback_card_action", { handle, action }, granted);
+    const sql = (s: string, values: unknown[] = []) => db().query(s, values);
+    const effects = async () =>
+      (
+        await sql(
+          "select (select count(*)::int from tasks where assigned_to=$1) tasks,(select count(*)::int from command_receipts where actor_id=$1) receipts",
+          [actor],
+        )
+      ).rows[0];
+    try {
+      for (const who of [actor, other])
+        await sql(
+          "insert into profiles(id,name,email,status,role,timezone)values($1,'Callback Sales',$2,'active','sales','Asia/Hong_Kong')",
+          [who, who + "@example.invalid"],
+        );
+      await sql("insert into campaign_pilot_access values($1,true,true,now()+interval '2 days')", [
+        actor,
+      ]);
+      await sql("insert into campaigns(id,name,type,owner)values($1,'Call test','webinar',$2)", [
+        campaign,
+        actor,
+      ]);
+      await sql(
+        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone)values($1,$2,'June session',now()-interval '3 hours',now()-interval '2 hours','Asia/Hong_Kong')",
+        [session, campaign],
+      );
+      await sql(
+        "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+        [member, campaign, actor],
+      );
+      await sql(
+        "insert into campaign_private_people(member_id,campaign_id,email,display_name)values($1,$2,'call@example.invalid','Private participant')",
+        [member, campaign],
+      );
+      await sql(
+        "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)values($1,$2,$3,'registered','attended',true)",
+        [session, campaign, member],
+      );
+      vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
+      vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "false");
+      vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
+      const host = async (body: unknown, sessionId?: string) => {
+        const req = new Request(resource, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: "Bearer test-grant",
+            ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+          },
+          body: JSON.stringify(body),
+        });
+        return handleMcpRequest(req, {
+          rateLimiter,
+          resolveToken: async () => null,
+          resolveOAuthToken: async () => ({
+            token: {
+              credential: { kind: "oauth", clientId: client },
+              profileId: actor,
+              tokenName: "callback",
+              scopes: ["read"],
+            },
+            authorization: auth,
+            callbackGrant: grant,
+          }),
+          recordToolCall: async (r) => {
+            receipts.push(r);
+          },
+        });
+      };
+      expect
+        .soft(
+          (await call("")).tools.map((t: { name: string }) => t.name),
+          "unnegotiated host",
+        )
+        .not.toContain("callback_card_action");
+      const uiInit = await host({
+        id: 12,
+        jsonrpc: "2.0",
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {
+            extensions: {
+              "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+            },
+          },
+        },
+      });
+      appSession = uiInit.headers.get("mcp-session-id") ?? "";
+      const advertised = (await call("")).tools;
+      const reviewUri = advertised.find(
+        (t: { name: string }) => t.name === "review_consultation_callback",
+      )._meta.ui.resourceUri;
+      const visible = advertised.map((t: { name: string }) => t.name);
+      expect(visible.sort()).toEqual(
+        [
+          "whoami",
+          "preview_consultation_callback",
+          "review_consultation_callback",
+          "request_callback_confirmation",
+          "callback_card_action",
+        ].sort(),
+      );
+      // A Grok card and its private click can reach different serverless workers.
+      const rehearsal = (
+        await call("review_consultation_callback", {
+          reference: (await select()).choices[0].reference,
+          due_date: "2099-04-20",
+        })
+      )._meta.callback;
+      expect(rehearsal.mode).toBe("test");
+      const reviews = async () =>
+        (
+          await sql(
+            "select state,receipt_id from callback_reviews where actor_id=$1 and mode='test' and channel='card'",
+            [actor],
+          )
+        ).rows;
+      expect(await reviews()).toEqual([{ state: "pending", receipt_id: null }]);
+      const previousSession = appSession;
+      appSession = "";
+      expect((await click(rehearsal.handle)).isError).toBe(true);
+      expect(await reviews()).toEqual([{ state: "pending", receipt_id: null }]);
+      const receiveFrame = async (expectProof = true) => {
+        const data = await host({
+          id: 20,
+          jsonrpc: "2.0",
+          method: "resources/read",
+          params: { uri: reviewUri },
+        });
+        const page = (await data.json()).result.contents[0].text as string;
+        const marker = page.match(/<meta name="callback-frame" content="([a-f0-9.]+)">/)?.[1];
+        if (expectProof) expect(marker).toBeTruthy();
+        else expect.soft(marker).toBeUndefined();
+        return marker!;
+      };
+      const pressViaFrame = (handle: string, frame: string) =>
+        call("callback_card_action", { handle, action: "confirm", frame });
+      const testProof = await receiveFrame();
+      expect(JSON.stringify(rehearsal)).not.toContain(testProof);
+      expect((await pressViaFrame(rehearsal.handle, testProof + "a")).isError).toBe(true);
+      const priorGrant = grant.binding;
+      grant.binding = "d".repeat(64);
+      expect((await pressViaFrame(rehearsal.handle, testProof)).isError).toBe(true);
+      grant.binding = priorGrant;
+      expect(await reviews()).toEqual([{ state: "pending", receipt_id: null }]);
+      vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "false");
+      await receiveFrame(false);
+      expect.soft((await pressViaFrame(rehearsal.handle, testProof)).isError).toBe(true);
+      vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
+      const confirmedViaFrame = await pressViaFrame(rehearsal.handle, testProof);
+      expect(confirmedViaFrame.isError).not.toBe(true);
+      expect(JSON.parse(confirmedViaFrame.content[0].text)).toMatchObject({
+        saved: false,
+        status: "tested",
+      });
+      expect((await pressViaFrame(rehearsal.handle, testProof)).isError).toBe(true);
+      expect(JSON.stringify(receipts)).not.toContain(testProof);
+      expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      const followUp = (
+        await call("review_consultation_callback", {
+          reference: (await select()).choices[0].reference,
+          due_date: "2099-04-20",
+        })
+      )._meta.callback;
+      const nextUi = await host({
+        id: 13,
+        jsonrpc: "2.0",
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {
+            extensions: {
+              "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+            },
+          },
+        },
+      });
+      appSession = nextUi.headers.get("mcp-session-id") ?? "";
+      expect(appSession).not.toEqual(previousSession);
+      const tested = await click(followUp.handle);
+      expect(JSON.parse(tested.content[0].text)).toMatchObject({ status: "tested", saved: false });
+      expect(await reviews()).toEqual([
+        { state: "tested", receipt_id: null },
+        { state: "tested", receipt_id: null },
+      ]);
+      expect((await click(followUp.handle)).isError).toBe(true);
+      expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      const webReview = await call("review_consultation_callback", {
+        reference: (await select()).choices[0].reference,
+        due_date: "2099-04-21",
+      });
+      const webLink = JSON.parse(webReview.content[0].text).review_url;
+      expect(webLink).toMatch(
+        /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/callback-review\?id=[a-f0-9-]{36}$/,
+      );
+      expect(webLink).not.toContain(webReview._meta.callback.handle);
+      const { browserReview } = await import("@/server/commands/callback-review.server");
+      const id = new URL(webLink).searchParams.get("id")!;
+      const linkReview = (owner = actor, decision?: "confirm" | "cancel") =>
+        browserReview(owner, id, decision);
+      const grants = await import("../callback-oauth.server");
+      const grantCheck = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
+      try {
+        expect((await linkReview()).fields?.due_date).toEqual("2099-04-21");
+        await expect(linkReview(other)).rejects.toThrow();
+        const permissions = await import("@/server/native-ops/workforce.server");
+        const disabled = vi.spyOn(permissions, "canUseWorkforce").mockReturnValue(false);
+        try {
+          await expect(linkReview(actor, "confirm")).rejects.toThrow();
+        } finally {
+          disabled.mockRestore();
+        }
+        grantCheck.mockResolvedValueOnce(null);
+        await expect(linkReview(actor, "confirm")).rejects.toThrow();
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+        await expect(linkReview(actor, "confirm")).rejects.toThrow();
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
+        const pair = await Promise.allSettled([
+          linkReview(actor, "confirm"),
+          linkReview(actor, "confirm"),
+        ]);
+        expect(pair.filter((v) => v.status === "fulfilled")).toHaveLength(1);
+        await expect(linkReview()).rejects.toThrow();
+        expect((await click(webReview._meta.callback.handle)).isError).toBe(true);
+        expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      } finally {
+        grantCheck.mockRestore();
+      }
+      const init = await host({
+        id: 1,
+        jsonrpc: "2.0",
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: { elicitation: { form: {} } } },
+      });
+      const sessionId = init.headers.get("mcp-session-id");
+      expect(sessionId).toBeTruthy();
+      const runForm = async (cancel = false, requestId = cancel ? 3 : 2) => {
+        const reference = (await select()).choices[0].reference;
+        const req = await host(
+          {
+            id: requestId,
+            jsonrpc: "2.0",
+            method: "tools/call",
+            params: {
+              name: "request_callback_confirmation",
+              arguments: { reference, due_date: "2099-04-20" },
+            },
+          },
+          sessionId!,
+        );
+        expect(req.headers.get("content-type")).toContain("text/event-stream");
+        const stream = req.body!.getReader();
+        const read = async () => {
+          for (;;) {
+            const r = await stream.read();
+            if (r.done) throw Error("no result");
+            const line = new TextDecoder()
+              .decode(r.value)
+              .split("\n")
+              .find((l) => l.startsWith("data:"));
+            if (line) return JSON.parse(line.slice(5));
+          }
+        };
+        const event = await read();
+        expect(event.method).toBe("elicitation/create");
+        expect(event.params.message).toContain("2099-04-20");
+        expect(JSON.stringify(event.params)).not.toContain("Private participant");
+        const reply = {
+          jsonrpc: "2.0",
+          id: event.id,
+          result: { action: "accept", content: { choice: "Confirm" } },
+        };
+        expect((await host(reply, sessionId + "bad")).status).not.toBe(202);
+        if (cancel) {
+          expect(
+            (
+              await host(
+                { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 3 } },
+                sessionId!,
+              )
+            ).status,
+          ).toBe(202);
+          expect.soft((await host(reply, sessionId!)).status, "late approval").not.toBe(202);
+        } else expect((await host(reply, sessionId!)).status).toBe(202);
+        const final = await read();
+        expect(final.id).toBe(requestId);
+        expect(JSON.stringify(receipts)).not.toContain(event.id);
+        return JSON.parse(final.result.content[0].text);
+      };
+      expect(await runForm()).toMatchObject({ status: "tested", saved: false });
+      expect
+        .soft(await runForm(true), "cancelled stream")
+        .toMatchObject({ status: "cancelled", saved: false });
+      expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+      vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "card");
+      const cancelled = await open();
+      expect(JSON.parse((await click(cancelled, "cancel")).content[0].text)).toMatchObject({
+        status: "cancelled",
+        saved: false,
+      });
+      expect((await click(cancelled)).isError).toBe(true);
+      const edited = await open();
+      await click(edited, "edit");
+      expect((await click(edited)).isError).toBe(true);
+      const old = await open(),
+        newer = await open();
+      expect((await click(old)).isError).toBe(true);
+      expect((await click(newer, "confirm", false)).isError).toBe(true);
+      await sql(
+        "update callback_reviews set expires_at=now()-interval '1 second' where actor_id=$1",
+        [actor],
+      );
+      expect((await click(newer)).isError).toBe(true);
+      const changed = await open();
+      await sql(
+        "update campaign_participation set evidence_version=evidence_version+1 where member_id=$1",
+        [member],
+      );
+      expect((await click(changed)).isError).toBe(true);
+      const moved = await open();
+      await sql("update campaign_members set follow_up_owner=$1 where id=$2", [other, member]);
+      expect((await click(moved)).isError).toBe(true);
+      await sql("update campaign_members set follow_up_owner=$1 where id=$2", [actor, member]);
+      const revoked = await open();
+      active = false;
+      expect((await click(revoked)).isError).toBe(true);
+      active = true;
+      expect
+        .soft((await click(revoked)).isError, "restored grant must require a fresh preview")
+        .toBe(true);
+      expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      const paused = await open();
+      vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
+      expect((await click(paused)).isError).toBe(true);
+      vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+      const valid = await open();
+      const verifiedAppSession = appSession;
+      appSession = "";
+      expect((await click(valid)).isError).toBe(true);
+      expect((await pressViaFrame(valid, testProof)).isError).toBe(true);
+      await receiveFrame(false);
+      const unsupported = await call("review_consultation_callback", {
+        reference: (await select()).choices[0].reference,
+        due_date: "2099-04-22",
+      });
+      expect(unsupported._meta?.callback?.mode).not.toBe("save");
+      expect(await effects()).toEqual({ tasks: 0, receipts: 0 });
+      appSession = verifiedAppSession;
+      const result = await Promise.all([click(valid), click(valid)]);
+      for (const r of result) expect(r.isError).not.toBe(true);
+      const [first, retry] = result.map((r) => JSON.parse(r.content[0].text));
+      expect(first).toMatchObject({ status: "saved", saved: true, receipt: expect.any(String) });
+      expect(first).toEqual(retry);
+      expect(await effects()).toEqual({ tasks: 1, receipts: 1 });
+      expect(
+        (
+          await sql("select title,due_date::text as due,priority from tasks where assigned_to=$1", [
+            actor,
+          ])
+        ).rows,
+      ).toEqual([{ title: "Consultation · June session", due: "2099-04-20", priority: "medium" }]);
+      expect(JSON.stringify(receipts)).not.toContain(valid);
+      expect((await select()).status).toBe("unavailable");
+      active = false;
+      expect((await click(valid)).isError).toBe(true);
+      active = true;
+      // A second isolated member proves the negotiated form can save via its own channel.
+      const second = randomUUID();
+      try {
+        await sql(
+          "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+          [second, campaign, actor],
+        );
+        await sql(
+          "insert into campaign_private_people(member_id,campaign_id,email,display_name)values($1,$2,'form@example.invalid','Form participant')",
+          [second, campaign],
+        );
+        await sql(
+          "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)values($1,$2,$3,'registered','attended',true)",
+          [session, campaign, second],
+        );
+        vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "form");
+        expect(await runForm(false, 4)).toMatchObject({
+          status: "saved",
+          saved: true,
+          receipt: expect.any(String),
+        });
+        expect(await effects()).toEqual({ tasks: 2, receipts: 2 });
+      } finally {
+        await sql("delete from campaign_members where id=$1", [second]);
+      }
+      // Browser signing is separate from both the rehearsal and in-chat channels.
+      const third = randomUUID();
+      const consentMock = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
+      try {
+        await sql(
+          "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+          [third, campaign, actor],
+        );
+        await sql(
+          "insert into campaign_private_people(member_id,campaign_id,email,display_name)values($1,$2,'browser@example.invalid','Browser participant')",
+          [third, campaign],
+        );
+        await sql(
+          "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)values($1,$2,$3,'registered','attended',true)",
+          [session, campaign, third],
+        );
+        vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "browser");
+        const newLink = async () => {
+          const data = await call("review_consultation_callback", {
+            reference: (await select()).choices[0].reference,
+            due_date: "2099-04-21",
+          });
+          const message = JSON.parse(data.content[0].text);
+          expect(message).toMatchObject({
+            status: "awaiting_browser",
+            saved: false,
+            review_url: expect.stringMatching(
+              /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/callback-review\?id=/,
+            ),
+          });
+          expect(data._meta?.callback).toBeUndefined();
+          expect(JSON.stringify(data)).not.toContain("Browser participant");
+          return new URL(message.review_url).searchParams.get("id")!;
+        };
+        const browser = await import("@/server/commands/callback-review.server");
+        const use = (id: string, action?: "create" | "cancel") =>
+          browser.browserReview(actor, id, action);
+        const revoked = await newLink();
+        await expect(use(id, "create")).rejects.toThrow();
+        await expect(browser.browserReview(other, revoked, "create")).rejects.toThrow();
+        consentMock.mockResolvedValueOnce(null);
+        await expect(use(revoked, "create")).rejects.toThrow();
+        expect((await click(revoked)).isError).toBe(true);
+        const cancelled = await newLink();
+        await expect(use(revoked, "create")).rejects.toThrow();
+        await use(cancelled, "cancel");
+        await expect(use(cancelled, "create")).rejects.toThrow();
+        const expired = await newLink();
+        await sql("update callback_reviews set expires_at=now()-interval '1 second' where id=$1", [
+          expired,
+        ]);
+        await expect(use(expired, "create")).rejects.toThrow();
+        appSession = "";
+        const target = await newLink();
+        await expect(browser.browserReview(actor, target, "receipt")).rejects.toThrow();
+        expect((await use(target)).fields?.due_date).toBe("2099-04-21");
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "ce".repeat(32));
+        await expect(use(target, "create")).rejects.toThrow();
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "dd".repeat(32));
+        await expect(browser.browserReview(actor, target, "confirm")).rejects.toThrow();
+        expect(await effects()).toEqual({ tasks: 2, receipts: 2 });
+        const [created, duplicate] = await Promise.all([
+          use(target, "create"),
+          use(target, "create"),
+        ]);
+        expect(created.receipt).toEqual(expect.any(String));
+        expect(duplicate.receipt).toEqual(created.receipt);
+        expect((await use(target)).receipt).toBe(created.receipt);
+        expect(await effects()).toEqual({ tasks: 3, receipts: 3 });
+        const evidence = await sql(
+          `select r.state,c.result->>'created' as created from callback_reviews r join command_receipts c on c.id=r.receipt_id and c.idempotency_key=r.id::text and c.actor_id=r.actor_id where r.id=$1 and c.scope='campaign.selected.callbacks'`,
+          [target],
+        );
+        expect(evidence.rows).toEqual([{ state: "saved", created: "1" }]);
+        // Once committed, the actor can still read the same receipt after the
+        // pending approval deadline and deployment key have both changed.
+        await sql("update callback_reviews set expires_at=now()-interval '1 second' where id=$1", [
+          target,
+        ]);
+        expect((await use(target)).receipt).toBe(created.receipt);
+        expect((await use(target, "create")).receipt).toBe(created.receipt);
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "ce".repeat(32));
+        expect((await use(target)).receipt).toBe(created.receipt);
+        expect((await use(target, "create")).receipt).toBe(created.receipt);
+        expect((await browser.browserReview(actor, target, "receipt")).receipt).toBe(
+          created.receipt,
+        );
+        await expect(browser.browserReview(other, target, "receipt")).rejects.toThrow();
+        consentMock.mockResolvedValueOnce("b".repeat(64));
+        await expect(use(target, "create")).rejects.toThrow();
+        consentMock.mockResolvedValueOnce(null);
+        await expect(use(target)).rejects.toThrow();
+        await sql("update campaign_members set follow_up_owner=$2 where id=$1", [third, other]);
+        await expect(use(target)).rejects.toThrow();
+        await sql("update campaign_members set follow_up_owner=$2 where id=$1", [third, actor]);
+        await sql("update command_receipts set idempotency_key='mismatch' where id=$1", [
+          created.receipt,
+        ]);
+        await expect(use(target)).rejects.toThrow();
+        expect(await effects()).toEqual({ tasks: 3, receipts: 3 });
+      } finally {
+        consentMock.mockRestore();
+        await sql("delete from campaign_members where id=$1", [third]);
+      }
+    } finally {
+      if ((await sql("select to_regclass('callback_reviews') as exists")).rows[0].exists)
+        await sql("delete from callback_reviews where actor_id=$1", [actor]);
+      await sql("delete from command_receipts where actor_id=$1", [actor]);
+      await sql("delete from tasks where assigned_to=$1", [actor]);
+      await sql("delete from campaign_members where id=$1", [member]);
+      await sql("delete from campaigns where id=$1", [campaign]);
+      await sql("delete from profiles where id=$1 or id=$2", [actor, other]);
+      for (const key of [
+        "CALLBACK_CARD",
+        "CALLBACK_PREVIEW",
+        "CALLBACK_SAVES",
+        "CALLBACK_CLICK_VERIFIED",
+      ])
+        vi.stubEnv("CLIENTOPS_" + key, "false");
+    }
+  }, 60000);
 });

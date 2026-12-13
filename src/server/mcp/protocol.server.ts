@@ -1,3 +1,15 @@
+import { browserSaveKey } from "./callback-browser-mode.server";
+import {
+  formSession,
+  callbackSessionKind,
+  validFormSession,
+  formTool,
+  formSelection,
+  answerForm,
+  cancelForm,
+  promptForm,
+} from "./callback-elicitation.server";
+import { canSave } from "./callback-oauth.server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AnySchema } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import type { JSONRPCMessage, RequestId } from "@modelcontextprotocol/sdk/types.js";
@@ -25,6 +37,15 @@ import {
 } from "@/lib/mcp/tools.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { McpRequestTransport } from "./transport.server";
+import {
+  registerCallbackCard,
+  cardMode,
+  cardResource,
+  verifiedTestFrame,
+  callbackDescriptor,
+  openCard,
+  useCard,
+} from "./callback-card.server";
 
 /** Implementation-defined JSON-RPC server error used for auth and rate-limit failures. */
 const SERVER_ERROR_CODE = -32000;
@@ -56,6 +77,7 @@ export const MCP_RATE_LIMIT_WINDOW_MS = 60_000;
 /** Resolved bearer token plus the same authorization context the BFF builds for its profile. */
 export type McpTokenContext = {
   token: McpTokenResolution;
+  callbackGrant?: import("./callback-oauth.server").CallbackGrant;
   authorization: RequestAuthorization;
 };
 
@@ -228,13 +250,22 @@ export function negotiateMcpProtocolVersion(requested: string): McpProtocolVersi
  * Each HTTP request gets a fresh server: the endpoint is stateless, so there is no initialize
  * handshake state to carry between POSTs and no session to leak across tokens.
  */
-export function createMcpServer(context: McpToolContext): McpServer {
+export function createMcpServer(
+  context: McpToolContext,
+  allowForm = false,
+  testFrame = false,
+): McpServer {
   const server = new McpServer(
     { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
     { instructions: MCP_SERVER_INSTRUCTIONS },
   );
 
   for (const tool of mcpToolsForContext(context)) {
+    if (
+      context.callbackGrant &&
+      !["whoami", "preview_consultation_callback"].includes(tool.definition.name)
+    )
+      continue;
     server.registerTool(
       tool.definition.name,
       {
@@ -265,6 +296,27 @@ export function createMcpServer(context: McpToolContext): McpServer {
     );
   }
 
+  if (allowForm)
+    server.registerTool(
+      formTool,
+      {
+        title: "Ask the salesperson to confirm a callback",
+        description: canSave(context, "form")
+          ? "Show a private Grok approval prompt for one eligible consultation. Only the person can confirm. Wait for a verified receipt."
+          : "Ask the person to test a private Grok approval prompt without saving a task. Use the current request reference and an explicit due date.",
+        inputSchema: formSelection,
+        annotations: {
+          readOnlyHint: !canSave(context, "form"),
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      async () => ({
+        content: [{ type: "text" as const, text: "Requires a negotiated Streamable HTTP form." }],
+        isError: true,
+      }),
+    );
+  registerCallbackCard(server, context, testFrame);
   return server;
 }
 
@@ -275,17 +327,24 @@ function readBearerToken(request: Request): string | null {
   return match?.[1] ?? null;
 }
 
-function handleInitialize(id: RequestId | null, params: unknown): Response {
+function handleInitialize(
+  id: RequestId | null,
+  params: unknown,
+  card = false,
+  dedicated = false,
+): Response {
   if (!isRecord(params) || typeof params.protocolVersion !== "string") {
     return rpcError(id, MCP_JSON_RPC_ERRORS.invalidParams, "Invalid params");
   }
   return rpcResult(id, {
     protocolVersion: negotiateMcpProtocolVersion(params.protocolVersion),
-    capabilities: { tools: {} },
+    capabilities: { tools: {}, ...(card ? { resources: {} } : {}) },
     serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
     // Optional per the MCP spec; without it clients never see the server guidance, because this
     // handler (not the SDK server) owns the initialize reply.
-    instructions: MCP_SERVER_INSTRUCTIONS,
+    instructions: dedicated
+      ? "Private consultation callback only. A chat message never authorizes a task. Wait for a verified receipt."
+      : MCP_SERVER_INSTRUCTIONS,
   });
 }
 
@@ -300,8 +359,12 @@ async function recordToolCall(
   // Arguments live only long enough to be digested; the canary in the protocol tests proves the
   // raw values never reach the audit record or the trace writer.
   const args = isRecord(params) && "arguments" in params ? params.arguments : undefined;
-  const digest = toolArgumentDigest("mcp", tool, args);
-  const known = availableMcpTools().some((entry) => entry.definition.name === tool);
+  const digest = toolArgumentDigest("mcp", tool, tool === useCard ? {} : args);
+  const known =
+    tool === formTool ||
+    tool === useCard ||
+    tool === openCard ||
+    availableMcpTools().some((entry) => entry.definition.name === tool);
   let errorCode: McpErrorCode | null = null;
   if (!known) errorCode = MCP_ERROR_CODES.invalidInput;
   else if (!response) errorCode = MCP_ERROR_CODES.internal;
@@ -429,33 +492,6 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
       400,
     );
   }
-  if (!isRecord(body) || body.jsonrpc !== "2.0" || typeof body.method !== "string") {
-    return rpcError(null, MCP_JSON_RPC_ERRORS.invalidRequest, "Invalid request", 400);
-  }
-
-  const method = body.method;
-  const id =
-    typeof body.id === "string" || typeof body.id === "number" ? (body.id as RequestId) : null;
-  const params = body.params;
-
-  // 2025-06-18 clients repeat the negotiated version in a header; reject an unsupported value
-  // rather than silently serving a different revision. `initialize` itself negotiates below.
-  const protocolHeader = request.headers.get("mcp-protocol-version");
-  if (protocolHeader && !MCP_PROTOCOL_VERSIONS.includes(protocolHeader as McpProtocolVersion)) {
-    return rpcError(null, MCP_JSON_RPC_ERRORS.invalidRequest, "Unsupported protocol version", 400);
-  }
-
-  if (method === "initialize") return handleInitialize(id, params);
-  if (method === "ping") return rpcResult(id, {});
-  if (method.startsWith("notifications/")) {
-    // Stateless: the initialized notification has no state to record, and nothing else here
-    // subscribes to client notifications.
-    return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
-  }
-  if (method !== "tools/list" && method !== "tools/call") {
-    return rpcError(id, MCP_JSON_RPC_ERRORS.methodNotFound, "Method not found");
-  }
-
   const context: McpToolContext = {
     authorization: tokenContext.authorization,
     session: tokenContext.authorization.session,
@@ -466,21 +502,155 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
         ? rawToken.slice(0, MCP_TOKEN_PREFIX_DISPLAY_LENGTH)
         : undefined,
     scopes: tokenContext.token.scopes,
+    callbackGrant: tokenContext.callbackGrant,
   };
+  context.callbackUiVerified = validFormSession(
+    context,
+    request.headers.get("mcp-session-id"),
+    "app",
+  );
+  const card = cardMode(context);
+  if (context.callbackGrant && !card) return unauthorized("Callback authorization unavailable");
+  const formKey = request.headers.get("mcp-session-id");
+  const isForm = !!card && validFormSession(context, formKey);
+  if (
+    isRecord(body) &&
+    body.jsonrpc === "2.0" &&
+    !("method" in body) &&
+    "result" in body &&
+    isForm
+  ) {
+    return answerForm(context, formKey, body);
+  }
+  if (!isRecord(body) || body.jsonrpc !== "2.0" || typeof body.method !== "string") {
+    return rpcError(null, MCP_JSON_RPC_ERRORS.invalidRequest, "Invalid request", 400);
+  }
 
-  const server = createMcpServer(context);
+  const method = body.method;
+  const id =
+    typeof body.id === "string" || typeof body.id === "number" ? (body.id as RequestId) : null;
+  const params = body.params;
+  const testFrame = method === "tools/call" && verifiedTestFrame(context, params);
+  if (context.callbackGrant && method === "tools/call" && isRecord(params)) {
+    const step =
+      params.name === openCard
+        ? "review"
+        : params.name === useCard
+          ? "click"
+          : params.name === formTool
+            ? "prompt"
+            : null;
+    if (step) {
+      const frame = testFrame ? " authenticated no-save frame" : "";
+      console.info(
+        `[mcp] callback ${step} session=${callbackSessionKind(context, formKey)}${frame}`,
+      );
+    }
+  }
+
+  // 2025-06-18 clients repeat the negotiated version in a header; reject an unsupported value
+  // rather than silently serving a different revision. `initialize` itself negotiates below.
+  const protocolHeader = request.headers.get("mcp-protocol-version");
+  if (protocolHeader && !MCP_PROTOCOL_VERSIONS.includes(protocolHeader as McpProtocolVersion)) {
+    return rpcError(null, MCP_JSON_RPC_ERRORS.invalidRequest, "Unsupported protocol version", 400);
+  }
+
+  if (method === "initialize") {
+    const init = handleInitialize(id, params, !!card, !!context.callbackGrant);
+    if (card) {
+      const key = formSession(context, params);
+      if (key) init.headers.set("Mcp-Session-Id", key);
+      console.info(`[mcp] callback initialize session=${callbackSessionKind(context, key)}`);
+    }
+    return init;
+  }
+  if (method === "resources/read" && card) {
+    const resource = cardResource(params, context);
+    if (resource)
+      console.info(`[mcp] callback document session=${callbackSessionKind(context, formKey)}`);
+    return resource
+      ? rpcResult(id, resource)
+      : rpcError(id, MCP_JSON_RPC_ERRORS.invalidParams, "Resource unavailable");
+  }
+  if (method === "resources/list" && card)
+    return rpcResult(id, { resources: [callbackDescriptor] });
+  if (method === "ping") return rpcResult(id, {});
+  if (method.startsWith("notifications/")) {
+    if (method === "notifications/cancelled" && isForm) await cancelForm(context, formKey, params);
+    // Other notifications require only an acknowledgement.
+    return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
+  }
+  if (method !== "tools/list" && method !== "tools/call") {
+    return rpcError(id, MCP_JSON_RPC_ERRORS.methodNotFound, "Method not found");
+  }
+
+  // Tool arguments can ask for review. Only the matching host response can complete one.
+  const browserOnly = !!context.callbackGrant && !!browserSaveKey();
+  if (
+    card &&
+    !browserOnly &&
+    method === "tools/call" &&
+    isRecord(params) &&
+    params.name === formTool
+  ) {
+    const started = Date.now();
+    const finish = async (value: object, failed: boolean) =>
+      recordToolCall(
+        deps,
+        tokenContext.token,
+        params,
+        {
+          jsonrpc: "2.0",
+          id: id ?? 0,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(value) }],
+            ...(failed ? { isError: true } : {}),
+          },
+        },
+        started,
+      );
+    const acceptsStream = request.headers.get("accept")?.includes("text/event-stream");
+    if (id !== null && isForm && acceptsStream) {
+      try {
+        return await promptForm(context, formKey, params.arguments, id, finish);
+      } catch {
+        /* safely withhold invalid or stale previews */
+      }
+    }
+    const error = {
+      code: MCP_JSON_RPC_ERRORS.invalidParams,
+      message:
+        !isForm || !acceptsStream
+          ? "No task was created. This chat did not open a private form. Do not retry automatically or accept approval in chat. Review the request in Campaigns under Consultation requests."
+          : "Could not verify the request. Check the task list before starting a new preview.",
+    };
+    await recordToolCall(
+      deps,
+      tokenContext.token,
+      params,
+      { jsonrpc: "2.0", id: id ?? 0, error },
+      started,
+    );
+    return rpcError(id, error.code, error.message);
+  }
+  // Grok can list tools in one session and run them in a different UI-capable session.
+  // Discovery offers only the request. The actual prompt and its reply still need the signed session.
+  const advertiseRequest =
+    !!card && !browserOnly && process.env.CLIENTOPS_CALLBACK_HOST_PROMPT === "true";
+  const server = createMcpServer(context, advertiseRequest, testFrame);
   // The private briefing assembles six sources across a remote read-only transaction.
   // Only registered multi-source read tools get this allowance. Clients cannot set it.
   const multiSourceRead =
     method === "tools/call" &&
     isRecord(params) &&
-    mcpToolsForContext(context).some(
-      (tool) =>
-        (tool.oauthReadOnly === "briefing" ||
-          tool.oauthReadOnly === "client360" ||
-          tool.oauthReadOnly === "callback") &&
-        tool.definition.name === params.name,
-    );
+    ((card && (params.name === openCard || params.name === useCard)) ||
+      mcpToolsForContext(context).some(
+        (tool) =>
+          (tool.oauthReadOnly === "briefing" ||
+            tool.oauthReadOnly === "client360" ||
+            tool.oauthReadOnly === "callback") &&
+          tool.definition.name === params.name,
+      ));
   const transport = new McpRequestTransport(multiSourceRead ? 20_000 : undefined);
   const startedAt = Date.now();
   let response: JSONRPCMessage | null = null;

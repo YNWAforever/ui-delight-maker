@@ -29,6 +29,8 @@ export type OAuthClaims = {
 export type OAuthVerifierConfig = {
   issuer: string;
   resource: string;
+  /** No second application resource. OpenID tokens may also designate the issuer's UserInfo endpoint. */
+  exclusiveAudience?: boolean;
   jwksUrl?: string;
   fetchJson?: (url: string) => Promise<unknown>;
   now?: () => number;
@@ -148,7 +150,26 @@ export function createOAuthAccessTokenVerifier(config: OAuthVerifierConfig) {
     const payload = parseJsonObject(decodeSegment(encodedPayload));
     if (!payload) throw new OAuthTokenError("invalid_token", "Malformed claims");
     if (payload.iss !== issuer) throw new OAuthTokenError("invalid_token", "Issuer is not trusted");
-    if (!audienceIncludes(payload.aud, resource)) {
+    const scopes =
+      typeof payload.scope === "string"
+        ? payload.scope
+            .split(" ")
+            .map((scope) => scope.trim())
+            .filter(Boolean)
+        : [];
+    const aud = payload.aud;
+    // Better Auth includes the issuer's UserInfo endpoint in an OpenID access token.
+    // Require the exact application audience even when this one companion is present.
+    const withUserInfo =
+      Array.isArray(aud) &&
+      aud.length === 2 &&
+      scopes.includes("openid") &&
+      aud.includes(issuer + "/oauth2/userinfo") &&
+      resource !== issuer + "/oauth2/userinfo";
+    if (
+      !audienceIncludes(aud, resource) ||
+      (config.exclusiveAudience && Array.isArray(aud) && aud.length !== 1 && !withUserInfo)
+    ) {
       throw new OAuthTokenError("invalid_token", "Token is not for this resource");
     }
     if (typeof payload.exp !== "number") {
@@ -164,13 +185,7 @@ export function createOAuthAccessTokenVerifier(config: OAuthVerifierConfig) {
     return {
       profileId,
       clientId: typeof payload.client_id === "string" ? payload.client_id : null,
-      scopes:
-        typeof payload.scope === "string"
-          ? payload.scope
-              .split(" ")
-              .map((scope) => scope.trim())
-              .filter(Boolean)
-          : [],
+      scopes,
       expiresAt: payload.exp,
     };
   }

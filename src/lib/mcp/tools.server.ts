@@ -75,6 +75,8 @@ const idSchema = z.string().uuid();
 
 /** Everything the protocol layer knows about the caller of one tools/call. */
 export type McpToolContext = {
+  callbackUiVerified?: boolean;
+  callbackGrant?: import("@/server/mcp/callback-oauth.server").CallbackGrant;
   authorization: RequestAuthorization;
   session: AppSession;
   credential: McpCredential;
@@ -306,6 +308,7 @@ const whoamiTool: McpTool = {
         name: context.tokenName,
         prefix: context.tokenPrefix ?? null,
         scopes: context.scopes,
+        ...(context.callbackGrant ? { permission: "callbacks.create_own_from_card" } : {}),
       },
     };
   },

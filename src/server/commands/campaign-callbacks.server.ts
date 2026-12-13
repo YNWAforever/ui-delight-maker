@@ -69,34 +69,72 @@ export async function saveCallbacks(
   return transaction(async (db) => {
     const batch = await candidates(ctx, input.sessionId, db);
     if (batch.campaignId !== input.campaignId) return unavailable();
-    const receipt = await claimCommandReceipt<{ created: number; skipped: number }>(db, {
-      scope: "campaign.selected.callbacks",
-      actorId: input.ownerId,
-      idempotencyKey: input.receiptId,
-      payload: input,
-    });
-    if (receipt.kind === "replay") return receipt.result;
-    if (batch.version !== input.version) throw new Error("Refresh the consultation list first");
-    for (const id of input.memberIds) {
-      const row = batch.items.find((r) => r.id === id);
-      if (!row) return unavailable();
-      await createTask(
-        {
-          title: ("Consultation · " + batch.title).slice(0, 160),
-          description: row.label + "\nCampaign member: " + id,
-          assigned_to: input.ownerId,
-          due_date: input.dueDate,
-          priority: "medium",
-        },
-        db,
-      );
-      await db.query(
-        "update campaign_members set follow_up_owner=$2,follow_up_status='task_created' where id=$1",
-        [id, input.ownerId],
-      );
-    }
-    const result = { created: input.memberIds.length, skipped: 0 };
-    await completeCommandReceipt(db, receipt.id, result);
-    return result;
+    return applyCallbacks(db, batch, input);
   });
+}
+export async function saveOneCallback(
+  ctx: RequestAuthorization,
+  db: Queryable,
+  request: {
+    campaignId: string;
+    sessionId: string;
+    memberId: string;
+    dueDate: string;
+    receiptId: string;
+  },
+) {
+  const batch = await candidates(ctx, request.sessionId, db);
+  if (batch.campaignId !== request.campaignId) return unavailable();
+  const input = callbackRequest.parse({
+    campaignId: request.campaignId,
+    sessionId: request.sessionId,
+    receiptId: request.receiptId,
+    ownerId: ctx.actor.profileId,
+    version: batch.version,
+    dueDate: request.dueDate,
+    memberIds: [request.memberId],
+  });
+  const result = await applyCallbacks(db, batch, input);
+  if (result.created !== 1) return unavailable();
+  const receipt = await db.query<{ id: string }>(
+    "select id from command_receipts where scope='campaign.selected.callbacks' and actor_id=$1 and idempotency_key=$2 and result is not null",
+    [ctx.actor.profileId, request.receiptId],
+  );
+  if (!receipt.rows[0]) return unavailable();
+  return receipt.rows[0].id;
+}
+async function applyCallbacks(
+  db: Queryable,
+  batch: Awaited<ReturnType<typeof candidates>>,
+  input: z.infer<typeof callbackRequest>,
+) {
+  const receipt = await claimCommandReceipt<{ created: number; skipped: number }>(db, {
+    scope: "campaign.selected.callbacks",
+    actorId: input.ownerId,
+    idempotencyKey: input.receiptId,
+    payload: input,
+  });
+  if (receipt.kind === "replay") return receipt.result;
+  if (batch.version !== input.version) throw new Error("Refresh the consultation list first");
+  for (const id of input.memberIds) {
+    const row = batch.items.find((r) => r.id === id);
+    if (!row) return unavailable();
+    await createTask(
+      {
+        title: ("Consultation · " + batch.title).slice(0, 160),
+        description: row.label + "\nCampaign member: " + id,
+        assigned_to: input.ownerId,
+        due_date: input.dueDate,
+        priority: "medium",
+      },
+      db,
+    );
+    await db.query(
+      "update campaign_members set follow_up_owner=$2,follow_up_status='task_created' where id=$1",
+      [id, input.ownerId],
+    );
+  }
+  const result = { created: input.memberIds.length, skipped: 0 };
+  await completeCommandReceipt(db, receipt.id, result);
+  return result;
 }
