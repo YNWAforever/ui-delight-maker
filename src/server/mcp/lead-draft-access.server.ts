@@ -80,11 +80,13 @@ export function leadReader(ctx: McpToolContext) {
 }
 // The reader has no lead save action. Revalidate its original consent inside
 // every review transaction, including requests made from the browser.
+// Dynamic registration refreshes can change oauthClient.updatedAt. Bind to
+// the registration, its security settings, the grant version and the resource.
 export async function leadConsent(owner: string, db: Queryable) {
   const c = leadConfig();
   if (!c || owner !== c.owner) return denied();
   const row = await queryOne<{ binding: string }>(
-    `select jsonb_build_array(g.id,g."updatedAt",a.id,a."updatedAt",r.id,r."updatedAt")::text as binding
+    `select jsonb_build_array('sales-review-v2',g.id,g."updatedAt",g.resources,g.scopes,a.id,a."clientId",a."clientDiscoveryId",a."redirectUris",a."tokenEndpointAuthMethod",a."requirePKCE",a."grantTypes",a.scopes,r.id,r."updatedAt")::text as binding
  from neon_auth."oauthConsent" g
  join neon_auth."oauthClient" a on a."clientId"=g."clientId"
  join neon_auth."oauthResource" r on r.identifier=$3

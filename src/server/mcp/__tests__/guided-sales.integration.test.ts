@@ -2784,4 +2784,191 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.unstubAllEnvs();
     }
   }, 60000);
+  it("campaign brief requires the owned lead receipt and a separate one-use browser decision", async () => {
+    useNativeOAuth();
+    const actor = randomUUID(),
+      other = randomUUID(),
+      person = context(actor, "sales");
+    const gate = await import("../lead-draft-access.server");
+    const consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
+    const { createHash } = await import("node:crypto");
+    const client = createHash("sha256").update("grok-uat").digest("hex");
+    const prep = "prepare_campaign_brief",
+      list = "list_my_campaign_briefs";
+    const names = async (auth = person, kind: "oauth" | "personal" = "oauth") =>
+      (await rpc(auth, undefined, undefined, kind)).map((t: { name: string }) => t.name);
+    const sql = (s: string, args: unknown[] = [actor]) => db().query(s, args);
+    const counts = async () =>
+      (
+        await sql(`select (select count(*)::int from sales_campaign_briefs where owner_id=$1) briefs,
+    (select count(*)::int from command_receipts where actor_id=$1 and scope='sales.campaign.brief') receipts,
+    (select count(*)::int from leads where assigned_to=$1) live,
+    (select count(*)::int from campaigns where owner=$1) campaigns,
+    (select count(*)::int from sales_lead_drafts where owner_id=$1) drafts`)
+      ).rows[0];
+    try {
+      await sql(
+        "insert into profiles(id,name,email,status,role,timezone)values($1,'Brief Pilot',$2,'active','sales','Asia/Hong_Kong')",
+        [actor, actor + "@example.invalid"],
+      );
+      for (const [k, v] of Object.entries({
+        CLIENTOPS_SALES_PILOT: "true",
+        CLIENTOPS_LEAD_DRAFTS: "true",
+        CLIENTOPS_LEAD_DRAFT_OWNER: actor,
+        CLIENTOPS_LEAD_DRAFT_CLIENT: client,
+        CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+        NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+        CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+      }))
+        vi.stubEnv(k, v);
+      expect(await names()).not.toContain(prep);
+      vi.stubEnv("CLIENTOPS_CAMPAIGN_BRIEFS", "true");
+      expect(await names()).toEqual(expect.arrayContaining([prep, list]));
+      expect(await names(context(other, "sales"))).not.toContain(prep);
+      expect(await names(person, "personal")).not.toContain(prep);
+      expect(await names(context(actor, "manager"))).not.toContain(prep);
+      const lead = await import("@/server/commands/lead-draft.server");
+      const leadLink = await lead.prepareLeadDraft(actor, {
+        company: "Brief Example",
+        source: "email",
+        enquiry: "Plan invitations",
+        next_step: "Confirm attendance",
+        contact_email: "private@example.invalid",
+      });
+      const leadId = new URL(leadLink.review_url).searchParams.get("id")!;
+      const savedLead = await lead.reviewLeadDraft(actor, leadId, "save");
+      // A client timestamp refresh must not strand an already committed draft.
+      // The previous version is for saved reads under one exact current grant.
+      const oldVersion = "a".repeat(64),
+        stable = "d".repeat(64);
+      const unconfirmed = await lead.prepareLeadDraft(actor, {
+        company: "Older unsaved",
+        source: "email",
+        enquiry: "Other enquiry",
+        next_step: "Check details",
+      });
+      const staleId = new URL(unconfirmed.review_url).searchParams.get("id")!;
+      consent.mockResolvedValue(stable);
+      expect((await lead.myLeadDrafts(actor)).items).toHaveLength(0);
+      vi.stubEnv("CLIENTOPS_LEAD_SAVED_BINDINGS", stable + ":" + oldVersion);
+      expect((await lead.myLeadDrafts(actor)).items).toHaveLength(1);
+      expect((await lead.reviewLeadDraft(actor, leadId)).receipt).toBe(savedLead.receipt);
+      await expect(lead.reviewLeadDraft(actor, staleId, "save")).rejects.toThrow();
+      consent.mockResolvedValueOnce("f".repeat(64));
+      expect((await lead.myLeadDrafts(actor)).items).toHaveLength(0);
+      const payload = {
+        lead_receipt: savedLead.receipt,
+        ...{
+          title: "Webinar registration",
+          objective: "Increase registrations",
+          audience: "Opted-in prospects",
+          deliverables: "One invitation per channel and a reminder",
+          timeline: "Invite two weeks before, remind one day before",
+          kpis: "Registrations and attendance rate",
+          budget: "To confirm",
+          email_subject: "Join our webinar",
+          email_body: "Reserve your place at [registration link]",
+          whatsapp_message: "Register at [registration link]. Reply STOP to opt out.",
+          reminders: "Remind confirmed registrants one day before",
+          registration_plan: "Deduplicate registrations and track source",
+          attendance_plan: "Reconcile attendees against registration IDs",
+          open_questions: "Date, budget and target",
+        },
+      };
+      const data = await import("@/server/commands/campaign-brief.server");
+      const open = async () => {
+        const response = await rpc(person, prep, payload);
+        const reviewId = new URL(response.review_url).searchParams.get("id")!;
+        const timing = (
+          await sql(
+            "select expires_at, extract(epoch from expires_at-clock_timestamp())::int as remaining from sales_campaign_brief_reviews where id=$1",
+            [reviewId],
+          )
+        ).rows[0];
+        expect(timing.remaining).toBeGreaterThan(3540);
+        expect(timing.remaining).toBeLessThanOrEqual(3600);
+        expect(response.expires_at).toBe(timing.expires_at.toISOString());
+        expect(response.message).toContain("60 minutes");
+        expect(response).toMatchObject({ status: "awaiting_browser", saved: false });
+        expect(response.review_url).toMatch(
+          /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/campaign-brief-review\?id=[a-f0-9-]{36}$/,
+        );
+        return reviewId;
+      };
+      const save = (id: string) => data.reviewCampaignBrief(actor, id, "save");
+      expect(await rpc(person, prep, { ...payload, lead_receipt: randomUUID() })).toEqual({
+        error: true,
+      });
+      expect(await rpc(person, prep, { ...payload, send: true })).toEqual({ error: true });
+      expect(await rpc(person, prep, { ...payload, whatsapp_message: "" })).toEqual({
+        error: true,
+      });
+      const cancel = await open();
+      await data.reviewCampaignBrief(actor, cancel, "cancel");
+      await expect(save(cancel)).rejects.toThrow();
+      const expired = await open();
+      await sql(
+        "update sales_campaign_brief_reviews set expires_at=now()-interval '1 second' where id=$1",
+        [expired],
+      );
+      await expect(save(expired)).rejects.toThrow();
+      const old = await open(),
+        id = await open();
+      await expect(save(old)).rejects.toThrow();
+      await expect(data.reviewCampaignBrief(other, id, "save")).rejects.toThrow();
+      await expect(data.reviewCampaignBrief(actor, id, "receipt")).rejects.toThrow();
+      consent.mockResolvedValueOnce("e".repeat(64));
+      await expect(save(id)).rejects.toThrow();
+      const preview = await data.reviewCampaignBrief(actor, id);
+      expect(preview.fields).toMatchObject({ company: "Brief Example", ...payload });
+      expect(JSON.stringify(preview)).not.toContain("private@example.invalid");
+      await sql("update sales_lead_drafts set next_step='Different' where owner_id=$1");
+      await expect(save(id)).rejects.toThrow();
+      await sql("update sales_lead_drafts set next_step='Confirm attendance' where owner_id=$1");
+      expect(await counts()).toEqual({ briefs: 0, receipts: 0, live: 0, campaigns: 0, drafts: 1 });
+      const [a, b] = await Promise.all([save(id), save(id)]);
+      expect(a.receipt).toBeTruthy();
+      expect(a.receipt).not.toBe(savedLead.receipt);
+      expect(a.receipt).toBe(b.receipt);
+      expect(await rpc(person, prep, { ...payload, title: " WEBINAR registration  " })).toEqual({
+        error: true,
+      });
+      const results = await rpc(person, list, { company: "Brief Example" });
+      expect(results.items).toEqual([
+        expect.objectContaining({
+          ...payload,
+          receipt: a.receipt,
+          status: "draft",
+          company: "Brief Example",
+        }),
+      ]);
+      expect(JSON.stringify(results)).not.toContain("private@example.invalid");
+      expect(JSON.stringify(receipts)).not.toContain(payload.whatsapp_message);
+      await sql(
+        "update sales_campaign_brief_reviews set expires_at=now()-interval '1 minute' where id=$1",
+        [id],
+      );
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_KEY", "a7".repeat(32));
+      expect((await save(id)).receipt).toBe(a.receipt);
+      expect(await counts()).toEqual({ briefs: 1, receipts: 1, live: 0, campaigns: 0, drafts: 1 });
+      vi.stubEnv("CLIENTOPS_CAMPAIGN_BRIEFS", "false");
+      await expect(save(id)).rejects.toThrow();
+    } finally {
+      consent.mockRestore();
+      for (const name of [
+        "sales_campaign_briefs",
+        "sales_campaign_brief_reviews",
+        "sales_lead_drafts",
+        "sales_lead_reviews",
+      ]) {
+        if ((await sql("select to_regclass($1) as tbl", [name])).rows[0].tbl)
+          await sql("delete from " + name + " where owner_id=$1");
+      }
+      await sql("delete from command_receipts where actor_id=$1");
+      await sql("delete from profiles where id=$1");
+      vi.unstubAllEnvs();
+    }
+  }, 90000);
 });

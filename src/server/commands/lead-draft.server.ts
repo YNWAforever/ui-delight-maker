@@ -1,4 +1,5 @@
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
+import { previewKey, sealPreview, openPreview } from "./draft-preview.server";
 import { z } from "zod";
 import { CreateLeadSchema } from "@/lib/operations/input-schemas";
 import type { Profile } from "@/lib/types";
@@ -8,7 +9,7 @@ import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied } from "./sales-brief.server";
 
-const short = (max: number) =>
+export const reviewText = (max: number) =>
   z
     .string()
     .trim()
@@ -27,11 +28,11 @@ const short = (max: number) =>
         }),
     );
 export const draftInput = z.strictObject({
-  company: short(255).regex(/^[^\r\n\t]+$/),
+  company: reviewText(255).regex(/^[^\r\n\t]+$/),
   source: CreateLeadSchema.shape.source.unwrap().unwrap(),
-  enquiry: short(2000),
-  next_step: short(500),
-  contact_name: short(255).optional(),
+  enquiry: reviewText(2000),
+  next_step: reviewText(500),
+  contact_name: reviewText(255).optional(),
   contact_email: z.email().max(320).optional(),
   contact_phone: z
     .string()
@@ -45,7 +46,7 @@ type Input = z.infer<typeof draftInput>;
 const scope = "sales.lead.draft";
 const asCompany = (v: string) => v.replace(/\s+/g, " ").trim();
 type Config = NonNullable<ReturnType<typeof leadConfig>>;
-async function access(owner: string, db: Queryable) {
+export async function draftAccess(owner: string, db: Queryable) {
   const c = leadConfig();
   if (!c || c.owner !== owner) return denied();
   const binding = await leadConsent(owner, db);
@@ -56,26 +57,18 @@ async function access(owner: string, db: Queryable) {
     db,
   );
   if (!profile) return denied();
-  leadPermission(await loadAuthorizationForProfile(profile, db));
-  return { c, binding };
+  const auth = await loadAuthorizationForProfile(profile, db);
+  leadPermission(auth);
+  // Existing saved drafts may predate the stable grant fingerprint. A pinned
+  // mapping applies only to this verified grant, never to a pending decision.
+  const legacy = /^([a-f0-9]{64}):([a-f0-9]{64})$/.exec(
+    process.env.CLIENTOPS_LEAD_SAVED_BINDINGS ?? "",
+  );
+  const savedBindings = legacy && legacy[1] === binding ? [binding, legacy[2]] : [binding];
+  return { c, binding, auth, savedBindings };
 }
 function cipherKey(c: Config, id: string, binding: string) {
-  return createHmac("sha256", Buffer.from(c.key, "hex"))
-    .update(JSON.stringify(["lead-preview-v1", c.owner, c.client, binding, id]))
-    .digest();
-}
-function seal(key: Buffer, input: Input) {
-  const iv = randomBytes(12),
-    cipher = createCipheriv("aes-256-gcm", key, iv);
-  const bytes = Buffer.concat([cipher.update(JSON.stringify(input), "utf8"), cipher.final()]);
-  return Buffer.concat([iv, cipher.getAuthTag(), bytes]).toString("base64url");
-}
-function open(key: Buffer, sealed: string) {
-  const b = Buffer.from(sealed, "base64url"),
-    cipher = createDecipheriv("aes-256-gcm", key, b.subarray(0, 12));
-  cipher.setAuthTag(b.subarray(12, 28));
-  const raw = Buffer.concat([cipher.update(b.subarray(28)), cipher.final()]);
-  return draftInput.parse(JSON.parse(raw.toString("utf8")));
+  return previewKey(c.key, ["lead-preview-v1", c.owner, c.client, binding, id]);
 }
 async function checkNew(db: Queryable, owner: string, f: Input) {
   const existing = await queryOne(
@@ -93,7 +86,7 @@ export async function prepareLeadDraft(owner: string, input: Input) {
   const fields = draftInput.parse(input);
   fields.company = asCompany(fields.company);
   return transaction(async (db) => {
-    const { c, binding } = await access(owner, db);
+    const { c, binding } = await draftAccess(owner, db);
     await checkNew(db, owner, fields);
     const id = randomUUID();
     const match = createHmac("sha256", Buffer.from(c.key, "hex"))
@@ -110,7 +103,7 @@ export async function prepareLeadDraft(owner: string, input: Input) {
     const row = await queryOne<{ expires_at: Date }>(
       `insert into sales_lead_reviews(id,owner_id,client_digest,consent_digest,match_digest,sealed,expires_at)
    values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '10 minutes') returning expires_at`,
-      [id, owner, c.client, binding, match, seal(cipherKey(c, id, binding), fields)],
+      [id, owner, c.client, binding, match, sealPreview(cipherKey(c, id, binding), fields)],
       db,
     );
     if (!row) return denied();
@@ -131,12 +124,13 @@ export async function reviewLeadDraft(
   action?: "save" | "cancel" | "receipt",
 ): Promise<Review> {
   return transaction(async (db) => {
-    const { c, binding } = await access(owner, db);
+    const { c, binding, savedBindings } = await draftAccess(owner, db);
     const r = await queryOne<{ sealed: string | null; state: string; expires_at: string }>(
       `select sealed,state,expires_at from sales_lead_reviews
-  where id=$1 and owner_id=$2 and client_digest=$3 and consent_digest=$4
-   and (state='saved' or (state='pending' and expires_at>clock_timestamp())) for update`,
-      [id, owner, c.client, binding],
+  where id=$1 and owner_id=$2 and client_digest=$3
+   and ((state='saved' and consent_digest=any($5::text[])) or
+        (state='pending' and consent_digest=$4 and expires_at>clock_timestamp())) for update`,
+      [id, owner, c.client, binding, savedBindings],
       db,
     );
     if (!r) return denied();
@@ -152,7 +146,7 @@ export async function reviewLeadDraft(
       return { receipt: receipt.id };
     }
     if (!r.sealed || action === "receipt") return denied();
-    const fields = open(cipherKey(c, id, binding), r.sealed);
+    const fields = draftInput.parse(openPreview(cipherKey(c, id, binding), r.sealed));
     if (action === "cancel") {
       await db.query(
         "update sales_lead_reviews set state='cancelled',sealed=null where id=$1 and state='pending'",
@@ -202,14 +196,14 @@ export async function reviewLeadDraft(
 }
 export async function myLeadDrafts(owner: string, company?: string) {
   return transaction(async (db) => {
-    const { c, binding } = await access(owner, db);
+    const { c, savedBindings } = await draftAccess(owner, db);
     const items = await query(
       `select d.company_name as company,d.source,d.enquiry_text as enquiry,d.next_step,d.created_at,d.receipt_id as receipt,'draft' as status
  from sales_lead_drafts d join sales_lead_reviews r on r.id=d.review_id and r.owner_id=d.owner_id
  join command_receipts cr on cr.id=d.receipt_id and cr.actor_id=d.owner_id and cr.scope=$5 and cr.idempotency_key=r.id::text and cr.result->>'id'=d.id::text
- where d.owner_id=$1 and r.client_digest=$2 and r.consent_digest=$3 and r.state='saved'
+ where d.owner_id=$1 and r.client_digest=$2 and r.consent_digest=any($3::text[]) and r.state='saved'
  and ($4::text is null or strpos(lower(d.company_name),lower($4))>0) order by d.created_at desc,d.id limit 10`,
-      [owner, c.client, binding, company ?? null, scope],
+      [owner, c.client, savedBindings, company ?? null, scope],
       db,
     );
     return { items };

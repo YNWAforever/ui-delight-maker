@@ -1,3 +1,4 @@
+import { registerBriefTools, isBriefTool } from "./campaign-brief.server";
 import { registerLeadTools, isLeadTool } from "./lead-drafts.server";
 import { browserSaveKey } from "./callback-browser-mode.server";
 import {
@@ -319,6 +320,7 @@ export function createMcpServer(
     );
   registerCallbackCard(server, context, testFrame);
   registerLeadTools(server, context);
+  registerBriefTools(server, context);
   return server;
 }
 
@@ -361,8 +363,13 @@ async function recordToolCall(
   // Arguments live only long enough to be digested; the canary in the protocol tests proves the
   // raw values never reach the audit record or the trace writer.
   const args = isRecord(params) && "arguments" in params ? params.arguments : undefined;
-  const digest = toolArgumentDigest("mcp", tool, tool === useCard || isLeadTool(tool) ? {} : args);
+  const digest = toolArgumentDigest(
+    "mcp",
+    tool,
+    tool === useCard || isLeadTool(tool) || isBriefTool(tool) ? {} : args,
+  );
   const known =
+    isBriefTool(tool) ||
     isLeadTool(tool) ||
     tool === formTool ||
     tool === useCard ||
@@ -646,7 +653,8 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   const multiSourceRead =
     method === "tools/call" &&
     isRecord(params) &&
-    (isLeadTool(params.name) ||
+    (isBriefTool(params.name) ||
+      isLeadTool(params.name) ||
       (card && (params.name === openCard || params.name === useCard)) ||
       mcpToolsForContext(context).some(
         (tool) =>

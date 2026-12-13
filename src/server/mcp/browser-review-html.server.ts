@@ -16,6 +16,7 @@ main{max-width:34rem;margin:auto;background:#fff;border:1px solid #d8e1e1;border
 header{display:flex;align-items:center;gap:10px;font-weight:700;color:#135e52}
 span{font-size:12px;background:#e2f5ed;border-radius:5px;padding:3px 7px}
 h1{font-size:1.55rem;line-height:1.22;letter-spacing:-.025em;margin:24px 0 8px}
+h2{font-size:1.1rem;line-height:1.35;margin:22px 0 9px}.message{white-space:pre-wrap;background:#f4f8f7;padding:16px;border-left:3px solid #357e70;border-radius:0 9px 9px 0}dd{white-space:pre-wrap}
 p{color:#47605f;margin:8px 0}
 dl{display:grid;grid-template-columns:auto 1fr;gap:9px 20px;border-block:1px solid #dee6e5;padding:18px 0}
 dt{color:#506765}dd{font-weight:550;margin:0}
