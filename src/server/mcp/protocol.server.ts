@@ -1,5 +1,6 @@
 import {
   formSession,
+  callbackSessionKind,
   validFormSession,
   formTool,
   formSelection,
@@ -529,19 +530,21 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
     typeof body.id === "string" || typeof body.id === "number" ? (body.id as RequestId) : null;
   const params = body.params;
   const testFrame = method === "tools/call" && verifiedTestFrame(context, params);
-  if (
-    context.callbackGrant &&
-    method === "tools/call" &&
-    isRecord(params) &&
-    (params.name === useCard || params.name === openCard)
-  ) {
-    console.info(
-      context.callbackUiVerified
-        ? "[mcp] callback UI session verified"
-        : testFrame
-          ? "[mcp] authenticated no-save frame"
-          : "[mcp] callback UI session unavailable",
-    );
+  if (context.callbackGrant && method === "tools/call" && isRecord(params)) {
+    const step =
+      params.name === openCard
+        ? "review"
+        : params.name === useCard
+          ? "click"
+          : params.name === formTool
+            ? "prompt"
+            : null;
+    if (step) {
+      const frame = testFrame ? " authenticated no-save frame" : "";
+      console.info(
+        `[mcp] callback ${step} session=${callbackSessionKind(context, formKey)}${frame}`,
+      );
+    }
   }
 
   // 2025-06-18 clients repeat the negotiated version in a header; reject an unsupported value
@@ -556,22 +559,14 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
     if (card) {
       const key = formSession(context, params);
       if (key) init.headers.set("Mcp-Session-Id", key);
-      console.info(
-        validFormSession(context, key, "app")
-          ? "[mcp] host offered MCP Apps"
-          : "[mcp] host omitted MCP Apps",
-      );
-      console.info(
-        validFormSession(context, key)
-          ? "[mcp] callback host offered form"
-          : "[mcp] callback host did not offer form",
-      );
+      console.info(`[mcp] callback initialize session=${callbackSessionKind(context, key)}`);
     }
     return init;
   }
   if (method === "resources/read" && card) {
     const resource = cardResource(params, context);
-    if (resource) console.info("[mcp] UAT callback rehearsal document requested");
+    if (resource)
+      console.info(`[mcp] callback document session=${callbackSessionKind(context, formKey)}`);
     return resource
       ? rpcResult(id, resource)
       : rpcError(id, MCP_JSON_RPC_ERRORS.invalidParams, "Resource unavailable");
@@ -607,13 +602,6 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
         started,
       );
     const acceptsStream = request.headers.get("accept")?.includes("text/event-stream");
-    console.info(
-      !isForm
-        ? "[mcp] callback request missing negotiated form"
-        : !acceptsStream
-          ? "[mcp] callback request missing event stream"
-          : "[mcp] callback request negotiated stream",
-    );
     if (id !== null && isForm && acceptsStream) {
       try {
         return await promptForm(context, formKey, params.arguments, id, finish);
@@ -621,12 +609,21 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
         /* safely withhold invalid or stale previews */
       }
     }
-    await finish({}, true);
-    return rpcError(
-      id,
-      MCP_JSON_RPC_ERRORS.invalidParams,
-      "A current request and a negotiated private prompt are required.",
+    const error = {
+      code: MCP_JSON_RPC_ERRORS.invalidParams,
+      message:
+        !isForm || !acceptsStream
+          ? "No task was created. This chat did not open a private form. Do not retry automatically or accept approval in chat. Review the request in Campaigns under Consultation requests."
+          : "Could not verify the request. Check the task list before starting a new preview.",
+    };
+    await recordToolCall(
+      deps,
+      tokenContext.token,
+      params,
+      { jsonrpc: "2.0", id: id ?? 0, error },
+      started,
     );
+    return rpcError(id, error.code, error.message);
   }
   // Grok can list tools in one session and run them in a different UI-capable session.
   // Discovery offers only the request. The actual prompt and its reply still need the signed session.

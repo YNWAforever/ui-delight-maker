@@ -121,7 +121,13 @@ describe("Grok callback card", () => {
     const name = "request_callback_confirmation";
     expect((await tools()).map((t) => t.name)).toContain(name);
     expect((await tools("different")).map((t) => t.name)).not.toContain(name);
-    expect((await invoke(name, selection)).error).toMatchObject({ code: -32602 });
+    expect((await invoke(name, selection)).error).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining(
+        "No task was created. This chat did not open a private form.",
+      ),
+    });
+    expect(log.at(-1)?.errorCode).toBe("invalid_input");
     expect((await invoke(name, { ...selection, confirm: true })).error).toBeDefined();
     expect(preview).not.toHaveBeenCalled();
   });

@@ -75,6 +75,14 @@ export function validFormSession(
     timingSafeEqual(Buffer.from(tag), Buffer.from(expected))
   );
 }
+// Only fixed capability labels can enter the deployment logs. Never log a session ID.
+export function callbackSessionKind(ctx: McpToolContext, key: string | null) {
+  if (!key) return "absent";
+  const app = validFormSession(ctx, key, "app");
+  const form = validFormSession(ctx, key);
+  if (app) return form ? "both" : "app";
+  return form ? "form" : "unverified";
+}
 const decision = z.union([
   z.strictObject({ action: z.enum(["cancel", "decline"]) }),
   z.strictObject({

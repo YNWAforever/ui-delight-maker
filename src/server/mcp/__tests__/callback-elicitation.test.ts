@@ -1,6 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
-import { formSession, validFormSession, parseDecision } from "../callback-elicitation.server";
+import {
+  formSession,
+  validFormSession,
+  parseDecision,
+  callbackSessionKind,
+} from "../callback-elicitation.server";
 const ctx = {
   credential: { kind: "oauth", clientId: "grok" },
   authorization: { actor: { profileId: "one" } },
@@ -51,4 +56,19 @@ it("requires the exact host form response, never free text or a model argument",
     { action: "accept", content: { choice: "yes" } },
   ])
     expect(parseDecision(v)).toBeNull();
+});
+
+it("distinguishes a missing, invalid, form-only and app-capable session without logging keys", () => {
+  vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
+  vi.stubEnv("CLIENTOPS_CALLBACK_REHEARSAL_KEY", "ab".repeat(32));
+  const extensions = {
+    "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+  };
+  const issue = (capabilities: object) =>
+    formSession(ctx, { protocolVersion: "2025-06-18", capabilities });
+  expect(callbackSessionKind(ctx, null)).toBe("absent");
+  expect(callbackSessionKind(ctx, "private-token")).toBe("unverified");
+  expect(callbackSessionKind(ctx, issue({ elicitation: {} }))).toBe("form");
+  expect(callbackSessionKind(ctx, issue({ extensions }))).toBe("app");
+  expect(callbackSessionKind(ctx, issue({ extensions, elicitation: {} }))).toBe("both");
 });
