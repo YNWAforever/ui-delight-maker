@@ -1,6 +1,7 @@
+import { browserSaveKey } from "./callback-browser-mode.server";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { getNeonAuthSession } from "@/lib/auth/neon-auth.server";
-import { browserRehearsal } from "@/server/commands/callback-review.server";
+import { browserReview } from "@/server/commands/callback-review.server";
 import { callbackProvider, CALLBACK_RESOURCE } from "./callback-oauth.server";
 
 const origin = new URL(CALLBACK_RESOURCE).origin;
@@ -29,7 +30,7 @@ form{display:flex;gap:10px;flex-wrap:wrap;margin-top:24px}
 button{font:inherit;font-weight:600;color:inherit;padding:11px 18px;background:white;border:1px solid #b7c6c6;border-radius:9px;cursor:pointer}
 button:first-child{color:white;background:#006654;border-color:#006654;flex:auto}
 button:hover{box-shadow:0 0 0 3px #00665426}button:focus-visible{outline:3px solid #267bbf;outline-offset:3px}
-</style></head><body><main><header>ClientOps <span>UAT · Test only</span></header><h1>${title}</h1>${body}</main></body></html>`,
+</style></head><body><main><header>ClientOps <span>UAT · ${browserSaveKey() ? "Sales" : "Test only"}</span></header><h1>${title}</h1>${body}</main></body></html>`,
     {
       status,
       headers: {
@@ -51,14 +52,15 @@ const denied = () =>
   page(
     403,
     "Review unavailable",
-    "<p>Use the browser signed in to your UAT sales account. If this review expired or was already used, ask Sasha for a fresh preview.</p>",
+    "<p>Use the browser signed in to your UAT sales account. If you already submitted this review, check your tasks before asking Sasha for a fresh link.</p>",
   );
 
 export async function callbackPage(request: Request) {
   try {
     const url = new URL(request.url);
     const id = url.searchParams.get("id");
-    const key = process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY;
+    const saveKey = browserSaveKey();
+    const key = saveKey ?? process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY;
     if (
       url.origin !== origin ||
       url.pathname !== "/api/callback-review" ||
@@ -67,7 +69,7 @@ export async function callbackPage(request: Request) {
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) ||
       !key ||
       !/^[a-f0-9]{64}$/i.test(key) ||
-      process.env.CLIENTOPS_CALLBACK_SAVES !== "false" ||
+      (!saveKey && process.env.CLIENTOPS_CALLBACK_SAVES !== "false") ||
       process.env.CLIENTOPS_CALLBACK_HOST_PROMPT !== "true" ||
       !callbackProvider()
     )
@@ -83,9 +85,16 @@ export async function callbackPage(request: Request) {
       return denied();
     const owner = session.profile.id;
     const csrf = createHmac("sha256", Buffer.from(key, "hex"))
-      .update(JSON.stringify(["callback-page-test-v1", owner, session.session.id, id]))
+      .update(
+        JSON.stringify([
+          saveKey ? "callback-page-create-v1" : "callback-page-test-v1",
+          owner,
+          session.session.id,
+          id,
+        ]),
+      )
       .digest("hex");
-    let action: "confirm" | "cancel" | undefined;
+    let action: "confirm" | "create" | "cancel" | undefined;
     if (request.method === "POST") {
       if (
         request.headers.get("origin") !== origin ||
@@ -104,12 +113,20 @@ export async function callbackPage(request: Request) {
         !proof ||
         !/^[a-f0-9]{64}$/.test(proof) ||
         !timingSafeEqual(Buffer.from(csrf), Buffer.from(proof)) ||
-        (choice !== "confirm" && choice !== "cancel")
+        (choice !== (saveKey ? "create" : "confirm") && choice !== "cancel")
       )
         return denied();
-      action = choice;
+      action = choice === "cancel" ? "cancel" : saveKey ? "create" : "confirm";
     } else if (request.method !== "GET") return denied();
-    const { fields: f, expires } = await browserRehearsal(owner, id, action);
+    const { fields: f, expires, receipt } = await browserReview(owner, id, action);
+    if (saveKey && receipt && /^[0-9a-f-]{36}$/.test(receipt)) {
+      return page(
+        200,
+        "Callback task created",
+        `<p>One internal task was assigned to you. No client was contacted.</p><dl><dt>Audit receipt</dt><dd>${escape(receipt)}</dd></dl><p>You may return to Sasha.</p>`,
+      );
+    }
+    if (action === "create") return denied();
     if (action)
       return page(
         200,
@@ -118,6 +135,7 @@ export async function callbackPage(request: Request) {
           : "Cancelled. Nothing was saved.",
         "<p>You can close this page and return to Sasha.</p>",
       );
+    if (!f) return denied();
     const rows = [
       ["Campaign", f.campaign],
       ["Session", f.session],
@@ -132,8 +150,8 @@ export async function callbackPage(request: Request) {
       200,
       "Review one callback",
       `<p>${escape(f.title)}</p><dl>${rows.map(([label, value]) => "<dt>" + label + "</dt><dd>" + escape(value) + "</dd>").join("")}</dl>
-  <p><strong>No task will be created.</strong> This test expires at ${escape(time)} (${escape(f.timezone)}). For a different date, ask Sasha for a new preview.</p>
-  <form method="post"><button type="submit" name="action" value="confirm">Test confirmation</button><button type="submit" name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
+  <p><strong>${saveKey ? "Create one internal task assigned to you. No client will be contacted." : "No task will be created."}</strong> This review expires at ${escape(time)} (${escape(f.timezone)}). For a different date, ask Sasha for a new preview.</p>
+  <form method="post"><button type="submit" name="action" value="${saveKey ? "create" : "confirm"}">${saveKey ? "Create one task" : "Test confirmation"}</button><button type="submit" name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
     );
   } catch {
     return denied();

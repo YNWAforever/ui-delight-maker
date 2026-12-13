@@ -1,3 +1,4 @@
+import { browserSaveKey } from "./callback-browser-mode.server";
 import {
   formSession,
   callbackSessionKind,
@@ -584,7 +585,14 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   }
 
   // Tool arguments can ask for review. Only the matching host response can complete one.
-  if (card && method === "tools/call" && isRecord(params) && params.name === formTool) {
+  const browserOnly = !!context.callbackGrant && !!browserSaveKey();
+  if (
+    card &&
+    !browserOnly &&
+    method === "tools/call" &&
+    isRecord(params) &&
+    params.name === formTool
+  ) {
     const started = Date.now();
     const finish = async (value: object, failed: boolean) =>
       recordToolCall(
@@ -627,7 +635,8 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   }
   // Grok can list tools in one session and run them in a different UI-capable session.
   // Discovery offers only the request. The actual prompt and its reply still need the signed session.
-  const advertiseRequest = !!card && process.env.CLIENTOPS_CALLBACK_HOST_PROMPT === "true";
+  const advertiseRequest =
+    !!card && !browserOnly && process.env.CLIENTOPS_CALLBACK_HOST_PROMPT === "true";
   const server = createMcpServer(context, advertiseRequest, testFrame);
   // The private briefing assembles six sources across a remote read-only transaction.
   // Only registered multi-source read tools get this allowance. Clients cannot set it.

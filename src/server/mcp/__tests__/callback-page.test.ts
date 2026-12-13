@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { callbackPage } from "../callback-page.server";
 const mocks = vi.hoisted(() => ({ session: vi.fn(), review: vi.fn(), provider: vi.fn() }));
 vi.mock("@/lib/auth/neon-auth.server", () => ({ getNeonAuthSession: mocks.session }));
-vi.mock("@/server/commands/callback-review.server", () => ({ browserRehearsal: mocks.review }));
+vi.mock("@/server/commands/callback-review.server", () => ({ browserReview: mocks.review }));
 vi.mock("../callback-oauth.server", () => ({
   CALLBACK_RESOURCE: "https://clientops-uat-20260930.vercel.app/api/mcp-callbacks",
   callbackProvider: mocks.provider,
@@ -117,4 +117,27 @@ it("withholds details and success when permission or evidence changes", async ()
   const r = await post(key);
   expect(r.ok).toBe(false);
   expect(await r.text()).not.toMatch(/internal detail|Test confirmed/);
+});
+it("shows the real decision only for the signed browser path and reports only a committed receipt", async () => {
+  const testToken = await token();
+  vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+  vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "browser");
+  vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "cc".repeat(32));
+  const html = await (await get()).text();
+  expect(html).toContain("Create one task");
+  expect(html).not.toContain("Test only");
+  const key = await token();
+  expect(key).not.toBe(testToken);
+  mocks.review.mockClear();
+  expect((await post(testToken, "create")).ok).toBe(false);
+  expect((await post(key, "confirm")).ok).toBe(false);
+  expect(mocks.review).not.toHaveBeenCalled();
+  expect((await post(key, "create")).ok).toBe(false);
+  const receipt = "04e2f688-2a7a-4252-a0cf-84a7d08b75d8";
+  mocks.review.mockResolvedValue({ receipt });
+  const result = await (await post(key, "create")).text();
+  expect(result).toContain("Callback task created");
+  expect(result).toContain(receipt);
+  expect(result).not.toContain("<form");
+  expect(mocks.review).toHaveBeenCalledWith("owner", id, "create");
 });

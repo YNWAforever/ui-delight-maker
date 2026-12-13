@@ -1,4 +1,5 @@
-import { randomBytes } from "node:crypto";
+import { browserSaveKey, browserDigest } from "@/server/mcp/callback-browser-mode.server";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
 import { transaction, queryOne, type Queryable } from "@/server/db/neon.server";
 import type { Profile } from "@/lib/types";
@@ -85,17 +86,22 @@ async function evidence(db: Queryable, auth: McpToolContext["authorization"], in
 export function issueReview(
   ctx: McpToolContext,
   input: Selection,
-  channel: ReviewChannel,
+  channel: ReviewChannel | "browser",
   binding = "",
   formId?: string,
 ) {
   return transaction(async (db) => {
     const { grant, authorization } = await reauthorize(db, ctx);
     const { fields, target, hash } = await evidence(db, authorization, input);
-    const mode = canSave(ctx, channel) ? ("save" as const) : ("test" as const);
+    const browserKey = channel === "browser" ? browserSaveKey() : null;
+    if (channel === "browser" && (!browserKey || !currentGrant(ctx) || binding || formId))
+      return unavailable();
+    const mode =
+      channel === "browser" || canSave(ctx, channel) ? ("save" as const) : ("test" as const);
+    const reviewId = formId ?? randomUUID();
     const handle = randomBytes(32).toString("hex");
     await db.query(
-      "delete from callback_reviews where actor_id=$1 and expires_at<now()-interval '1 day'",
+      "delete from callback_reviews where actor_id=$1 and state<>'saved' and expires_at<now()-interval '1 day'",
       [grant.owner],
     );
     await db.query(
@@ -111,7 +117,9 @@ export function issueReview(
         grant.owner,
         digest(grant.clientId),
         grant.binding,
-        digest(binding + ":" + handle),
+        browserKey
+          ? browserDigest(browserKey, reviewId, grant.owner, grant.binding, hash)
+          : digest(binding + ":" + handle),
         hash,
         input.reference,
         target.campaign,
@@ -120,13 +128,19 @@ export function issueReview(
         input.due_date,
         grant.expiresAt,
         mode,
-        channel,
-        formId ?? null,
+        channel === "browser" ? "card" : channel,
+        reviewId,
       ],
       db,
     );
     if (!row || Date.parse(row.expires) <= Date.now()) return unavailable();
-    return { id: row.id, fields, handle, expires: new Date(row.expires).getTime(), mode };
+    return {
+      id: row.id,
+      fields,
+      handle: browserKey ? "" : handle,
+      expires: new Date(row.expires).getTime(),
+      mode,
+    };
   });
 }
 export function decideReview(
@@ -163,72 +177,7 @@ export function decideReview(
       ]);
       return { status: action === "edit" ? "edit" : "cancelled", saved: false };
     }
-    if (row.state !== "pending" && row.state !== "saved") return unavailable();
-    // Match the normal operator command's lock order, then recheck after any lock wait.
-    const linked = await queryOne<{ id: string }>(
-      `select m.id from campaign_sessions s join campaigns c on c.id=s.campaign_id
-     join campaign_members m on m.campaign_id=c.id join campaign_pilot_access g on g.profile_id=c.owner
-     join campaign_participation p on p.member_id=m.id and p.session_id=s.id
-     join campaign_private_people pp on pp.member_id=m.id and pp.campaign_id=c.id
-     where s.id=$1 and c.id=$2 and m.id=$3 and c.owner=$4 and coalesce(m.follow_up_owner,c.owner)=$4
-       and g.can_reconcile and g.expires_at>clock_timestamp()
-     for update of s,c,m,p,pp,g`,
-      [row.session_id, row.campaign_id, row.member_id, grant.owner],
-      db,
-    );
-    if (
-      !linked ||
-      !visible(authorization, "campaign", row.campaign_id) ||
-      !visible(authorization, "campaign_member", row.member_id) ||
-      !visible(authorization, "campaign_session", row.session_id)
-    )
-      return unavailable();
-    if (row.state === "saved") {
-      const receipt = await queryOne<{ id: string }>(
-        `select id from command_receipts where id=$1 and actor_id=$2 and scope='campaign.selected.callbacks'
-       and idempotency_key=$3 and (result->>'created')='1'`,
-        [row.receipt_id, grant.owner, row.id],
-        db,
-      );
-      if (!receipt) return unavailable();
-      return { status: "saved", saved: true, receipt: receipt.id };
-    }
-    const checked = await evidence(db, authorization, {
-      reference: row.selection_ref,
-      due_date: row.due_date,
-    });
-    if (
-      checked.hash !== row.preview_digest ||
-      checked.target.campaign !== row.campaign_id ||
-      checked.target.session !== row.session_id ||
-      checked.target.member !== row.member_id
-    )
-      return unavailable();
-    if (mode === "test") {
-      const tested = await queryOne<{ id: string }>(
-        "update callback_reviews set state='tested' where id=$1 and state='pending' and mode='test' and expires_at>clock_timestamp() returning id",
-        [row.id],
-        db,
-      );
-      if (!tested) return unavailable();
-      return { status: "tested", saved: false };
-    }
-    if (!canSave(ctx, channel)) return unavailable();
-    const receipt = await saveOneCallback(authorization, db, {
-      campaignId: row.campaign_id,
-      sessionId: row.session_id,
-      memberId: row.member_id,
-      dueDate: row.due_date,
-      receiptId: row.id,
-    });
-    const saved = await queryOne<{ id: string }>(
-      `update callback_reviews set state='saved',receipt_id=$2 where id=$1 and state='pending'
-     and expires_at>clock_timestamp() returning id`,
-      [row.id, receipt],
-      db,
-    );
-    if (!saved || !canSave(ctx, channel)) return unavailable();
-    return { status: "saved", saved: true, receipt };
+    return completeReview(db, authorization, row, grant.owner, mode, () => canSave(ctx, channel));
   }).catch(async (error) => {
     // A failed check rolls back every change, then retires only this matching pending review.
     // Committed receipts remain available to the original, still-authorized grant.
@@ -251,16 +200,100 @@ export function decideReview(
   });
 }
 
-// The browser rehearsal cannot save tasks. The public UUID identifies a row,
-// never a secret or an approval. Recheck the owner, consent and preview on both requests.
-export async function browserRehearsal(owner: string, id: string, action?: "confirm" | "cancel") {
+// Both channels use the same locked evidence, idempotent command and receipt checks.
+async function completeReview(
+  db: Queryable,
+  authorization: McpToolContext["authorization"],
+  row: Row,
+  owner: string,
+  mode: "save" | "test",
+  enabled: () => boolean,
+) {
+  if (row.state !== "pending" && row.state !== "saved") return unavailable();
+  // Match the normal operator command's lock order, then recheck after any lock wait.
+  const linked = await queryOne<{ id: string }>(
+    `select m.id from campaign_sessions s join campaigns c on c.id=s.campaign_id
+     join campaign_members m on m.campaign_id=c.id join campaign_pilot_access g on g.profile_id=c.owner
+     join campaign_participation p on p.member_id=m.id and p.session_id=s.id
+     join campaign_private_people pp on pp.member_id=m.id and pp.campaign_id=c.id
+     where s.id=$1 and c.id=$2 and m.id=$3 and c.owner=$4 and coalesce(m.follow_up_owner,c.owner)=$4
+       and g.can_reconcile and g.expires_at>clock_timestamp()
+     for update of s,c,m,p,pp,g`,
+    [row.session_id, row.campaign_id, row.member_id, owner],
+    db,
+  );
+  if (
+    !linked ||
+    !visible(authorization, "campaign", row.campaign_id) ||
+    !visible(authorization, "campaign_member", row.member_id) ||
+    !visible(authorization, "campaign_session", row.session_id)
+  )
+    return unavailable();
+  if (row.state === "saved") {
+    const receipt = await queryOne<{ id: string }>(
+      `select id from command_receipts where id=$1 and actor_id=$2 and scope='campaign.selected.callbacks'
+       and idempotency_key=$3 and (result->>'created')='1'`,
+      [row.receipt_id, owner, row.id],
+      db,
+    );
+    if (!receipt) return unavailable();
+    return { status: "saved", saved: true, receipt: receipt.id };
+  }
+  const checked = await evidence(db, authorization, {
+    reference: row.selection_ref,
+    due_date: row.due_date,
+  });
+  if (
+    checked.hash !== row.preview_digest ||
+    checked.target.campaign !== row.campaign_id ||
+    checked.target.session !== row.session_id ||
+    checked.target.member !== row.member_id
+  )
+    return unavailable();
+  if (mode === "test") {
+    const tested = await queryOne<{ id: string }>(
+      "update callback_reviews set state='tested' where id=$1 and state='pending' and mode='test' and expires_at>clock_timestamp() returning id",
+      [row.id],
+      db,
+    );
+    if (!tested) return unavailable();
+    return { status: "tested", saved: false };
+  }
+  if (!enabled()) return unavailable();
+  const receipt = await saveOneCallback(authorization, db, {
+    campaignId: row.campaign_id,
+    sessionId: row.session_id,
+    memberId: row.member_id,
+    dueDate: row.due_date,
+    receiptId: row.id,
+  });
+  const saved = await queryOne<{ id: string }>(
+    `update callback_reviews set state='saved',receipt_id=$2 where id=$1 and state='pending'
+     and expires_at>clock_timestamp() returning id`,
+    [row.id, receipt],
+    db,
+  );
+  if (!saved || !enabled()) return unavailable();
+  return { status: "saved", saved: true, receipt };
+}
+
+// GET only displays the request or its existing receipt. The route checks the
+// signed-in session, origin and form proof before passing an explicit action.
+export async function browserReview(
+  owner: string,
+  id: string,
+  action?: "confirm" | "create" | "cancel",
+) {
   return transaction(async (db) => {
     const client = process.env.CLIENTOPS_CALLBACK_WRITE_CLIENT;
+    const key = browserSaveKey();
+    const mode = key ? "save" : "test";
     if (
       !client ||
       owner !== process.env.CLIENTOPS_CALLBACK_PILOT_OWNER ||
-      process.env.CLIENTOPS_CALLBACK_SAVES !== "false" ||
-      process.env.CLIENTOPS_CALLBACK_HOST_PROMPT !== "true"
+      (!key && process.env.CLIENTOPS_CALLBACK_SAVES !== "false") ||
+      process.env.CLIENTOPS_CALLBACK_HOST_PROMPT !== "true" ||
+      (action && action !== "cancel" && action !== (key ? "create" : "confirm"))
     )
       return unavailable();
     const binding = await browserConsent(owner, client, db);
@@ -273,14 +306,39 @@ export async function browserRehearsal(owner: string, id: string, action?: "conf
     if (!profile) return unavailable();
     const authorization = await loadAuthorizationForProfile(profile, db);
     if (!canUseWorkforce(authorization, "callback")) return unavailable();
-    const row = await queryOne<Row & { expires_at: string }>(
-      `select id,selection_ref,campaign_id,session_id,member_id,due_date::text,preview_digest,expires_at
+    const row = await queryOne<Row & { expires_at: string; handle_digest: string }>(
+      `select id,selection_ref,campaign_id,session_id,member_id,due_date::text,preview_digest,expires_at,handle_digest,state,receipt_id
        from callback_reviews where id=$1 and actor_id=$2 and client_digest=$3 and consent_digest=$4
-       and channel='card' and mode='test' and state='pending' and expires_at>clock_timestamp() for update`,
-      [id, owner, digest(client), binding],
+       and channel='card' and mode=$5 and state in ('pending','saved') and expires_at>clock_timestamp() for update`,
+      [id, owner, digest(client), binding, mode],
       db,
     );
-    if (!row) return unavailable();
+    if (
+      !row ||
+      (key && row.handle_digest !== browserDigest(key, row.id, owner, binding, row.preview_digest))
+    )
+      return unavailable();
+    const expires = new Date(row.expires_at).getTime();
+    if (action === "cancel") {
+      if (row.state !== "pending") return unavailable();
+      await db.query(
+        "update callback_reviews set state='cancelled' where id=$1 and state='pending'",
+        [row.id],
+      );
+      return { expires };
+    }
+    if (action || row.state === "saved") {
+      const result = await completeReview(
+        db,
+        authorization,
+        row,
+        owner,
+        mode,
+        () => !!key && browserSaveKey() === key,
+      );
+      if (mode === "save" && (!result.saved || !result.receipt)) return unavailable();
+      return { expires, receipt: result.receipt };
+    }
     const checked = await evidence(db, authorization, {
       reference: row.selection_ref,
       due_date: row.due_date,
@@ -289,18 +347,10 @@ export async function browserRehearsal(owner: string, id: string, action?: "conf
       checked.hash !== row.preview_digest ||
       checked.target.campaign !== row.campaign_id ||
       checked.target.session !== row.session_id ||
-      checked.target.member !== row.member_id
+      checked.target.member !== row.member_id ||
+      expires <= Date.now()
     )
       return unavailable();
-    if (action) {
-      const updated = await queryOne<{ id: string }>(
-        `update callback_reviews set state=$2 where id=$1 and state='pending' and mode='test' and channel='card'
-          and expires_at>clock_timestamp() returning id`,
-        [id, action === "confirm" ? "tested" : "cancelled"],
-        db,
-      );
-      if (!updated) return unavailable();
-    }
-    return { fields: checked.fields, expires: new Date(row.expires_at).getTime() };
+    return { fields: checked.fields, expires };
   });
 }

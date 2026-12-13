@@ -2345,14 +2345,14 @@ describe.runIf(hasDatabase)("guided sales", () => {
         /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/callback-review\?id=[a-f0-9-]{36}$/,
       );
       expect(webLink).not.toContain(webReview._meta.callback.handle);
-      const { browserRehearsal } = await import("@/server/commands/callback-review.server");
+      const { browserReview } = await import("@/server/commands/callback-review.server");
       const id = new URL(webLink).searchParams.get("id")!;
       const linkReview = (owner = actor, decision?: "confirm" | "cancel") =>
-        browserRehearsal(owner, id, decision);
+        browserReview(owner, id, decision);
       const grants = await import("../callback-oauth.server");
       const grantCheck = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
       try {
-        expect((await linkReview()).fields.due_date).toEqual("2099-04-21");
+        expect((await linkReview()).fields?.due_date).toEqual("2099-04-21");
         await expect(linkReview(other)).rejects.toThrow();
         const permissions = await import("@/server/native-ops/workforce.server");
         const disabled = vi.spyOn(permissions, "canUseWorkforce").mockReturnValue(false);
@@ -2540,6 +2540,83 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(await effects()).toEqual({ tasks: 2, receipts: 2 });
       } finally {
         await sql("delete from campaign_members where id=$1", [second]);
+      }
+      // Browser signing is separate from both the rehearsal and in-chat channels.
+      const third = randomUUID();
+      const consentMock = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
+      try {
+        await sql(
+          "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+          [third, campaign, actor],
+        );
+        await sql(
+          "insert into campaign_private_people(member_id,campaign_id,email,display_name)values($1,$2,'browser@example.invalid','Browser participant')",
+          [third, campaign],
+        );
+        await sql(
+          "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)values($1,$2,$3,'registered','attended',true)",
+          [session, campaign, third],
+        );
+        vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "browser");
+        const newLink = async () => {
+          const data = await call("review_consultation_callback", {
+            reference: (await select()).choices[0].reference,
+            due_date: "2099-04-21",
+          });
+          const message = JSON.parse(data.content[0].text);
+          expect(message).toMatchObject({
+            status: "awaiting_browser",
+            saved: false,
+            review_url: expect.stringMatching(
+              /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/callback-review\?id=/,
+            ),
+          });
+          expect(data._meta?.callback).toBeUndefined();
+          expect(JSON.stringify(data)).not.toContain("Browser participant");
+          return new URL(message.review_url).searchParams.get("id")!;
+        };
+        const browser = await import("@/server/commands/callback-review.server");
+        const use = (id: string, action?: "create" | "cancel") =>
+          browser.browserReview(actor, id, action);
+        const revoked = await newLink();
+        await expect(use(id, "create")).rejects.toThrow();
+        await expect(browser.browserReview(other, revoked, "create")).rejects.toThrow();
+        consentMock.mockResolvedValueOnce(null);
+        await expect(use(revoked, "create")).rejects.toThrow();
+        expect((await click(revoked)).isError).toBe(true);
+        const cancelled = await newLink();
+        await expect(use(revoked, "create")).rejects.toThrow();
+        await use(cancelled, "cancel");
+        await expect(use(cancelled, "create")).rejects.toThrow();
+        const expired = await newLink();
+        await sql("update callback_reviews set expires_at=now()-interval '1 second' where id=$1", [
+          expired,
+        ]);
+        await expect(use(expired, "create")).rejects.toThrow();
+        appSession = "";
+        const target = await newLink();
+        expect((await use(target)).fields?.due_date).toBe("2099-04-21");
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "ce".repeat(32));
+        await expect(use(target, "create")).rejects.toThrow();
+        vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "dd".repeat(32));
+        await expect(browser.browserReview(actor, target, "confirm")).rejects.toThrow();
+        expect(await effects()).toEqual({ tasks: 2, receipts: 2 });
+        const [created, duplicate] = await Promise.all([
+          use(target, "create"),
+          use(target, "create"),
+        ]);
+        expect(created.receipt).toEqual(expect.any(String));
+        expect(duplicate.receipt).toEqual(created.receipt);
+        expect((await use(target)).receipt).toBe(created.receipt);
+        expect(await effects()).toEqual({ tasks: 3, receipts: 3 });
+        const evidence = await sql(
+          `select r.state,c.result->>'created' as created from callback_reviews r join command_receipts c on c.id=r.receipt_id and c.idempotency_key=r.id::text and c.actor_id=r.actor_id where r.id=$1 and c.scope='campaign.selected.callbacks'`,
+          [target],
+        );
+        expect(evidence.rows).toEqual([{ state: "saved", created: "1" }]);
+      } finally {
+        consentMock.mockRestore();
+        await sql("delete from campaign_members where id=$1", [third]);
       }
     } finally {
       if ((await sql("select to_regclass('callback_reviews') as exists")).rows[0].exists)

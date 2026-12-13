@@ -1,3 +1,4 @@
+import { browserSaveKey } from "./callback-browser-mode.server";
 import { CALLBACK_RESOURCE, currentGrant, canSave, testReader } from "./callback-oauth.server";
 import { issueReview, decideReview } from "@/server/commands/callback-review.server";
 import { createHmac, createHash, timingSafeEqual, randomBytes } from "node:crypto";
@@ -281,6 +282,36 @@ async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
 
 export function registerCallbackCard(server: McpServer, ctx: McpToolContext, testFrame = false) {
   if (!cardMode(ctx)) return;
+  if (ctx.callbackGrant && browserSaveKey()) {
+    server.registerTool(
+      openCard,
+      {
+        title: "Review one callback in your browser",
+        description:
+          "Request one short-lived browser review using a current preview reference and the requested due date. Show the exact review_url as a link. Only the signed-in salesperson may open it and create the task. Never open the link, submit a form, approve in chat, or claim a task was saved.",
+        inputSchema: selection,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      },
+      async (raw) => {
+        try {
+          const ticket = await issueReview(ctx, selection.parse(raw), "browser");
+          if (ticket.mode !== "save") return refused();
+          const value = {
+            ...ticket.fields,
+            status: "awaiting_browser",
+            saved: false,
+            review_url: new URL("/api/callback-review?id=" + ticket.id, CALLBACK_RESOURCE).href,
+            message:
+              "No task created yet. Show the exact review_url as a clickable Review one callback link. It expires within five minutes. Only the signed-in salesperson can create one internal task. No client contact. Never submit on their behalf.",
+          };
+          return { ...response(value), structuredContent: value };
+        } catch {
+          return refused();
+        }
+      },
+    );
+    return;
+  }
   server.registerTool(
     openCard,
     {
