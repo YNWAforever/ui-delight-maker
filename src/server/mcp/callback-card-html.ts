@@ -30,7 +30,7 @@ button:first-of-type{background:#006654;color:white;border-color:#006654;font-we
  const unverified=()=>end("No verified result. Check the current task list before retrying.");
  const expired=()=>end("Review expired. Ask for a fresh preview.");
  const show=card=>{
-  if(used||review||!ready||!card||card.mode!=="test"||typeof card.handle!=="string"||!card.handle||!card.fields||!Number.isSafeInteger(card.expires))return;
+  if(used||review||!ready||!card||!["save","test"].includes(card.mode)||typeof card.handle!=="string"||!card.handle||!card.fields||!Number.isSafeInteger(card.expires))return;
   if(Date.now()>=card.expires)return expired();
   let challenge;
   try{
@@ -38,18 +38,19 @@ button:first-of-type{background:#006654;color:white;border-color:#006654;font-we
    challenge=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(data),c=>c.charCodeAt(0))));
   }catch{return unverified()}
   const f=challenge?.fields;
-  if(!f||!/^([a-f0-9]{24})$/.test(challenge.nonce)||challenge.expires!==card.expires||f.due_date!==challenge.due_date||
+  if(!f||challenge.mode!==card.mode||!/^([a-f0-9]{24})$/.test(challenge.nonce)||challenge.expires!==card.expires||f.due_date!==challenge.due_date||
      Object.keys(f).length!==9||Object.entries(f).some(([key,value])=>value!==card.fields[key]))return unverified();
   const fields=[["Campaign",f.campaign],["Session",f.session],["Event date",f.session_date],["Task",f.title],["Owner",f.owner],["Priority",f.priority],["Due",f.due_date],["Timezone",f.timezone]];
   if(fields.some(row=>typeof row[1]!=="string"||!row[1])||!/^CB-[A-F0-9]{10}$/.test(f.code))return;
-  review={nonce:challenge.nonce,handle:card.handle,expires:challenge.expires};
-  el("title").textContent="Test a callback";
+  review={mode:card.mode,nonce:challenge.nonce,handle:card.handle,expires:challenge.expires};
+  el("title").textContent=card.mode==="save"?"Review your callback":"Test a callback";
+  buttons.querySelector("button").textContent=card.mode==="save"?"Confirm":"Test confirmation";
   el("code").textContent=f.code;el("code").hidden=false;
   for(const [label,value] of fields){
     const dt=document.createElement("dt"),dd=document.createElement("dd");
     dt.textContent=label;dd.textContent=value;list.append(dt,dd);
   }
-  state.textContent="Test only. This will not create a task or contact anyone. Review expires at "+new Date(card.expires).toLocaleTimeString([], {timeZone:f.timezone})+" ("+f.timezone+").";
+  state.textContent=(card.mode==="save"?"Confirm creates one task for you. No client will be contacted. ":"Test only. No task will be created. ")+"Review expires at "+new Date(card.expires).toLocaleTimeString([], {timeZone:f.timezone})+" ("+f.timezone+").";
   expiry=setTimeout(expired,card.expires-Date.now());list.hidden=false;buttons.hidden=false;size();
  };
  window.addEventListener("message",event=>{
@@ -66,7 +67,8 @@ button:first-of-type{background:#006654;color:white;border-color:#006654;font-we
       const r=JSON.parse(msg.result.content[0].text);
       if(inflight.action==="cancel"&&r.status==="cancelled"&&r.saved===false)return end("Cancelled. Nothing was saved.");
       if(inflight.action==="edit"&&r.status==="edit"&&r.saved===false)return end("Nothing saved. Give Sasha the new date for a fresh review.");
-      if(inflight.action==="confirm"&&r.status==="tested"&&r.saved===false)return end("Test confirmed. No task was created.");
+      if(inflight.action==="confirm"&&review.mode==="save"&&r.status==="saved"&&r.saved===true&&/^[a-f0-9-]{36}$/.test(r.receipt))return end("Callback saved. Receipt "+r.receipt.slice(0,8)+".");
+      if(inflight.action==="confirm"&&review.mode==="test"&&r.status==="tested"&&r.saved===false)return end("Test confirmed. No task was created.");
     }catch{}
     unverified();
   }

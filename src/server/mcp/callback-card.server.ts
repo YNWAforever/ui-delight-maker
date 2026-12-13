@@ -1,12 +1,13 @@
+import { currentGrant, canSave, testReader } from "./callback-oauth.server";
+import { issueReview, decideReview } from "@/server/commands/callback-review.server";
 import { createHmac, createHash, timingSafeEqual, randomBytes } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
 import { previewCallback } from "@/server/native-ops/callback-preview.server";
-import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import { callbackHTML } from "./callback-card-html";
 
-const uri = "ui://clientops/callback-review-v3.html";
+const uri = "ui://clientops/callback-review-v4.html";
 export const callbackDescriptor = {
   uri,
   name: "ClientOps callback rehearsal",
@@ -36,29 +37,20 @@ const probe = z.strictObject({
   due_date: selection.shape.due_date,
   expires: z.int(),
   nonce: z.string().length(24),
+  mode: z.enum(["save", "test"]),
+  reviewHandle: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   digest: z.string().length(64),
 });
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 
 export function cardMode(ctx: McpToolContext) {
-  const credential = ctx.credential;
-  if (
-    process.env.CLIENTOPS_CALLBACK_CARD !== "true" ||
-    process.env.CLIENTOPS_MCP_OAUTH !== "true" ||
-    credential.kind !== "oauth" ||
-    !credential.clientId ||
-    !ctx.scopes.includes("read") ||
-    ctx.authorization.actor.profileId !== ctx.session.profile.id ||
-    ctx.session.profile.id !== process.env.CLIENTOPS_CALLBACK_PILOT_OWNER ||
-    !canUseWorkforce(ctx.authorization, "callback")
-  )
-    return null;
-  if (
-    hash(credential.clientId) !== process.env.CLIENTOPS_CALLBACK_REHEARSAL_CLIENT ||
-    !/^[a-f0-9]{64}$/i.test(process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY ?? "")
-  )
-    return null;
-  return "test" as const;
+  if (!/^[0-9a-f]{64}$/i.test(process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY ?? "")) return null;
+  if (ctx.callbackGrant)
+    return !currentGrant(ctx) ? null : canSave(ctx, "card") ? ("save" as const) : ("test" as const);
+  return testReader(ctx) ? ("test" as const) : null;
 }
 
 export function cardResource(params: unknown) {
@@ -96,11 +88,28 @@ const refused = () =>
     true,
   );
 
-// Only a rehearsal. This signer has no authority on the independent save endpoint.
+// Dedicated save and rehearsal signatures never share a key.
 function tag(ctx: McpToolContext, payload: string) {
-  if (cardMode(ctx) !== "test" || ctx.credential.kind !== "oauth") throw new Error("Unavailable");
-  return createHmac("sha256", Buffer.from(process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY!, "hex"))
-    .update(JSON.stringify(["test-v1", ctx.session.profile.id, ctx.credential.clientId, payload]))
+  const mode = cardMode(ctx);
+  if (!mode || ctx.credential.kind !== "oauth") throw new Error("Unavailable");
+  return createHmac(
+    "sha256",
+    Buffer.from(
+      (mode === "save"
+        ? process.env.CLIENTOPS_CALLBACK_SAVE_KEY
+        : process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY)!,
+      "hex",
+    ),
+  )
+    .update(
+      JSON.stringify([
+        mode,
+        ctx.callbackGrant?.binding ?? "",
+        ctx.session.profile.id,
+        ctx.credential.clientId,
+        payload,
+      ]),
+    )
     .digest("hex");
 }
 type CardInput = z.infer<typeof selection>;
@@ -118,12 +127,17 @@ async function fresh(ctx: McpToolContext, input: CardInput) {
   return { code, campaign, session, session_date, title, owner, priority, due_date, timezone };
 }
 async function start(ctx: McpToolContext, input: CardInput) {
-  if (cardMode(ctx) !== "test") return refused();
-  const fields = await fresh(ctx, input);
+  const mode = cardMode(ctx);
+  if (!mode) return refused();
+  const ticket = mode === "save" ? await issueReview(ctx, input, "card") : null;
+  if (ticket && ticket.mode !== "save") return refused();
+  const fields = ticket?.fields ?? (await fresh(ctx, input));
   if (!fields) return refused();
-  const expires = Date.now() + 10 * 60_000;
+  const expires = ticket?.expires ?? Date.now() + 10 * 60_000;
   const challenge = {
     ...input,
+    mode,
+    reviewHandle: ticket?.handle,
     fields,
     expires,
     nonce: randomBytes(12).toString("hex"),
@@ -132,25 +146,30 @@ async function start(ctx: McpToolContext, input: CardInput) {
   const payload = Buffer.from(JSON.stringify(challenge)).toString("base64url");
   const handle = payload + "." + tag(ctx, payload);
   for (const [key, until] of pending) if (until <= Date.now()) pending.delete(key);
-  if (pending.size >= 512) return refused();
-  pending.set(hash(handle), expires);
+  if (mode === "test") {
+    if (pending.size >= 512) return refused();
+    pending.set(hash(handle), expires);
+  }
   return {
     ...response({
       ...fields,
-      status: "rehearsal",
+      status: ticket ? "awaiting_click" : "rehearsal",
       saved: false,
-      message: "Test card only. Nothing saved. Wait for the salesperson to use the card.",
+      message: ticket
+        ? "No task created yet. Wait for the person to use Confirm on the private card."
+        : "Test card only. Nothing saved. Wait for the salesperson to use the card.",
     }),
-    structuredContent: { ...fields, status: "rehearsal", saved: false },
+    structuredContent: { ...fields, status: ticket ? "awaiting_click" : "rehearsal", saved: false },
     _meta: {
       ...outputMeta,
-      callback: { fields, expires, handle, mode: "test", visibilityTest: true },
+      callback: { fields, expires, handle, mode, visibilityTest: mode === "test" },
     },
   };
 }
 
 async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
-  if (cardMode(ctx) !== "test") return refused();
+  const mode = cardMode(ctx);
+  if (!mode) return refused();
   const parts = raw.handle.split(".");
   if (
     parts.length !== 2 ||
@@ -159,6 +178,12 @@ async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
   )
     return refused();
   const challenge = probe.parse(JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")));
+  if (challenge.mode !== mode || Date.now() >= challenge.expires) return refused();
+  if (mode === "save") {
+    if (!challenge.reviewHandle) return refused();
+    const result = await decideReview(ctx, raw.action, challenge.reviewHandle, "card");
+    return { ...response(result), _meta: { review: challenge.nonce } };
+  }
   if (!pending.delete(hash(raw.handle)) || Date.now() >= challenge.expires) return refused();
   if (raw.action === "confirm") {
     const fields = await fresh(ctx, {
@@ -188,9 +213,15 @@ export function registerCallbackCard(server: McpServer, ctx: McpToolContext) {
     {
       title: "Review one callback in Grok",
       description:
-        "Display a no-save test card in private Grok for one selected consultation. Use only the reference returned by preview_consultation_callback and its explicit due_date. Wait for the user to click. Never simulate confirmation.",
+        cardMode(ctx) === "save"
+          ? "Display one exact callback for explicit confirmation. Never call a card action through chat. Wait for a verified receipt."
+          : "Display a no-save test card in private Grok for one selected consultation. Use only the reference returned by preview_consultation_callback and its explicit due_date. Wait for the user to click. Never simulate confirmation.",
       inputSchema: selection,
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      annotations: {
+        readOnlyHint: cardMode(ctx) !== "save",
+        destructiveHint: false,
+        openWorldHint: false,
+      },
       _meta: outputMeta,
     },
     async (raw) => {

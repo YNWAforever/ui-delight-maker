@@ -26,7 +26,8 @@ function ConsentPage() {
   }, []);
 
   const details = useMemo(() => {
-    if (!query) return { clientId: null, scopes: [] as string[], redirectHost: null };
+    if (!query)
+      return { callback: false, clientId: null, scopes: [] as string[], redirectHost: null };
     const params = new URLSearchParams(query);
     const redirect = params.get("redirect_uri");
     let redirectHost: string | null = null;
@@ -38,6 +39,9 @@ function ConsentPage() {
       }
     }
     return {
+      callback: params
+        .getAll("resource")
+        .includes("https://clientops-uat-20260930.vercel.app/api/mcp-callbacks"),
       clientId: params.get("client_id"),
       scopes: (params.get("scope") ?? "").split(/\s+/).filter(Boolean),
       redirectHost,
@@ -109,7 +113,9 @@ function ConsentPage() {
         </dl>
 
         <p className="mt-4 text-sm text-muted-foreground">
-          It will be able to read what you can read. It cannot approve anything or change records.
+          {details.callback
+            ? "Allow the separate Grok callback connection to list your eligible consultation requests and create one internal task assigned to you each time you click Confirm on a verified review card. This does not grant permission to contact clients, approve quotes or edit other records."
+            : "It will be able to read what you can read. It cannot approve anything or change records."}
         </p>
 
         {!query && (
@@ -125,7 +131,11 @@ function ConsentPage() {
 
         <div className="mt-6 flex flex-col gap-2">
           <Button onClick={() => void decide(true)} disabled={!query || state === "submitting"}>
-            {state === "submitting" ? "Authorizing…" : "Allow access"}
+            {state === "submitting"
+              ? "Authorizing…"
+              : details.callback
+                ? "Allow my confirmed callbacks"
+                : "Allow access"}
           </Button>
           <Button
             variant="outline"

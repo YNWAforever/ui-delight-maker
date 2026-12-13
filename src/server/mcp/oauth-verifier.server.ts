@@ -29,6 +29,7 @@ export type OAuthClaims = {
 export type OAuthVerifierConfig = {
   issuer: string;
   resource: string;
+  exclusiveAudience?: boolean;
   jwksUrl?: string;
   fetchJson?: (url: string) => Promise<unknown>;
   now?: () => number;
@@ -148,7 +149,10 @@ export function createOAuthAccessTokenVerifier(config: OAuthVerifierConfig) {
     const payload = parseJsonObject(decodeSegment(encodedPayload));
     if (!payload) throw new OAuthTokenError("invalid_token", "Malformed claims");
     if (payload.iss !== issuer) throw new OAuthTokenError("invalid_token", "Issuer is not trusted");
-    if (!audienceIncludes(payload.aud, resource)) {
+    if (
+      !audienceIncludes(payload.aud, resource) ||
+      (config.exclusiveAudience && Array.isArray(payload.aud) && payload.aud.length !== 1)
+    ) {
       throw new OAuthTokenError("invalid_token", "Token is not for this resource");
     }
     if (typeof payload.exp !== "number") {

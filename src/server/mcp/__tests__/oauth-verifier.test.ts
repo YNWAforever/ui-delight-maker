@@ -58,6 +58,17 @@ function verifier(overrides: Partial<Parameters<typeof createOAuthAccessTokenVer
 }
 
 describe("OAuth access token verifier", () => {
+  it("requires a callback-only audience for the confirmation resource", async () => {
+    const strict = verifier({ exclusiveAudience: true });
+    await expect(
+      strict.verify(
+        makeToken(validClaims({ aud: [RESOURCE, "https://app.example.test/api/mcp"] })),
+      ),
+    ).rejects.toThrow();
+    await expect(strict.verify(makeToken(validClaims({ aud: [RESOURCE] })))).resolves.toMatchObject(
+      { profileId: "profile-1" },
+    );
+  });
   it("accepts a valid EdDSA token and reports identity and scopes", async () => {
     const claims = await verifier().verify(makeToken(validClaims()));
     expect(claims).toMatchObject({

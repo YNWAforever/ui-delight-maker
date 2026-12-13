@@ -1,4 +1,5 @@
 ﻿import { readOAuthMcpConfig, type OAuthMcpConfig } from "@/server/mcp/oauth-access.server";
+import { callbackProvider, CALLBACK_RESOURCE } from "./callback-oauth.server";
 
 /**
  * Browser-facing OAuth page transitions.
@@ -58,6 +59,23 @@ export async function forwardOAuthPageAction(
   const issuer = issuerFor(config);
   const payload = (input.body ?? {}) as Record<string, unknown>;
   const oauthQuery = requireQuery(payload.oauth_query);
+  if (action === "consent" && payload.accept === true) {
+    const query = new URLSearchParams(oauthQuery);
+    const clients = query.getAll("client_id"),
+      resources = query.getAll("resource");
+    const dedicated = process.env.CLIENTOPS_CALLBACK_WRITE_CLIENT;
+    if (resources.includes(CALLBACK_RESOURCE) || (dedicated && clients.includes(dedicated))) {
+      if (
+        !callbackProvider() ||
+        clients.length !== 1 ||
+        clients[0] !== dedicated ||
+        resources.length !== 1 ||
+        resources[0] !== CALLBACK_RESOURCE
+      ) {
+        throw new OAuthPageError(400, "Start again from the dedicated callback connection.");
+      }
+    }
+  }
 
   const body: Record<string, unknown> =
     action === "continue"

@@ -51,7 +51,7 @@ function frame() {
   const nonce = "ab".repeat(12),
     expires = clock.now + 600000;
   const payload = Buffer.from(
-    JSON.stringify({ fields, nonce, expires, due_date: fields.due_date }),
+    JSON.stringify({ mode: "test", fields, nonce, expires, due_date: fields.due_date }),
   ).toString("base64url");
   const handle = payload + "." + "a".repeat(64);
   const result = {
