@@ -6,6 +6,7 @@ import { NativeOps } from "../native-ops";
 import { nativeRoles } from "@/lib/native-ops";
 const api = vi.hoisted(() => ({
   dailySalesBriefing: vi.fn(),
+  client360Preview: vi.fn(),
   getNativeOps: vi.fn(),
   nativeWorkPreview: vi.fn(),
   runNativeOps: vi.fn(),
@@ -279,11 +280,11 @@ it("does not offer assistant controls to a restricted viewer", async () => {
   api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true, canRun: false });
   await mount();
   expect(
-    screen.queryByRole("button", { name: /Plan campaign|Check handoff|Daily briefing/ }),
+    screen.queryByRole("button", { name: /Plan campaign|Check handoff|Daily briefing|Client 360/ }),
   ).toBeNull();
   fireEvent.click(screen.getByRole("tab", { name: "Agent Workforce" }));
   expect(
-    screen.queryByRole("button", { name: /Plan campaign|Check handoff|Daily briefing/ }),
+    screen.queryByRole("button", { name: /Plan campaign|Check handoff|Daily briefing|Client 360/ }),
   ).toBeNull();
 });
 it("groups the read-only daily briefing, shows partial coverage and rechecks an item", async () => {
@@ -347,5 +348,97 @@ it("groups the read-only daily briefing, shows partial coverage and rechecks an 
   expect(dialog.queryByText("Second page")).toBeNull();
   expect(api.dailySalesBriefing).toHaveBeenLastCalledWith({
     data: { reference: action.reference },
+  });
+});
+const selected = {
+  name: "Harbour Lantern",
+  scope: "lead_only",
+  date: "2026-12-12",
+  reference: "c".repeat(24),
+};
+const summary = {
+  ...selected,
+  status: "brief",
+  read_only: true,
+  as_of: "2026-12-13T00:02:00Z",
+  timezone: "Asia/Hong_Kong",
+  stage: "New enquiry",
+  interactions: [],
+  commitments: [],
+  opportunities: [],
+  quotes: [{ source: "Q202609800", date: "2026-12-12", detail: "Draft" }],
+  campaigns: [],
+  job_sheets: [],
+  renewals: [],
+  suggested_question: "What should we confirm?",
+  guidance: "Keep this enquiry separate.",
+};
+it("chooses a Client 360 match, clears previous facts during a new lookup and rechecks access", async () => {
+  api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true, canClient360: true });
+  const list = {
+    status: "choose",
+    page: 1,
+    more: false,
+    choices: [selected, { ...selected, name: "Lantern East", reference: "b".repeat(24) }],
+    next_action: "Choose a record.",
+  };
+  api.client360Preview
+    .mockResolvedValueOnce(list)
+    .mockResolvedValueOnce(list)
+    .mockResolvedValueOnce(summary)
+    .mockResolvedValueOnce({ status: "unavailable", next_action: "No verified match." });
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Client 360" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  await dialog.findByText("Lantern East");
+  fireEvent.change(dialog.getByRole("searchbox"), { target: { value: "Lantern" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Search" }));
+  await waitFor(() =>
+    expect(api.client360Preview).toHaveBeenLastCalledWith({ data: { query: "Lantern", page: 1 } }),
+  );
+  expect(dialog.queryByText("Q202609800")).toBeNull();
+  fireEvent.click(await dialog.findByRole("button", { name: /Harbour Lantern/ }));
+  await dialog.findByText("Q202609800");
+  expect(api.client360Preview).toHaveBeenLastCalledWith({
+    data: { reference: selected.reference, page: 1 },
+  });
+  expect(dialog.getByText("Lead only")).toBeTruthy();
+  expect(dialog.getByText("What should we confirm?")).toBeTruthy();
+  expect(dialog.queryByRole("button", { name: /approve|save|send/i })).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Refresh" }));
+  await dialog.findByText("No verified match.");
+  expect(dialog.queryByText("Q202609800")).toBeNull();
+  expect(dialog.queryByText("Harbour Lantern")).toBeNull();
+  expect(api.runNativeOps).not.toHaveBeenCalled();
+});
+it("resolves Client 360 from a daily item without a name search", async () => {
+  api.getNativeOps.mockResolvedValue({ ...fixture, cutover: true, canClient360: true });
+  api.dailySalesBriefing.mockResolvedValue({
+    timezone: "UTC",
+    as_of: summary.as_of,
+    page: 1,
+    next_page: null,
+    total: 1,
+    items: [
+      {
+        has_client: true,
+        group: "my_actions",
+        label: "Follow up",
+        reference: "a".repeat(24),
+        priority: 1,
+        owner: "You",
+        next: "Check today",
+      },
+    ],
+  });
+  api.client360Preview.mockResolvedValue(summary);
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Daily briefing" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.click(await dialog.findByRole("button", { name: "Client 360" }));
+  await screen.findByText("Q202609800");
+  expect(api.client360Preview).toHaveBeenCalledTimes(1);
+  expect(api.client360Preview).toHaveBeenLastCalledWith({
+    data: { briefing_reference: "a".repeat(24), page: 1 },
   });
 });

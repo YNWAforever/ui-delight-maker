@@ -392,6 +392,11 @@ describe.runIf(hasDatabase)("guided sales", () => {
     vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
     const { checkHandoff } = await import("@/server/native-ops/workforce.server");
     expect((await checkHandoff(sales, original.id)).title).toBe("Superseded quote");
+    useNativeOAuth();
+    const current = await rpc(sales, "get_client_360", { quote_number: revision.number });
+    expect(current.status).toBe("brief");
+    expect(JSON.stringify(current.quotes)).toContain(revision.number);
+    expect(JSON.stringify(current.quotes)).not.toContain(original.number);
     vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "false");
     await expect(
       acceptQuoteCommand(accounting, {
@@ -1089,6 +1094,14 @@ describe.runIf(hasDatabase)("guided sales", () => {
     });
     const noPortion = denyBilling("job_sheet_portion", portion);
     const noSheet = denyBilling("job_sheet", sheet.id);
+    const handoffBrief = await rpc(sales, "get_client_360", { quote_number: number });
+    expect(handoffBrief.job_sheets).toHaveLength(1);
+    const deniedBrief = await rpc(noPortion, "get_client_360", { quote_number: number });
+    expect(deniedBrief.job_sheets).toEqual([]);
+    expect(JSON.stringify(deniedBrief)).not.toContain(sheet.number);
+    expect(JSON.stringify(deniedBrief)).not.toMatch(
+      /Private decision reference|Invoice dates|Billing allocation|PO or exception|private billing/i,
+    );
     const hiddenNumber = await rpc(noSheet, "check_job_sheet_status", { job_number: sheet.number });
     const absentNumber = await rpc(noSheet, "check_job_sheet_status", {
       job_number: "JS-UNAVAILABLE",
@@ -1211,6 +1224,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(JSON.stringify(first)).not.toContain("NEVER RETURN THIS");
       expect.soft(JSON.stringify(first)).not.toMatch(/discount rationale|4,500/i);
       const ref = first.items[0].reference;
+      const leadSummary = await rpc(allowed, "get_client_360", { briefing_reference: ref });
+      expect(leadSummary).toMatchObject({ name: "Scoped enquiry", scope: "lead_only" });
+      expect(JSON.stringify(leadSummary)).not.toMatch(/discount rationale|NEVER RETURN/i);
       const { getBriefing } = await import("../../native-ops/briefing.server");
       const unverified = await getBriefing(
         allowed,
@@ -1230,6 +1246,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(next.items.some((item: { reference: string }) => item.reference === ref)).toBe(false);
       await db().query("update tasks set status='done' where id=$1", [urgent]);
       expect((await invoke({ reference: ref })).items).toEqual([]);
+      expect((await rpc(allowed, "get_client_360", { briefing_reference: ref })).status).toBe(
+        "unavailable",
+      );
       await db().query("update leads set assigned_to=$1 where id=$2", [otherId, lead]);
       expect((await invoke()).total).toBe(0);
       expect(network).not.toHaveBeenCalled();
@@ -1292,6 +1311,25 @@ describe.runIf(hasDatabase)("guided sales", () => {
         "Q202699999-" + quote.slice(0, 6),
         quote,
       ]);
+      const deal = randomUUID();
+      await db().query("insert into deals(id,name,owner,lead_id)values($1,'Lead only',$2,$3)", [
+        deal,
+        actor,
+        lead,
+      ]);
+      try {
+        await db().query("update quotes set deal_id=$1 where id=$2", [deal, quote]);
+        const linked = (await get()).items[0];
+        expect.soft(linked?.label).toContain("Q202699999");
+        const result = await rpc(allowed, "get_client_360", { query: "Scoped quote" });
+        expect.soft(result.quotes).toHaveLength(1);
+        await db().query("update deals set lead_id=null where id=$1", [deal]);
+        const orphan = await rpc(allowed, "get_client_360", { query: "Scoped quote" });
+        expect.soft(orphan.quotes).toEqual([]);
+      } finally {
+        await db().query("update quotes set deal_id=null where id=$1", [quote]);
+        await db().query("delete from deals where id=$1", [deal]);
+      }
       expect.soft((await get()).items[0].label).toContain("Q202699999");
       expect((await get()).items).toMatchObject([
         { kind: "quote", group: "my_actions", reason: "No eligible manager assigned" },
@@ -1457,6 +1495,257 @@ describe.runIf(hasDatabase)("guided sales", () => {
       }
     } finally {
       delayed.mockRestore();
+    }
+  }, 30000);
+  it("Client 360 discovers via OAuth, separates similar leads and revalidates a selection after reassignment", async () => {
+    useNativeOAuth();
+    const name = "get_client_360";
+    const tool = (await rpc(sales)).find((t: { name: string }) => t.name === name);
+    expect(tool?.annotations?.readOnlyHint).toBe(true);
+    expect(await rpc(sales, name, { query: "Lantern" }, "personal")).toEqual({ error: true });
+    expect(await rpc(sales, name, { query: "Lantern", owner: otherId })).toEqual({ error: true });
+    expect(await rpc(sales, name, { query: "Lantern", reference: "f".repeat(24) })).toEqual({
+      error: true,
+    });
+    const l1 = randomUUID(),
+      l2 = randomUUID(),
+      hidden = randomUUID();
+    const prefix = "Beacon " + randomUUID().slice(0, 8);
+    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+    try {
+      await db().query(
+        "insert into leads(id,company_name,assigned_to,status,enquiry_text)values($1,$4,$6,'new','PRIVATE NOTE'),($2,$5,$6,'qualified','PRIVATE NOTE'),($3,$7,$8,'new','SECRET NAME')",
+        [l1, l2, hidden, prefix + " East", prefix + " West", salesId, prefix + " Hidden", otherId],
+      );
+      const choices = await rpc(sales, name, { query: prefix });
+      expect(choices.status).toBe("choose");
+      expect(choices.choices).toHaveLength(2);
+      expect(JSON.stringify(choices)).not.toMatch(
+        /Hidden|PRIVATE NOTE|interactions|suggested_question/,
+      );
+      const first = choices.choices.find((x: { name: string }) => x.name.endsWith(" East"));
+      const selected = await rpc(sales, name, { reference: first.reference });
+      expect(selected).toMatchObject({
+        status: "brief",
+        read_only: true,
+        scope: "lead_only",
+        name: prefix + " East",
+      });
+      expect(JSON.stringify(selected)).not.toMatch(/West|Hidden|PRIVATE NOTE|SECRET NAME/);
+      expect(
+        await rpc(context(otherId, "sales"), name, { reference: first.reference }),
+      ).toMatchObject({ status: "unavailable" });
+      await db().query("update leads set assigned_to=$1 where id=$2", [otherId, l1]);
+      const after = await rpc(sales, name, { reference: first.reference });
+      expect(after.status).toBe("unavailable");
+      expect(JSON.stringify(after)).not.toContain(prefix);
+      expect(network).not.toHaveBeenCalled();
+      expect(JSON.stringify(receipts)).not.toContain(prefix);
+    } finally {
+      network.mockRestore();
+      await db().query("delete from leads where id=any($1::uuid[])", [[l1, l2, hidden]]);
+    }
+  }, 30000);
+  it("Client 360 gives three dated interactions and separate opportunities with no hidden counts or task text", async () => {
+    useNativeOAuth();
+    const owner = "360-" + randomUUID(),
+      auth = context(owner, "sales"),
+      acct = randomUUID(),
+      client = randomUUID(),
+      product = randomUUID(),
+      eng = randomUUID(),
+      task = randomUUID(),
+      deal = randomUUID(),
+      lead = randomUUID();
+    const title = "Studio " + randomUUID().slice(0, 8);
+    const get = async (c = auth) => rpc(c, "get_client_360", { query: title });
+    const deny = (
+      capability: "tasks.view" | "accounts.view" | "engagements.view" | "campaigns.view",
+      resourceType: string,
+      resourceId: string,
+    ) => ({
+      ...auth,
+      overrides: [
+        { profileId: owner, capability, effect: "deny" as const, resourceType, resourceId },
+      ],
+    });
+    await db().query(
+      "insert into profiles(id,email,name,role,status)values($1,$2,'Sales','sales','active')",
+      [owner, owner + "@example.invalid"],
+    );
+    try {
+      await db().query(
+        "insert into accounts(id,name,account_owner,notes)values($1,$2,$3,'SECRET ACCOUNT NOTE')",
+        [acct, title, owner],
+      );
+      await db().query(
+        "insert into clients(id,company_name,account_id,account_owner)values($1,$2,$3,$4)",
+        [client, title, acct, owner],
+      );
+      await db().query(
+        "insert into leads(id,company_name,account_id,assigned_to,status)values($1,$2,$3,$4,'new')",
+        [lead, title, acct, owner],
+      );
+      await db().query("insert into products(id,name,billing_type) values($1,'Plan','retainer')", [
+        product,
+      ]);
+      await db().query(
+        "insert into engagements(id,client_id,product_id,owner,billing_period,start_date,renewal_date,status)values($1,$2,$3,$4,'monthly',current_date-90,current_date+29,'active')",
+        [eng, client, product, owner],
+      );
+      await db().query(
+        "insert into deals(id,account_id,owner,name,stage)values($1,$2,$3,'First','discovery'),(gen_random_uuid(),$2,$3,'Second','negotiation')",
+        [deal, acct, owner],
+      );
+      await db().query(
+        "insert into tasks(id,account_id,assigned_to,title,due_date)values($1,$2,$3,'PRIVATE TASK',current_date-1)",
+        [task, acct, owner],
+      );
+      await db().query(
+        "insert into touchpoints(client_id,type,notes,occurred_at)select $1,'note','PRIVATE TOUCHPOINT',now()-i*interval '1 day' from generate_series(1,4)i",
+        [client],
+      );
+      const before = await get();
+      expect(before).toMatchObject({ scope: "account", status: "brief", name: title });
+      expect(before.interactions).toHaveLength(3);
+      expect(
+        before.interactions.every((r: { date: string; source: string }) => !!r.date && !!r.source),
+      ).toBe(true);
+      expect(before.opportunities.map((r: { stage: string }) => r.stage).sort()).toEqual([
+        "discovery",
+        "negotiation",
+      ]);
+      expect(before.commitments).toHaveLength(1);
+      expect(before.renewals).toHaveLength(1);
+      expect(before.suggested_question).toBeTruthy();
+      expect(JSON.stringify(before)).not.toMatch(
+        /PRIVATE|SECRET|@example|actor_id|[0-9a-f]{8}-[0-9a-f]{4}-/,
+      );
+      const hidden = await get(deny("tasks.view", "task", task));
+      expect(hidden.commitments).toEqual([]);
+      expect(hidden.suggested_question).not.toEqual(before.suggested_question);
+      expect((await get(deny("accounts.view", "deal", deal))).opportunities).toHaveLength(1);
+      expect((await get(deny("engagements.view", "engagement", eng))).renewals).toEqual([]);
+      expect((await get(deny("accounts.view", "account", acct))).status).toBe("unavailable");
+      const alternate = randomUUID(),
+        member = randomUUID(),
+        campaign = randomUUID(),
+        project = randomUUID(),
+        quote = randomUUID();
+      await db().query(
+        "insert into accounts(id,name,account_owner)values($1,'Another account',$2)",
+        [alternate, owner],
+      );
+      try {
+        await db().query(
+          "insert into campaigns(id,name,type,owner)values($1,'Workshop','webinar',$2)",
+          [campaign, owner],
+        );
+        await db().query(
+          "insert into campaign_members(id,campaign_id,account_id,follow_up_owner)values($1,$2,$3,$4)",
+          [member, campaign, acct, owner],
+        );
+        await db().query("update tasks set description=$1 where id=$2", [
+          "Campaign member: " + member,
+          task,
+        ]);
+        const restricted = await get(deny("campaigns.view", "campaign_member", member));
+        expect.soft(restricted.commitments).toEqual([]);
+        expect.soft(restricted.suggested_question).toBe(hidden.suggested_question);
+        await db().query("update tasks set account_id=$1,lead_id=$2,description=null where id=$3", [
+          alternate,
+          lead,
+          task,
+        ]);
+        const briefing = await rpc(auth, "get_daily_sales_briefing");
+        const item = briefing.items.find((i: { kind: string }) => i.kind === "task");
+        expect.soft(item.has_client).toBe(false);
+        expect
+          .soft((await rpc(auth, "get_client_360", { briefing_reference: item.reference })).status)
+          .toBe("unavailable");
+        await db().query(
+          "insert into quotes(id,account_id,deal_id,created_by,status,currency,lead_id)values($1,$2,$3,$4,'draft','HKD',$5)",
+          [quote, acct, deal, owner, lead],
+        );
+        expect.soft((await get()).quotes).toHaveLength(1);
+        expect.soft((await get(deny("accounts.view", "deal", deal))).quotes).toEqual([]);
+        await db().query("update deals set status='won',stage='won' where id=$1", [deal]);
+        await db().query(
+          "insert into projects(id,account_id,deal_id,name,owner)values($1,$2,$3,'Delivery',$4)",
+          [project, acct, deal, owner],
+        );
+        await db().query("update tasks set account_id=$1,project_id=$2 where id=$3", [
+          acct,
+          project,
+          task,
+        ]);
+        const delivery = await get();
+        expect.soft(delivery.opportunities).toHaveLength(1);
+        expect.soft(delivery.commitments).toHaveLength(1);
+        expect.soft((await get(deny("accounts.view", "deal", deal))).commitments).toEqual([]);
+      } finally {
+        await db().query("delete from tasks where id=$1", [task]);
+        await db().query("delete from projects where id=$1", [project]);
+        await db().query("delete from quotes where id=$1", [quote]);
+        await db().query("delete from campaign_members where id=$1", [member]);
+        await db().query("delete from campaigns where id=$1", [campaign]);
+        await db().query("delete from accounts where id=$1", [alternate]);
+      }
+      await db().query("update accounts set account_owner=$1 where id=$2", [otherId, acct]);
+      expect((await get()).status).toBe("unavailable");
+    } finally {
+      await db().query("delete from touchpoints where client_id=$1", [client]);
+      await db().query("delete from tasks where id=$1", [task]);
+      await db().query("delete from deals where account_id=$1", [acct]);
+      await db().query("delete from engagements where id=$1", [eng]);
+      await db().query("delete from products where id=$1", [product]);
+      await db().query("delete from clients where id=$1", [client]);
+      await db().query("delete from leads where id=$1", [lead]);
+      await db().query("delete from accounts where id=$1", [acct]);
+      await db().query("delete from profiles where id=$1", [owner]);
+    }
+  }, 30000);
+  it("Client 360 resolves an existing consultation lead and distinguishes a no-show from earlier registration", async () => {
+    useNativeOAuth();
+    const mid = randomUUID(),
+      lead = randomUUID(),
+      title = "Link " + randomUUID().slice(0, 8);
+    try {
+      await db().query(
+        "insert into leads(id,company_name,assigned_to,status)values($1,$2,$3,'new')",
+        [lead, title, salesId],
+      );
+      await db().query(
+        "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner)values($1,$2,'unknown',$3)",
+        [mid, campaignId, salesId],
+      );
+      await db().query(
+        "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation,registration_at,attendance_at) values($1,$2,$3,'registered','no_show',true,'2026-10-05T03:00Z','2026-10-09T03:00Z')",
+        [sessionId, campaignId, mid],
+      );
+      await db().query(
+        "insert into sales_consultation_leads(member_id,session_id,lead_id,created_by)values($1,$2,$3,$4)",
+        [mid, sessionId, lead, salesId],
+      );
+      const first = await rpc(sales, "get_client_360", { query: title });
+      expect
+        .soft(first.campaigns)
+        .toMatchObject([{ source: "Launch", date: "2026-10-09", detail: "No-show recorded" }]);
+      await db().query("update leads set campaign_member_id=$1,source_campaign_id=$2 where id=$3", [
+        mid,
+        campaignId,
+        lead,
+      ]);
+      const again = await rpc(sales, "get_client_360", { query: title });
+      expect
+        .soft(again.interactions)
+        .toEqual([{ source: "Launch", date: "2026-10-05", detail: "Registration confirmed" }]);
+      expect.soft(again.campaigns).toEqual(first.campaigns);
+    } finally {
+      await db().query("delete from sales_consultation_leads where member_id=$1", [mid]);
+      await db().query("delete from campaign_participation where member_id=$1", [mid]);
+      await db().query("delete from leads where id=$1", [lead]);
+      await db().query("delete from campaign_members where id=$1", [mid]);
     }
   }, 30000);
 });

@@ -1,3 +1,5 @@
+import { client360Input } from "@/lib/client-360";
+import { client360 } from "@/server/native-ops/client-360.server";
 import { briefingInput } from "@/lib/sales-briefing";
 import { getBriefing } from "@/server/native-ops/briefing.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
@@ -261,11 +263,26 @@ const briefing: McpTool = {
     return getBriefing(ctx.authorization, args);
   },
 };
+const clientView: McpTool = {
+  oauthReadOnly: "client360",
+  definition: {
+    name: "get_client_360",
+    title: "Client 360 · prepare for a client conversation",
+    description:
+      "Read-only client brief. Use one selector: query for a name, reference from a returned choice, briefing_reference from a current personal briefing item or exact quote_number. Omit to list. If status is choose, ask which record and never combine by name. A lead_only response is confined to that enquiry. Keep opportunity stages separate. Label suggested questions separately from dated facts. " +
+      instructions,
+  },
+  inputSchema: client360Input,
+  async handler(ctx, args) {
+    requireOAuth(ctx, salesEnabled());
+    return client360(ctx.authorization, args);
+  },
+};
 export function availableWorkforceTools(): readonly McpTool[] {
   if (!enabled()) return [];
   return [
     ...(campaignPilotEnabled() ? [campaign] : []),
-    ...(salesEnabled() ? [handoff] : []),
+    ...(salesEnabled() ? [handoff, clientView] : []),
     briefing,
   ];
 }

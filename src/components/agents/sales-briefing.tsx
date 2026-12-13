@@ -1,3 +1,4 @@
+import { Client360 } from "./client-360";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -24,7 +25,7 @@ const groups = [
   ["waiting_on_others", "Waiting on others"],
 ] as const;
 
-function BriefingBody({ actorId }: { actorId: string }) {
+function BriefingBody({ actorId, canClient360 }: { actorId: string; canClient360: boolean }) {
   const [page, showPage] = useState(1);
   const [item, select] = useState<string | null>(null);
   const result = useQuery({
@@ -139,6 +140,9 @@ function BriefingBody({ actorId }: { actorId: string }) {
                       <span className="text-xs text-muted-foreground">
                         Next owner · {row.owner}
                       </span>
+                      {canClient360 && row.has_client && (
+                        <Client360 actorId={actorId} briefingReference={row.reference} />
+                      )}
                       {!item && (
                         <Button
                           variant="ghost"
@@ -193,7 +197,13 @@ function BriefingBody({ actorId }: { actorId: string }) {
     </>
   );
 }
-export function DailyBriefing({ actorId }: { actorId: string }) {
+export function DailyBriefing({
+  actorId,
+  canClient360,
+}: {
+  actorId: string;
+  canClient360: boolean;
+}) {
   return (
     <Dialog>
       <DialogTrigger asChild>
@@ -210,7 +220,7 @@ export function DailyBriefing({ actorId }: { actorId: string }) {
           </DialogTitle>
           <DialogDescription>Your priorities and who can move them forward.</DialogDescription>
         </DialogHeader>
-        <BriefingBody key={actorId} actorId={actorId} />
+        <BriefingBody key={actorId} actorId={actorId} canClient360={canClient360} />
       </DialogContent>
     </Dialog>
   );

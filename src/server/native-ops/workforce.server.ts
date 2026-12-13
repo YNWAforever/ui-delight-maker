@@ -12,10 +12,15 @@ import { guard } from "./repository.server";
 import { campaignPlan } from "./campaign.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
 
-function authorize(ctx: RequestAuthorization, kind: AssistantType | "briefing") {
+function authorize(ctx: RequestAuthorization, kind: AssistantType | "briefing" | "client360") {
   if (!nativeCutover()) unavailable();
   guard(ctx, "agents.run");
   if (kind === "briefing") return;
+  if (kind === "client360") {
+    if (!salesEnabled()) unavailable();
+    requireResolvedCapability(ctx, "leads.view", {});
+    return;
+  }
   if (kind === "campaign") {
     if (!campaignPilotEnabled()) unavailable();
     for (const capability of ["campaigns.view", "contacts.view", "accounts.view"] as const)
@@ -26,7 +31,10 @@ function authorize(ctx: RequestAuthorization, kind: AssistantType | "briefing") 
   }
 }
 // Discovery and execution share the same current capabilities. Row decisions remain server-side.
-export function canUseWorkforce(ctx: RequestAuthorization, kind: AssistantType | "briefing") {
+export function canUseWorkforce(
+  ctx: RequestAuthorization,
+  kind: AssistantType | "briefing" | "client360",
+) {
   try {
     authorize(ctx, kind);
     return true;
@@ -100,7 +108,7 @@ export async function workChoices(
 // Resolve chat labels and read the exact authorized result from a single snapshot.
 export async function withWorkSnapshot<T>(
   ctx: RequestAuthorization,
-  kind: AssistantType,
+  kind: AssistantType | "client360",
   read: (db: Queryable) => Promise<T>,
 ) {
   authorize(ctx, kind);

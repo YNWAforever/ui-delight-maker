@@ -4,6 +4,7 @@ import { can, canPreview } from "./access.server";
 import { campaignPilotEnabled } from "@/server/repositories/campaign-sessions";
 import { readyBriefingReplies } from "@/server/read-models/requested-reply-drafts";
 import {
+  subjectFor,
   allowedLead,
   visible,
   stamp,
@@ -16,13 +17,18 @@ import {
   type LeadLinks,
 } from "./briefing-access.server";
 
-export const tasks: Reader = async (ctx, day, db) => {
+export async function visibleTasks(
+  ctx: Parameters<Reader>[0],
+  db: Parameters<Reader>[2],
+  through: string | null,
+) {
   if (!can(ctx, "tasks.view")) return [];
   const rows = await query<
     LeadLinks & {
       id: string;
       created: string;
-      due: string;
+      due: string | null;
+      status: string;
       lead_id: string | null;
       account_id: string | null;
       client_id: string | null;
@@ -36,8 +42,8 @@ export const tasks: Reader = async (ctx, day, db) => {
     }
   >(
     `
- select t.id,t.created_at created,t.due_date::date::text due,t.lead_id,t.account_id,t.client_id,t.contact_id,t.deal_id,t.project_id,
- x.member_id is not null as callback,m.id mid,c.id campaign,array[cl.account_id,tc.account_id,d.account_id,p.account_id] accounts,${leadColumns}
+ select t.id,t.status,t.created_at created,t.due_date::date::text due,t.lead_id,t.account_id,t.client_id,t.contact_id,t.deal_id,t.project_id,
+ x.member_id is not null as callback,m.id mid,c.id campaign,array[cl.account_id,tc.account_id,d.account_id,p.account_id,m.account_id] accounts,${leadColumns}
  from tasks t left join leads l on t.lead_id=l.id ${ownedLeadLinks}
  left join clients cl on t.client_id=cl.id left join accounts a on a.id=t.account_id
  left join account_contacts tc on tc.id=t.contact_id left join accounts ca on ca.id=tc.account_id
@@ -46,36 +52,43 @@ export const tasks: Reader = async (ctx, day, db) => {
  left join accounts cla on cla.id=cl.account_id
  cross join lateral (select substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})') member_id) x
  left join campaign_members m on m.id::text=x.member_id left join campaigns c on c.id=m.campaign_id
- where t.assigned_to=$1 and t.status<>'done' and t.due_date<=$2::date
+ where t.assigned_to=$1 and t.status<>'done' and ($2::date is null or t.due_date<=$2::date)
  and (t.lead_id is null or (l.assigned_to=$1 and ${leadScope}))
  and (t.client_id is null or (cl.account_owner=$1 and (cl.account_id is null or cla.account_owner=$1)))
  and (t.account_id is null or a.account_owner=$1) and (t.contact_id is null or ca.account_owner=$1)
  and (t.deal_id is null or coalesce(da.account_owner,d.owner)=$1) and (t.project_id is null or coalesce(pa.account_owner,p.owner)=$1)
- and (x.member_id is null or (c.owner=$1 and m.follow_up_owner=$1))`,
-    [ctx.actor.profileId, day.date],
+ and (x.member_id is null or (c.owner=$1 and m.follow_up_owner=$1)) order by t.due_date nulls last,t.created_at,t.id`,
+    [ctx.actor.profileId, through],
     db,
   );
+  return rows.filter(
+    (r) =>
+      !(
+        !visible(ctx, "task", r.id) ||
+        (r.lead_id && !allowedLead(ctx, r, r.lead_id)) ||
+        (r.client_id && !visible(ctx, "client", r.client_id)) ||
+        (r.account_id && !visible(ctx, "account", r.account_id)) ||
+        r.accounts.some((id) => id && !visible(ctx, "account", id)) ||
+        (r.contact_id && !visible(ctx, "account_contact", r.contact_id)) ||
+        (r.deal_id && !visible(ctx, "deal", r.deal_id)) ||
+        (r.project_id && !visible(ctx, "project", r.project_id)) ||
+        (r.callback &&
+          (!r.mid ||
+            !r.campaign ||
+            !visible(ctx, "campaign", r.campaign) ||
+            !visible(ctx, "campaign_member", r.mid)))
+      ),
+  );
+}
+export const tasks: Reader = async (ctx, day, db) => {
+  const rows = await visibleTasks(ctx, db, day.date);
   return rows.flatMap<Signal>((r) => {
-    if (
-      !visible(ctx, "task", r.id) ||
-      (r.lead_id && !allowedLead(ctx, r, r.lead_id)) ||
-      (r.client_id && !visible(ctx, "client", r.client_id)) ||
-      (r.account_id && !visible(ctx, "account", r.account_id)) ||
-      r.accounts.some((id) => id && !visible(ctx, "account", id)) ||
-      (r.contact_id && !visible(ctx, "account_contact", r.contact_id)) ||
-      (r.deal_id && !visible(ctx, "deal", r.deal_id)) ||
-      (r.project_id && !visible(ctx, "project", r.project_id)) ||
-      (r.callback &&
-        (!r.mid ||
-          !r.campaign ||
-          !visible(ctx, "campaign", r.campaign) ||
-          !visible(ctx, "campaign_member", r.mid)))
-    )
-      return [];
+    if (!r.due) return [];
     const late = r.due < day.date;
     return [
       {
         key: "task:" + r.id,
+        subject: subjectFor(r),
         kind: "task",
         group: "my_actions",
         priority: late ? 1 : 2,
@@ -113,6 +126,7 @@ export const leads: Reader = async (ctx, day, db) => {
     )
     .map((r) => ({
       key: "lead:" + r.id,
+      subject: subjectFor({ lead_id: r.id }),
       kind: "lead",
       group: "my_actions",
       priority: 3,
@@ -195,6 +209,7 @@ export const replies: Reader = async (ctx, day, db) => {
     .filter((r) => visible(ctx, "agent_run", r.runId) && linked.has(r.leadId))
     .map((r) => ({
       key: "reply:" + r.requestId + ":" + r.approvalId,
+      subject: subjectFor({ lead_id: r.leadId }),
       kind: "reply",
       priority: 3,
       group: "my_actions",

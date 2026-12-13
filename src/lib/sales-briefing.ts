@@ -27,6 +27,8 @@ export type Signal = {
   next: string;
   owner: string;
   reply_run_id?: string;
+  /** Internal only. Public briefings expose the ability to recheck, never the underlying subject ID. */
+  subject?: import("./client-360").Subject;
 };
 export function localDay(time: string | Date, zone: string) {
   const parts = new Intl.DateTimeFormat("en-CA", {

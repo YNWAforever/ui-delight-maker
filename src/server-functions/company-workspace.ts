@@ -12,6 +12,7 @@ import {
   loadCompanyWorkspaceSection,
 } from "@/server/company-workspace/loaders";
 import type { CompanyWorkspaceSection } from "@/server/company-workspace/types";
+import { companySectionCapabilities as sectionCapabilities } from "@/server/company-workspace/capabilities";
 
 type CompanyWorkspaceInput = { accountId: string };
 type CompanyWorkspaceSectionInput = CompanyWorkspaceInput & {
@@ -27,21 +28,6 @@ const companyWorkspaceSections = [
   "activity",
   "intelligence",
 ] as const;
-
-/**
- * The capabilities that own each section's data.
- *
- * `accounts.view` was the only gate on this workspace, so an actor allowed to see the account
- * could still read leads, quotes, engagements, tasks and job sheets whose own capabilities they
- * were denied. Each section now requires the capability of the table it loads, checked on the
- * same account target as the account read.
- */
-const sectionCapabilities = {
-  commercial: ["accounts.view", "leads.view", "quotes.view", "engagements.view"],
-  delivery_finance: ["accounts.view", "tasks.view", "job_sheets.view"],
-  activity: ["accounts.view", "engagements.view"],
-  intelligence: ["accounts.view"],
-} as const satisfies Record<CompanyWorkspaceSection, readonly Capability[]>;
 
 const accountTarget = (accountId: string) => ({
   resourceType: "account",

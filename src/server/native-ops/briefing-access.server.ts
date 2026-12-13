@@ -17,6 +17,9 @@ const special: Record<string, Capability> = {
   project: "engagements.view",
   deal: "accounts.view",
   job_sheet: "job_sheets.view",
+  touchpoint: "engagements.view",
+  success_touchpoint: "engagements.view",
+  client_contact: "contacts.view",
 };
 export function visible(ctx: RequestAuthorization, type: string, id: string) {
   const owner = ctx.actor.profileId;
@@ -85,4 +88,22 @@ export async function eligibleLeadIds(ctx: RequestAuthorization, db: Queryable, 
     [ctx.actor.profileId, ids],
   );
   return new Set(rows.rows.filter((row) => allowedLead(ctx, row, row.id)).map((row) => row.id));
+}
+// Only carry identifiers across server reads. A conflicting link cannot resolve by precedence.
+export function subjectFor(
+  row: import("@/lib/client-360").Subject & {
+    linked_account?: string | null;
+    contact_account?: string | null;
+    accounts?: (string | null)[];
+  },
+): import("@/lib/client-360").Subject | undefined {
+  const { lead_id, client_id, account_id } = row;
+  if (!lead_id && !client_id && !account_id) return;
+  const accounts = new Set(
+    [account_id, row.linked_account, row.contact_account, ...(row.accounts ?? [])].filter(Boolean),
+  );
+  if (accounts.size > 1) return;
+  if (lead_id && row.linked_account === null && (accounts.size || client_id)) return;
+  if (client_id && row.accounts?.[0] === null && (accounts.size || lead_id)) return;
+  return { lead_id, client_id, account_id };
 }

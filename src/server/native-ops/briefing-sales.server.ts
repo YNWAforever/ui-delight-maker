@@ -8,6 +8,7 @@ import { can, permitted } from "./access.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
 import { renewalFindings } from "./renewal.server";
 import {
+  subjectFor,
   allowedLead,
   visible,
   displayRef,
@@ -30,6 +31,7 @@ export const renewals: Reader = async (ctx, day, db) => {
         overdue = f.rule === "renewal_overdue";
       return {
         key: "engagement:" + f.evidence,
+        subject: subjectFor({ client_id: f.targetId }),
         kind: inactive ? "inactivity" : "renewal",
         group: "my_actions",
         priority: overdue ? 1 : 4,
@@ -138,6 +140,7 @@ export const commercial: Reader = async (ctx, day, db) => {
     results.push({
       key: family ? "quote:" + family + ":review" : "review:" + a.id,
       kind: "review",
+      subject: subjectFor(q ?? { lead_id: a.lead }),
       label: quoteLabel(q?.number ?? null, displayRef(ctx, "Review", a.id)),
       group: mine ? "my_actions" : "waiting_on_others",
       reason: requested ? "Changes requested" : late ? "Review overdue" : "Pending review",
@@ -166,6 +169,7 @@ export const commercial: Reader = async (ctx, day, db) => {
     if (q.accepted_quote_id && q.accepted_quote_id !== q.id) continue;
     if (q.guided && q.issued_version_id && q.issued_quote_id !== q.id) continue;
     const common = {
+      subject: subjectFor(q),
       priority: 2 as const,
       group: "my_actions" as const,
       owner: "You",
