@@ -31,6 +31,10 @@ export type Signal = {
   next: string;
   owner: string;
   action_url?: string;
+  manager_url?: string;
+  decision_receipt?: string;
+  reviewer_notes?: string;
+  decision?: "approved" | "rejected";
   reply_run_id?: string;
   /** Internal only. Public briefings expose the ability to recheck, never the underlying subject ID. */
   subject?: import("./client-360").Subject;

@@ -46,6 +46,7 @@ import { Route as ApiCampaignOperationsRouteImport } from './routes/api/campaign
 import { Route as ApiConsultationConversionReviewRouteImport } from './routes/api/consultation-conversion-review'
 import { Route as ApiConsultationQuoteReviewRouteImport } from './routes/api/consultation-quote-review'
 import { Route as ApiConsultationScopeReviewRouteImport } from './routes/api/consultation-scope-review'
+import { Route as ApiGuidedQuoteApprovalRouteImport } from './routes/api/guided-quote-approval'
 import { Route as ApiLeadDraftReviewRouteImport } from './routes/api/lead-draft-review'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiMcpCallbacksRouteImport } from './routes/api/mcp-callbacks'
@@ -276,6 +277,11 @@ const ApiConsultationScopeReviewRoute =
     path: '/api/consultation-scope-review',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiGuidedQuoteApprovalRoute = ApiGuidedQuoteApprovalRouteImport.update({
+  id: '/api/guided-quote-approval',
+  path: '/api/guided-quote-approval',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiLeadDraftReviewRoute = ApiLeadDraftReviewRouteImport.update({
   id: '/api/lead-draft-review',
   path: '/api/lead-draft-review',
@@ -514,6 +520,7 @@ export interface FileRoutesByFullPath {
   '/api/consultation-conversion-review': typeof ApiConsultationConversionReviewRoute
   '/api/consultation-quote-review': typeof ApiConsultationQuoteReviewRoute
   '/api/consultation-scope-review': typeof ApiConsultationScopeReviewRoute
+  '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
@@ -591,6 +598,7 @@ export interface FileRoutesByTo {
   '/api/consultation-conversion-review': typeof ApiConsultationConversionReviewRoute
   '/api/consultation-quote-review': typeof ApiConsultationQuoteReviewRoute
   '/api/consultation-scope-review': typeof ApiConsultationScopeReviewRoute
+  '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
@@ -670,6 +678,7 @@ export interface FileRoutesById {
   '/api/consultation-conversion-review': typeof ApiConsultationConversionReviewRoute
   '/api/consultation-quote-review': typeof ApiConsultationQuoteReviewRoute
   '/api/consultation-scope-review': typeof ApiConsultationScopeReviewRoute
+  '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
@@ -750,6 +759,7 @@ export interface FileRouteTypes {
     | '/api/consultation-conversion-review'
     | '/api/consultation-quote-review'
     | '/api/consultation-scope-review'
+    | '/api/guided-quote-approval'
     | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
@@ -827,6 +837,7 @@ export interface FileRouteTypes {
     | '/api/consultation-conversion-review'
     | '/api/consultation-quote-review'
     | '/api/consultation-scope-review'
+    | '/api/guided-quote-approval'
     | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
@@ -905,6 +916,7 @@ export interface FileRouteTypes {
     | '/api/consultation-conversion-review'
     | '/api/consultation-quote-review'
     | '/api/consultation-scope-review'
+    | '/api/guided-quote-approval'
     | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
@@ -977,6 +989,7 @@ export interface RootRouteChildren {
   ApiConsultationConversionReviewRoute: typeof ApiConsultationConversionReviewRoute
   ApiConsultationQuoteReviewRoute: typeof ApiConsultationQuoteReviewRoute
   ApiConsultationScopeReviewRoute: typeof ApiConsultationScopeReviewRoute
+  ApiGuidedQuoteApprovalRoute: typeof ApiGuidedQuoteApprovalRoute
   ApiLeadDraftReviewRoute: typeof ApiLeadDraftReviewRoute
   ApiMcpRoute: typeof ApiMcpRoute
   ApiMcpCallbacksRoute: typeof ApiMcpCallbacksRoute
@@ -1264,6 +1277,13 @@ declare module '@tanstack/react-router' {
       path: '/api/consultation-scope-review'
       fullPath: '/api/consultation-scope-review'
       preLoaderRoute: typeof ApiConsultationScopeReviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/guided-quote-approval': {
+      id: '/api/guided-quote-approval'
+      path: '/api/guided-quote-approval'
+      fullPath: '/api/guided-quote-approval'
+      preLoaderRoute: typeof ApiGuidedQuoteApprovalRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/lead-draft-review': {
@@ -1725,6 +1745,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiConsultationConversionReviewRoute: ApiConsultationConversionReviewRoute,
   ApiConsultationQuoteReviewRoute: ApiConsultationQuoteReviewRoute,
   ApiConsultationScopeReviewRoute: ApiConsultationScopeReviewRoute,
+  ApiGuidedQuoteApprovalRoute: ApiGuidedQuoteApprovalRoute,
   ApiLeadDraftReviewRoute: ApiLeadDraftReviewRoute,
   ApiMcpRoute: ApiMcpRoute,
   ApiMcpCallbacksRoute: ApiMcpCallbacksRoute,
@@ -1758,15 +1779,11 @@ export const routeTree = rootRouteImport
   ._addFileTypes<FileRouteTypes>()
 
 import type { getRouter } from './router.tsx'
-
 import type { startInstance } from './start.ts'
-
 declare module '@tanstack/react-start' {
   interface Register {
     ssr: true
-
     router: Awaited<ReturnType<typeof getRouter>>
-
     config: Awaited<ReturnType<typeof startInstance.getOptions>>
   }
 }

@@ -4,6 +4,8 @@ import {
   registerIssue,
   authorizePending,
   registerAcceptance,
+  pilotAssignment,
+  quoteReviewerPilotEnabled,
 } from "./sales-guard.server";
 import type { HumanApproval, Quote, QuoteVersion } from "@/lib/types";
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
@@ -111,6 +113,14 @@ export async function syncQuoteApprovalDecisionInTransaction(
 ): Promise<Quote | null> {
   if (approval.approval_type !== "quote_send" || approval.status === "escalated") return null;
   const quoteId = quoteIdFromApproval(approval);
+  if (
+    quoteReviewerPilotEnabled() &&
+    (await pilotAssignment(db, approval.requested_by ?? "", quoteId))
+  )
+    throw new OperationError(
+      "INVALID_STATE",
+      "Use the assigned manager review link for this quotation",
+    );
   const quote = await lockQuoteAndAuthorize(db, context, quoteId, ["quotes.approve"]);
   if (quote.status !== "pending_approval") {
     throw new OperationError("INVALID_STATE", "Quote is no longer pending this approval");

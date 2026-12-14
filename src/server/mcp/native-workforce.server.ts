@@ -264,7 +264,11 @@ const briefing: McpTool = {
   inputSchema: briefingInput,
   async handler(ctx, args) {
     requireOAuth(ctx, true);
-    return getBriefing(ctx.authorization, args, leadReader(ctx) ? {} : { drafts: async () => [] });
+    return getBriefing(
+      ctx.authorization,
+      args,
+      leadReader(ctx) ? {} : { drafts: async () => [], guidedDecisions: async () => [] },
+    );
   },
 };
 const clientView: McpTool = {

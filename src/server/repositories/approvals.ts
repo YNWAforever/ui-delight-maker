@@ -8,6 +8,7 @@ import { buildVisibilityScope } from "@/server/auth/visibility-scope.server";
 import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import type { ApprovalStatus, HumanApproval } from "@/lib/types";
 import { createNotification, listApproverProfileIds } from "@/server/repositories/notifications";
+import { pilotAssignment, quoteReviewerPilotEnabled } from "@/server/commands/sales-guard.server";
 
 export async function listApprovals(
   input: { status?: string } = {},
@@ -535,6 +536,19 @@ export async function assignApproval(
     if (current.status !== "pending" && current.status !== "escalated") {
       throw new AdminError("CONFLICT", "A decided approval cannot be reassigned");
     }
+    const quoteId =
+      current.approval_type === "quote_send"
+        ? (current.context_data as Record<string, unknown> | null)?.quote_id
+        : null;
+    if (
+      typeof quoteId === "string" &&
+      quoteReviewerPilotEnabled() &&
+      (await pilotAssignment(db, current.requested_by ?? "", quoteId))
+    )
+      throw new AdminError(
+        "CONFLICT",
+        "The assigned quotation reviewer cannot be changed while this pilot request is open",
+      );
     const permission = evaluateAuthorization({
       actor: context.actor,
       capability: "approvals.decide",

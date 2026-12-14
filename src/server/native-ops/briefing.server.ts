@@ -7,11 +7,12 @@ import { guard } from "./repository.server";
 import { tasks, leads, consultations, replies } from "./briefing-inbox.server";
 import { commercial, renewals } from "./briefing-sales.server";
 import { refFor, type Reader } from "./briefing-access.server";
-import { draftSignals, dealFollowUp } from "./briefing-deals.server";
+import { draftSignals, dealFollowUp, guidedDecisions } from "./briefing-deals.server";
 const readers = {
   tasks,
   commercial,
   drafts: draftSignals,
+  guidedDecisions,
   consultations,
   replies,
   leads,

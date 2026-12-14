@@ -13,7 +13,12 @@ import {
 import { transaction, query, queryOne, type Queryable } from "@/server/db/neon.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { resolveSubject, requirePilot, denied, getSalesWorkspace } from "./sales-brief.server";
-import { eligibleReviewer, pilotError, salesDigest } from "./sales-guard.server";
+import {
+  eligibleReviewer,
+  pilotError,
+  quoteReviewerPilotEnabled,
+  salesDigest,
+} from "./sales-guard.server";
 import { lockQuoteAndAuthorize } from "./quote-revision.server";
 import { createQuote, updateQuote, updateQuoteLifecycle } from "@/server/repositories/quotes";
 import { getBusinessUnitQuoteTemplate } from "@/server/repositories/quote-templates";
@@ -165,6 +170,14 @@ export async function saveSalesQuote(
       }
     }
     await db.query("update quotes set sales_brief_id=$1 where id=$2", [input.briefId, quote.id]);
+    if (!edit && previous?.status === "rejected" && quoteReviewerPilotEnabled())
+      await db.query(
+        `insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason)
+         select $1,$2,reviewer_id,'Inherited from rejected UAT quotation pilot'
+         from sales_quote_reviewer_assignments
+         where quote_id=$3 and owner_id=$2 and revoked_at is null`,
+        [quote.id, actor, previous.id],
+      );
     await db.query(
       `insert into sales_quote_reviews(quote_id,brief_id,brief_version,replaces_id,pricing,over_budget) values($1,$2,$3,$4,$5::jsonb,$6)
  on conflict(quote_id) do update set brief_version=excluded.brief_version,pricing=excluded.pricing,over_budget=excluded.over_budget,replaces_id=excluded.replaces_id`,
