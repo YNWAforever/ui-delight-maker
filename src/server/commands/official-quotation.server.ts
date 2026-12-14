@@ -77,7 +77,7 @@ const snapshot = (s: Source, number: string): OfficialDocument => {
     lines,
   };
 };
-async function stored(db: Queryable, s: Source, includeBytes: boolean) {
+export async function stored(db: Queryable, s: Source, includeBytes: boolean) {
   const v = await queryOne<Stored>(
     `select q.id quote_id,q.status as official_status,q.issued_version_id is not null as issued,q.number,l.company_name company,l.assigned_to,l.id lead_id,m.snapshot doc,m.conversion_receipt receipt${includeBytes ? ",m.pdf as bytes" : ""}
  from official_quotation_conversions m join quotes q on q.id=m.quote_id and q.created_by=m.owner_id and q.approved_by=$4 and q.lead_id=m.lead_id

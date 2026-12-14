@@ -1,3 +1,4 @@
+import { handoffEnabled, salesHandoff } from "@/server/commands/quotation-handoff.server";
 import { officialStatus } from "@/server/commands/official-quotation.server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -14,7 +15,10 @@ import {
 const prepare = "prepare_quotation_draft",
   list = "list_my_quotation_drafts";
 export const isQuotationTool = (name: unknown) =>
-  name === prepare || name === list || name === "get_quotation_conversion";
+  name === prepare ||
+  name === list ||
+  name === "get_quotation_conversion" ||
+  name === "get_quotation_handoff";
 async function result(work: () => Promise<unknown>) {
   try {
     return { content: [{ type: "text" as const, text: JSON.stringify(await work()) }] };
@@ -33,6 +37,24 @@ async function result(work: () => Promise<unknown>) {
 export function registerQuotationTools(server: McpServer, ctx: McpToolContext) {
   if (!leadReader(ctx) || !quotationEnabled(ctx.authorization)) return;
   const owner = ctx.authorization.actor.profileId;
+  if (handoffEnabled()) {
+    server.registerTool(
+      "get_quotation_handoff",
+      {
+        title: "Check client acceptance and Accounting handoff",
+        description:
+          "Use the exact draft_receipt from list_my_quotation_drafts. Read the manager, conversion, issuance, client acceptance, job sheet and Accounting stage. Only share an accounting_url if returned for an issued version. A separate Accounting user must check the client evidence. Never request evidence in chat, open the link, accept or create a job.",
+        inputSchema: z.strictObject({ draft_receipt: z.uuid() }),
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+          idempotentHint: true,
+        },
+      },
+      async (args) => result(() => salesHandoff(owner, args.draft_receipt)),
+    );
+  }
   if (officialEnabled()) {
     server.registerTool(
       "get_quotation_conversion",

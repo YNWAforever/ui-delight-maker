@@ -147,3 +147,7 @@ Use [browser-confirmed quotation drafts](quotation-drafts-uat.md) for a saved pr
 ### Official quotation PDFs
 
 Use [the official quotation workflow](official-quotation-uat.md) on the isolated Sales pilot. Only the signed-in salesperson confirms conversion. An existing matching approval is sufficient. The MCP tool can check the decision and retrieve a link, and has no issuance or delivery action.
+
+### Phase 2 · Client acceptance and job sheets
+
+Use the [Accounting handoff guide](quotation-handoff-uat.md). Sasha checks the sales-owned draft receipt and shows only a verified stage, next action and safe billing checklist. An authorized Accounting reviewer verifies the evidence outside chat.

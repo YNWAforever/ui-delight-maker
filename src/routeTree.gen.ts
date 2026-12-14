@@ -45,6 +45,7 @@ import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiMcpCallbacksRouteImport } from './routes/api/mcp-callbacks'
 import { Route as ApiMcpCallbacksMetadataRouteImport } from './routes/api/mcp-callbacks-metadata'
 import { Route as ApiMcpMetadataRouteImport } from './routes/api/mcp-metadata'
+import { Route as ApiQuotationAcceptanceRouteImport } from './routes/api/quotation-acceptance'
 import { Route as ApiQuotationApprovalRouteImport } from './routes/api/quotation-approval'
 import { Route as ApiQuotationConversionRouteImport } from './routes/api/quotation-conversion'
 import { Route as ApiQuotationPdfRouteImport } from './routes/api/quotation-pdf'
@@ -259,6 +260,11 @@ const ApiMcpMetadataRoute = ApiMcpMetadataRouteImport.update({
   path: '/api/mcp-metadata',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiQuotationAcceptanceRoute = ApiQuotationAcceptanceRouteImport.update({
+  id: '/api/quotation-acceptance',
+  path: '/api/quotation-acceptance',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiQuotationApprovalRoute = ApiQuotationApprovalRouteImport.update({
   id: '/api/quotation-approval',
   path: '/api/quotation-approval',
@@ -466,6 +472,7 @@ export interface FileRoutesByFullPath {
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/api/quotation-acceptance': typeof ApiQuotationAcceptanceRoute
   '/api/quotation-approval': typeof ApiQuotationApprovalRoute
   '/api/quotation-conversion': typeof ApiQuotationConversionRoute
   '/api/quotation-pdf': typeof ApiQuotationPdfRoute
@@ -536,6 +543,7 @@ export interface FileRoutesByTo {
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/api/quotation-acceptance': typeof ApiQuotationAcceptanceRoute
   '/api/quotation-approval': typeof ApiQuotationApprovalRoute
   '/api/quotation-conversion': typeof ApiQuotationConversionRoute
   '/api/quotation-pdf': typeof ApiQuotationPdfRoute
@@ -608,6 +616,7 @@ export interface FileRoutesById {
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/api/quotation-acceptance': typeof ApiQuotationAcceptanceRoute
   '/api/quotation-approval': typeof ApiQuotationApprovalRoute
   '/api/quotation-conversion': typeof ApiQuotationConversionRoute
   '/api/quotation-pdf': typeof ApiQuotationPdfRoute
@@ -681,6 +690,7 @@ export interface FileRouteTypes {
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
+    | '/api/quotation-acceptance'
     | '/api/quotation-approval'
     | '/api/quotation-conversion'
     | '/api/quotation-pdf'
@@ -751,6 +761,7 @@ export interface FileRouteTypes {
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
+    | '/api/quotation-acceptance'
     | '/api/quotation-approval'
     | '/api/quotation-conversion'
     | '/api/quotation-pdf'
@@ -822,6 +833,7 @@ export interface FileRouteTypes {
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
+    | '/api/quotation-acceptance'
     | '/api/quotation-approval'
     | '/api/quotation-conversion'
     | '/api/quotation-pdf'
@@ -887,6 +899,7 @@ export interface RootRouteChildren {
   ApiMcpCallbacksRoute: typeof ApiMcpCallbacksRoute
   ApiMcpCallbacksMetadataRoute: typeof ApiMcpCallbacksMetadataRoute
   ApiMcpMetadataRoute: typeof ApiMcpMetadataRoute
+  ApiQuotationAcceptanceRoute: typeof ApiQuotationAcceptanceRoute
   ApiQuotationApprovalRoute: typeof ApiQuotationApprovalRoute
   ApiQuotationConversionRoute: typeof ApiQuotationConversionRoute
   ApiQuotationPdfRoute: typeof ApiQuotationPdfRoute
@@ -1161,6 +1174,13 @@ declare module '@tanstack/react-router' {
       path: '/api/mcp-metadata'
       fullPath: '/api/mcp-metadata'
       preLoaderRoute: typeof ApiMcpMetadataRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/quotation-acceptance': {
+      id: '/api/quotation-acceptance'
+      path: '/api/quotation-acceptance'
+      fullPath: '/api/quotation-acceptance'
+      preLoaderRoute: typeof ApiQuotationAcceptanceRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/quotation-approval': {
@@ -1579,6 +1599,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiMcpCallbacksRoute: ApiMcpCallbacksRoute,
   ApiMcpCallbacksMetadataRoute: ApiMcpCallbacksMetadataRoute,
   ApiMcpMetadataRoute: ApiMcpMetadataRoute,
+  ApiQuotationAcceptanceRoute: ApiQuotationAcceptanceRoute,
   ApiQuotationApprovalRoute: ApiQuotationApprovalRoute,
   ApiQuotationConversionRoute: ApiQuotationConversionRoute,
   ApiQuotationPdfRoute: ApiQuotationPdfRoute,
