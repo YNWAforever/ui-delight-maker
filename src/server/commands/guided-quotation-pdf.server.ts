@@ -171,6 +171,16 @@ async function sourceFor(db: Queryable, owner: string, id: string, lock = true):
     decision.context_digest !== review.digest
   )
     return denied();
+  requireResolvedCapability(auth, "approvals.view", {
+    resourceType: "human_approval",
+    resourceId: decision.id,
+    ownerProfileId: decision.assigned_to,
+  });
+  requireResolvedCapability(auth, "quotes.view", {
+    resourceType: "sales_brief",
+    resourceId: quote.sales_brief_id,
+    ownerProfileId: owner,
+  });
   return {
     auth,
     quote: {
@@ -231,6 +241,7 @@ async function storedRecord(db: Queryable, source: Source, includeBytes: boolean
      join leads l on l.id=g.lead_id and l.assigned_to=g.owner_id
      join command_receipts c on c.id=g.conversion_receipt and c.actor_id=g.owner_id and c.scope=$3 and c.idempotency_key=g.quote_id::text
        and c.result->>'quoteId'=g.quote_id::text and c.result->>'digest'=g.approved_digest and c.result->>'pdf'=g.pdf_digest
+       and c.result->>'decision'=g.decision_receipt::text
        and c.result->>'commercial'=g.commercial_digest and c.result->>'snapshot'=encode(sha256(convert_to(g.snapshot::text,'UTF8')),'hex')
      where g.quote_id=$1 and g.owner_id=$4 and g.approved_digest=$5 and g.decision_receipt=$6
        and g.commercial_digest=${commercial}`,
@@ -265,7 +276,32 @@ export async function verifiedGuidedPdf(db: Queryable, owner: string, id: string
   const source = await sourceFor(db, owner, id, lock);
   const stored = await storedRecord(db, source, false);
   if (!stored || !isDeepStrictEqual(documentFor(source), stored.doc)) return denied();
-  return { source, stored, validUntil: isoDate(source.quote.valid_until!) };
+  // Older internal PDFs predate the full issued terms. Project the commercial
+  // fields from the digest-verified approval for the browser and final file.
+  const items = source.scope.deliverables;
+  const describe = (kind: "included" | "excluded") =>
+    items
+      .filter((d) => d.kind === kind)
+      .map((d) => `${d.quantity} × ${d.service} · ${d.description}`)
+      .join("; ");
+  const rights = [
+    ...new Set(
+      items
+        .filter((d) => d.kind !== "excluded")
+        .map((d) => d.rights.trim())
+        .filter(Boolean),
+    ),
+  ];
+  const document: OfficialDocument = {
+    ...stored.doc,
+    rights: rights.join("; ") || "As stated in the approved scope.",
+    exclusions:
+      [source.scope.exclusions.trim(), describe("excluded")].filter(Boolean).join("; ") ||
+      "None specified.",
+    included: describe("included"),
+    terms: source.quote.terms_and_conditions?.trim() || "",
+  };
+  return { source, stored, document, validUntil: isoDate(source.quote.valid_until!) };
 }
 function result(source: Source, stored: Stored): GuidedPdfResult {
   return {

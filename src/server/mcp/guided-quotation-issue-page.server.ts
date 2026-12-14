@@ -21,6 +21,14 @@ export async function guidedIssuePage(request: Request) {
   try {
     const { id, owner, form, proof, verify } = await guidedQuotationPdfRequest(request, "issue");
     const data = await guidedQuotationIssue(owner, id);
+    if (data.status === "reconcile") {
+      return reviewPage(
+        200,
+        "Issued version needs review",
+        `<p>${esc(data.number)} · Version ${data.version}</p><p>An issued version already exists. Ask the authorized issuer to reconcile its receipt and file. Sending is unconfirmed.</p>`,
+        "Quotation",
+      );
+    }
     const approval = data.seeded ? "Seeded test approval" : "Manager approval";
     if (data.status === "issued") {
       if (form) return receiptRedirect(request);
@@ -44,7 +52,7 @@ export async function guidedIssuePage(request: Request) {
       verify(proof(data.digest + "." + expires));
       if (expires <= Date.now()) return unavailable();
       const result = await guidedQuotationIssue(owner, id, { digest: data.digest, expires });
-      if (result.status !== "issued") return unavailable();
+      if (result.status === "ready") return unavailable();
       return receiptRedirect(request);
     }
     const expires = Date.now() + 3600000;

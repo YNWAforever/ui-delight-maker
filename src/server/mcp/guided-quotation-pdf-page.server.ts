@@ -16,6 +16,8 @@ const money = (value: number) =>
 
 export function commercialReview(d: OfficialDocument, decision: string) {
   const terms = [
+    ...(d.included ? [["Included services", d.included]] : []),
+    ...(d.terms ? [["Terms and conditions", d.terms]] : []),
     ["Usage rights", d.rights],
     ["Exclusions", d.exclusions],
     ["Payment", d.payment],

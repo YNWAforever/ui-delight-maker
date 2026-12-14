@@ -12,6 +12,8 @@ export type OfficialDocument = {
   validDays: number;
   validity?: string;
   payment: string;
+  terms?: string;
+  included?: string;
   rights: string;
   exclusions: string;
   lines: { service: string; description: string; qty: number; rate: number; total: number }[];
@@ -162,10 +164,13 @@ export async function renderOfficialPdf(
   y -= 29;
   for (const [label, value] of [
     ["Payment terms", d.payment],
+    ["Included services", d.included ?? ""],
     ["Usage rights", d.rights],
     ["Exclusions", d.exclusions],
+    ["Terms and conditions", d.terms ?? ""],
     ["Validity", d.validity ?? d.validDays + " days from authorized issuance"],
   ]) {
+    if (!value) continue;
     room(42);
     text(label, 42, y, 10, bold, accent);
     y -= 15;

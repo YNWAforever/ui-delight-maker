@@ -1,13 +1,18 @@
 import { createHash } from "node:crypto";
 import { AdminError } from "@/lib/admin/errors";
 import { evaluateAuthorization } from "@/lib/admin/policy";
-import { requireResolvedCapability } from "@/server/auth/authorization.server";
+import type { Profile } from "@/lib/types";
+import {
+  loadAuthorizationForProfile,
+  requireResolvedCapability,
+} from "@/server/auth/authorization.server";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent } from "@/server/mcp/lead-draft-access.server";
 import { guidedQuoteDecisionEnabled } from "./guided-quote-decision.server";
 import { guidedQuotationPdfEnabled, verifiedGuidedPdf } from "./guided-quotation-pdf.server";
 import { freezeApprovedVersion } from "./quote-lifecycle.server";
-import { renderOfficialPdf } from "./quotation-pdf.server";
+import { renderOfficialPdf, type OfficialDocument } from "./quotation-pdf.server";
+import { issuedEvidence } from "./guided-issuance-status.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied } from "./sales-brief.server";
 
@@ -24,37 +29,92 @@ type Grant = {
   id: string;
   seeded_approval: boolean;
   predecessor: string | null;
-  current_version: boolean;
   valid: boolean;
   active: boolean;
 };
-type FileRow = {
-  receipt_id: string;
-  version_number: number;
-  created_at: string;
-  bytes?: Buffer;
-};
-
-/** A receipt remains readable by the current owner after the right to issue expires. */
-async function readFile(db: Queryable, id: string, owner: string, includeBytes: boolean) {
-  return queryOne<FileRow>(
-    `select i.receipt_id, v.version_number, v.created_at ${includeBytes ? ",i.pdf bytes" : ""}
-     from guided_quotation_issues i
-     join quotes q on q.id=i.quote_id and q.issued_version_id=i.version_id and q.created_by=$2
-     join quote_versions v on v.id=i.version_id and v.quote_id=q.id and v.reason='issued' and v.created_by=$2
-     join guided_quotation_issue_grants g on g.id=i.grant_id and g.owner_id=$2 and g.quote_id=q.id
-     join guided_quotation_pdfs p on p.quote_id=q.id and p.owner_id=$2
-     join command_receipts c on c.id=i.receipt_id and c.actor_id=$2 and c.scope=$3
-       and c.idempotency_key=i.quote_id::text and c.result->>'version'=v.id::text
-       and c.result->>'quote'=q.id::text and c.result->>'grant'=g.id::text
-       and c.result->>'pdf'=i.pdf_digest and c.result->>'approval'=p.decision_receipt::text
-       and c.result->>'internal'=p.conversion_receipt::text and c.result->>'commercial'=p.commercial_digest
-     where q.id=$1 and v.snapshot->>'id'=q.id::text and v.snapshot->>'number'=q.number
-       and v.snapshot->>'currency'=q.currency and v.snapshot->'line_items'=q.line_items
-       and (v.snapshot->>'total_value')::numeric=q.total_value`,
-    [id, owner, scope],
+/** Historical downloads use the frozen file, while current permissions control access. */
+async function recordedIssue(
+  db: Queryable,
+  owner: string,
+  id: string,
+  origin: string,
+  download: boolean,
+) {
+  const row = await queryOne<{
+    profile: Profile;
+    lead_id: string;
+    brief_id: string;
+    number: string;
+    version_number: number;
+    approval_id: string;
+    reviewer: string;
+    receipt_id: string | null;
+    document: OfficialDocument;
+    decision_receipt: string;
+    pdf_receipt: string;
+    created_at: string;
+    valid_until: string;
+    seeded_approval: boolean;
+    current_version: boolean;
+    bytes?: Buffer;
+  }>(
+    `select to_jsonb(u) as profile,q.number,q.lead_id,b.id brief_id,q.valid_until::text valid_until,
+      ver.version_number,ver.created_at,e.*,a.id approval_id,a.assigned_to reviewer,
+      coalesce(b.issued_quote_id=q.id and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
+        and q.status in ('sent','viewed') and e.document->>'company'=l.company_name,false) current_version
+    from quotes q join profiles u on u.id=q.created_by and u.role='sales' and u.status='active'
+    join sales_briefs b on b.id=q.sales_brief_id and b.lead_id=q.lead_id and b.created_by=u.id
+    join leads l on l.id=q.lead_id and l.assigned_to=u.id
+    join quote_versions ver on ver.id=q.issued_version_id and ver.quote_id=q.id and ver.reason='issued'
+    join human_approvals a on a.context_data->>'quote_id'=q.id::text and a.assigned_to=q.approved_by
+      and a.approval_type='quote_send' and a.status='approved' and a.requested_by=u.id
+    left join lateral(select i.receipt_id,i.document,g.seeded_approval,g.decision_receipt,g.pdf_receipt
+       ${download ? ",i.pdf bytes" : ""} ${issuedEvidence}) e on true
+    where q.id=$1 and u.id=$2 and exists(select 1 from guided_quotation_issue_grants grant_row
+      where grant_row.quote_id=q.id and grant_row.owner_id=u.id)`,
+    [id, owner],
     db,
   );
+  if (!row) return denied();
+  const auth = await loadAuthorizationForProfile(row.profile, db);
+  requireResolvedCapability(auth, "quotes.view", {
+    resourceType: "quote",
+    resourceId: id,
+    ownerProfileId: owner,
+  });
+  requireResolvedCapability(auth, "quotes.view", {
+    resourceType: "sales_brief",
+    resourceId: row.brief_id,
+    ownerProfileId: owner,
+  });
+  requireResolvedCapability(auth, "leads.view", {
+    resourceType: "lead",
+    resourceId: row.lead_id,
+    ownerProfileId: owner,
+  });
+  requireResolvedCapability(auth, "approvals.view", {
+    resourceType: "human_approval",
+    resourceId: row.approval_id,
+    ownerProfileId: row.reviewer,
+  });
+  if (!row.receipt_id)
+    return { status: "reconcile" as const, number: row.number, version: row.version_number };
+  return {
+    status: "issued" as const,
+    number: row.number,
+    document: row.document,
+    decision: row.decision_receipt,
+    internal: row.pdf_receipt,
+    seeded: row.seeded_approval,
+    validUntil: row.valid_until,
+    version: row.version_number,
+    receipt: row.receipt_id,
+    at: new Date(row.created_at).toISOString(),
+    current: row.current_version,
+    reviewUrl: origin + issuePath(id),
+    url: origin + downloadPath(id),
+    pdf: row.bytes ? Buffer.from(row.bytes) : undefined,
+  };
 }
 
 /** The same checks back the read-only OAuth lookup and the browser submission. */
@@ -68,21 +128,17 @@ export async function readGuidedIssue(
   const config = leadConfig();
   if (!guidedIssueEnabled() || config?.owner !== owner) return denied();
   const consent = await leadConsent(owner, db, lock);
-  const { source, stored, validUntil } = await verifiedGuidedPdf(db, owner, id, lock);
+  const state = await queryOne<{ issued_version_id: string | null }>(
+    `select issued_version_id from quotes where id=$1 and created_by=$2 ${lock ? "for update" : ""}`,
+    [id, owner],
+    db,
+  );
+  if (!state) return denied();
+  if (state.issued_version_id) return recordedIssue(db, owner, id, config.origin, download);
+  const { source, stored, document, validUntil } = await verifiedGuidedPdf(db, owner, id, false);
   const { quote, auth } = source;
-  requireResolvedCapability(auth, "approvals.view", {
-    resourceType: "human_approval",
-    resourceId: source.approvalId,
-    ownerProfileId: quote.approved_by!,
-  });
-  requireResolvedCapability(auth, "quotes.view", {
-    resourceType: "sales_brief",
-    resourceId: quote.sales_brief_id,
-    ownerProfileId: owner,
-  });
   const grant = await queryOne<Grant>(
     `select g.id,g.seeded_approval,old.number predecessor,
-       b.issued_quote_id=q.id as current_version,
        q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date as valid,
        (g.revoked_at is null and g.granted_at<=clock_timestamp() and g.expires_at>clock_timestamp()
          and b.version=r.brief_version and r.replaces_id is not distinct from b.issued_quote_id
@@ -101,11 +157,9 @@ export async function readGuidedIssue(
        and a.status='approved' and a.context_data->>'quote_number'=q.number
        and a.context_data->>'currency'=q.currency and (a.context_data->>'total_value')::numeric=q.total_value
      left join quotes old on old.id=r.replaces_id
-     left join guided_quotation_issues i on i.quote_id=q.id
      where g.owner_id=$1 and g.quote_id=$2 and g.decision_receipt=$3 and g.pdf_receipt=$4
        and current_database()='clientops_uat'
-       and ((i.grant_id=g.id and q.issued_version_id=i.version_id)
-         or (i.quote_id is null and g.revoked_at is null and q.issued_version_id is null))
+       and g.revoked_at is null and q.issued_version_id is null
      ${lock ? "for update of b,g for share of u,l,t,r,s,p,a" : ""}`,
     [owner, id, source.decisionReceipt, stored.receipt, source.approvalId],
     db,
@@ -113,27 +167,13 @@ export async function readGuidedIssue(
   if (!grant) return denied();
   const common = {
     number: stored.number,
-    document: stored.doc,
+    document,
     validUntil,
     seeded: grant.seeded_approval,
     decision: source.decisionReceipt,
     internal: stored.receipt,
     reviewUrl: config.origin + issuePath(id),
   };
-  if (quote.issued_version_id) {
-    const file = await readFile(db, id, owner, download);
-    if (!file) return denied();
-    return {
-      ...common,
-      status: "issued" as const,
-      receipt: file.receipt_id,
-      version: file.version_number,
-      at: new Date(file.created_at).toISOString(),
-      current: grant.current_version && grant.valid && ["sent", "viewed"].includes(quote.status),
-      pdf: file.bytes ? Buffer.from(file.bytes) : undefined,
-      url: config.origin + downloadPath(id),
-    };
-  }
   const decision = evaluateAuthorization({
     ...auth,
     capability: "quotes.issue",
@@ -178,8 +218,9 @@ export async function guidedQuotationIssue(
   download = false,
 ) {
   return transaction(async (db) => {
+    if (!confirm) await db.query("set transaction isolation level repeatable read, read only");
     const review = await readGuidedIssue(db, owner, id, !!confirm, download);
-    if (!confirm || review.status === "issued") return review;
+    if (!confirm || review.status !== "ready") return review;
     if (
       confirm.digest !== review.digest ||
       !Number.isSafeInteger(confirm.expires) ||
@@ -209,14 +250,36 @@ export async function guidedQuotationIssue(
       at: version.created_at,
     });
     const checksum = sha256(pdf);
+    // An override insert takes a foreign-key lock on this profile. Wait for any
+    // in-flight decision, then check the committed deny before publishing.
+    await db.query("select id from profiles where id=$1 for update", [owner]);
+    const deniedIssue = await queryOne(
+      `select id from permission_overrides where profile_id=$1 and effect='deny'
+       and capability='quotes.issue' and revoked_at is null
+       and (expires_at is null or expires_at>clock_timestamp())
+       and (resource_type is null or resource_type='quote')
+       and (resource_id is null or resource_id=$2) for share`,
+      [owner, id],
+      db,
+    );
+    if (deniedIssue) return denied();
     const inserted = await queryOne(
-      `insert into guided_quotation_issues(quote_id,grant_id,version_id,receipt_id,pdf,pdf_digest)
-       select g.quote_id,g.id,$3,$4,$5,$6 from guided_quotation_issue_grants g join quotes q on q.id=g.quote_id
+      `insert into guided_quotation_issues(quote_id,grant_id,version_id,receipt_id,pdf,pdf_digest,document)
+       select g.quote_id,g.id,$3,$4,$5,$6,$8::jsonb from guided_quotation_issue_grants g join quotes q on q.id=g.quote_id
        where g.id=$1 and g.owner_id=$2 and g.revoked_at is null and g.expires_at>clock_timestamp()
          and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
          and clock_timestamp()<to_timestamp($7::double precision/1000)
        returning receipt_id`,
-      [review.grant, owner, version.id, ticket.id, pdf, checksum, confirm.expires],
+      [
+        review.grant,
+        owner,
+        version.id,
+        ticket.id,
+        pdf,
+        checksum,
+        confirm.expires,
+        JSON.stringify(review.document),
+      ],
       db,
     );
     if (!inserted) return denied();

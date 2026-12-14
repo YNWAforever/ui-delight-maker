@@ -217,8 +217,9 @@ export async function getSalesReview(ctx: RequestAuthorization, quoteId: string)
       accepted_quote_id: string | null;
       brief_id: string;
       digest: string;
+      issue_stage: string | null;
     }>(
-      `select q.created_by as owner,v.scope,r.pricing,r.brief_version,b.version,r.over_budget,b.issued_quote_id,b.accepted_quote_id,r.brief_id,r.digest from sales_quote_reviews r join quotes q on q.id=r.quote_id join sales_briefs b on b.id=r.brief_id join sales_brief_versions v on v.brief_id=b.id and v.version=r.brief_version where q.id=$1`,
+      `select q.created_by as owner,v.scope,r.pricing,r.brief_version,b.version,r.over_budget,b.issued_quote_id,b.accepted_quote_id,r.brief_id,r.digest,${issueStageSql()} issue_stage from sales_quote_reviews r join quotes q on q.id=r.quote_id join sales_briefs b on b.id=r.brief_id join sales_brief_versions v on v.brief_id=b.id and v.version=r.brief_version where q.id=$1`,
       [quoteId],
       db,
     );
@@ -252,7 +253,7 @@ export async function getSalesReview(ctx: RequestAuthorization, quoteId: string)
       ...row,
       reviewer,
       stale: row.version !== row.brief_version || row.digest !== (await salesDigest(db, quoteId)),
-      status: quote.status,
+      status: row.issue_stage ?? quote.status,
     };
   });
 }

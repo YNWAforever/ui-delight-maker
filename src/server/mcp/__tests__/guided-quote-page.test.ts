@@ -204,6 +204,20 @@ it("shows the saved terminal decision and receipt without another decision form"
   expect(f.decide).not.toHaveBeenCalled();
 });
 
+it("distinguishes a recorded manager approval from later quotation issuance", async () => {
+  f.view.mockResolvedValue({
+    ...pending,
+    approvalStatus: "approved",
+    quoteStatus: "sent",
+    decisionReceiptId: receipt,
+    issuedVersionId: "version-one",
+    pendingReady: false,
+  });
+  const html = await (await guidedQuotePage(new Request(route))).text();
+  expect(html).toContain("A version was issued after this decision");
+  expect(html).not.toContain("No client quotation");
+});
+
 it("refuses Sales, wrong identities, revoked sessions, stale forms and a disabled pilot", async () => {
   f.session.mockResolvedValue(who("sales"));
   expect((await guidedQuotePage(new Request(route))).status).toBe(403);

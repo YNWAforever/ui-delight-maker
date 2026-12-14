@@ -243,12 +243,20 @@ function privateDraftPermissions(
 }
 
 export const guidedDecisions: Reader = async (ctx, _day, db) => {
-  if (!dealFollowUp() || !guidedQuoteDecisionEnabled() || !can(ctx, "quotes.view")) return [];
+  if (
+    !dealFollowUp() ||
+    !guidedQuoteDecisionEnabled() ||
+    !can(ctx, "quotes.view") ||
+    !can(ctx, "approvals.view")
+  )
+    return [];
   const owned = await ownedQuotes(ctx, undefined, db);
   const issuance = guidedIssueEnabled() && leadConfig()?.owner === ctx.actor.profileId;
+  if (issuance) await leadConsent(ctx.actor.profileId, db, false);
   const candidates = owned.filter(
     (q) =>
       q.guided &&
+      !q.accepted_quote_id &&
       (((q.status === "approved" || q.status === "rejected") && !q.issued_version_id) ||
         (issuance && q.issue_stage && q.issued_quote_id === q.id)),
   );
@@ -263,8 +271,9 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
     decided_at: string;
     receipt_id: string;
     conversion_receipt: string | null;
+    approval_id: string;
   }>(
-    `select q.id,q.sales_brief_id brief_id,q.number,q.status,a.reviewer_notes,a.decided_at,r.id receipt_id
+    `select q.id,q.sales_brief_id brief_id,q.number,q.status,a.id approval_id,a.reviewer_notes,a.decided_at,r.id receipt_id
      ${pdfEnabled ? ",pdf.conversion_receipt" : ",null::uuid conversion_receipt"}
      from quotes q
      join lateral(select id,assigned_to,reviewer_notes,decided_at,status from human_approvals
@@ -272,7 +281,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
        and status in ('approved','rejected') order by decided_at desc,id desc limit 1) a on true
      join lateral(select id from command_receipts
        where scope=$2 and actor_id=a.assigned_to and idempotency_key=a.id::text
-       and result is not null and result->>'quoteId'=q.id::text and result->>'decision'=a.status
+       and result is not null and result->>'quoteId'=q.id::text and result->>'approvalId'=a.id::text and result->>'decision'=a.status
        and a.status=case when q.status in ('sent','viewed') then 'approved' else q.status end
        order by created_at desc limit 1) r on true
      ${pdfEnabled ? "left join guided_quotation_pdfs pdf on pdf.quote_id=q.id" : ""}
@@ -284,6 +293,11 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
   );
   const signals: Signal[] = [];
   for (const row of rows) {
+    if (
+      !visible(ctx, "human_approval", row.approval_id) ||
+      !visible(ctx, "sales_brief", row.brief_id)
+    )
+      continue;
     const base = {
       key: "quote:" + row.brief_id + ":decision",
       kind: "quote",
@@ -326,7 +340,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
       } else {
         signals.push({
           ...base,
-          reason: verified?.status === "issued" ? "Quotation expired" : "Issuance needs review",
+          reason: verified?.status === "issued" ? "Historical quotation" : "Issuance needs review",
           next: "Check the current quotation, validity and issuer permission before proceeding.",
         });
       }

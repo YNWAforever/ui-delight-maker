@@ -30,6 +30,7 @@ create table guided_quotation_issues (
   grant_id uuid not null unique,
   version_id uuid not null unique references quote_versions(id),
   receipt_id uuid not null unique references command_receipts(id),
+  document jsonb not null check (jsonb_typeof(document)='object'),
   pdf bytea not null check (octet_length(pdf) between 100 and 8000000),
   pdf_digest text not null check (pdf_digest=encode(sha256(pdf),'hex')),
   foreign key (grant_id,quote_id) references guided_quotation_issue_grants(id,quote_id)
