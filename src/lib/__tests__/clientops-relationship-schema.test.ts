@@ -78,6 +78,7 @@ describe("getClientOpsSchemaMigrationDecision", () => {
       "neon/migrations/044_sales_campaign_briefs.sql",
       "neon/migrations/045_private_quotation_drafts.sql",
       "neon/migrations/046_official_quotation_conversions.sql",
+      "neon/migrations/047_campaign_message_reviews.sql",
     ]);
   });
 

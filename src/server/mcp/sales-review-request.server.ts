@@ -2,7 +2,10 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { getNeonAuthSession } from "@/lib/auth/neon-auth.server";
 import { leadConfig } from "./lead-draft-access.server";
 
-export async function signedReview(request: Request, kind: "lead-draft" | "campaign-brief") {
+export async function signedReview(
+  request: Request,
+  kind: "lead-draft" | "campaign-brief" | "campaign-message",
+) {
   const c = leadConfig(),
     url = new URL(request.url),
     id = url.searchParams.get("id");

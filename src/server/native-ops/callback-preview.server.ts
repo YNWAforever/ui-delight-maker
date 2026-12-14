@@ -27,6 +27,7 @@ export async function readCallback(
   raw: unknown,
   db: Queryable,
   selected?: (target: CallbackTarget) => void,
+  sessionFilter?: string,
 ): Promise<CallbackResult> {
   const { reference, campaign_name, briefing_reference, client_reference, due_date, page } =
     callbackInput.parse(raw);
@@ -145,7 +146,11 @@ export async function readCallback(
     });
   }
   const available = choices
-    .filter((c) => !ambiguous.has(c.code))
+    .filter(
+      (c) =>
+        !ambiguous.has(c.code) &&
+        (!sessionFilter || targets.get(c.code)?.session === sessionFilter),
+    )
     .sort(
       (a, b) =>
         b.session_date.localeCompare(a.session_date) ||
