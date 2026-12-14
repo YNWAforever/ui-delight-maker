@@ -13,6 +13,7 @@ import {
   unavailable,
 } from "@/server/repositories/campaign-sessions";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
+import { callbackNotHeld, lockContactHolds } from "./callback-holds.server";
 
 export const callbackRequest = z.strictObject({
   campaignId: z.uuid(),
@@ -25,6 +26,7 @@ export const callbackRequest = z.strictObject({
 });
 async function candidates(ctx: RequestAuthorization, sessionId: string, db?: Queryable) {
   if (!campaignPilotEnabled()) return unavailable();
+  if (db) await lockContactHolds(db);
   const s = await readSession(ctx, sessionId, db, true);
   const actor = ctx.actor.profileId;
   requireResolvedCapability(ctx, "tasks.create", {
@@ -36,6 +38,7 @@ async function candidates(ctx: RequestAuthorization, sessionId: string, db?: Que
     `select m.id,coalesce(nullif(person.display_name,''),person.email,'Participant '||left(m.id::text,8)) label from campaign_participation p join campaign_members m on m.id=p.member_id join campaign_private_people person on person.member_id=m.id
  where p.session_id=$1 and p.consultation and not p.unresolved and p.registration<>'cancelled'
  and m.follow_up_status='not_started' and coalesce(m.follow_up_owner,$2)=$2 and m.contact_id is null and m.account_id is null
+ and ${callbackNotHeld("m.id", "person.email", "m.raw_phone")}
  order by m.id` + (db ? " for update of m" : ""),
     [s.id, actor],
     db,
@@ -94,7 +97,7 @@ export async function saveOneCallback(
     dueDate: request.dueDate,
     memberIds: [request.memberId],
   });
-  const result = await applyCallbacks(db, batch, input);
+  const result = await applyCallbacks(db, batch, input, true);
   if (result.created !== 1) return unavailable();
   const receipt = await db.query<{ id: string }>(
     "select id from command_receipts where scope='campaign.selected.callbacks' and actor_id=$1 and idempotency_key=$2 and result is not null",
@@ -107,6 +110,7 @@ async function applyCallbacks(
   db: Queryable,
   batch: Awaited<ReturnType<typeof candidates>>,
   input: z.infer<typeof callbackRequest>,
+  confirmedSingle = false,
 ) {
   const receipt = await claimCommandReceipt<{ created: number; skipped: number }>(db, {
     scope: "campaign.selected.callbacks",
@@ -119,7 +123,7 @@ async function applyCallbacks(
   for (const id of input.memberIds) {
     const row = batch.items.find((r) => r.id === id);
     if (!row) return unavailable();
-    await createTask(
+    const task = await createTask(
       {
         title: ("Consultation · " + batch.title).slice(0, 160),
         description: row.label + "\nCampaign member: " + id,
@@ -133,6 +137,21 @@ async function applyCallbacks(
       "update campaign_members set follow_up_owner=$2,follow_up_status='task_created' where id=$1",
       [id, input.ownerId],
     );
+    if (confirmedSingle && process.env.CLIENTOPS_CALLBACK_OUTCOMES === "true") {
+      await db.query(
+        `insert into callback_task_links(task_id,callback_review_id,creation_receipt_id,actor_id,campaign_id,session_id,member_id)
+         values($1,$2,$3,$4,$5,$6,$7)`,
+        [
+          task.id,
+          input.receiptId,
+          receipt.id,
+          input.ownerId,
+          input.campaignId,
+          input.sessionId,
+          id,
+        ],
+      );
+    }
   }
   const result = { created: input.memberIds.length, skipped: 0 };
   await completeCommandReceipt(db, receipt.id, result);

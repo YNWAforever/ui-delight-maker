@@ -1,4 +1,5 @@
 import { registerCampaignOps, isCampaignOpsTool } from "./campaign-operations.server";
+import { registerOutcomes, isOutcomeTool } from "./callback-outcomes.server";
 import { registerQuotationTools, isQuotationTool } from "./quotation-drafts.server";
 import { registerBriefTools, isBriefTool } from "./campaign-brief.server";
 import { registerLeadTools, isLeadTool } from "./lead-drafts.server";
@@ -325,6 +326,7 @@ export function createMcpServer(
   registerBriefTools(server, context);
   registerQuotationTools(server, context);
   registerCampaignOps(server, context);
+  registerOutcomes(server, context);
   return server;
 }
 
@@ -374,11 +376,13 @@ async function recordToolCall(
       isLeadTool(tool) ||
       isBriefTool(tool) ||
       isQuotationTool(tool) ||
-      isCampaignOpsTool(tool)
+      isCampaignOpsTool(tool) ||
+      isOutcomeTool(tool)
       ? {}
       : args,
   );
   const known =
+    isOutcomeTool(tool) ||
     isCampaignOpsTool(tool) ||
     isQuotationTool(tool) ||
     isBriefTool(tool) ||
@@ -665,7 +669,8 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   const multiSourceRead =
     method === "tools/call" &&
     isRecord(params) &&
-    (isCampaignOpsTool(params.name) ||
+    (isOutcomeTool(params.name) ||
+      isCampaignOpsTool(params.name) ||
       isQuotationTool(params.name) ||
       isBriefTool(params.name) ||
       isLeadTool(params.name) ||

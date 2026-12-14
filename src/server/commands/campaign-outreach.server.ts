@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { toCsv } from "@/lib/csv";
+import { lockContactHolds } from "./callback-holds.server";
 import {
   audienceInput,
   selectAudience,
@@ -26,6 +27,7 @@ async function compute(
   previewOnly = false,
 ) {
   if (!campaignPilotEnabled()) return unavailable();
+  if (db && !previewOnly) await lockContactHolds(db);
   const campaign = await requirePilotCampaign(
     ctx,
     input.campaignId,
@@ -54,9 +56,12 @@ async function compute(
  where m.campaign_id=$1 and (a.account_owner=$4 or (m.account_id is null and m.contact_id is null))
  and (m.account_id is null or c.account_id is null or c.account_id=m.account_id)
  )
- select x.*,exists(select 1 from campaign_channel_permissions g where campaign_endpoint(g.channel,g.endpoint) in(x.email,x.whatsapp) and (not g.permitted or g.withdrawn_at is not null) and g.purpose in ('all',$3)) suppressed,
- exists(select 1 from campaign_channel_permissions g where campaign_endpoint(g.channel,g.endpoint)=x.email and g.channel='email' and g.purpose=$3 and g.permitted and g.withdrawn_at is null) "emailAllowed",
- exists(select 1 from campaign_channel_permissions g where campaign_endpoint(g.channel,g.endpoint)=x.whatsapp and g.channel='whatsapp' and g.purpose=$3 and g.permitted and g.withdrawn_at is null) "whatsappAllowed"
+ select x.*,(exists(select 1 from campaign_channel_permissions g where campaign_endpoint(g.channel,g.endpoint) in(x.email,x.whatsapp) and (not g.permitted or g.withdrawn_at is not null) and g.purpose in ('all',$3))
+  or exists(select 1 from callback_contact_holds h where h.released_at is null and h.channel='member' and h.member_id=x.id)) suppressed,
+ (exists(select 1 from campaign_channel_permissions g where campaign_endpoint(g.channel,g.endpoint)=x.email and g.channel='email' and g.purpose=$3 and g.permitted and g.withdrawn_at is null)
+  and not exists(select 1 from callback_contact_holds h where h.released_at is null and h.channel='email' and h.endpoint_digest=encode(sha256(convert_to(x.email,'UTF8')),'hex'))) "emailAllowed",
+ (exists(select 1 from campaign_channel_permissions g where campaign_endpoint(g.channel,g.endpoint)=x.whatsapp and g.channel='whatsapp' and g.purpose=$3 and g.permitted and g.withdrawn_at is null)
+  and not exists(select 1 from callback_contact_holds h where h.released_at is null and h.channel='whatsapp' and h.endpoint_digest=encode(sha256(convert_to(x.whatsapp,'UTF8')),'hex'))) "whatsappAllowed"
  from contacts x order by x.id`,
     [campaign.id, input.sessionId ?? null, input.purpose, ctx.actor.profileId],
     db,

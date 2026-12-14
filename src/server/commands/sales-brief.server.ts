@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { callbackNotHeld, lockContactHolds } from "./callback-holds.server";
 import {
   type Target,
   type Scope,
@@ -140,6 +141,7 @@ export async function consultationCandidates(ctx: RequestAuthorization, id: stri
  left join sales_consultation_leads link on link.member_id=m.id
  left join leads l on l.id=link.lead_id
  where p.session_id=$1 and p.consultation and not p.unresolved and p.registration<>'cancelled'
+ and ${callbackNotHeld("m.id", "identity.email", "m.raw_phone")}
  and coalesce(m.follow_up_owner,$2)=$2 and (link.lead_id is null or l.assigned_to=$2)
  order by m.id`,
     [session.id, ctx.actor.profileId],
@@ -189,6 +191,7 @@ export async function qualifyConsultation(
   const actor = ctx.actor.profileId;
   requireResolvedCapability(ctx, "leads.create", {});
   return transaction(async (db) => {
+    await lockContactHolds(db);
     const s = await readSession(ctx, input.sessionId, db, true);
     for (const [resourceType, resourceId] of [
       ["campaign", s.campaign_id],
@@ -200,7 +203,7 @@ export async function qualifyConsultation(
         ownerProfileId: actor,
       });
     const person = await queryOne<{ display_name: string | null; email: string | null }>(
-      `select r.display_name,r.email from campaign_participation p join campaign_private_people r on r.member_id=p.member_id join campaign_members m on m.id=p.member_id where p.session_id=$1 and p.member_id=$2 and p.consultation and not p.unresolved and p.registration<>'cancelled' and coalesce(m.follow_up_owner,$3)=$3 for update of m`,
+      `select r.display_name,r.email from campaign_participation p join campaign_private_people r on r.member_id=p.member_id join campaign_members m on m.id=p.member_id where p.session_id=$1 and p.member_id=$2 and p.consultation and not p.unresolved and p.registration<>'cancelled' and coalesce(m.follow_up_owner,$3)=$3 and ${callbackNotHeld("m.id", "r.email", "m.raw_phone")} for update of m`,
       [s.id, input.memberId, actor],
       db,
     );

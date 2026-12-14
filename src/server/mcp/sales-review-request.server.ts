@@ -4,7 +4,7 @@ import { leadConfig } from "./lead-draft-access.server";
 
 export async function signedReview(
   request: Request,
-  kind: "lead-draft" | "campaign-brief" | "campaign-message",
+  kind: "lead-draft" | "campaign-brief" | "campaign-message" | "callback-outcome",
 ) {
   const c = leadConfig(),
     url = new URL(request.url),

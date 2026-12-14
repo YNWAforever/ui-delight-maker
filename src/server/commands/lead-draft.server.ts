@@ -46,13 +46,17 @@ type Input = z.infer<typeof draftInput>;
 const scope = "sales.lead.draft";
 const asCompany = (v: string) => v.replace(/\s+/g, " ").trim();
 type Config = NonNullable<ReturnType<typeof leadConfig>>;
-export async function draftAccess(owner: string, db: Queryable) {
+export async function draftAccess(
+  owner: string,
+  db: Queryable,
+  profileLock: "update" | "no key update" = "update",
+) {
   const c = leadConfig();
   if (!c || c.owner !== owner) return denied();
   const binding = await leadConsent(owner, db);
   if (!binding) return denied();
   const profile = await queryOne<Profile>(
-    "select * from profiles where id=$1 and role='sales' and status='active' for update",
+    `select * from profiles where id=$1 and role='sales' and status='active' for ${profileLock}`,
     [owner],
     db,
   );

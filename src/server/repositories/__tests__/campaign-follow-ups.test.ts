@@ -18,7 +18,9 @@ vi.mock("@/server/repositories/tasks", () => ({
 describe("campaign follow-up repository", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    transactionMock.mockImplementation(async (work: (db: object) => Promise<unknown>) => work({}));
+    transactionMock.mockImplementation(async (work: (db: object) => Promise<unknown>) =>
+      work({ query: vi.fn().mockResolvedValue({ rows: [{ revision: 0 }] }) }),
+    );
     createTaskMock.mockResolvedValue({ id: "task-1" });
   });
 
@@ -48,6 +50,7 @@ describe("campaign follow-up repository", () => {
     });
 
     expect(queryMock.mock.calls[0][0]).toContain("campaign_participation");
+    expect(queryMock.mock.calls[0][0]).toContain("callback_contact_holds");
     expect(createTaskMock).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Follow up event attendee: Ada Wong",

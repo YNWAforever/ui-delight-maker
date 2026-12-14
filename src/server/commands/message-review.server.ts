@@ -12,6 +12,7 @@ import {
 } from "./campaign-outreach.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { requirePilotCampaign, unavailable } from "@/server/repositories/campaign-sessions";
+import { lockContactHolds } from "./callback-holds.server";
 
 const scope = "campaign.message.draft";
 export const messageInput = operationsInput.omit({ page: true }).extend({
@@ -179,6 +180,7 @@ export async function reviewMessages(
 ): Promise<Result> {
   return transaction(async (db) => {
     const a = await operationsAccess(owner, db);
+    if (action === "save") await lockContactHolds(db);
     const r = await queryOne<{
       campaign_id: string;
       session_id: string | null;

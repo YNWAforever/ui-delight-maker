@@ -38,6 +38,7 @@ import { Route as AdminQuoteTemplatesRouteImport } from './routes/admin.quote-te
 import { Route as AdminTeamsRouteImport } from './routes/admin.teams'
 import { Route as AgentsNameRouteImport } from './routes/agents.$name'
 import { Route as ApiBuildRouteImport } from './routes/api/build'
+import { Route as ApiCallbackOutcomeReviewRouteImport } from './routes/api/callback-outcome-review'
 import { Route as ApiCallbackReviewRouteImport } from './routes/api/callback-review'
 import { Route as ApiCampaignBriefReviewRouteImport } from './routes/api/campaign-brief-review'
 import { Route as ApiCampaignMessageReviewRouteImport } from './routes/api/campaign-message-review'
@@ -227,6 +228,12 @@ const ApiBuildRoute = ApiBuildRouteImport.update({
   path: '/api/build',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiCallbackOutcomeReviewRoute =
+  ApiCallbackOutcomeReviewRouteImport.update({
+    id: '/api/callback-outcome-review',
+    path: '/api/callback-outcome-review',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiCallbackReviewRoute = ApiCallbackReviewRouteImport.update({
   id: '/api/callback-review',
   path: '/api/callback-review',
@@ -478,6 +485,7 @@ export interface FileRoutesByFullPath {
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
+  '/api/callback-outcome-review': typeof ApiCallbackOutcomeReviewRoute
   '/api/callback-review': typeof ApiCallbackReviewRoute
   '/api/campaign-brief-review': typeof ApiCampaignBriefReviewRoute
   '/api/campaign-message-review': typeof ApiCampaignMessageReviewRoute
@@ -551,6 +559,7 @@ export interface FileRoutesByTo {
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
+  '/api/callback-outcome-review': typeof ApiCallbackOutcomeReviewRoute
   '/api/callback-review': typeof ApiCallbackReviewRoute
   '/api/campaign-brief-review': typeof ApiCampaignBriefReviewRoute
   '/api/campaign-message-review': typeof ApiCampaignMessageReviewRoute
@@ -626,6 +635,7 @@ export interface FileRoutesById {
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
+  '/api/callback-outcome-review': typeof ApiCallbackOutcomeReviewRoute
   '/api/callback-review': typeof ApiCallbackReviewRoute
   '/api/campaign-brief-review': typeof ApiCampaignBriefReviewRoute
   '/api/campaign-message-review': typeof ApiCampaignMessageReviewRoute
@@ -702,6 +712,7 @@ export interface FileRouteTypes {
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
+    | '/api/callback-outcome-review'
     | '/api/callback-review'
     | '/api/campaign-brief-review'
     | '/api/campaign-message-review'
@@ -775,6 +786,7 @@ export interface FileRouteTypes {
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
+    | '/api/callback-outcome-review'
     | '/api/callback-review'
     | '/api/campaign-brief-review'
     | '/api/campaign-message-review'
@@ -849,6 +861,7 @@ export interface FileRouteTypes {
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
+    | '/api/callback-outcome-review'
     | '/api/callback-review'
     | '/api/campaign-brief-review'
     | '/api/campaign-message-review'
@@ -917,6 +930,7 @@ export interface RootRouteChildren {
   SettingsRoute: typeof SettingsRoute
   TasksRoute: typeof TasksRoute
   ApiBuildRoute: typeof ApiBuildRoute
+  ApiCallbackOutcomeReviewRoute: typeof ApiCallbackOutcomeReviewRoute
   ApiCallbackReviewRoute: typeof ApiCallbackReviewRoute
   ApiCampaignBriefReviewRoute: typeof ApiCampaignBriefReviewRoute
   ApiCampaignMessageReviewRoute: typeof ApiCampaignMessageReviewRoute
@@ -1152,6 +1166,13 @@ declare module '@tanstack/react-router' {
       path: '/api/build'
       fullPath: '/api/build'
       preLoaderRoute: typeof ApiBuildRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/callback-outcome-review': {
+      id: '/api/callback-outcome-review'
+      path: '/api/callback-outcome-review'
+      fullPath: '/api/callback-outcome-review'
+      preLoaderRoute: typeof ApiCallbackOutcomeReviewRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/callback-review': {
@@ -1633,6 +1654,7 @@ const rootRouteChildren: RootRouteChildren = {
   SettingsRoute: SettingsRoute,
   TasksRoute: TasksRoute,
   ApiBuildRoute: ApiBuildRoute,
+  ApiCallbackOutcomeReviewRoute: ApiCallbackOutcomeReviewRoute,
   ApiCallbackReviewRoute: ApiCallbackReviewRoute,
   ApiCampaignBriefReviewRoute: ApiCampaignBriefReviewRoute,
   ApiCampaignMessageReviewRoute: ApiCampaignMessageReviewRoute,
