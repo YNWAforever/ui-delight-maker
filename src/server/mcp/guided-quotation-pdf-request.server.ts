@@ -6,7 +6,10 @@ import { guidedQuotationPdfEnabled } from "@/server/commands/guided-quotation-pd
 function unavailable(): never {
   throw new Error("Guided quotation PDF unavailable");
 }
-export async function guidedQuotationPdfRequest(request: Request, route: "conversion" | "pdf") {
+export async function guidedQuotationPdfRequest(
+  request: Request,
+  route: "conversion" | "pdf" | "issue" | "issued-pdf",
+) {
   const c = leadConfig(),
     url = new URL(request.url),
     id = url.searchParams.get("id"),
@@ -39,7 +42,7 @@ export async function guidedQuotationPdfRequest(request: Request, route: "conver
   let form: URLSearchParams | undefined;
   if (request.method === "POST") {
     if (
-      route !== "conversion" ||
+      (route !== "conversion" && route !== "issue") ||
       request.headers.get("origin") !== c.origin ||
       request.headers.get("content-type")?.split(";")[0] !== "application/x-www-form-urlencoded" ||
       Number(request.headers.get("content-length")) > 12000
