@@ -10,7 +10,8 @@ export async function signedReview(
     | "campaign-message"
     | "callback-outcome"
     | "consultation-conversion"
-    | "consultation-scope",
+    | "consultation-scope"
+    | "consultation-quote",
 ) {
   const c = leadConfig(),
     url = new URL(request.url),

@@ -164,6 +164,11 @@ export async function runJob(id: string, now = Date.now(), execute: typeof scan 
 }
 export async function runDueJobs(limit: number, now: number) {
   if (!scheduleReady()) throw new AdminError("FORBIDDEN", "Scheduling unavailable");
+  if (process.env.CLIENTOPS_CONSULTATION_QUOTES === "true")
+    await query(`update consultation_quote_reviews set state='expired',sealed=null where id in (
+      select id from consultation_quote_reviews where state='pending' and expires_at<=clock_timestamp()
+      order by expires_at limit 50 for update skip locked
+    )`);
   if (process.env.CLIENTOPS_CONSULTATION_SCOPES === "true")
     await query(`update consultation_scope_reviews set state='expired',sealed=null where id in (
       select id from consultation_scope_reviews where state='pending' and expires_at<=clock_timestamp()

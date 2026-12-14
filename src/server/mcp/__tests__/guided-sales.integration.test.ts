@@ -3771,6 +3771,80 @@ describe.runIf(hasDatabase)("guided sales", () => {
           (await sql("select id from sales_briefs where lead_id=$1", [linked[0].id])).rowCount,
         ).toBe(1);
         expect(await rpc(auth, "prepare_consultation_scope", plan)).toEqual({ error: true });
+        if (decision === "create") {
+          vi.stubEnv("CLIENTOPS_CONSULTATION_QUOTES", "true");
+          const pricing = await import("@/server/commands/consultation-quote.server");
+          const scope_receipt = firstScope.receipt;
+          const quoteArgs = {
+            scope_receipt,
+            template: "Fimmick",
+            payment_terms: "30 days",
+            valid_until: "2099-05-20",
+          };
+          const readiness = await rpc(auth, "get_consultation_quote_readiness", { scope_receipt });
+          expect(readiness).toMatchObject({
+            status: "blocked",
+            version: 1,
+            blockers: ["Timeline", "Audience", "Kpi", "Budget", "Priced deliverable"],
+          });
+          expect(await rpc(auth, "prepare_consultation_quote", quoteArgs)).toMatchObject({
+            status: "blocked",
+          });
+          const revision = await rpc(auth, "prepare_consultation_scope_revision", {
+            scope_receipt,
+            audience: "Synthetic consenting test segment",
+            timeline: "One week apart in May",
+            kpi: "Track registrations",
+            budget: 8000,
+            billable: ["WhatsApp invitation", "WhatsApp reminder"],
+          });
+          expect(revision).toMatchObject({ status: "awaiting_browser", kind: "revision" });
+          const revisionId = new URL(revision.review_url).searchParams.get("id")!;
+          expect(await pricing.reviewConsultationPricing(actor, revisionId, "save")).toMatchObject({
+            status: "saved",
+            version: 2,
+          });
+          expect(await rpc(auth, "prepare_consultation_quote", quoteArgs)).toMatchObject({
+            status: "rates_need_review",
+          });
+          const invitationRate = randomUUID();
+          await sql(
+            "insert into pricing_templates(id,service,currency,unit_price) values($1,'WhatsApp invitation','HKD',3200)",
+            [invitationRate],
+          );
+          try {
+            const makeQuote = async () => {
+              const output = await rpc(auth, "prepare_consultation_quote", {
+                ...quoteArgs,
+                reminder_custom_rate: {
+                  amount: 1200,
+                  reason: "No catalogue rate for this fixture",
+                },
+              });
+              expect(output).toMatchObject({ status: "awaiting_browser", kind: "quote" });
+              return new URL(output.review_url).searchParams.get("id")!;
+            };
+            const stale = await makeQuote();
+            await sql("update pricing_templates set unit_price=3000 where id=$1", [invitationRate]);
+            await expect(pricing.reviewConsultationPricing(actor, stale, "save")).rejects.toThrow();
+            const fresh = await makeQuote();
+            const savedQuote = await pricing.reviewConsultationPricing(actor, fresh, "save");
+            expect(savedQuote).toMatchObject({
+              status: "saved",
+              quote_status: "draft",
+              issued: false,
+              total: 4200,
+            });
+            expect(await pricing.reviewConsultationPricing(actor, fresh, "save")).toEqual(
+              savedQuote,
+            );
+            expect(
+              (await sql("select id from quotes where lead_id=$1", [linked[0].id])).rowCount,
+            ).toBe(1);
+          } finally {
+            await sql("delete from pricing_templates where id=$1", [invitationRate]);
+          }
+        }
         expect(
           (
             await sql("select outcome from callback_outcomes where task_id=$1 order by version", [
@@ -3809,6 +3883,12 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(JSON.stringify(receipts)).not.toContain("Asked about a campaign");
       } finally {
         consent.mockRestore();
+        await sql("delete from consultation_quote_reviews where owner_id=$1", [actor]);
+        await sql(
+          "delete from sales_quote_reviews where quote_id in (select id from quotes where created_by=$1)",
+          [actor],
+        );
+        await sql("delete from quotes where created_by=$1", [actor]);
         await sql("delete from consultation_scope_reviews where owner_id=$1", [actor]);
         // The fixture's scope versions are immutable through normal commands.
         await sql("delete from sales_briefs where created_by=$1", [actor]).catch(async () => {

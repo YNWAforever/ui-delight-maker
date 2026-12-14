@@ -37,10 +37,14 @@ export async function salesCatalog(ctx: RequestAuthorization, db?: Queryable) {
   return { rates, templates };
 }
 type SavedQuote = { id: string; number: string | null; total: number };
-export async function saveSalesQuote(ctx: RequestAuthorization, raw: SalesDraft) {
+export async function saveSalesQuote(
+  ctx: RequestAuthorization,
+  raw: SalesDraft,
+  connection?: Queryable,
+) {
   const input = draftInput.parse(raw);
   const actor = ctx.actor.profileId;
-  return transaction(async (db) => {
+  const save = async (db: Queryable) => {
     const subject = await resolveSubject(ctx, { briefId: input.briefId }, db, true);
     requireResolvedCapability(ctx, "quotes.create", {});
     const ticket = await claimCommandReceipt<SavedQuote>(db, {
@@ -181,7 +185,8 @@ export async function saveSalesQuote(ctx: RequestAuthorization, raw: SalesDraft)
     const result = { id: quote.id, number: quote.number, total: offer.total };
     await completeCommandReceipt(db, ticket.id, result);
     return result;
-  });
+  };
+  return connection ? save(connection) : transaction(save);
 }
 export async function getSalesReview(ctx: RequestAuthorization, quoteId: string) {
   requirePilot();
