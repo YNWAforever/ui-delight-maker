@@ -17,6 +17,7 @@ import { readCallback, type CallbackTarget } from "@/server/native-ops/callback-
 import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import { visible } from "@/server/native-ops/briefing-access.server";
 import { saveOneCallback } from "./campaign-callbacks.server";
+import { lockContactHolds } from "./callback-holds.server";
 import { unavailable } from "@/server/repositories/campaign-sessions";
 
 type Selection = { reference: string; due_date: string };
@@ -210,6 +211,7 @@ async function completeReview(
   enabled: () => boolean,
 ) {
   if (row.state !== "pending" && row.state !== "saved") return unavailable();
+  await lockContactHolds(db);
   // Match the normal operator command's lock order, then recheck after any lock wait.
   const linked = await queryOne<{ id: string }>(
     `select m.id from campaign_sessions s join campaigns c on c.id=s.campaign_id

@@ -1,4 +1,5 @@
 import { query } from "@/server/db/neon.server";
+import { callbackNotHeld } from "@/server/commands/callback-holds.server";
 import type { Signal } from "@/lib/sales-briefing";
 import { can, canPreview } from "./access.server";
 import { campaignPilotEnabled } from "@/server/repositories/campaign-sessions";
@@ -36,6 +37,8 @@ export async function visibleTasks(
       deal_id: string | null;
       project_id: string | null;
       callback: boolean;
+      restricted: boolean;
+      can_record_outcome: boolean;
       mid: string | null;
       campaign: string | null;
       accounts: (string | null)[];
@@ -43,15 +46,19 @@ export async function visibleTasks(
   >(
     `
  select t.id,t.status,t.created_at created,t.due_date::date::text due,t.lead_id,t.account_id,t.client_id,t.contact_id,t.deal_id,t.project_id,
- x.member_id is not null as callback,m.id mid,c.id campaign,array[cl.account_id,tc.account_id,d.account_id,p.account_id,m.account_id] accounts,${leadColumns}
+ x.member_id is not null as callback,m.id mid,c.id campaign,array[cl.account_id,tc.account_id,d.account_id,p.account_id,m.account_id] accounts,
+ link.task_id is not null and link.actor_id=$1 can_record_outcome,
+ not (${callbackNotHeld("m.id", "coalesce(person.email,m.raw_email)", "m.raw_phone")}) restricted,${leadColumns}
  from tasks t left join leads l on t.lead_id=l.id ${ownedLeadLinks}
  left join clients cl on t.client_id=cl.id left join accounts a on a.id=t.account_id
  left join account_contacts tc on tc.id=t.contact_id left join accounts ca on ca.id=tc.account_id
  left join deals d on d.id=t.deal_id left join accounts da on da.id=d.account_id
  left join projects p on p.id=t.project_id left join accounts pa on pa.id=p.account_id
  left join accounts cla on cla.id=cl.account_id
- cross join lateral (select substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})') member_id) x
+ left join callback_task_links link on link.task_id=t.id
+ cross join lateral (select coalesce(link.member_id::text,substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})')) member_id) x
  left join campaign_members m on m.id::text=x.member_id left join campaigns c on c.id=m.campaign_id
+ left join campaign_private_people person on person.member_id=m.id
  where t.assigned_to=$1 and t.status<>'done' and ($2::date is null or t.due_date<=$2::date)
  and (t.lead_id is null or (l.assigned_to=$1 and ${leadScope}))
  and (t.client_id is null or (cl.account_owner=$1 and (cl.account_id is null or cla.account_owner=$1)))
@@ -96,7 +103,11 @@ export const tasks: Reader = async (ctx, day, db) => {
         created: stamp(r.created),
         label: displayRef(ctx, r.callback ? "Consultation callback" : "Follow-up task", r.id),
         reason: late ? "Overdue task" : "Task due today",
-        next: "Review the task and record the outcome after completing it.",
+        next: r.restricted
+          ? "Contact restricted. Review this task with an authorized person."
+          : r.can_record_outcome && process.env.CLIENTOPS_CALLBACK_OUTCOMES === "true"
+            ? "After the call, ask Sasha to prepare a callback outcome for review."
+            : "Review the task and record the outcome after completing it.",
         owner: "You",
       },
     ];
@@ -183,6 +194,7 @@ export async function consultationRequests(ctx: Parameters<Reader>[0], db: Param
  join campaign_pilot_access grant_row on grant_row.profile_id=c.owner and grant_row.can_reconcile and grant_row.expires_at>now()
  where c.owner=$1 and c.type='webinar' and coalesce(m.follow_up_owner,$1)=$1
  and m.follow_up_status='not_started' and m.contact_id is null and m.account_id is null
+ and ${callbackNotHeld("m.id", "pp.email", "m.raw_phone")}
  and (l.campaign_member_id is null or l.campaign_member_id=m.id) and (l.source_campaign_id is null or l.source_campaign_id=c.id)
  and not exists(select 1 from leads other where other.campaign_member_id=m.id and other.id is distinct from l.id)
  and not exists(select 1 from tasks t where substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})')=m.id::text)

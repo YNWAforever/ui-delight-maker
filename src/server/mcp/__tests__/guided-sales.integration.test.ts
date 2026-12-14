@@ -3526,6 +3526,192 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.unstubAllEnvs();
     }
   }, 90000);
+  it("records a retry and an interested outcome against one confirmed callback", async () => {
+    const { resetMcpRateLimitForTests } = await import("../protocol.server");
+    resetMcpRateLimitForTests();
+    useNativeOAuth();
+    const actor = randomUUID(),
+      campaign = randomUUID(),
+      session = randomUUID();
+    const member = randomUUID(),
+      callback = randomUUID(),
+      legacy = randomUUID();
+    const sql = (statement: string, args: unknown[] = []) => db().query(statement, args);
+    const auth = context(actor, "sales");
+    const { createHash } = await import("node:crypto");
+    const linkAccess = await import("../lead-draft-access.server");
+    const consent = vi.spyOn(linkAccess, "leadConsent").mockResolvedValue("a".repeat(64));
+    const { reviewOutcome } = await import("@/server/commands/callback-outcomes.server");
+    const { saveOneCallback } = await import("@/server/commands/campaign-callbacks.server");
+    const { transaction } = await import("@/server/db/neon.server");
+    try {
+      await sql(
+        "insert into profiles(id,name,email,status,role,timezone) values($1,'Outcome fixture',$2,'active','sales','Asia/Singapore')",
+        [actor, actor + "@example.invalid"],
+      );
+      await sql("insert into campaign_pilot_access values($1,true,true,now()+interval '1 day')", [
+        actor,
+      ]);
+      await sql(
+        "insert into campaigns(id,name,type,status,owner) values($1,'Outcome webinar','webinar','active',$2)",
+        [campaign, actor],
+      );
+      await sql(
+        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'Private rehearsal',now()-interval '3 hours',now()-interval '2 hours','Asia/Singapore')",
+        [session, campaign],
+      );
+      await sql("insert into campaign_members(id,campaign_id,follow_up_owner) values($1,$2,$3)", [
+        member,
+        campaign,
+        actor,
+      ]);
+      await sql(
+        "insert into campaign_private_people(member_id,campaign_id,email,display_name) values($1,$2,$3,'Sample Sparrow')",
+        [member, campaign, member + "@example.invalid"],
+      );
+      await sql(
+        "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
+        [session, campaign, member],
+      );
+      await sql(
+        "insert into tasks(id,title,description,assigned_to) values($1,'Other task','Campaign member: '||$2::text,$3)",
+        [legacy, member, actor],
+      );
+      for (const [name, value] of Object.entries({
+        CLIENTOPS_CAMPAIGN_PILOT: "true",
+        CLIENTOPS_SALES_PILOT: "true",
+        CLIENTOPS_LEAD_DRAFTS: "true",
+        CLIENTOPS_LEAD_DRAFT_OWNER: actor,
+        CLIENTOPS_LEAD_DRAFT_CLIENT: createHash("sha256").update("grok-uat").digest("hex"),
+        CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+        CLIENTOPS_CALLBACK_OUTCOMES: "true",
+        CLIENTOPS_CALLBACK_PREVIEW: "true",
+        NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+        CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+      }))
+        vi.stubEnv(name, value);
+      const read = () => rpc(auth, "list_my_callback_outcomes");
+      expect((await read()).items).toEqual([]);
+      await sql(
+        `insert into callback_reviews(id,actor_id,client_digest,consent_digest,handle_digest,preview_digest,selection_ref,campaign_id,session_id,member_id,due_date,mode,channel,expires_at)
+       values($1::uuid,$2,repeat('a',64),repeat('b',64),encode(sha256(convert_to($1::uuid::text,'UTF8')),'hex'),repeat('d',64),repeat('a',24),$3,$4,$5,'2099-05-01','save','form',now()+interval '1 hour')`,
+        [callback, actor, campaign, session, member],
+      );
+      await transaction(async (conn) => {
+        const receipt = await saveOneCallback(auth, conn, {
+          campaignId: campaign,
+          sessionId: session,
+          memberId: member,
+          dueDate: "2099-05-01",
+          receiptId: callback,
+        });
+        await conn.query("update callback_reviews set state='saved',receipt_id=$2 where id=$1", [
+          callback,
+          receipt,
+        ]);
+      });
+      const [{ task_id: task }] = (
+        await sql("select task_id from callback_task_links where actor_id=$1", [actor])
+      ).rows;
+      expect(task).not.toBe(legacy);
+      await sql("update tasks set description='Edited' where id=$1", [task]);
+      const prepare = async (details: Record<string, unknown>, correct?: true) => {
+        const choices = (await read()).items;
+        expect(choices).toHaveLength(1);
+        expect(JSON.stringify(choices)).not.toContain("Sample Sparrow");
+        const preview = await rpc(auth, "prepare_callback_outcome", {
+          reference: choices[0].reference,
+          details,
+          ...(correct ? { correct } : {}),
+        });
+        expect(preview.status).toBe("awaiting_browser");
+        return new URL(preview.review_url).searchParams.get("id")!;
+      };
+      const details = {
+        outcome: "no_answer",
+        summary: "No answer at first attempt",
+        next_date: "2099-05-02",
+      };
+      const stale = await prepare(details);
+      const retry = await prepare(details);
+      await expect(reviewOutcome(actor, stale, "save")).rejects.toThrow();
+      await expect(reviewOutcome(randomUUID(), retry, "save")).rejects.toThrow();
+      const replies = await Promise.all([
+        reviewOutcome(actor, retry, "save"),
+        reviewOutcome(actor, retry, "save"),
+      ]);
+      expect(replies[0]).toEqual(replies[1]);
+      expect(
+        (await sql("select status,due_date::text due from tasks where id=$1", [task])).rows[0],
+      ).toEqual({ status: "in_progress", due: "2099-05-02" });
+      const interested = await prepare({
+        outcome: "interested",
+        summary: "Asked about a campaign",
+        budget: "50000",
+        currency: "HKD",
+      });
+      expect(await reviewOutcome(actor, interested, "save")).toMatchObject({ kind: "saved" });
+      const [closed] = (await read()).items;
+      expect(
+        await rpc(auth, "prepare_callback_outcome", {
+          reference: closed.reference,
+          details,
+          correct: true,
+        }),
+      ).toEqual({ error: true });
+      expect(
+        (
+          await sql("select outcome from callback_outcomes where task_id=$1 order by version", [
+            task,
+          ])
+        ).rows,
+      ).toEqual([{ outcome: "no_answer" }, { outcome: "interested" }]);
+      const corrected = await prepare(
+        { outcome: "stop_contact", summary: "Corrected at the salesperson's request" },
+        true,
+      );
+      expect(await reviewOutcome(actor, corrected, "save")).toMatchObject({ kind: "saved" });
+      expect(
+        (
+          await sql(
+            "select channel from callback_contact_holds where member_id=$1 order by channel",
+            [member],
+          )
+        ).rows,
+      ).toEqual([{ channel: "email" }, { channel: "member" }]);
+      expect(
+        (
+          await sql("select correction_of from callback_outcomes where task_id=$1 and version=3", [
+            task,
+          ])
+        ).rows[0].correction_of,
+      ).toBe(2);
+      expect((await sql("select status from tasks where id=$1", [task])).rows[0].status).toBe(
+        "done",
+      );
+      expect((await sql("select 1 from leads where assigned_to=$1", [actor])).rowCount).toBe(0);
+      expect(
+        (await sql("select 1 from callback_task_links where actor_id=$1", [actor])).rowCount,
+      ).toBe(1);
+      expect(JSON.stringify(receipts)).not.toContain("Asked about a campaign");
+    } finally {
+      consent.mockRestore();
+      await sql("delete from callback_contact_holds where member_id=$1", [member]);
+      await sql("delete from callback_outcomes where actor_id=$1", [actor]);
+      await sql("delete from callback_outcome_reviews where actor_id=$1", [actor]);
+      await sql("delete from callback_task_links where actor_id=$1", [actor]);
+      await sql("delete from callback_reviews where actor_id=$1", [actor]);
+      await sql("delete from command_receipts where actor_id=$1", [actor]);
+      await sql("delete from tasks where assigned_to=$1", [actor]);
+      await sql("delete from campaign_sessions where id=$1", [session]);
+      await sql("delete from campaign_members where id=$1", [member]);
+      await sql("delete from campaigns where id=$1", [campaign]);
+      await sql("delete from profiles where id=$1", [actor]);
+      vi.unstubAllEnvs();
+    }
+  }, 90000);
   it("campaign operations bind reports to the owner, suppress premature follow-ups and remove personal details", async () => {
     // Isolate this workflow from earlier RPC tests sharing the pre-auth IP bucket.
     const { resetMcpRateLimitForTests } = await import("../protocol.server");

@@ -1,4 +1,5 @@
 import { query, transaction } from "@/server/db/neon.server";
+import { callbackNotHeld, lockContactHolds } from "@/server/commands/callback-holds.server";
 import { createTask } from "@/server/repositories/tasks";
 import type { CampaignMember } from "@/lib/types";
 
@@ -53,6 +54,7 @@ export async function createCampaignFollowUpTasks(
   input: CreateCampaignFollowUpTasksInput,
 ): Promise<CreateCampaignFollowUpTasksResult> {
   return transaction(async (db) => {
+    await lockContactHolds(db);
     const members = await query<CampaignFollowUpMember>(
       `
         select id, campaign_id, account_id, contact_id, raw_company_name, raw_contact_name,
@@ -61,6 +63,11 @@ export async function createCampaignFollowUpTasks(
         where campaign_id = $1
           and follow_up_status = 'not_started'
           and not exists (select 1 from campaign_participation p where p.member_id=campaign_members.id)
+          and ${callbackNotHeld(
+            "campaign_members.id",
+            "coalesce((select c.email from account_contacts c where c.id=campaign_members.contact_id),raw_email)",
+            "coalesce((select c.whatsapp from account_contacts c where c.id=campaign_members.contact_id),raw_phone)",
+          )}
         order by created_at asc
         for update
       `,

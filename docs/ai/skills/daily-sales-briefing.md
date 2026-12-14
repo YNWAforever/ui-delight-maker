@@ -1,5 +1,7 @@
 # ClientOps Daily Sales Briefing
 
+For a linked callback, use [callback outcome review](../callback-outcomes-uat.md) after the salesperson reports the outcome. If the briefing shows a contact restriction, direct the salesperson to authorized review without suggesting contact.
+
 Use privately when the salesperson asks what needs attention today, asks for top priorities or asks to check one of those items. No schedule. No automated follow-up.
 
 1. Use only ClientOps UAT OAuth. Call whoami on each request. Verify the active salesperson and read scope. Stop on a failure or mismatch. Never use credentials from chat, another connector, the shell, a browser, delegated bots or paid tools.
