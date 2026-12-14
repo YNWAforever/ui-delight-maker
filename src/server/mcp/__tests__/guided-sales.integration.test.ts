@@ -3719,6 +3719,58 @@ describe.runIf(hasDatabase)("guided sales", () => {
         if (decision === "link")
           expect(linked[0]).toEqual({ id: existing, enquiry_text: "Keep my original enquiry" });
         else expect(linked[0].enquiry_text).toBe(conversionArgs.enquiry);
+        vi.stubEnv("CLIENTOPS_CONSULTATION_SCOPES", "true");
+        const scopes = await import("@/server/commands/consultation-scope.server");
+        const plan = {
+          conversion_receipt: saved.receipt,
+          title: "WhatsApp campaign",
+          objective: "Invite eligible contacts",
+          invitation: "Draft one invitation",
+          reminder: "Draft one reminder",
+          currency: "HKD",
+        };
+        const openScope = async () => {
+          const result = await rpc(auth, "prepare_consultation_scope", plan);
+          expect(result).toMatchObject({
+            status: "awaiting_browser",
+            saved: false,
+            blockers: ["Timeline", "Audience", "Kpi", "Budget", "Priced deliverable"],
+          });
+          return new URL(result.review_url).searchParams.get("id")!;
+        };
+        const cancelledScope = await openScope();
+        expect(await scopes.reviewConsultationScope(actor, cancelledScope, "cancel")).toEqual({
+          kind: "cancelled",
+        });
+        await expect(
+          scopes.reviewConsultationScope(actor, cancelledScope, "save"),
+        ).rejects.toThrow();
+        const scopeReview = await openScope();
+        expect(
+          (await sql("select id from sales_briefs where lead_id=$1", [linked[0].id])).rowCount,
+        ).toBe(0);
+        const pendingScope = await scopes.reviewConsultationScope(actor, scopeReview);
+        expect(pendingScope).toMatchObject({
+          kind: "preview",
+          scope: { budget: null, timeline: "", audience: "", kpi: "" },
+        });
+        await expect(
+          scopes.reviewConsultationScope(randomUUID(), scopeReview, "save"),
+        ).rejects.toThrow();
+        const [firstScope, repeatScope] = await Promise.all([
+          scopes.reviewConsultationScope(actor, scopeReview, "save"),
+          scopes.reviewConsultationScope(actor, scopeReview, "save"),
+        ]);
+        expect(firstScope).toEqual(repeatScope);
+        if (firstScope.kind !== "saved") throw Error("Missing scope receipt");
+        expect(firstScope.scope.deliverables.map((item) => item.quantity)).toEqual([1, 1]);
+        expect(
+          await rpc(auth, "get_consultation_scope_receipt", { receipt: firstScope.receipt }),
+        ).toEqual(firstScope);
+        expect(
+          (await sql("select id from sales_briefs where lead_id=$1", [linked[0].id])).rowCount,
+        ).toBe(1);
+        expect(await rpc(auth, "prepare_consultation_scope", plan)).toEqual({ error: true });
         expect(
           (
             await sql("select outcome from callback_outcomes where task_id=$1 order by version", [
@@ -3757,6 +3809,28 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(JSON.stringify(receipts)).not.toContain("Asked about a campaign");
       } finally {
         consent.mockRestore();
+        await sql("delete from consultation_scope_reviews where owner_id=$1", [actor]);
+        // The fixture's scope versions are immutable through normal commands.
+        await sql("delete from sales_briefs where created_by=$1", [actor]).catch(async () => {
+          const cleanup = await db().connect();
+          try {
+            await cleanup.query("begin");
+            await cleanup.query(
+              "alter table sales_brief_versions disable trigger sales_brief_history",
+            );
+            await cleanup.query("delete from sales_brief_versions where created_by=$1", [actor]);
+            await cleanup.query("delete from sales_briefs where created_by=$1", [actor]);
+            await cleanup.query(
+              "alter table sales_brief_versions enable trigger sales_brief_history",
+            );
+            await cleanup.query("commit");
+          } catch (error) {
+            await cleanup.query("rollback");
+            throw error;
+          } finally {
+            cleanup.release();
+          }
+        });
         await sql("delete from consultation_conversion_reviews where owner_id=$1", [actor]);
         await sql("delete from sales_consultation_leads where member_id=$1", [member]);
         await sql("delete from leads where assigned_to=$1 or company_name=$2", [

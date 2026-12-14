@@ -8,6 +8,31 @@ import { qualifyConsultation, resolveSubject } from "./sales-brief.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 
 const scope = "campaign.consultation.conversion";
+export async function conversionScopeSource(owner: string, receipt: string, db: Queryable) {
+  if (!conversionEnabled()) return unavailable();
+  const source = await queryOne<{
+    outcome_receipt_id: string;
+    lead_id: string;
+    consent_digest: string;
+  }>(
+    `select r.outcome_receipt_id,r.consent_digest,(cr.result->>'lead_id') lead_id
+     from consultation_conversion_reviews r
+     join command_receipts cr on cr.id=r.receipt_id and cr.scope=$3 and cr.actor_id=r.owner_id
+       and cr.idempotency_key=r.id::text
+     join callback_task_links t on t.task_id=r.task_id
+     join sales_consultation_leads l on l.member_id=t.member_id and l.session_id=t.session_id
+       and l.lead_id::text=cr.result->>'lead_id'
+     where r.owner_id=$1 and r.receipt_id=$2 and r.state='saved'`,
+    [owner, receipt, scope],
+    db,
+  );
+  if (!source) return unavailable();
+  const context = await interestedConsultation(owner, source.outcome_receipt_id, db, true);
+  if (source.consent_digest !== context.current.binding) return unavailable();
+  const lead = await resolveSubject(context.current.auth, { leadId: source.lead_id }, db, true);
+  if (lead.stage === "lost" || lead.stage === "won") return unavailable();
+  return { ...context, lead };
+}
 export const conversionEnabled = () => process.env.CLIENTOPS_CONSULTATION_CONVERSION === "true";
 export const conversionInput = z.strictObject({
   outcome_receipt: z.uuid(),

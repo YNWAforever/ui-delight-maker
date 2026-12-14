@@ -44,6 +44,7 @@ import { Route as ApiCampaignBriefReviewRouteImport } from './routes/api/campaig
 import { Route as ApiCampaignMessageReviewRouteImport } from './routes/api/campaign-message-review'
 import { Route as ApiCampaignOperationsRouteImport } from './routes/api/campaign-operations'
 import { Route as ApiConsultationConversionReviewRouteImport } from './routes/api/consultation-conversion-review'
+import { Route as ApiConsultationScopeReviewRouteImport } from './routes/api/consultation-scope-review'
 import { Route as ApiLeadDraftReviewRouteImport } from './routes/api/lead-draft-review'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiMcpCallbacksRouteImport } from './routes/api/mcp-callbacks'
@@ -260,6 +261,12 @@ const ApiConsultationConversionReviewRoute =
   ApiConsultationConversionReviewRouteImport.update({
     id: '/api/consultation-conversion-review',
     path: '/api/consultation-conversion-review',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiConsultationScopeReviewRoute =
+  ApiConsultationScopeReviewRouteImport.update({
+    id: '/api/consultation-scope-review',
+    path: '/api/consultation-scope-review',
     getParentRoute: () => rootRouteImport,
   } as any)
 const ApiLeadDraftReviewRoute = ApiLeadDraftReviewRouteImport.update({
@@ -498,6 +505,7 @@ export interface FileRoutesByFullPath {
   '/api/campaign-message-review': typeof ApiCampaignMessageReviewRoute
   '/api/campaign-operations': typeof ApiCampaignOperationsRoute
   '/api/consultation-conversion-review': typeof ApiConsultationConversionReviewRoute
+  '/api/consultation-scope-review': typeof ApiConsultationScopeReviewRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
@@ -573,6 +581,7 @@ export interface FileRoutesByTo {
   '/api/campaign-message-review': typeof ApiCampaignMessageReviewRoute
   '/api/campaign-operations': typeof ApiCampaignOperationsRoute
   '/api/consultation-conversion-review': typeof ApiConsultationConversionReviewRoute
+  '/api/consultation-scope-review': typeof ApiConsultationScopeReviewRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
@@ -650,6 +659,7 @@ export interface FileRoutesById {
   '/api/campaign-message-review': typeof ApiCampaignMessageReviewRoute
   '/api/campaign-operations': typeof ApiCampaignOperationsRoute
   '/api/consultation-conversion-review': typeof ApiConsultationConversionReviewRoute
+  '/api/consultation-scope-review': typeof ApiConsultationScopeReviewRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
@@ -728,6 +738,7 @@ export interface FileRouteTypes {
     | '/api/campaign-message-review'
     | '/api/campaign-operations'
     | '/api/consultation-conversion-review'
+    | '/api/consultation-scope-review'
     | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
@@ -803,6 +814,7 @@ export interface FileRouteTypes {
     | '/api/campaign-message-review'
     | '/api/campaign-operations'
     | '/api/consultation-conversion-review'
+    | '/api/consultation-scope-review'
     | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
@@ -879,6 +891,7 @@ export interface FileRouteTypes {
     | '/api/campaign-message-review'
     | '/api/campaign-operations'
     | '/api/consultation-conversion-review'
+    | '/api/consultation-scope-review'
     | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
@@ -949,6 +962,7 @@ export interface RootRouteChildren {
   ApiCampaignMessageReviewRoute: typeof ApiCampaignMessageReviewRoute
   ApiCampaignOperationsRoute: typeof ApiCampaignOperationsRoute
   ApiConsultationConversionReviewRoute: typeof ApiConsultationConversionReviewRoute
+  ApiConsultationScopeReviewRoute: typeof ApiConsultationScopeReviewRoute
   ApiLeadDraftReviewRoute: typeof ApiLeadDraftReviewRoute
   ApiMcpRoute: typeof ApiMcpRoute
   ApiMcpCallbacksRoute: typeof ApiMcpCallbacksRoute
@@ -1222,6 +1236,13 @@ declare module '@tanstack/react-router' {
       path: '/api/consultation-conversion-review'
       fullPath: '/api/consultation-conversion-review'
       preLoaderRoute: typeof ApiConsultationConversionReviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/consultation-scope-review': {
+      id: '/api/consultation-scope-review'
+      path: '/api/consultation-scope-review'
+      fullPath: '/api/consultation-scope-review'
+      preLoaderRoute: typeof ApiConsultationScopeReviewRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/lead-draft-review': {
@@ -1681,6 +1702,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiCampaignMessageReviewRoute: ApiCampaignMessageReviewRoute,
   ApiCampaignOperationsRoute: ApiCampaignOperationsRoute,
   ApiConsultationConversionReviewRoute: ApiConsultationConversionReviewRoute,
+  ApiConsultationScopeReviewRoute: ApiConsultationScopeReviewRoute,
   ApiLeadDraftReviewRoute: ApiLeadDraftReviewRoute,
   ApiMcpRoute: ApiMcpRoute,
   ApiMcpCallbacksRoute: ApiMcpCallbacksRoute,

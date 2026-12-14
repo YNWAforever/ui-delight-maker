@@ -9,6 +9,12 @@ import {
 } from "@/server/commands/callback-outcomes.server";
 import { leadReader } from "./lead-draft-access.server";
 import {
+  consultationScopesEnabled,
+  consultationScopeInput,
+  prepareConsultationScope,
+  verifyConsultationScope,
+} from "@/server/commands/consultation-scope.server";
+import {
   conversionEnabled,
   conversionInput,
   prepareConversion,
@@ -19,8 +25,15 @@ const list = "list_my_callback_outcomes";
 const prepare = "prepare_callback_outcome";
 const conversion = "prepare_consultation_conversion";
 const verifiedConversion = "get_consultation_conversion_receipt";
+const scope = "prepare_consultation_scope";
+const verifiedScope = "get_consultation_scope_receipt";
 export const isOutcomeTool = (name: unknown) =>
-  name === list || name === prepare || name === conversion || name === verifiedConversion;
+  name === list ||
+  name === prepare ||
+  name === conversion ||
+  name === verifiedConversion ||
+  name === scope ||
+  name === verifiedScope;
 
 async function result(work: () => Promise<unknown>) {
   try {
@@ -41,6 +54,30 @@ async function result(work: () => Promise<unknown>) {
 export function registerOutcomes(server: McpServer, context: McpToolContext) {
   if (!outcomesEnabled() || !leadReader(context)) return;
   const owner = context.authorization.actor.profileId;
+  if (consultationScopesEnabled() && conversionEnabled()) {
+    server.registerTool(
+      scope,
+      {
+        title: "Prepare a WhatsApp campaign scope for the converted lead",
+        description:
+          "Use the exact saved conversion receipt. Propose one invitation and one reminder. Only include audience, timeline, KPI and budget when confirmed by the salesperson. Share blockers and the exact UAT browser review URL. Never save, schedule, send or price the scope in chat.",
+        inputSchema: consultationScopeInput,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      },
+      (args) => result(() => prepareConsultationScope(owner, args)),
+    );
+    server.registerTool(
+      verifiedScope,
+      {
+        title: "Read a confirmed WhatsApp campaign scope by receipt",
+        description:
+          "Return the exact saved scope and its pricing blockers from the supplied scope receipt. No writes.",
+        inputSchema: z.strictObject({ receipt: z.uuid() }),
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      },
+      ({ receipt }) => result(() => verifyConsultationScope(owner, receipt)),
+    );
+  }
   if (conversionEnabled()) {
     server.registerTool(
       conversion,
