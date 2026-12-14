@@ -8,10 +8,19 @@ import {
   prepareOutcomeInput,
 } from "@/server/commands/callback-outcomes.server";
 import { leadReader } from "./lead-draft-access.server";
+import {
+  conversionEnabled,
+  conversionInput,
+  prepareConversion,
+  verifyConversion,
+} from "@/server/commands/consultation-conversion.server";
 
 const list = "list_my_callback_outcomes";
 const prepare = "prepare_callback_outcome";
-export const isOutcomeTool = (name: unknown) => name === list || name === prepare;
+const conversion = "prepare_consultation_conversion";
+const verifiedConversion = "get_consultation_conversion_receipt";
+export const isOutcomeTool = (name: unknown) =>
+  name === list || name === prepare || name === conversion || name === verifiedConversion;
 
 async function result(work: () => Promise<unknown>) {
   try {
@@ -32,6 +41,30 @@ async function result(work: () => Promise<unknown>) {
 export function registerOutcomes(server: McpServer, context: McpToolContext) {
   if (!outcomesEnabled() || !leadReader(context)) return;
   const owner = context.authorization.actor.profileId;
+  if (conversionEnabled()) {
+    server.registerTool(
+      conversion,
+      {
+        title: "Check duplicates and prepare one consultation lead review",
+        description:
+          "Use the latest saved interested outcome receipt. Ask for the salesperson's confirmed company and enquiry. Never copy a private callback note or budget. Return only the duplicate-check status or the exact signed-in review URL and proposed decision. Only the signed-in salesperson may create or link a lead. Never open the link or submit the review.",
+        inputSchema: conversionInput,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      },
+      (args) => result(() => prepareConversion(owner, args)),
+    );
+    server.registerTool(
+      verifiedConversion,
+      {
+        title: "Verify a saved consultation conversion receipt",
+        description:
+          "Use the exact receipt from the signed-in UAT browser. Report the verified company and whether it was created or linked. No writes.",
+        inputSchema: z.strictObject({ receipt: z.uuid() }),
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      },
+      ({ receipt }) => result(() => verifyConversion(owner, receipt)),
+    );
+  }
   server.registerTool(
     list,
     {

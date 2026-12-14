@@ -122,6 +122,34 @@ async function linked(current: Access, db: Queryable, taskId: string | null, loc
   return visibleRows;
 }
 
+export async function interestedConsultation(
+  owner: string,
+  receipt: string,
+  db: Queryable,
+  lock = false,
+) {
+  const current = await access(owner, db);
+  if (lock) await lockContactHolds(db);
+  const record = await queryOne<{ task_id: string; version: number }>(
+    `select r.task_id,o.version from callback_outcome_reviews r
+     join callback_outcomes o on o.review_id=r.id and o.task_id=r.task_id and o.actor_id=r.actor_id
+     join command_receipts cr on cr.id=r.receipt_id and cr.scope=$4 and cr.actor_id=r.actor_id
+     where r.actor_id=$1 and r.consent_digest=$2 and r.state='saved' and r.receipt_id=$3 and o.outcome='interested'
+     and cr.result->>'outcome'='interested' and cr.result->>'version'=o.version::text`,
+    [owner, current.binding, receipt, scope],
+    db,
+  );
+  if (!record) return unavailable();
+  const [row] = await linked(current, db, record.task_id, lock);
+  if (!row || row.version !== record.version || row.held) return unavailable();
+  return {
+    current,
+    row,
+    stamp: stamp(row),
+    code: callbackCode(owner, row.session_id, row.member_id),
+  };
+}
+
 const stamp = (row: LinkedTask) =>
   createHash("sha256")
     .update(
