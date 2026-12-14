@@ -1,3 +1,4 @@
+import { officialEnabled } from "@/server/commands/quotation-draft.server";
 import { escape as esc, reviewPage } from "./browser-review-html.server";
 import { receiptRedirect } from "./sales-review-request.server";
 import { managerQuotation, reviewQuotation } from "@/server/commands/quotation-draft.server";
@@ -93,6 +94,7 @@ export async function quotationPage(request: Request) {
         `<p><strong>${state(r.status)}</strong></p>
     ${details([["Draft receipt", r.receipt], ...(r.decisionReceipt ? [["Decision receipt", r.decisionReceipt]] : []), ...(r.notes ? [["Manager notes", r.notes]] : [])])}
     ${pending ? `<p>Share this link with the assigned manager for a separate sign-in. No message has been sent.</p><a href="${esc(link)}">Manager review</a>` : ""}
+    ${r.status === "approved" && officialEnabled() ? `<p><a href="${esc(c.origin + "/api/quotation-conversion?id=" + r.quotationId)}">Review official quotation and PDF</a></p>` : ""}
     ${show(r.offer)}
     ${requestAgain ? `<form method="post"><button name="action" value="submit">Request manager approval</button>${f}</form>` : ""}`,
       );

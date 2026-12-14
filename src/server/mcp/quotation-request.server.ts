@@ -56,7 +56,14 @@ async function managerIdentity(owner: string) {
     return unavailable();
   return { actor: reviewer, session: identity.session.id, pilot };
 }
-export async function quotationRequest(request: Request, manager: boolean) {
+export async function quotationRequest(request: Request, route: boolean | "conversion" | "pdf") {
+  const manager = route === true;
+  const path =
+    typeof route === "string"
+      ? "/api/quotation-" + route
+      : manager
+        ? "/api/quotation-approval"
+        : "/api/quotation-review";
   const c = leadConfig(),
     url = new URL(request.url),
     id = url.searchParams.get("id");
@@ -64,7 +71,7 @@ export async function quotationRequest(request: Request, manager: boolean) {
     !c ||
     process.env.CLIENTOPS_QUOTATION_DRAFTS !== "true" ||
     url.origin !== c.origin ||
-    url.pathname !== (manager ? "/api/quotation-approval" : "/api/quotation-review") ||
+    url.pathname !== path ||
     !id ||
     url.searchParams.size !== 1 ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
@@ -112,7 +119,13 @@ export async function quotationRequest(request: Request, manager: boolean) {
       new Set(keys).size !== keys.length ||
       !form.has("action") ||
       !form.has("csrf") ||
-      !keys.every((k) => k === "action" || k === "csrf" || (manager && k === "notes"))
+      !keys.every(
+        (k) =>
+          k === "action" ||
+          k === "csrf" ||
+          (manager && k === "notes") ||
+          (route === "conversion" && k === "expires"),
+      )
     )
       return unavailable();
   } else if (request.method !== "GET") return unavailable();

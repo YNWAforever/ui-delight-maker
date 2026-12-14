@@ -1,8 +1,10 @@
+import { officialStatus } from "@/server/commands/official-quotation.server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
 import { leadReader } from "./lead-draft-access.server";
 import {
+  officialEnabled,
   quotationInput,
   quotationEnabled,
   prepareQuotation,
@@ -11,7 +13,8 @@ import {
 
 const prepare = "prepare_quotation_draft",
   list = "list_my_quotation_drafts";
-export const isQuotationTool = (name: unknown) => name === prepare || name === list;
+export const isQuotationTool = (name: unknown) =>
+  name === prepare || name === list || name === "get_quotation_conversion";
 async function result(work: () => Promise<unknown>) {
   try {
     return { content: [{ type: "text" as const, text: JSON.stringify(await work()) }] };
@@ -30,6 +33,19 @@ async function result(work: () => Promise<unknown>) {
 export function registerQuotationTools(server: McpServer, ctx: McpToolContext) {
   if (!leadReader(ctx) || !quotationEnabled(ctx.authorization)) return;
   const owner = ctx.authorization.actor.profileId;
+  if (officialEnabled()) {
+    server.registerTool(
+      "get_quotation_conversion",
+      {
+        title: "Check official quotation and PDF",
+        description:
+          "Check one saved quotation using the exact draft_receipt from list_my_quotation_drafts. Pending or rejected drafts cannot convert. Share only the exact returned conversion_url or pdf_url. Only Sales may open links in their own browser. No write, approval, issuance or delivery.",
+        inputSchema: z.strictObject({ draft_receipt: z.uuid() }),
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      },
+      async (args) => result(() => officialStatus(owner, args.draft_receipt)),
+    );
+  }
   server.registerTool(
     prepare,
     {

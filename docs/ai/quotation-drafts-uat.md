@@ -19,3 +19,7 @@ Sign in separately to UAT and open the exact manager link. Confirm the customer,
 Apply additive migration 045 on the approved UAT database. The private draft and review are separate from the live quotation lifecycle. The original sales session, grant, campaign and lead receipts, eligibility, pricing and browser request are checked on save. The commercial snapshot is hashed into its creation receipt. An independent manager session and an unchanged snapshot are required on decision. A final decision is idempotent and cannot be reversed by a second submission.
 
 Enable `CLIENTOPS_QUOTATION_DRAFTS` only on the isolated sales pilot. The dedicated UAT exception for an owner without a reporting manager uses `CLIENTOPS_QUOTATION_REVIEWER`, `CLIENTOPS_QUOTATION_PILOT_BRIEF` and `CLIENTOPS_QUOTATION_SIGNER`. The last value pins the authorized provider user ID to the test manager profile. This is scoped to one campaign brief on the manager review endpoint. It does not change email verification, workspace permissions or the reporting line. No email-only identity matching is performed by this exception. Disable the quotation flag to stop reviews and new decisions while preserving records. Keep provider calls disabled.
+
+## After a decision
+
+The [official quotation PDF pilot](official-quotation-uat.md) adds a separate browser conversion for an unchanged, manager-approved private draft. The original approval, request and decision receipts are retained. A pending draft cannot convert.
