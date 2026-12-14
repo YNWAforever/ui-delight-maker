@@ -162,7 +162,7 @@ export const commercial: Reader = async (ctx, day, db) => {
   const noManager = new Set(
     can(ctx, "approvals.view") &&
       quotes.some((q) => q.guided && (q.status === "draft" || q.status === "revised"))
-      ? (await query<{ id: string }>(missingReviewerSql, [id], db)).map((q) => q.id)
+      ? (await query<{ id: string }>(missingReviewerSql(), [id], db)).map((q) => q.id)
       : [],
   );
   const ready =

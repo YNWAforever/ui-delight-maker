@@ -4,18 +4,36 @@ import type { Quote, HumanApproval } from "@/lib/types";
 import { OperationError } from "@/lib/operations/errors";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import type { Queryable } from "@/server/db/neon.server";
+import { nativeCutover } from "@/lib/native-cutover";
 export type GuidedQuote = Quote & { sales_brief_id?: string | null };
 export function pilotError(message: string): never {
   throw new OperationError("INVALID_STATE", message);
 }
+// UAT exact-quote reviewer exception. Never changes the salesperson's reporting line
+// or grants the reviewer access to other CRM records.
+export function quoteReviewerPilotEnabled() {
+  return nativeCutover() && process.env.CLIENTOPS_QUOTATION_QUOTE_PILOT === "true";
+}
 export async function eligibleReviewer(db: Queryable, owner: string, quoteId: string) {
+  const manager = (
+    await db.query<{ id: string; name: string }>(
+      `select m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
+ where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
+ and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$2))`,
+      [owner, quoteId],
+    )
+  ).rows[0];
+  if (manager || !quoteReviewerPilotEnabled()) return manager ?? null;
   return (
     (
       await db.query<{ id: string; name: string }>(
-        `select m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
- where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
- and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$2))`,
-        [owner, quoteId],
+        `select m.id,m.name from sales_quote_reviewer_assignments a
+ join profiles m on m.id=a.reviewer_id and m.status='active' and m.role='manager'
+ join profiles p on p.id=a.owner_id and p.status='active' and p.role='sales'
+ where a.quote_id=$2 and a.owner_id=$1 and a.revoked_at is null and m.id<>p.id
+ and current_database()='clientops_uat'
+ and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$3))`,
+        [owner, quoteId, quoteId],
       )
     ).rows[0] ?? null
   );
