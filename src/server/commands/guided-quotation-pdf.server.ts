@@ -11,6 +11,7 @@ import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied } from "./sales-brief.server";
 import { officialEnabled } from "./quotation-draft.server";
+import { salesDigest } from "./sales-guard.server";
 import type { OfficialDocument } from "./quotation-pdf.server";
 
 export const GUIDED_PDF_SCOPE = "sales.guided_quotation.pdf";
@@ -137,6 +138,7 @@ async function sourceFor(db: Queryable, owner: string, id: string, lock = true):
   if (!review?.template_id || review.customer_name !== lead.company_name) return denied();
   const parsed = scopeSchema.safeParse(review.scope);
   if (!parsed.success) return denied();
+  if ((await salesDigest(db, quote.id)) !== review.digest) return denied();
   const decisions = (
     await db.query<{
       id: string;

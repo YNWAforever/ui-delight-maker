@@ -3,7 +3,7 @@ import { receiptRedirect } from "./sales-review-request.server";
 import { guidedQuotationPdfRequest } from "./guided-quotation-pdf-request.server";
 import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.server";
 const page = (status: number, title: string, body: string) =>
-  reviewPage(status, title, body, "UAT · Guided · Unissued");
+  reviewPage(status, title, body, "Guided · Unissued");
 const denied = () =>
   page(
     403,

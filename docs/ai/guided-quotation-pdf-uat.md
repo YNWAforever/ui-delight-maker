@@ -6,7 +6,7 @@ Use this flow only for an approved guided quotation owned by the signed-in sales
 
 Use the original private Sales OAuth connection and its read-only daily briefing. For an approved guided quotation, `conversion_url` points to **Review official quotation**. Give that exact link to the salesperson and say the PDF is created only after their browser confirmation. Never open or submit the link.
 
-After confirmation, recheck the same briefing item. `pdf_url`, `conversion_receipt` and **Official quotation PDF ready** confirm the stored file. The HTML title and PDF header mark it UAT and unissued. A link is not evidence of issue, customer sending or acceptance.
+After confirmation, recheck the same briefing item. `pdf_url`, `pdf_receipt` and **Official quotation PDF ready** confirm the stored file. The HTML title and PDF header mark it UAT and unissued. A link is not evidence of issue, customer sending or acceptance.
 
 ## Sales browser
 

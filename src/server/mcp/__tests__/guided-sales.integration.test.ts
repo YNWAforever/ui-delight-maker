@@ -1186,6 +1186,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const pdfItem = pdfBrief.items.find((item) => item.decision === "approved");
       expect(pdfItem).toMatchObject({
         reason: "Official quotation PDF ready",
+        pdf_receipt: saved.receipt,
         conversion_receipt: saved.receipt,
         pdf_url: "https://clientops-uat-20260930.vercel.app/api/guided-quotation-pdf?id=" + f.q.id,
       });

@@ -310,6 +310,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
       ...(pdfReady
         ? {
             pdf_url: uat + "/api/guided-quotation-pdf?id=" + row.id,
+            pdf_receipt: row.conversion_receipt!,
             conversion_receipt: row.conversion_receipt!,
           }
         : {}),
