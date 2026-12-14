@@ -3526,4 +3526,270 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.unstubAllEnvs();
     }
   }, 90000);
+  it("campaign operations bind reports to the owner, suppress premature follow-ups and remove personal details", async () => {
+    // Isolate this workflow from earlier RPC tests sharing the pre-auth IP bucket.
+    const { resetMcpRateLimitForTests } = await import("../protocol.server");
+    resetMcpRateLimitForTests();
+    useNativeOAuth();
+    const actor = randomUUID(),
+      c = randomUUID(),
+      s = randomUUID(),
+      later = randomUUID(),
+      other = randomUUID();
+    const person = context(actor, "sales");
+    const { createHash } = await import("node:crypto");
+    const client = createHash("sha256").update("grok-uat").digest("hex");
+    const sql = (q: string, args: unknown[] = [actor]) => db().query(q, args);
+    const gate = await import("../lead-draft-access.server");
+    const consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
+    const name = "get_campaign_operations";
+    const catalog = async (who = person, kind: "personal" | "oauth" = "oauth") =>
+      (await rpc(who, undefined, undefined, kind)).map((t: { name: string }) => t.name);
+    try {
+      await sql(
+        "insert into profiles(id,name,email,status,role,timezone)values($1,'Test Operator',$2,'active','sales','Asia/Hong_Kong')",
+        [actor, actor + "@example.invalid"],
+      );
+      await sql("insert into campaign_pilot_access values($1,true,true,now()+interval '2 days')");
+      await sql(
+        "insert into campaigns(id,name,type,status,owner)values($1,'Demo webinar','webinar','active',$2)",
+        [c, actor],
+      );
+      await sql(
+        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone)values($1,$2,'Winter training',now()-interval '3 hours',now()-interval '1 hour','Asia/Hong_Kong'),($3,$2,'Spring training',now()+interval '2 days',now()+interval '3 days','Asia/Hong_Kong')",
+        [s, c, later],
+      );
+      for (const [k, v] of Object.entries({
+        CLIENTOPS_CAMPAIGN_PILOT: "true",
+        CLIENTOPS_CALLBACK_PREVIEW: "true",
+        CLIENTOPS_SALES_PILOT: "true",
+        CLIENTOPS_LEAD_DRAFTS: "true",
+        CLIENTOPS_LEAD_DRAFT_OWNER: actor,
+        CLIENTOPS_LEAD_DRAFT_CLIENT: client,
+        CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+        NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+        CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+      }))
+        vi.stubEnv(k, v);
+      expect(await catalog()).not.toContain(name);
+      vi.stubEnv("CLIENTOPS_CAMPAIGN_OPERATIONS", "true");
+      expect(await catalog()).toContain(name);
+      expect(await catalog(context(other, "sales"))).not.toContain(name);
+      expect(await catalog(person, "personal")).not.toContain(name);
+      const op = await import("@/server/commands/campaign-operations.server");
+      const upcoming = await rpc(person, name, {
+        campaign_name: "Demo webinar",
+        session: "Spring training",
+      });
+      expect(upcoming.stage).toBe("upcoming");
+      expect(upcoming.steps.map((v: { purpose: string }) => v.purpose)).toEqual([
+        "invitation",
+        "logistics",
+      ]);
+      expect((await rpc(person, name, { campaign_name: "Demo webinar" })).status).toBe(
+        "choose_session",
+      );
+      expect(await rpc(person, name, { campaign_id: c, session_id: s, send: true })).toEqual({
+        error: true,
+      });
+      const read = () => rpc(person, name, { campaign_id: c, session_id: s });
+      const registration = "registrant_id,email,contact_name,status,source_at,consultation\n";
+      const records = [
+        "alpha,alpha@example.invalid,Ada Example,registered,2026-01-01T00:00:00Z,yes",
+        "beta,beta@example.invalid,Beta Example,registered,2026-01-01T00:00:00Z,no",
+        "gamma,gamma@example.invalid,Gamma Example,registered,2026-01-01T00:00:00Z,no",
+        "delta,delta@example.invalid,Delta Example,cancelled,2026-01-01T00:00:00Z,yes",
+      ];
+      const preview = await op.previewRoster(
+        actor,
+        c,
+        s,
+        "registration",
+        registration + [...records, records[0]].join("\n"),
+      );
+      expect(preview.skipped).toBe(1);
+      expect((await read()).participation.registered).toBe(0);
+      await expect(
+        op.commitRoster(other, c, s, "registration", preview.sessionId, preview.previewHash),
+      ).rejects.toThrow();
+      await expect(
+        op.commitRoster(actor, c, later, "registration", preview.sessionId, preview.previewHash),
+      ).rejects.toThrow();
+      await expect(
+        op.commitRoster(actor, c, s, "attendance", preview.sessionId, preview.previewHash),
+      ).rejects.toThrow();
+      const confirm = () =>
+        op.commitRoster(actor, c, s, "registration", preview.sessionId, preview.previewHash);
+      expect((await confirm()).state).toBe("completed");
+      expect((await confirm()).state).toBe("completed");
+      const attendance = await op.previewRoster(
+        actor,
+        c,
+        s,
+        "attendance",
+        registration +
+          [
+            "alpha,alpha@example.invalid,Ada Example,attended,2026-01-02T00:00:00Z,",
+            "beta,beta@example.invalid,Beta Example,no_show,2026-01-02T00:00:00Z,",
+            "gamma,gamma@example.invalid,Gamma Example,unknown,2026-01-02T00:00:00Z,",
+            "walk,walk@example.invalid,Walk Example,attended,2026-01-02T00:00:00Z,",
+          ].join("\n"),
+      );
+      await op.commitRoster(
+        actor,
+        c,
+        s,
+        "attendance",
+        attendance.sessionId,
+        attendance.previewHash,
+      );
+      const partial = await read();
+      expect(partial.participation).toMatchObject({
+        registered: 4,
+        cancelled: 1,
+        active: 3,
+        walkIns: 1,
+        attendedRegistered: 1,
+        noShow: null,
+        consultationRequests: 1,
+      });
+      expect(partial.steps).toHaveLength(0);
+      await expect(
+        op.finalizeRoster(actor, c, s, partial.participation.reportVersion - 1),
+      ).rejects.toThrow();
+      await op.finalizeRoster(actor, c, s, partial.participation.reportVersion);
+      const final = await read();
+      expect(final.participation).toMatchObject({ reportComplete: true, noShow: 1, unresolved: 1 });
+      expect(final.stage).toBe("followup");
+      expect(final.steps.map((v: { purpose: string }) => v.purpose)).toEqual([
+        "thanks",
+        "recording",
+      ]);
+      expect(final.steps[0].eligible.email).toBe(0);
+      expect(final.campaign_id).toBe(c);
+      expect(final.session_id).toBe(s);
+      expect(final.callbacks).toHaveLength(1);
+      expect(final.callbacks[0].code).toMatch(/^CB-/);
+      expect(JSON.stringify(final)).not.toMatch(
+        /example.invalid|Ada Example|Beta Example|Walk Example/,
+      );
+      expect(final.workspace_url).toContain("/api/campaign-operations?");
+      vi.stubEnv("CLIENTOPS_CAMPAIGN_MESSAGE_REVIEWS", "true");
+      const messages = await import("@/server/commands/message-review.server");
+      const prepare = "prepare_campaign_messages";
+      const copy = {
+        campaign_id: c,
+        session_id: s,
+        purpose: "thanks",
+        email_subject: "Thanks for joining",
+        email_body: "Thank you for joining. Reply to opt out.",
+        whatsapp_body: "Thanks for joining. Reply STOP to opt out.",
+        call_to_action: "Reply for details",
+        timing: "After verified attendance",
+      };
+      expect(await rpc(person, prepare, { ...copy, send: true })).toEqual({ error: true });
+      expect(await rpc(person, prepare, { ...copy, purpose: "logistics" })).toEqual({
+        error: true,
+      });
+      expect(await rpc(person, prepare, { ...copy, session_id: later })).toEqual({ error: true });
+      const start = async () => {
+        const v = await rpc(person, prepare, copy);
+        expect(v).toMatchObject({ status: "awaiting_browser", sent: false, scheduled: false });
+        expect(v.review_url).toContain("/api/campaign-message-review?id=");
+        return new URL(v.review_url).searchParams.get("id")!;
+      };
+      const decide = (id: string) => messages.reviewMessages(actor, id, "save");
+      const dead = await start();
+      await messages.reviewMessages(actor, dead, "cancel");
+      await expect(decide(dead)).rejects.toThrow();
+      const stale = await start();
+      await sql("update campaign_sessions set report_version=report_version+1 where id=$1", [s]);
+      await expect(decide(stale)).rejects.toThrow();
+      await sql(
+        "insert into campaign_channel_permissions(endpoint,channel,purpose,permitted,source) values('alpha@example.invalid','email','thanks',true,'test')",
+        [],
+      );
+      expect((await read()).steps[0].eligible.email).toBe(1);
+      const staleAudience = await start();
+      await sql(
+        "update campaign_channel_permissions set withdrawn_at=now() where endpoint='alpha@example.invalid' and purpose='thanks'",
+        [],
+      );
+      await expect(decide(staleAudience)).rejects.toThrow();
+      expect((await read()).steps[0].reasons.suppressed).toBe(1);
+      const expiredCopy = await start();
+      await sql(
+        "update campaign_message_reviews set expires_at=now()-interval '1 second' where id=$1",
+        [expiredCopy],
+      );
+      await expect(decide(expiredCopy)).rejects.toThrow();
+      const old = await start(),
+        active = await start();
+      await expect(decide(old)).rejects.toThrow();
+      await expect(messages.reviewMessages(other, active, "save")).rejects.toThrow();
+      consent.mockResolvedValueOnce("c".repeat(64));
+      await expect(decide(active)).rejects.toThrow();
+      const view = await messages.reviewMessages(actor, active);
+      expect(view.copy?.subject).toBe(copy.email_subject);
+      expect(
+        (await sql("select id from campaign_outreach_drafts where owner_id=$1")).rowCount,
+      ).toBe(0);
+      const [first, second] = await Promise.all([decide(active), decide(active)]);
+      expect(first.receipt).toBeTruthy();
+      expect(first.receipt).toBe(second.receipt);
+      await sql(
+        "update campaign_message_reviews set expires_at=now()-interval '1 minute' where id=$1",
+        [active],
+      );
+      expect((await messages.reviewMessages(actor, active)).receipt).toBe(first.receipt);
+      const saved = await rpc(person, "list_campaign_messages", { campaign_id: c, session_id: s });
+      expect(saved.items).toEqual([
+        expect.objectContaining({
+          version: 1,
+          email_body: copy.email_body,
+          whatsapp_body: copy.whatsapp_body,
+          receipt: first.receipt,
+        }),
+      ]);
+      expect(JSON.stringify(saved)).not.toContain("example.invalid");
+      expect(
+        (await sql("select id from campaign_outreach_drafts where owner_id=$1")).rowCount,
+      ).toBe(1);
+      expect(
+        (
+          await sql(
+            "select id from command_receipts where actor_id=$1 and scope='campaign.message.draft'",
+          )
+        ).rowCount,
+      ).toBe(1);
+      expect(
+        (await sql("select 1 from campaign_delivery_events where campaign_id=$1", [c])).rowCount,
+      ).toBe(0);
+      expect((await sql("select id from tasks where assigned_to=$1")).rowCount).toBe(0);
+      expect(
+        (await sql("select 1 from campaign_delivery_events where campaign_id=$1", [c])).rowCount,
+      ).toBe(0);
+      await sql(
+        "update campaign_pilot_access set expires_at=now()-interval '1 minute' where profile_id=$1",
+      );
+      expect(await read()).toEqual({ error: true });
+    } finally {
+      consent.mockRestore();
+      if ((await sql("select to_regclass('campaign_message_reviews') as tbl", [])).rows[0].tbl)
+        await sql("delete from campaign_message_reviews where owner_id=$1");
+      await sql("delete from command_receipts where actor_id=$1");
+      await sql("delete from import_sessions where actor_profile_id=$1");
+      await sql(
+        "delete from campaign_channel_permissions where endpoint='alpha@example.invalid' and source='test'",
+        [],
+      );
+      await sql("delete from campaign_sessions where campaign_id=$1", [c]);
+      await sql("delete from campaign_members where campaign_id=$1", [c]);
+      await sql("delete from campaigns where id=$1", [c]);
+      await sql("delete from profiles where id=$1");
+      vi.unstubAllEnvs();
+    }
+  }, 90000);
 });

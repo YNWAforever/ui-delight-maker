@@ -20,7 +20,7 @@ h2{font-size:1.1rem;line-height:1.35;margin:22px 0 9px}.message{white-space:pre-
 p{color:#47605f;margin:8px 0}
 dl{display:grid;grid-template-columns:auto 1fr;gap:9px 20px;border-block:1px solid #dee6e5;padding:18px 0}
 dt{color:#506765}dd{font-weight:550;margin:0}
-.message+.message{margin-top:12px}form label{display:block;width:100%}select,input[name="reference"],textarea{width:100%;display:block;font:inherit;padding:9px;border:1px solid #b7c6c6;border-radius:8px;margin:6px 0 12px}a{color:#006654;font-weight:600}
+.message+.message{margin-top:12px}details{width:100%;margin:8px 0}summary{cursor:pointer;color:#006654}form label{display:block;width:100%}select,input[type="file"],input[name="reference"],textarea{width:100%;display:block;font:inherit;padding:9px;border:1px solid #b7c6c6;border-radius:8px;margin:6px 0 12px}a{color:#006654;font-weight:600}
 form{display:flex;gap:10px;flex-wrap:wrap;margin-top:24px}
 button{font:inherit;font-weight:600;color:inherit;padding:11px 18px;background:white;border:1px solid #b7c6c6;border-radius:9px;cursor:pointer}
 button:first-child{color:white;background:#006654;border-color:#006654;flex:auto}

@@ -133,6 +133,13 @@ export async function saveOutreachDraft(
   ctx: RequestAuthorization,
   raw: z.infer<typeof draftSchema>,
 ) {
+  return transaction((db) => saveOutreachInTransaction(ctx, raw, db));
+}
+export async function saveOutreachInTransaction(
+  ctx: RequestAuthorization,
+  raw: z.infer<typeof draftSchema>,
+  db: Queryable,
+) {
   const draft = draftSchema.parse(raw);
   if (
     (draft.audience.channels.includes("email") && (!draft.subject || !draft.emailBody)) ||
@@ -140,18 +147,16 @@ export async function saveOutreachDraft(
   )
     throw new Error("Complete each selected message");
   new Intl.DateTimeFormat("en", { timeZone: draft.timezone });
-  return transaction(async (db) => {
-    const current = await compute(ctx, draft.audience, db);
-    if (current.version !== draft.version) throw new Error("Check the audience again");
-    const stored = await queryOne<{ version: number }>(
-      `insert into campaign_outreach_drafts(id,campaign_id,owner_id,version,content)
+  const current = await compute(ctx, draft.audience, db);
+  if (current.version !== draft.version) throw new Error("Check the audience again");
+  const stored = await queryOne<{ version: number }>(
+    `insert into campaign_outreach_drafts(id,campaign_id,owner_id,version,content)
  select $1,$2,$3,coalesce(max(version),0)+1,$4::jsonb from campaign_outreach_drafts where campaign_id=$2 on conflict(id) do nothing returning version`,
-      [draft.id, draft.audience.campaignId, ctx.actor.profileId, JSON.stringify(draft)],
-      db,
-    );
-    if (!stored) throw new Error("Draft already submitted. Refresh to check the saved version.");
-    return stored;
-  });
+    [draft.id, draft.audience.campaignId, ctx.actor.profileId, JSON.stringify(draft)],
+    db,
+  );
+  if (!stored) throw new Error("Draft already submitted. Refresh to check the saved version.");
+  return stored;
 }
 export const deliverySchema = z.strictObject({
   campaignId: z.uuid(),

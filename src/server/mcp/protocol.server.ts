@@ -1,3 +1,4 @@
+import { registerCampaignOps, isCampaignOpsTool } from "./campaign-operations.server";
 import { registerQuotationTools, isQuotationTool } from "./quotation-drafts.server";
 import { registerBriefTools, isBriefTool } from "./campaign-brief.server";
 import { registerLeadTools, isLeadTool } from "./lead-drafts.server";
@@ -323,6 +324,7 @@ export function createMcpServer(
   registerLeadTools(server, context);
   registerBriefTools(server, context);
   registerQuotationTools(server, context);
+  registerCampaignOps(server, context);
   return server;
 }
 
@@ -368,9 +370,16 @@ async function recordToolCall(
   const digest = toolArgumentDigest(
     "mcp",
     tool,
-    tool === useCard || isLeadTool(tool) || isBriefTool(tool) || isQuotationTool(tool) ? {} : args,
+    tool === useCard ||
+      isLeadTool(tool) ||
+      isBriefTool(tool) ||
+      isQuotationTool(tool) ||
+      isCampaignOpsTool(tool)
+      ? {}
+      : args,
   );
   const known =
+    isCampaignOpsTool(tool) ||
     isQuotationTool(tool) ||
     isBriefTool(tool) ||
     isLeadTool(tool) ||
@@ -656,7 +665,8 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   const multiSourceRead =
     method === "tools/call" &&
     isRecord(params) &&
-    (isQuotationTool(params.name) ||
+    (isCampaignOpsTool(params.name) ||
+      isQuotationTool(params.name) ||
       isBriefTool(params.name) ||
       isLeadTool(params.name) ||
       (card && (params.name === openCard || params.name === useCard)) ||

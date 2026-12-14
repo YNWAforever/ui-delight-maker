@@ -106,6 +106,10 @@ export async function campaignPlan(
   ctx: RequestAuthorization,
   input: { campaignId: string; sessionId?: string },
   db: Queryable,
+  onAudience?: (
+    purpose: CampaignStep["purpose"],
+    summary: Awaited<ReturnType<typeof previewAudience>>["summary"],
+  ) => void,
 ): Promise<CampaignPlan> {
   const c = await requirePilotCampaign(ctx, input.campaignId, db);
   if (!c.can_prepare) unavailable();
@@ -176,6 +180,7 @@ export async function campaignPlan(
       },
       db,
     );
+    onAudience?.(template.purpose, summary);
     plan.steps.push({
       ...template,
       email: summary.email,
