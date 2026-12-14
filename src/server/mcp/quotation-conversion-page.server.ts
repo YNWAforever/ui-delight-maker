@@ -50,7 +50,7 @@ export async function conversionPage(request: Request) {
       ["Usage rights", d.rights],
       ["Exclusions", d.exclusions],
       ["Payment", d.payment],
-      ["Validity", d.validDays + " days from authorized issue"],
+      ["Validity", d.validity ?? d.validDays + " days from authorized issue"],
       ["Approval receipt", data.decision],
     ];
     return page(

@@ -16,6 +16,7 @@ import {
   GUIDED_DECISION_SCOPE,
   guidedQuoteDecisionEnabled,
 } from "@/server/commands/guided-quote-decision.server";
+import { guidedQuotationPdfEnabled } from "@/server/commands/guided-quotation-pdf.server";
 import type { Signal } from "@/lib/sales-briefing";
 import { query, type Queryable } from "@/server/db/neon.server";
 import { can } from "./access.server";
@@ -242,6 +243,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
     (q) => q.guided && (q.status === "approved" || q.status === "rejected") && !q.issued_version_id,
   );
   if (!candidates.length) return [];
+  const pdfEnabled = guidedQuotationPdfEnabled();
   const rows = await query<{
     id: string;
     brief_id: string;
@@ -250,8 +252,10 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
     reviewer_notes: string | null;
     decided_at: string;
     receipt_id: string;
+    conversion_receipt: string | null;
   }>(
     `select q.id,q.sales_brief_id brief_id,q.number,q.status,a.reviewer_notes,a.decided_at,r.id receipt_id
+     ${pdfEnabled ? ",pdf.conversion_receipt" : ",null::uuid conversion_receipt"}
      from quotes q
      join lateral(select id,assigned_to,reviewer_notes,decided_at from human_approvals
        where approval_type='quote_send' and context_data->>'quote_id'=q.id::text
@@ -260,32 +264,55 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
        where scope=$2 and actor_id=a.assigned_to and idempotency_key=a.id::text
        and result is not null and result->>'quoteId'=q.id::text and result->>'decision'=q.status
        order by created_at desc limit 1) r on true
+     ${pdfEnabled ? "left join guided_quotation_pdfs pdf on pdf.quote_id=q.id" : ""}
      where q.id=any($1::uuid[]) and not exists(
        select 1 from quotes newer where newer.sales_brief_id=q.sales_brief_id
        and (newer.created_at,newer.id)>(q.created_at,q.id))`,
     [candidates.map((q) => q.id), GUIDED_DECISION_SCOPE],
     db,
   );
-  return rows.map<Signal>((row) => ({
-    key: "quote:" + row.brief_id + ":decision",
-    kind: "quote",
-    priority: 2,
-    created: stamp(row.decided_at),
-    due: null,
-    group: "my_actions",
-    owner: "You",
-    label:
-      row.number && /^Q[0-9]{5,16}(?:-[0-9a-z]{1,12})?$/i.test(row.number)
-        ? row.number
-        : displayRef(ctx, "Quote", row.id),
-    reason: row.status === "approved" ? "Approved internally" : "Changes requested",
-    next:
-      row.status === "approved"
-        ? "Prepare the official quotation for internal review. No client delivery yet."
-        : "Review the manager’s feedback, revise the quotation and request a new browser-confirmed review.",
-    action_url: quoteLink(row.id),
-    decision: row.status,
-    decision_receipt: row.receipt_id,
-    reviewer_notes: row.reviewer_notes ?? "",
-  }));
+  return rows.map<Signal>((row) => {
+    const pdfReady = row.status === "approved" && pdfEnabled && !!row.conversion_receipt;
+    const conversionReady = row.status === "approved" && pdfEnabled && !pdfReady;
+    return {
+      key: "quote:" + row.brief_id + ":decision",
+      kind: "quote",
+      priority: 2,
+      created: stamp(row.decided_at),
+      due: null,
+      group: "my_actions",
+      owner: "You",
+      label:
+        row.number && /^Q[0-9]{5,16}(?:-[0-9a-z]{1,12})?$/i.test(row.number)
+          ? row.number
+          : displayRef(ctx, "Quote", row.id),
+      reason:
+        row.status === "rejected"
+          ? "Changes requested"
+          : pdfReady
+            ? "Official quotation PDF ready"
+            : "Approved internally",
+      next:
+        row.status === "rejected"
+          ? "Review the manager’s feedback, revise the quotation and request a new browser-confirmed review."
+          : pdfReady
+            ? "The official PDF is ready for internal review and remains unissued. Open the returned PDF link in the signed-in Sales browser."
+            : conversionReady
+              ? "Open the Review official quotation link and confirm creation of one unissued PDF in your signed-in Sales browser."
+              : "Prepare the official quotation for internal review. No client delivery yet.",
+      action_url: quoteLink(row.id),
+      decision: row.status,
+      decision_receipt: row.receipt_id,
+      reviewer_notes: row.reviewer_notes ?? "",
+      ...(conversionReady
+        ? { conversion_url: uat + "/api/guided-quotation-conversion?id=" + row.id }
+        : {}),
+      ...(pdfReady
+        ? {
+            pdf_url: uat + "/api/guided-quotation-pdf?id=" + row.id,
+            conversion_receipt: row.conversion_receipt!,
+          }
+        : {}),
+    };
+  });
 };

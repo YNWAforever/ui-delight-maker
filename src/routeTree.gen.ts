@@ -46,6 +46,8 @@ import { Route as ApiCampaignOperationsRouteImport } from './routes/api/campaign
 import { Route as ApiConsultationConversionReviewRouteImport } from './routes/api/consultation-conversion-review'
 import { Route as ApiConsultationQuoteReviewRouteImport } from './routes/api/consultation-quote-review'
 import { Route as ApiConsultationScopeReviewRouteImport } from './routes/api/consultation-scope-review'
+import { Route as ApiGuidedQuotationConversionRouteImport } from './routes/api/guided-quotation-conversion'
+import { Route as ApiGuidedQuotationPdfRouteImport } from './routes/api/guided-quotation-pdf'
 import { Route as ApiGuidedQuoteApprovalRouteImport } from './routes/api/guided-quote-approval'
 import { Route as ApiLeadDraftReviewRouteImport } from './routes/api/lead-draft-review'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
@@ -277,6 +279,17 @@ const ApiConsultationScopeReviewRoute =
     path: '/api/consultation-scope-review',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiGuidedQuotationConversionRoute =
+  ApiGuidedQuotationConversionRouteImport.update({
+    id: '/api/guided-quotation-conversion',
+    path: '/api/guided-quotation-conversion',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiGuidedQuotationPdfRoute = ApiGuidedQuotationPdfRouteImport.update({
+  id: '/api/guided-quotation-pdf',
+  path: '/api/guided-quotation-pdf',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiGuidedQuoteApprovalRoute = ApiGuidedQuoteApprovalRouteImport.update({
   id: '/api/guided-quote-approval',
   path: '/api/guided-quote-approval',
@@ -520,6 +533,8 @@ export interface FileRoutesByFullPath {
   '/api/consultation-conversion-review': typeof ApiConsultationConversionReviewRoute
   '/api/consultation-quote-review': typeof ApiConsultationQuoteReviewRoute
   '/api/consultation-scope-review': typeof ApiConsultationScopeReviewRoute
+  '/api/guided-quotation-conversion': typeof ApiGuidedQuotationConversionRoute
+  '/api/guided-quotation-pdf': typeof ApiGuidedQuotationPdfRoute
   '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
@@ -598,6 +613,8 @@ export interface FileRoutesByTo {
   '/api/consultation-conversion-review': typeof ApiConsultationConversionReviewRoute
   '/api/consultation-quote-review': typeof ApiConsultationQuoteReviewRoute
   '/api/consultation-scope-review': typeof ApiConsultationScopeReviewRoute
+  '/api/guided-quotation-conversion': typeof ApiGuidedQuotationConversionRoute
+  '/api/guided-quotation-pdf': typeof ApiGuidedQuotationPdfRoute
   '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
@@ -678,6 +695,8 @@ export interface FileRoutesById {
   '/api/consultation-conversion-review': typeof ApiConsultationConversionReviewRoute
   '/api/consultation-quote-review': typeof ApiConsultationQuoteReviewRoute
   '/api/consultation-scope-review': typeof ApiConsultationScopeReviewRoute
+  '/api/guided-quotation-conversion': typeof ApiGuidedQuotationConversionRoute
+  '/api/guided-quotation-pdf': typeof ApiGuidedQuotationPdfRoute
   '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
@@ -759,6 +778,8 @@ export interface FileRouteTypes {
     | '/api/consultation-conversion-review'
     | '/api/consultation-quote-review'
     | '/api/consultation-scope-review'
+    | '/api/guided-quotation-conversion'
+    | '/api/guided-quotation-pdf'
     | '/api/guided-quote-approval'
     | '/api/lead-draft-review'
     | '/api/mcp'
@@ -837,6 +858,8 @@ export interface FileRouteTypes {
     | '/api/consultation-conversion-review'
     | '/api/consultation-quote-review'
     | '/api/consultation-scope-review'
+    | '/api/guided-quotation-conversion'
+    | '/api/guided-quotation-pdf'
     | '/api/guided-quote-approval'
     | '/api/lead-draft-review'
     | '/api/mcp'
@@ -916,6 +939,8 @@ export interface FileRouteTypes {
     | '/api/consultation-conversion-review'
     | '/api/consultation-quote-review'
     | '/api/consultation-scope-review'
+    | '/api/guided-quotation-conversion'
+    | '/api/guided-quotation-pdf'
     | '/api/guided-quote-approval'
     | '/api/lead-draft-review'
     | '/api/mcp'
@@ -989,6 +1014,8 @@ export interface RootRouteChildren {
   ApiConsultationConversionReviewRoute: typeof ApiConsultationConversionReviewRoute
   ApiConsultationQuoteReviewRoute: typeof ApiConsultationQuoteReviewRoute
   ApiConsultationScopeReviewRoute: typeof ApiConsultationScopeReviewRoute
+  ApiGuidedQuotationConversionRoute: typeof ApiGuidedQuotationConversionRoute
+  ApiGuidedQuotationPdfRoute: typeof ApiGuidedQuotationPdfRoute
   ApiGuidedQuoteApprovalRoute: typeof ApiGuidedQuoteApprovalRoute
   ApiLeadDraftReviewRoute: typeof ApiLeadDraftReviewRoute
   ApiMcpRoute: typeof ApiMcpRoute
@@ -1277,6 +1304,20 @@ declare module '@tanstack/react-router' {
       path: '/api/consultation-scope-review'
       fullPath: '/api/consultation-scope-review'
       preLoaderRoute: typeof ApiConsultationScopeReviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/guided-quotation-conversion': {
+      id: '/api/guided-quotation-conversion'
+      path: '/api/guided-quotation-conversion'
+      fullPath: '/api/guided-quotation-conversion'
+      preLoaderRoute: typeof ApiGuidedQuotationConversionRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/guided-quotation-pdf': {
+      id: '/api/guided-quotation-pdf'
+      path: '/api/guided-quotation-pdf'
+      fullPath: '/api/guided-quotation-pdf'
+      preLoaderRoute: typeof ApiGuidedQuotationPdfRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/guided-quote-approval': {
@@ -1745,6 +1786,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiConsultationConversionReviewRoute: ApiConsultationConversionReviewRoute,
   ApiConsultationQuoteReviewRoute: ApiConsultationQuoteReviewRoute,
   ApiConsultationScopeReviewRoute: ApiConsultationScopeReviewRoute,
+  ApiGuidedQuotationConversionRoute: ApiGuidedQuotationConversionRoute,
+  ApiGuidedQuotationPdfRoute: ApiGuidedQuotationPdfRoute,
   ApiGuidedQuoteApprovalRoute: ApiGuidedQuoteApprovalRoute,
   ApiLeadDraftReviewRoute: ApiLeadDraftReviewRoute,
   ApiMcpRoute: ApiMcpRoute,
