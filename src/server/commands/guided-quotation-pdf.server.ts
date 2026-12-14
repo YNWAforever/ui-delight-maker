@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { scopeSchema, type Scope } from "@/lib/sales-scope";
 import { readQuoteBusinessUnit } from "@/lib/quote-business-units";
 import type { Profile, Quote } from "@/lib/types";
@@ -27,6 +28,7 @@ type Source = {
   scope: Scope;
   approvedDigest: string;
   decisionReceipt: string;
+  approvalId: string;
 };
 export type GuidedPdfResult = {
   status: "ready" | "converted";
@@ -46,6 +48,8 @@ type Stored = {
   issued: boolean;
   number: string;
   receipt: string;
+  pdf_digest: string;
+  commercial_digest: string;
   doc: OfficialDocument;
   bytes?: Buffer;
   company: string;
@@ -179,6 +183,7 @@ async function sourceFor(db: Queryable, owner: string, id: string, lock = true):
     scope: parsed.data,
     approvedDigest: review.digest,
     decisionReceipt: decision.receipt_id,
+    approvalId: decision.id,
   };
 }
 function documentFor(source: Source): OfficialDocument {
@@ -221,7 +226,7 @@ function documentFor(source: Source): OfficialDocument {
 async function storedRecord(db: Queryable, source: Source, includeBytes: boolean) {
   const q = source.quote;
   const record = await queryOne<Stored>(
-    `select g.quote_id,q.status official_status,q.issued_version_id is not null issued,q.number,l.company_name company,g.snapshot doc,g.conversion_receipt receipt${includeBytes ? ",g.pdf bytes" : ""},g.lead_id,g.owner_id
+    `select g.quote_id,q.status official_status,q.issued_version_id is not null issued,q.number,l.company_name company,g.snapshot doc,g.conversion_receipt receipt,g.pdf_digest,g.commercial_digest${includeBytes ? ",g.pdf bytes" : ""},g.lead_id,g.owner_id
      from guided_quotation_pdfs g join quotes q on q.id=g.quote_id and q.created_by=g.owner_id and q.approved_by=$2
      join leads l on l.id=g.lead_id and l.assigned_to=g.owner_id
      join command_receipts c on c.id=g.conversion_receipt and c.actor_id=g.owner_id and c.scope=$3 and c.idempotency_key=g.quote_id::text
@@ -255,6 +260,12 @@ async function storedRecord(db: Queryable, source: Source, includeBytes: boolean
   )
     return denied();
   return record;
+}
+export async function verifiedGuidedPdf(db: Queryable, owner: string, id: string, lock: boolean) {
+  const source = await sourceFor(db, owner, id, lock);
+  const stored = await storedRecord(db, source, false);
+  if (!stored || !isDeepStrictEqual(documentFor(source), stored.doc)) return denied();
+  return { source, stored, validUntil: isoDate(source.quote.valid_until!) };
 }
 function result(source: Source, stored: Stored): GuidedPdfResult {
   return {

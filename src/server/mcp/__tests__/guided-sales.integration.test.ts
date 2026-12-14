@@ -371,7 +371,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       assignedTo: managerId,
       expectedDigest: review.digest,
     });
-    return { soloId, solo, brief, q, approval, digest: review.digest };
+    return { soloId, solo, lead, brief, q, approval, digest: review.digest };
   }
   async function cleanupPilot(f: Awaited<ReturnType<typeof pilotPendingQuote>>) {
     await db().query("delete from guided_quotation_pdfs where owner_id=$1", [f.soloId]);
@@ -1212,6 +1212,150 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await cleanupPilot(f);
     }
   }, 45000);
+  it("issues a guided quotation once for the exact grant and rolls back a failed render", async () => {
+    useNativeOAuth();
+    const { createHash } = await import("node:crypto");
+    const gate = await import("../lead-draft-access.server");
+    const consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
+    const pdf = await import("@/server/commands/quotation-pdf.server");
+    const env = {
+      CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
+      CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
+      CLIENTOPS_GUIDED_QUOTE_REVIEWER: managerId,
+      CLIENTOPS_GUIDED_QUOTE_PDFS: "true",
+      CLIENTOPS_GUIDED_QUOTE_ISSUANCE: "true",
+      CLIENTOPS_OFFICIAL_QUOTATIONS: "true",
+      CLIENTOPS_QUOTATION_DRAFTS: "true",
+      CLIENTOPS_DEAL_FOLLOW_UP: "true",
+      CLIENTOPS_LEAD_DRAFTS: "true",
+      CLIENTOPS_LEAD_DRAFT_CLIENT: createHash("sha256").update("grok-uat").digest("hex"),
+      CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+      NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+      CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+      CLIENTOPS_LEAD_DRAFT_OWNER: "",
+    };
+    const original = Object.keys(env).map((key) => [key, process.env[key]] as const);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    try {
+      const f = await pilotPendingQuote();
+      const owner = f.soloId,
+        id = f.q.id;
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", owner);
+      const decision = await decideGuidedQuote({
+        approvalId: f.approval.id,
+        actor: managerId,
+        decision: "approve",
+        notes: "Internal test approval",
+        expectedVersion: f.approval.row_version,
+        expectedDigest: f.digest,
+      });
+      const expires = Date.now() + 3600000;
+      const saved = await guidedQuotationPdf(owner, id, { digest: f.digest, expires });
+      const originalPdf = await guidedQuotationPdf(owner, id, undefined, true);
+      const grant = await db().query(
+        `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+         values($1,$2,$3,$4,$5,'Disposable grant test') returning id`,
+        [owner, id, decision.receiptId, saved.receipt, actorId],
+      );
+      const { guidedQuotationIssue } =
+        await import("@/server/commands/guided-quotation-issue.server");
+      await expect(issueQuoteCommand(f.solo, { id })).rejects.toThrow();
+      await expect(guidedQuotationIssue(otherId, id)).rejects.toThrow();
+      await expect(guidedQuotationIssue(owner, randomUUID())).rejects.toThrow();
+      const ready = await guidedQuotationIssue(owner, id);
+      expect(ready.status).toBe("ready");
+      if (ready.status !== "ready") throw Error("Unavailable review");
+      const confirm = { digest: ready.digest, expires };
+      await expect(
+        guidedQuotationIssue(owner, id, { ...confirm, expires: Date.now() - 1 }),
+      ).rejects.toThrow();
+      await expect(
+        guidedQuotationIssue(owner, id, { ...confirm, digest: "0".repeat(64) }),
+      ).rejects.toThrow();
+      consent.mockResolvedValue("b".repeat(64));
+      await expect(guidedQuotationIssue(owner, id, confirm)).rejects.toThrow();
+      consent.mockResolvedValue("a".repeat(64));
+      await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+        values ($1,'quotes.issue','deny','quote',$2,'Block this test',$3)`,
+        [owner, id, actorId],
+      );
+      await expect(guidedQuotationIssue(owner, id, confirm)).rejects.toThrow();
+      await db().query("delete from permission_overrides where profile_id=$1", [owner]);
+      await db().query("update sales_briefs set version=version+1 where id=$1", [f.brief.id]);
+      await expect(guidedQuotationIssue(owner, id, confirm)).rejects.toThrow();
+      await db().query("update sales_briefs set version=version-1 where id=$1", [f.brief.id]);
+      const render = vi
+        .spyOn(pdf, "renderOfficialPdf")
+        .mockRejectedValueOnce(Error("Rendering failed"));
+      await expect(guidedQuotationIssue(owner, id, confirm)).rejects.toThrow("Rendering failed");
+      render.mockRestore();
+      const evidence = async () =>
+        (
+          await db().query(
+            `select q.status, b.issued_quote_id,
+        (select count(*)::int from quote_versions where quote_id=q.id and reason='issued') versions,
+        (select count(*)::int from guided_quotation_issues where quote_id=q.id) files,
+        (select count(*)::int from command_receipts where scope='sales.guided_quotation.issue' and actor_id=$2) receipts,
+        (select count(*)::int from activity_logs where object_id=q.id and action='quote.guided_issue') events,
+        (select count(*)::int from job_sheets where quote_id=q.id) jobs
+        from quotes q join sales_briefs b on b.id=q.sales_brief_id where q.id=$1`,
+            [id, owner],
+          )
+        ).rows[0];
+      expect(await evidence()).toEqual({
+        status: "approved",
+        issued_quote_id: null,
+        versions: 0,
+        files: 0,
+        receipts: 0,
+        events: 0,
+        jobs: 0,
+      });
+      const [issued, repeat] = await Promise.all([
+        guidedQuotationIssue(owner, id, confirm),
+        guidedQuotationIssue(owner, id, confirm),
+      ]);
+      expect(issued.status).toBe("issued");
+      if (issued.status !== "issued") throw Error("Missing receipt");
+      expect(issued.receipt).toBeTruthy();
+      expect(issued.receipt).not.toBe(saved.receipt);
+      expect(repeat).toEqual(issued);
+      expect(issued.version).toBe(1);
+      expect(await evidence()).toEqual({
+        status: "sent",
+        issued_quote_id: id,
+        versions: 1,
+        files: 1,
+        receipts: 1,
+        events: 1,
+        jobs: 0,
+      });
+      expect((await issueQuoteCommand(issuer, { id })).version.version_number).toBe(1);
+      await db().query(
+        "update guided_quotation_issue_grants set revoked_at=now(), revoked_by=$2 where id=$1",
+        [grant.rows[0].id, actorId],
+      );
+      const download = await guidedQuotationIssue(owner, id, undefined, true);
+      if (download.status !== "issued") throw Error("Missing issued file");
+      expect(download.receipt).toEqual(issued.receipt);
+      const { PDFDocument } = await import("pdf-lib");
+      expect((await PDFDocument.load(download.pdf!)).getTitle()).toContain("UAT issued v1");
+      expect(download.pdf).not.toEqual(originalPdf.pdf);
+      expect((await guidedQuotationPdf(owner, id, undefined, true)).pdf).toEqual(originalPdf.pdf);
+      await expect(
+        db().query("update guided_quotation_issues set pdf=pdf where quote_id=$1", [id]),
+      ).rejects.toThrow();
+      await db().query("update leads set assigned_to=$2 where id=$1", [f.lead, otherId]);
+      await expect(guidedQuotationIssue(owner, id, undefined, true)).rejects.toThrow();
+    } finally {
+      consent.mockRestore();
+      for (const [key, value] of original) vi.stubEnv(key, value);
+    }
+  });
+
   it("persists currency on a guided edit and freezes the reviewed customer", async () => {
     const p = await proposal();
     const q = await saveSalesQuote(sales, p);

@@ -198,75 +198,90 @@ export async function issueQuoteInTransaction(
   if (quote.status === "sent" || quote.status === "viewed" || quote.status === "accepted") {
     result = { quote, version: await currentIssuedVersion(db, quote) };
   } else {
-    if (quote.status !== "approved" || quote.issued_version_id) {
-      throw new OperationError("INVALID_STATE", "Only an approved, unissued quote can be issued");
-    }
-    const approvals = (
-      await db.query<{ id: string }>(
-        `select id from human_approvals
-         where approval_type='quote_send' and status='approved'
-           and context_data->>'quote_id'=$1 limit 2`,
-        [quote.id],
-      )
-    ).rows;
-    // A converted quote carries the original manager decision. Issuance
-    // still requires quotes.issue above and a matching commercial snapshot.
-    const convertedName =
-      approvals.length === 0 && process.env.CLIENTOPS_OFFICIAL_QUOTATIONS === "true"
-        ? await (
-            await import("./official-quotation.server")
-          ).verifiedConversionForIssue(db, quote.id)
-        : null;
-    if (approvals.length !== 1 && !convertedName) {
-      throw new OperationError("INVALID_STATE", "Approved quote history needs reconciliation");
-    }
-    const customerName = convertedName ?? (await registerIssue(db, quote));
-    const priorIssued = (
-      await db.query<{ id: string }>(
-        "select id from quote_versions where quote_id=$1 and reason='issued' limit 1",
-        [quote.id],
-      )
-    ).rows[0];
-    if (priorIssued) {
-      throw new OperationError("INVALID_STATE", "Orphaned issued version needs reconciliation");
-    }
-    const total = Number(quote.total_value);
-    if (quote.total_value === null || !Number.isFinite(total) || total < 0) {
-      throw new OperationError("INVALID_STATE", "Quote total is unavailable");
-    }
-    const snapshot = toJsonValue({
-      ...quote,
-      ...(customerName ? { customer_name: customerName } : {}),
-      total_value: total,
-      line_items: quote.line_items,
-    });
-    if (!readQuotePdfSnapshot(snapshot)) {
-      throw new OperationError("INVALID_STATE", "Quote commercial snapshot is malformed");
-    }
-    const version = await createQuoteVersion(
-      {
-        quote_id: quote.id,
-        reason: "issued",
-        snapshot,
-        pdf_template_id: input.pdfTemplateId ?? null,
-        pdf_url: `/quotes/${quote.id}/pdf`,
-        created_by: context.actor.profileId,
-      },
+    result = await freezeApprovedVersion(
       db,
+      quote,
+      context.actor.profileId,
+      input.pdfTemplateId ?? null,
+      `/quotes/${quote.id}/pdf`,
     );
-    const updated = await updateQuoteLifecycle(
-      quote.id,
-      {
-        status: "sent",
-        issued_version_id: version.id,
-        pdf_url: version.pdf_url,
-      },
-      db,
-    );
-    result = { quote: updated, version };
   }
   if (claim?.kind === "new") await completeCommandReceipt(db, claim.id, result);
   return result;
+}
+
+/** Both issuer commands have locked and authorized the quote before freezing its terms. */
+export async function freezeApprovedVersion(
+  db: Queryable,
+  quote: Quote & { sales_brief_id?: string | null },
+  issuer: string,
+  templateId: string | null,
+  pdfUrl: string,
+): Promise<IssueQuoteResult> {
+  if (quote.status !== "approved" || quote.issued_version_id) {
+    throw new OperationError("INVALID_STATE", "Only an approved, unissued quote can be issued");
+  }
+  const approvals = (
+    await db.query<{ id: string }>(
+      `select id from human_approvals
+         where approval_type='quote_send' and status='approved'
+           and context_data->>'quote_id'=$1 limit 2`,
+      [quote.id],
+    )
+  ).rows;
+  // A converted quote carries the original manager decision. Issuance
+  // still requires quotes.issue above and a matching commercial snapshot.
+  const convertedName =
+    approvals.length === 0 && process.env.CLIENTOPS_OFFICIAL_QUOTATIONS === "true"
+      ? await (await import("./official-quotation.server")).verifiedConversionForIssue(db, quote.id)
+      : null;
+  if (approvals.length !== 1 && !convertedName) {
+    throw new OperationError("INVALID_STATE", "Approved quote history needs reconciliation");
+  }
+  const customerName = convertedName ?? (await registerIssue(db, quote));
+  const priorIssued = (
+    await db.query<{ id: string }>(
+      "select id from quote_versions where quote_id=$1 and reason='issued' limit 1",
+      [quote.id],
+    )
+  ).rows[0];
+  if (priorIssued) {
+    throw new OperationError("INVALID_STATE", "Orphaned issued version needs reconciliation");
+  }
+  const total = Number(quote.total_value);
+  if (quote.total_value === null || !Number.isFinite(total) || total < 0) {
+    throw new OperationError("INVALID_STATE", "Quote total is unavailable");
+  }
+  const snapshot = toJsonValue({
+    ...quote,
+    ...(customerName ? { customer_name: customerName } : {}),
+    total_value: total,
+    line_items: quote.line_items,
+  });
+  if (!readQuotePdfSnapshot(snapshot)) {
+    throw new OperationError("INVALID_STATE", "Quote commercial snapshot is malformed");
+  }
+  const version = await createQuoteVersion(
+    {
+      quote_id: quote.id,
+      reason: "issued",
+      snapshot,
+      pdf_template_id: templateId,
+      pdf_url: pdfUrl,
+      created_by: issuer,
+    },
+    db,
+  );
+  const updated = await updateQuoteLifecycle(
+    quote.id,
+    {
+      status: "sent",
+      issued_version_id: version.id,
+      pdf_url: version.pdf_url,
+    },
+    db,
+  );
+  return { quote: updated, version };
 }
 
 export async function issueQuoteCommand(
