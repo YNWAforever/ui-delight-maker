@@ -1,3 +1,4 @@
+import { dealFollowUp, quoteLink, readyDrafts } from "./briefing-deals.server";
 import { SLA_HOURS } from "@/lib/approval-sla";
 import { AdminError } from "@/lib/admin/errors";
 import { localDay, type Signal } from "@/lib/sales-briefing";
@@ -155,6 +156,7 @@ export const commercial: Reader = async (ctx, day, db) => {
           : late
             ? "Follow up with the reviewer. No decision has been recorded."
             : "Wait for the reviewer’s decision.",
+      ...(dealFollowUp() && q ? { action_url: quoteLink(q.id) } : {}),
     });
   }
   const noManager = new Set(
@@ -163,6 +165,10 @@ export const commercial: Reader = async (ctx, day, db) => {
       ? (await query<{ id: string }>(missingReviewerSql, [id], db)).map((q) => q.id)
       : [],
   );
+  const ready =
+    dealFollowUp() && can(ctx, "approvals.view")
+      ? await readyDrafts(ctx, quotes, db)
+      : new Map<string, boolean>();
   for (const q of quotes) {
     const family = q.brief_id ?? q.id;
     if (families.has(family) || q.status === "expired" || q.status === "rejected") continue;
@@ -178,13 +184,24 @@ export const commercial: Reader = async (ctx, day, db) => {
       label: quoteLabel(q.number, displayRef(ctx, "Quote", q.id)),
     };
     if (q.guided && (q.status === "draft" || q.status === "revised")) {
-      if (!noManager.has(q.id)) continue;
+      if (q.issued_version_id || q.accepted_quote_id || (!noManager.has(q.id) && !ready.has(q.id)))
+        continue;
+      const scopeChanged = !ready.get(q.id);
       results.push({
         ...common,
         key: "quote:" + family + ":routing",
         kind: "quote",
-        reason: "No eligible manager assigned",
-        next: "Ask an administrator to check the reporting line before submission.",
+        reason: noManager.has(q.id)
+          ? "No eligible manager assigned"
+          : scopeChanged
+            ? "Draft needs review"
+            : "Draft ready for manager review",
+        next: noManager.has(q.id)
+          ? "Ask an administrator to check the reporting line before submission."
+          : scopeChanged
+            ? "Check the scope, quote details and validity date before requesting approval."
+            : "Open the quote and check the scope, total and manager. Choose Submit for approval and confirm in your browser.",
+        ...(dealFollowUp() ? { action_url: quoteLink(q.id) } : {}),
       });
       families.add(family);
     } else if (q.status === "accepted" && can(ctx, "job_sheets.view")) {

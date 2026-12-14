@@ -3057,6 +3057,27 @@ describe.runIf(hasDatabase)("guided sales", () => {
         const requested = await submit(revise);
         expect(requested.status).toBe("pending_manager");
         expect(requested.receipt).toBe(saved.receipt);
+        const privateBriefing = () => rpc(person, "get_daily_sales_briefing");
+        expect((await privateBriefing()).items).toEqual([]);
+        vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+        const waiting = await privateBriefing();
+        expect(waiting.partial).toBe(false);
+        expect(waiting.items).toMatchObject([
+          {
+            group: "waiting_on_others",
+            owner: "Manager",
+            reason: "Pending manager decision",
+            action_url: expect.stringContaining("/api/quotation-review?id=" + revise),
+          },
+        ]);
+        expect(JSON.stringify(waiting)).not.toMatch(/6000|Unlisted pilot price/);
+        consent.mockResolvedValueOnce("1".repeat(64));
+        expect((await privateBriefing()).items).toEqual([]);
+        vi.stubEnv("CLIENTOPS_QUOTATION_PILOT_BRIEF", randomUUID());
+        expect((await privateBriefing()).items).toMatchObject([
+          { group: "my_actions", reason: "Reviewer needs attention" },
+        ]);
+        vi.stubEnv("CLIENTOPS_QUOTATION_PILOT_BRIEF", pilotBrief);
         const original = await q.managerQuotation(reviewer, saved.quotationId!);
         const rejection = await q.managerQuotation(reviewer, saved.quotationId!, {
           digest: original.digest,
@@ -3065,6 +3086,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
         });
         expect(rejection.status).toBe("rejected");
         expect(rejection.decisionReceipt).toBeTruthy();
+        const changes = await privateBriefing();
+        expect(changes.items).toMatchObject([{ group: "my_actions", reason: "Changes requested" }]);
+        expect(JSON.stringify(changes)).not.toContain("Revise scope");
         expect((await rpc(person, statusTool, {})).items[0].notes).toBe("Revise scope");
         const target = await start();
         const preview = await q.reviewQuotation(actor, target);
@@ -3775,6 +3799,15 @@ describe.runIf(hasDatabase)("guided sales", () => {
           vi.stubEnv("CLIENTOPS_CONSULTATION_QUOTES", "true");
           const pricing = await import("@/server/commands/consultation-quote.server");
           const scope_receipt = firstScope.receipt;
+          vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+          const followUp = async () => {
+            const result = await rpc(auth, "get_daily_sales_briefing", { view: "deals" });
+            expect(result.partial).toBe(false);
+            return result.items;
+          };
+          expect(await followUp()).toMatchObject([
+            { reason: "Campaign scope incomplete", next: expect.stringContaining("KPI") },
+          ]);
           const quoteArgs = {
             scope_receipt,
             template: "Fimmick",
@@ -3808,6 +3841,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
             status: "rates_need_review",
           });
           const invitationRate = randomUUID();
+          expect(await followUp()).toMatchObject([{ reason: "Scope ready for quotation" }]);
           await sql(
             "insert into pricing_templates(id,service,currency,unit_price) values($1,'WhatsApp invitation','HKD',3200)",
             [invitationRate],
@@ -3838,6 +3872,38 @@ describe.runIf(hasDatabase)("guided sales", () => {
             expect(await pricing.reviewConsultationPricing(actor, fresh, "save")).toEqual(
               savedQuote,
             );
+            const blocked = await followUp();
+            expect(blocked).toMatchObject([
+              {
+                reason: "No eligible manager assigned",
+                group: "my_actions",
+                action_url: expect.stringContaining("/quotes/"),
+              },
+            ]);
+            const link = blocked[0].action_url;
+            const id = link.split("/").pop();
+            const otherBriefing = await rpc(context(otherId, "sales"), "get_daily_sales_briefing", {
+              reference: blocked[0].reference,
+            });
+            expect(otherBriefing.items).toEqual([]);
+            await sql("update profiles set manager_profile_id=$2 where id=$1", [actor, managerId]);
+            expect(await followUp()).toMatchObject([
+              { reason: "Draft ready for manager review", action_url: link },
+            ]);
+            await sql("update sales_briefs set version=version+1 where lead_id=$1", [linked[0].id]);
+            expect(await followUp()).toMatchObject([{ reason: "Draft needs review" }]);
+            await sql("update sales_briefs set version=version-1 where lead_id=$1", [linked[0].id]);
+            const current = await getSalesReview(auth, id);
+            const confirmation = { id, assignedTo: managerId, expectedDigest: current!.digest };
+            const submitted = await requestQuoteApprovalCommand(auth, confirmation);
+            try {
+              expect((await requestQuoteApprovalCommand(auth, confirmation)).id).toBe(submitted.id);
+              expect(await followUp()).toMatchObject([
+                { reason: "Pending review", group: "waiting_on_others", action_url: link },
+              ]);
+            } finally {
+              await sql("delete from human_approvals where id=$1", [submitted.id]);
+            }
             expect(
               (await sql("select id from quotes where lead_id=$1", [linked[0].id])).rowCount,
             ).toBe(1);

@@ -63,13 +63,16 @@ export async function draftAccess(
   if (!profile) return denied();
   const auth = await loadAuthorizationForProfile(profile, db);
   leadPermission(auth);
+  const savedBindings = savedLeadBindings(binding);
+  return { c, binding, auth, savedBindings };
+}
+export function savedLeadBindings(binding: string) {
   // Existing saved drafts may predate the stable grant fingerprint. A pinned
   // mapping applies only to this verified grant, never to a pending decision.
   const legacy = /^([a-f0-9]{64}):([a-f0-9]{64})$/.exec(
     process.env.CLIENTOPS_LEAD_SAVED_BINDINGS ?? "",
   );
-  const savedBindings = legacy && legacy[1] === binding ? [binding, legacy[2]] : [binding];
-  return { c, binding, auth, savedBindings };
+  return legacy && legacy[1] === binding ? [binding, legacy[2]] : [binding];
 }
 function cipherKey(c: Config, id: string, binding: string) {
   return previewKey(c.key, ["lead-preview-v1", c.owner, c.client, binding, id]);

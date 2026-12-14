@@ -20,11 +20,12 @@ export async function eligibleReviewer(db: Queryable, owner: string, quoteId: st
     ).rows[0] ?? null
   );
 }
+export const salesDigestSql = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.lead_id,q.client_id,q.contact_id,q.account_id,q.deal_id,q.parent_quote_id,q.business_unit,q.quote_template_id,q.valid_until,q.currency,q.line_items,q.total_value,q.payment_terms,q.document_sections,q.assumptions,q.cover_text,q.terms_and_conditions,r.pricing,r.brief_version,r.replaces_id,r.over_budget,v.scope)::text,'UTF8')),'hex')`;
 // Only the commercial projection enters the digest. Mutable status fields must not invalidate a decision.
 export async function salesDigest(db: Queryable, id: string) {
   const record = (
     await db.query<{ digest: string }>(
-      `select encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.lead_id,q.client_id,q.contact_id,q.account_id,q.deal_id,q.parent_quote_id,q.business_unit,q.quote_template_id,q.valid_until,q.currency,q.line_items,q.total_value,q.payment_terms,q.document_sections,q.assumptions,q.cover_text,q.terms_and_conditions,r.pricing,r.brief_version,r.replaces_id,r.over_budget,v.scope)::text,'UTF8')),'hex') digest
+      `select ${salesDigestSql} digest
  from quotes q join sales_quote_reviews r on r.quote_id=q.id and r.brief_id=q.sales_brief_id
  join sales_brief_versions v on v.brief_id=r.brief_id and v.version=r.brief_version where q.id=$1`,
       [id],

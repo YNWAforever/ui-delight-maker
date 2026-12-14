@@ -4,6 +4,7 @@ import { callbackPreviewEnabled } from "@/server/native-ops/callback-code.server
 import { client360Input } from "@/lib/client-360";
 import { client360 } from "@/server/native-ops/client-360.server";
 import { briefingInput } from "@/lib/sales-briefing";
+import { leadReader } from "./lead-draft-access.server";
 import { getBriefing } from "@/server/native-ops/briefing.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Choice } from "@/lib/native-workforce";
@@ -257,13 +258,13 @@ const briefing: McpTool = {
     name: "get_daily_sales_briefing",
     title: "Daily Sales Briefing · my priorities",
     description:
-      "Read-only personal briefing for today. No arguments for the five highest priorities. Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. " +
+      "Read-only personal briefing for today. No arguments for the five highest priorities. Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. For deal follow-up use view=deals, recheck the reference and show only the returned action_url for the salesperson to open. Submission requires browser confirmation. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. " +
       instructions,
   },
   inputSchema: briefingInput,
   async handler(ctx, args) {
     requireOAuth(ctx, true);
-    return getBriefing(ctx.authorization, args);
+    return getBriefing(ctx.authorization, args, leadReader(ctx) ? {} : { drafts: async () => [] });
   },
 };
 const clientView: McpTool = {

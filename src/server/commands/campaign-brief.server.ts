@@ -155,6 +155,10 @@ const confirmed = `join sales_campaign_briefs b on b.draft_id=d.id and b.owner_i
  join sales_campaign_brief_reviews r on r.id=b.review_id and r.owner_id=b.owner_id and r.draft_id=b.draft_id and r.state='saved'
  join command_receipts cr on cr.id=b.receipt_id and cr.actor_id=b.owner_id and cr.scope='sales.campaign.brief' and cr.idempotency_key=r.id::text and cr.result->>'id'=b.id::text
  where d.owner_id=$1 and lr.client_digest=$2 and lr.consent_digest=any($5::text[]) and r.client_digest=$2 and r.consent_digest=$3`;
+export const verifiedBriefSql = `select b.id, b.receipt_id,d.id draft_id, d.company_name,
+ encode(sha256(convert_to(b.brief::text,'UTF8')),'hex') as hash
+ ${leads} ${confirmed}
+ and b.brief->>'company'=d.company_name and b.brief->>'enquiry'=d.enquiry_text and b.brief->>'next_step'=d.next_step`;
 export async function reviewCampaignBrief(
   owner: string,
   id: string,

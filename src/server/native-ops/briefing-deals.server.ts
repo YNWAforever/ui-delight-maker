@@ -1,0 +1,232 @@
+import { callbackNotHeld } from "@/server/commands/callback-holds.server";
+import { conversionEnabled } from "@/server/commands/consultation-conversion.server";
+import { outcomesEnabled } from "@/server/commands/callback-outcomes.server";
+import { AdminError } from "@/lib/admin/errors";
+import { evaluateAuthorization } from "@/lib/admin/policy";
+import { missingScope, scopeSchema } from "@/lib/sales-scope";
+import { quotationEnabled, privateReviewer, saved } from "@/server/commands/quotation-draft.server";
+import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
+
+import { salesDigestSql } from "@/server/commands/sales-guard.server";
+import { savedLeadBindings } from "@/server/commands/lead-draft.server";
+import { verifiedBriefSql } from "@/server/commands/campaign-brief.server";
+import { consultationQuotesEnabled } from "@/server/commands/consultation-quote.server";
+import { salesEnabled } from "@/server/commands/sales-brief.server";
+import type { Signal } from "@/lib/sales-briefing";
+import { query, type Queryable } from "@/server/db/neon.server";
+import { can } from "./access.server";
+import { displayName } from "./client-360-access.server";
+import { type Reader, visible, eligibleLeadIds, stamp, displayRef } from "./briefing-access.server";
+import type { ownedQuotes } from "./handoff.server";
+const uat = "https://clientops-uat-20260930.vercel.app";
+export const dealFollowUp = () => salesEnabled() && process.env.CLIENTOPS_DEAL_FOLLOW_UP === "true";
+export const quoteLink = (id: string) => uat + "/quotes/" + id;
+
+export async function readyDrafts(
+  ctx: Parameters<Reader>[0],
+  quotes: Awaited<ReturnType<typeof ownedQuotes>>,
+  db: Queryable,
+) {
+  const ids = quotes
+    .filter(
+      (q) =>
+        q.guided &&
+        (q.status === "draft" || q.status === "revised") &&
+        evaluateAuthorization({
+          actor: ctx.actor,
+          overrides: ctx.overrides,
+          now: ctx.now,
+          capability: "quotes.request_approval",
+          target: { resourceType: "quote", resourceId: q.id, ownerProfileId: ctx.actor.profileId },
+        }).allowed,
+    )
+    .map((q) => q.id);
+  if (!ids.length) return new Map<string, boolean>();
+  const rows = await query<{ id: string; ready: boolean }>(
+    `select q.id, coalesce(b.version=r.brief_version and r.replaces_id is not distinct from b.issued_quote_id
+      and coalesce(l.company_name,c.company_name)=v.scope->>'customer_name' and q.currency=v.scope->>'currency'
+      and exists(select 1 from quote_templates t where t.id=q.quote_template_id and t.active and t.business_unit=q.business_unit)
+      and q.valid_until>=current_date and r.digest=${salesDigestSql},false) ready
+     from quotes q join sales_briefs b on b.id=q.sales_brief_id
+     left join sales_quote_reviews r on r.quote_id=q.id and r.brief_id=b.id
+     left join sales_brief_versions v on v.brief_id=b.id and v.version=r.brief_version
+     left join leads l on l.id=b.lead_id left join clients c on c.id=b.client_id
+     where q.id=any($1::uuid[]) and not exists(select 1 from human_approvals a
+       where a.approval_type='quote_send' and a.context_data->>'quote_id'=q.id::text
+       and a.status in ('pending','escalated') and a.superseded_by is null)`,
+    [ids],
+    db,
+  );
+  return new Map(rows.map((row) => [row.id, row.ready]));
+}
+export const draftSignals: Reader = async (ctx, _day, db) => {
+  if (!dealFollowUp() || !can(ctx, "quotes.view")) return [];
+  const owner = ctx.actor.profileId;
+  const config = leadConfig();
+  if (config?.owner !== owner) return [];
+  let binding: string;
+  try {
+    leadPermission(ctx);
+    binding = await leadConsent(owner, db, false);
+  } catch (error) {
+    if (error instanceof AdminError && error.code === "FORBIDDEN") return [];
+    throw error;
+  }
+  const scopes =
+    consultationQuotesEnabled() && conversionEnabled() && outcomesEnabled()
+      ? await query<{
+          id: string;
+          lead_id: string;
+          created: string;
+          scope: unknown;
+          task_id: string;
+          campaign_id: string;
+          session_id: string;
+          member_id: string;
+        }>(
+          `select b.id,b.lead_id,t.task_id,t.campaign_id,t.session_id,t.member_id,v.created_at created,v.scope-'customer_name' as scope
+     from consultation_scope_reviews r join sales_briefs b on b.id=r.brief_id and b.lead_id=r.lead_id
+     join sales_brief_versions v on v.brief_id=b.id and v.version=b.version
+     join command_receipts cr on cr.id=r.receipt_id and cr.actor_id=r.owner_id
+       and cr.idempotency_key=r.id::text and cr.scope='sales.brief' and cr.result->>'id'=b.id::text
+     join leads l on l.id=b.lead_id and l.company_name=v.scope->>'customer_name'
+     join consultation_conversion_reviews x on x.receipt_id=r.conversion_receipt_id and x.owner_id=r.owner_id
+       and x.state='saved' and x.consent_digest=r.consent_digest
+     join command_receipts conversion on conversion.id=x.receipt_id and conversion.actor_id=r.owner_id
+       and conversion.scope='campaign.consultation.conversion' and conversion.idempotency_key=x.id::text
+       and conversion.result->>'lead_id'=b.lead_id::text
+     join callback_task_links t on t.task_id=x.task_id and t.actor_id=r.owner_id
+     join tasks task on task.id=t.task_id and task.assigned_to=r.owner_id
+     join sales_consultation_leads sl on sl.member_id=t.member_id and sl.session_id=t.session_id and sl.lead_id=b.lead_id
+     join campaign_members m on m.id=t.member_id and m.campaign_id=t.campaign_id and m.follow_up_owner=r.owner_id
+     join campaigns c on c.id=t.campaign_id and c.owner=r.owner_id
+     join campaign_participation p on p.member_id=t.member_id and p.session_id=t.session_id
+     join campaign_pilot_access pilot on pilot.profile_id=r.owner_id and pilot.can_reconcile and pilot.expires_at>now()
+     left join campaign_private_people person on person.member_id=m.id
+     join callback_outcome_reviews ar on ar.receipt_id=x.outcome_receipt_id and ar.actor_id=r.owner_id
+       and ar.task_id=t.task_id and ar.state='saved' and ar.consent_digest=r.consent_digest
+     join callback_outcomes o on o.review_id=ar.id and o.task_id=ar.task_id and o.actor_id=r.owner_id and o.outcome='interested'
+     where l.status not in ('lost','won') and p.consultation and not p.unresolved and p.registration<>'cancelled'
+       and not exists(select 1 from campaign_report_issues i where i.session_id=t.session_id and i.resolved_at is null)
+       and not exists(select 1 from callback_outcomes later where later.task_id=t.task_id and later.version>o.version)
+       and ${callbackNotHeld("m.id", "person.email", "m.raw_phone")}
+       and r.consent_digest=$2 and r.owner_id=$1 and r.state='saved' and b.created_by=$1 and not exists(
+       select 1 from quotes q where q.sales_brief_id=b.id or q.lead_id=b.lead_id)`,
+          [owner, binding],
+          db,
+        )
+      : [];
+  const leads = await eligibleLeadIds(
+    ctx,
+    db,
+    scopes.map((row) => row.lead_id),
+  );
+  const items: Signal[] = scopes
+    .filter(
+      (row) =>
+        leads.has(row.lead_id) &&
+        visible(ctx, "campaign", row.campaign_id) &&
+        visible(ctx, "campaign_session", row.session_id) &&
+        visible(ctx, "campaign_member", row.member_id) &&
+        visible(ctx, "task", row.task_id),
+    )
+    .flatMap((row) => {
+      const scope = scopeSchema.safeParse(row.scope);
+      if (!scope.success) return [];
+      const blockers = missingScope(scope.data).map((item) => (item === "Kpi" ? "KPI" : item));
+      return [
+        {
+          key: "quote:" + row.id + ":scope",
+          kind: "quote",
+          group: "my_actions",
+          priority: 2,
+          created: stamp(row.created),
+          due: null,
+          owner: "You",
+          label: displayRef(ctx, "Campaign scope", row.id),
+          reason: blockers.length ? "Campaign scope incomplete" : "Scope ready for quotation",
+          next: blockers.length
+            ? "Confirm " + blockers.join(", ") + " before pricing."
+            : "Check catalogue rates and prepare one unissued draft.",
+          action_url: uat + "/leads/" + row.lead_id,
+        },
+      ];
+    });
+  if (!quotationEnabled(ctx) || !can(ctx, "approvals.view")) return items;
+  const privateDrafts = await query<{
+    id: string;
+    review_id: string;
+    draft_id: string;
+    brief_id: string;
+    status: string;
+    created: string;
+    reviewer_id: string;
+    company: string;
+  }>(
+    `with briefs as (${verifiedBriefSql}), drafts as (${saved})
+     select q.id,q.review_id,b.draft_id,q.brief_id,q.status,coalesce(q.decision_at,q.submitted_at) created,q.reviewer_id,b.company_name company
+     from drafts q join briefs b on b.id=q.brief_id and b.receipt_id::text=q.offer->>'campaign_receipt'
+     and b.hash=q.offer->>'source_hash' and b.company_name=q.offer->>'company'
+     where q.offer->>'brief_id'=q.brief_id::text and q.offer->>'reviewer_id'=q.reviewer_id
+     and (q.status='pending_manager' or (q.status='rejected' and exists(
+       select 1 from command_receipts c where c.id=q.decision_receipt and c.actor_id=q.reviewer_id
+       and c.scope=$4 and c.idempotency_key=q.id::text and c.result->>'digest'=q.digest and c.result->>'status'=q.status)))
+     and not exists(select 1 from sales_quotation_drafts newer where newer.owner_id=q.owner_id
+       and newer.brief_id=q.brief_id and (newer.created_at,newer.id)>(q.created_at,q.id))`,
+    [owner, config.client, binding, "sales.quotation.decision", savedLeadBindings(binding)],
+    db,
+  );
+  for (const row of privateDrafts) {
+    if (!privateDraftPermissions(ctx, row)) continue;
+    const pending = row.status === "pending_manager",
+      waiting =
+        pending && (await privateReviewer(db, owner, row.brief_id, row.id))?.id === row.reviewer_id;
+    items.push({
+      key: "private-quote:" + row.brief_id,
+      kind: "review",
+      priority: 2,
+      due: null,
+      created: stamp(row.created),
+      label: displayName(row.company, displayRef(ctx, "Private quotation", row.id)),
+      group: waiting ? "waiting_on_others" : "my_actions",
+      owner: waiting ? "Manager" : "You",
+      reason: waiting
+        ? "Pending manager decision"
+        : pending
+          ? "Reviewer needs attention"
+          : "Changes requested",
+      next: waiting
+        ? "Wait for the assigned manager’s decision."
+        : pending
+          ? "Ask an administrator to check the assigned reviewer."
+          : "Review the manager’s feedback before preparing a revision.",
+      action_url: uat + "/api/quotation-review?id=" + row.review_id,
+    });
+  }
+  return items;
+};
+
+function privateDraftPermissions(
+  ctx: Parameters<Reader>[0],
+  row: { id: string; draft_id: string; brief_id: string },
+) {
+  return (
+    [
+      ["sales_lead_draft", row.draft_id, "leads.view"],
+      ["sales_campaign_brief", row.brief_id, "campaigns.view"],
+      ["private_quotation", row.id, "approvals.view"],
+      ["sales_quotation_draft", row.id, "quotes.view"],
+    ] as const
+  ).every(([resourceType, resourceId, capability]) =>
+    [capability, "agents.run" as const].every(
+      (required) =>
+        evaluateAuthorization({
+          actor: ctx.actor,
+          overrides: ctx.overrides,
+          now: ctx.now,
+          capability: required,
+          target: { resourceType, resourceId, ownerProfileId: ctx.actor.profileId },
+        }).allowed,
+    ),
+  );
+}
