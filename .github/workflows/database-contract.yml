@@ -20,7 +20,7 @@ jobs:
         env:
           POSTGRES_USER: clientops
           POSTGRES_PASSWORD: clientops
-          POSTGRES_DB: clientops_test
+          POSTGRES_DB: clientops_uat
         ports:
           - 5432:5432
         options: >-
@@ -29,7 +29,7 @@ jobs:
           --health-timeout=5s
           --health-retries=5
     env:
-      DATABASE_TEST_URL: postgres://clientops:clientops@localhost:5432/clientops_test
+      DATABASE_TEST_URL: postgres://clientops:clientops@localhost:5432/clientops_uat
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
