@@ -3092,6 +3092,29 @@ describe.runIf(hasDatabase)("guided sales", () => {
         const lookup = async (receipt: string) =>
           rpc(person, "get_quotation_conversion", { draft_receipt: receipt });
         expect((await lookup(firstQuote.receipt!)).status).toBe("pending_manager");
+        const handoffTool = "get_quotation_handoff";
+        const status = () => rpc(person, handoffTool, { draft_receipt: firstQuote.receipt });
+        expect(await names()).not.toContain(handoffTool);
+        vi.stubEnv("CLIENTOPS_QUOTATION_HANDOFF", "true");
+        expect(await names()).toContain(handoffTool);
+        expect(await names(person, "personal")).not.toContain(handoffTool);
+        expect(await names(context(other, "sales"))).not.toContain(handoffTool);
+        expect(await status()).toMatchObject({
+          stage: "pending_manager",
+          issued: false,
+          client_accepted: false,
+          job_number: null,
+        });
+        expect((await status()).accounting_url).toBeUndefined();
+        expect(
+          await rpc(person, handoffTool, {
+            draft_receipt: firstQuote.receipt,
+            reference: "do not record this",
+          }),
+        ).toEqual({ error: true });
+        expect(await rpc(person, handoffTool, { draft_receipt: randomUUID() })).toEqual({
+          error: true,
+        });
         expect((await lookup(firstQuote.receipt!)).conversion_url).toBeUndefined();
         await expect(official.conversion(actor, quoteId)).rejects.toThrow();
         expect((await lookup(saved.receipt!)).status).toBe("rejected");
@@ -3162,6 +3185,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         });
         expect(ready.conversion_url).toContain("/api/quotation-conversion?id=" + quoteId);
         expect(ready.pdf_url).toBeUndefined();
+        expect((await status()).stage).toBe("conversion_required");
         const viewConversion = await official.conversion(actor, quoteId);
         expect(viewConversion.status).toBe("ready");
         expect(viewConversion.pdf).toBeUndefined();
@@ -3250,6 +3274,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect((await counts()).live).toBe(1);
         const issuedKey = await sql("select id from quotes where created_by=$1", [actor]);
         const generatedId = issuedKey.rows[0].id;
+        expect((await status()).stage).toBe("issuance_required");
         const proofRow = await sql(
           "select snapshot,decision_receipt from official_quotation_conversions where draft_id=$1",
           [quoteId],
@@ -3281,6 +3306,170 @@ describe.runIf(hasDatabase)("guided sales", () => {
           expect((issued.version.snapshot as { customer_name: string }).customer_name).toBe(
             "Brief Example",
           );
+          const phase = await import("@/server/commands/quotation-handoff.server");
+          const accountingUser = context(accountingId, "accounting");
+          const check = () =>
+            phase.salesHandoffInTransaction(connection, actor, firstQuote.receipt!);
+          const evidence = {
+            kind: "signed_document" as const,
+            reference: "private-signed-document-1",
+            verified: true as const,
+          };
+          const review = (ctx = accountingUser, version = issued.version.id) =>
+            phase.accountingInTransaction(connection, ctx, generatedId, version);
+          const record = (proof = evidence) =>
+            phase.accountingInTransaction(
+              connection,
+              accountingUser,
+              generatedId,
+              issued.version.id,
+              proof,
+            );
+          const awaiting = await check();
+          expect(awaiting).toMatchObject({
+            stage: "acceptance_required",
+            issued: true,
+            client_accepted: false,
+            job_number: null,
+          });
+          expect(awaiting.accounting_url).toContain(
+            "/api/quotation-acceptance?id=" + generatedId + "&version=" + issued.version.id,
+          );
+          await expect(review(person)).rejects.toThrow();
+          await expect(review(accountingUser, randomUUID())).rejects.toThrow();
+          await expect(record({ ...evidence, reference: " " })).rejects.toThrow();
+          await expect(record({ ...evidence, verified: false as true })).rejects.toThrow();
+          await expect(
+            lifecycle.acceptQuoteInTransaction(connection, accountingUser, {
+              id: generatedId,
+              issuedVersionId: issued.version.id,
+              acceptanceEvidence: { reference: "shortcut" },
+            }),
+          ).rejects.toThrow();
+          expect((await review()).total).toBe(6000);
+          await client.query("savepoint missing_access");
+          const deniedBilling = {
+            ...accountingUser,
+            overrides: [
+              {
+                profileId: accountingId,
+                capability: "job_sheets.update_billing" as const,
+                effect: "deny" as const,
+                departmentId: null,
+                teamId: null,
+                resourceType: null,
+                resourceId: null,
+                expiresAt: null,
+                revokedAt: null,
+              },
+            ],
+          };
+          await expect(
+            phase.accountingInTransaction(
+              connection,
+              deniedBilling,
+              generatedId,
+              issued.version.id,
+              evidence,
+            ),
+          ).rejects.toThrow();
+          await client.query("rollback to savepoint missing_access");
+          expect(
+            (await client.query("select status from quotes where id=$1", [generatedId])).rows[0]
+              .status,
+          ).toBe("sent");
+          expect(
+            (await client.query("select id from job_sheets where quote_id=$1", [generatedId]))
+              .rowCount,
+          ).toBe(0);
+          const entry = await record(),
+            replay = await record();
+          expect(entry.status).toBe("accounting_review");
+          expect(entry.receipt).toBeTruthy();
+          expect(entry.receipt).toBe(replay.receipt);
+          expect(entry.job_id).toBe(replay.job_id);
+          expect((await review()).job_id).toBe(entry.job_id);
+          await expect(record({ ...evidence, reference: "conflicting proof" })).rejects.toThrow();
+          const audit = await client.query(
+            `select j.accounting_owner,j.status,j.currency,j.total_amount,
+          (select count(*)::int from quote_versions where quote_id=j.quote_id and reason='accepted') as acceptances,
+          (select count(*)::int from command_receipts c where c.scope='quote.accept' and c.idempotency_key=$2) as receipts,
+          (select count(*)::int from job_sheet_portions p where p.job_sheet_id=j.id) as portions,
+          (select sum(amount)::numeric from job_sheet_portions p where p.job_sheet_id=j.id) as allocated
+          from job_sheets j where j.quote_id=$1`,
+            [generatedId, issued.version.id],
+          );
+          expect(audit.rows).toEqual([
+            {
+              accounting_owner: accountingId,
+              status: "accounting_review",
+              currency: "HKD",
+              total_amount: 6000,
+              acceptances: 1,
+              receipts: 1,
+              portions: 3,
+              allocated: 6000,
+            },
+          ]);
+          const summary = await check();
+          expect(summary).toMatchObject({
+            stage: "accounting_review",
+            issued: true,
+            client_accepted: true,
+            job_number: entry.job_number,
+            accounting_accepted: false,
+          });
+          expect(summary.checks).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ label: "Accounting owner", ok: true }),
+              expect.objectContaining({ label: "Billing allocation", ok: true }),
+              expect.objectContaining({ label: "PO or exception", ok: false }),
+            ]),
+          );
+          expect(JSON.stringify(summary)).not.toMatch(
+            /private-signed-document|signed_document|private@example|Unlisted pilot price|Approved test scope/,
+          );
+          expect(summary.accounting_url).toBeUndefined();
+          await client.query("update job_sheets set total_amount=total_amount+1 where id=$1", [
+            entry.job_id,
+          ]);
+          expect((await check()).stage).toBe("reconciliation_required");
+          await client.query("update job_sheets set total_amount=total_amount-1 where id=$1", [
+            entry.job_id,
+          ]);
+          await client.query(
+            "update job_sheets set po_number='po-hidden',special_billing_instructions='internal only' where id=$1",
+            [entry.job_id],
+          );
+          await client.query(
+            "update job_sheet_portions set target_invoice_date=current_date+10 where job_sheet_id=$1",
+            [entry.job_id],
+          );
+          const readyForBilling = await check();
+          expect(readyForBilling.stage).toBe("ready_for_accounting");
+          expect(JSON.stringify(readyForBilling)).not.toMatch(/po-hidden|internal only/);
+          // Run the actual Accounting sign-off on the same disposable transaction.
+          const jobs = await import("@/server/repositories/job-sheets");
+          const storage = await import("@/server/db/neon.server");
+          const useFixture = vi
+            .spyOn(storage, "transaction")
+            .mockImplementation(async (work) => work(connection));
+          try {
+            const locked = await jobs.acceptJobSheet(entry.job_id!, { accepted_by: accountingId });
+            expect(locked.locked_at).toBeTruthy();
+            const tracked = await status();
+            expect(tracked.stage).toBe("accounting_accepted");
+            expect(tracked.job_number).toBe(entry.job_number);
+            expect(JSON.stringify(tracked)).not.toMatch(
+              /po-hidden|internal only|private-signed-document/,
+            );
+          } finally {
+            useFixture.mockRestore();
+          }
+          expect(await check()).toMatchObject({
+            stage: "accounting_accepted",
+            accounting_accepted: true,
+          });
         } finally {
           await client.query("rollback");
           client.release();

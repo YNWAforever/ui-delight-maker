@@ -780,7 +780,22 @@ function QuoteDetail() {
             : []),
         ]}
         primaryAction={
-          nextAction && NextActionIcon ? (
+          nextAction?.key === "accept" &&
+          detailQuery.data.accountingReview &&
+          currentPreviewVersionId ? (
+            <Button asChild size="sm">
+              <a
+                href={
+                  "/api/quotation-acceptance?id=" +
+                  encodeURIComponent(quote.id) +
+                  "&version=" +
+                  encodeURIComponent(currentPreviewVersionId)
+                }
+              >
+                Verify client acceptance
+              </a>
+            </Button>
+          ) : nextAction && NextActionIcon ? (
             <div className="flex flex-col items-start gap-1 md:items-end">
               {nextAction.key === "accept" && (
                 <Input

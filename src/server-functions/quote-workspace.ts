@@ -201,6 +201,13 @@ export const getQuoteDetailRead = createServerFn({ method: "GET" })
     return {
       ...(visibility.lead ? read : { ...read, ...redactLeadIdentity(read.quote) }),
       capabilities: allowed,
+      accountingReview:
+        process.env.CLIENTOPS_QUOTATION_HANDOFF === "true" &&
+        allowed.includes("job_sheets.accept") &&
+        !!read.quote.issued_version_id &&
+        (await (
+          await import("@/server/commands/quotation-handoff.server")
+        ).needsAccountingReview(data.id)),
     };
   });
 

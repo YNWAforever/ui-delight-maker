@@ -376,8 +376,18 @@ export async function acceptQuoteInTransaction(
   db: Queryable,
   context: RequestAuthorization,
   input: AcceptQuoteInput,
+  verification?: "accounting_review",
 ): Promise<AcceptQuoteResult> {
   const quote = await lockQuoteAndAuthorize(db, context, input.id, ["job_sheets.accept"]);
+  // Converted pilot quotes require the version-bound Accounting review.
+  // The browser cannot set this internal argument on the legacy command.
+  if (
+    process.env.CLIENTOPS_QUOTATION_HANDOFF === "true" &&
+    !verification &&
+    (await (await import("./quotation-handoff.server")).needsAccountingReview(input.id, db))
+  ) {
+    throw new OperationError("INVALID_STATE", "Open the issued version in Accounting review.");
+  }
   const reference = input.acceptanceEvidence.reference.trim();
   if (!reference) throw new OperationError("INVALID_INPUT", "Acceptance reference is required");
   const claim = input.idempotencyKey

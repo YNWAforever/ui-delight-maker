@@ -15,3 +15,7 @@ A saved quotation must have one committed decision from its assigned independent
 - The current business-unit template must match the approved draft. Conversion does not inject new boilerplate, a budget ceiling, reviewer notes or internal pricing reasons. The PDF displays the approved net rates. Phase 1 uses the standard Latin PDF fonts and rejects text those fonts cannot encode.
 - The authorized issuance command can verify the existing decision against the unmodified quote. Its separate issue permission and explicit action remain required. A changed source or commercial snapshot fails verification. A changed proposal requires fresh review.
 - Enable `CLIENTOPS_OFFICIAL_QUOTATIONS=true` only in the existing isolated quotation pilot. The action depends on its existing Sales OAuth binding, permissions, database pins and source receipts. Disable the flag to withdraw the conversion tool and downloads. No general OAuth write grant is introduced.
+
+## After issuance
+
+Use the [verified acceptance and Accounting handoff](quotation-handoff-uat.md) for the current issued version. The salesperson can follow the handoff from the original private draft receipt. The approval and PDF receipts do not establish client acceptance.
