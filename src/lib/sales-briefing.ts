@@ -35,6 +35,12 @@ export type Signal = {
   conversion_url?: string;
   pdf_url?: string;
   pdf_receipt?: string;
+  issue_url?: string;
+  issue_receipt?: string;
+  issue_receipt_url?: string;
+  issued_version?: number;
+  issued_pdf_url?: string;
+  seeded_approval?: boolean;
   conversion_receipt?: string;
   decision_receipt?: string;
   reviewer_notes?: string;

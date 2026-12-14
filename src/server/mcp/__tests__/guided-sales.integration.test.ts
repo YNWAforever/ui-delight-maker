@@ -24,9 +24,13 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool, types as pgTypes } from "pg";
 import type { Queryable } from "@/server/db/neon.server";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { handleMcpRequest, type McpToolCallRecord } from "../protocol.server";
+import {
+  handleMcpRequest,
+  resetMcpRateLimitForTests,
+  type McpToolCallRecord,
+} from "../protocol.server";
 const receipts: McpToolCallRecord[] = [];
 async function rpc(
   auth: RequestAuthorization,
@@ -180,6 +184,8 @@ async function makeLead() {
   return result.rows[0].id as string;
 }
 describe.runIf(hasDatabase)("guided sales", () => {
+  // Every workflow uses the same local IP. Keep real limits within each workflow.
+  beforeEach(resetMcpRateLimitForTests);
   beforeAll(async () => {
     vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
     vi.stubEnv("CLIENTOPS_SALES_PILOT", "true");
@@ -1254,20 +1260,53 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const expires = Date.now() + 3600000;
       const saved = await guidedQuotationPdf(owner, id, { digest: f.digest, expires });
       const originalPdf = await guidedQuotationPdf(owner, id, undefined, true);
+      const { guidedQuotationIssue } =
+        await import("@/server/commands/guided-quotation-issue.server");
+      await expect(guidedQuotationIssue(owner, id)).rejects.toThrow();
       const grant = await db().query(
         `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
          values($1,$2,$3,$4,$5,'Disposable grant test') returning id`,
         [owner, id, decision.receiptId, saved.receipt, actorId],
       );
-      const { guidedQuotationIssue } =
-        await import("@/server/commands/guided-quotation-issue.server");
       await expect(issueQuoteCommand(f.solo, { id })).rejects.toThrow();
       await expect(guidedQuotationIssue(otherId, id)).rejects.toThrow();
       await expect(guidedQuotationIssue(owner, randomUUID())).rejects.toThrow();
       const ready = await guidedQuotationIssue(owner, id);
       expect(ready.status).toBe("ready");
       if (ready.status !== "ready") throw Error("Unavailable review");
+      const briefing = async (args: Record<string, unknown>) => {
+        const result = await rpc(f.solo, "get_daily_sales_briefing", args);
+        const matches = result.items.filter(
+          (item: { label: string }) => item.label === ready.number,
+        );
+        expect(matches, JSON.stringify(result)).toHaveLength(1);
+        return matches[0];
+      };
+      const entry = await briefing({ view: "deals" });
+      expect(entry.issue_url).toBe(
+        "https://clientops-uat-20260930.vercel.app/api/guided-quotation-issue?id=" + id,
+      );
+      expect((await briefing({})).issue_url).toBe(entry.issue_url);
+      expect(entry.issue_receipt).toBeUndefined();
+      expect(JSON.stringify(entry)).not.toContain("Fictional UAT rehearsal package");
+      const selected = { quote_number: ready.number };
+      const copy = { ...selected, include_copy: true };
+      expect((await rpc(f.solo, "check_job_sheet_status", copy)).email).toBeUndefined();
       const confirm = { digest: ready.digest, expires };
+      await db().query(
+        "update guided_quotation_issue_grants set granted_at=now()-interval '8 days', expires_at=now()-interval '1 day' where id=$1",
+        [grant.rows[0].id],
+      );
+      await expect(guidedQuotationIssue(owner, id, confirm)).rejects.toThrow();
+      await db().query(
+        "update guided_quotation_issue_grants set granted_at=now(),expires_at=now()+interval '7 days', revoked_at=now(), revoked_by=$2 where id=$1",
+        [grant.rows[0].id, actorId],
+      );
+      await expect(guidedQuotationIssue(owner, id, confirm)).rejects.toThrow();
+      await db().query(
+        "update guided_quotation_issue_grants set revoked_at=null,revoked_by=null where id=$1",
+        [grant.rows[0].id],
+      );
       await expect(
         guidedQuotationIssue(owner, id, { ...confirm, expires: Date.now() - 1 }),
       ).rejects.toThrow();
@@ -1283,6 +1322,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         [owner, id, actorId],
       );
       await expect(guidedQuotationIssue(owner, id, confirm)).rejects.toThrow();
+      expect((await briefing({ view: "deals" })).issue_url).toBeUndefined();
       await db().query("delete from permission_overrides where profile_id=$1", [owner]);
       await db().query("update sales_briefs set version=version+1 where id=$1", [f.brief.id]);
       await expect(guidedQuotationIssue(owner, id, confirm)).rejects.toThrow();
@@ -1324,6 +1364,52 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(issued.receipt).not.toBe(saved.receipt);
       expect(repeat).toEqual(issued);
       expect(issued.version).toBe(1);
+      const item = await briefing({ view: "deals", reference: entry.reference });
+      expect(item).toMatchObject({
+        reason: "Issued · Sending unconfirmed",
+        issue_receipt: issued.receipt,
+        issued_version: 1,
+        issued_pdf_url: issued.url,
+        decision_receipt: decision.receiptId,
+        pdf_receipt: saved.receipt,
+      });
+      expect(item.issue_url).toBeUndefined();
+      expect(item.pdf_url).toBeUndefined();
+      expect((await briefing({})).issue_receipt).toBe(issued.receipt);
+      const status = await rpc(f.solo, "check_job_sheet_status", selected);
+      expect(status).toMatchObject({
+        quote_status: "issued",
+        status: item.reason,
+        issue_receipt: issued.receipt,
+      });
+      expect(status.email).toBeUndefined();
+      const handoff = await rpc(f.solo, "check_job_sheet_status", copy);
+      expect(handoff.issued_pdf_url).toBe(issued.url);
+      for (const text of [handoff.email, handoff.whatsapp]) {
+        expect(text).toContain(ready.number);
+        expect(text).toContain("HKD 900.00");
+        expect(text).toContain("1 October 2099");
+        expect(text).not.toMatch(/receipt|https|Internal test approval|rehearsal package/i);
+      }
+      expect(handoff.suggested_follow_up).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      const { quotationCopy } = await import("@/server/native-ops/issued-quotation.server");
+      const friday = new Date("2026-12-17T17:00:00Z");
+      expect(quotationCopy(issued, friday)).toMatchObject({ suggested_follow_up: "2026-12-22" });
+      expect(quotationCopy({ ...issued, validUntil: "2026-12-21" }, friday)).toMatchObject({
+        suggested_follow_up: "2026-12-21",
+      });
+      expect(quotationCopy({ ...issued, validUntil: "2026-12-17" }, friday)).toEqual({});
+      const client = await rpc(f.solo, "get_client_360", selected);
+      expect(JSON.stringify(client.quotes)).toContain(item.reason);
+      expect((await getSalesHandoff(f.solo, id)).status).toBe("issued");
+      expect((await rpc(f.solo, "check_job_sheet_status", copy, "personal")).email).toBeUndefined();
+      expect((await rpc(sales, "check_job_sheet_status", copy)).email).toBeUndefined();
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_CLIENT", "e".repeat(64));
+      expect((await rpc(f.solo, "check_job_sheet_status", copy)).email).toBeUndefined();
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_CLIENT", env.CLIENTOPS_LEAD_DRAFT_CLIENT);
+      await db().query("update sales_briefs set issued_quote_id=null where id=$1", [f.brief.id]);
+      expect((await rpc(f.solo, "check_job_sheet_status", copy)).email).toBeUndefined();
+      await db().query("update sales_briefs set issued_quote_id=$2 where id=$1", [f.brief.id, id]);
       expect(await evidence()).toEqual({
         status: "sent",
         issued_quote_id: id,
@@ -4346,8 +4432,6 @@ describe.runIf(hasDatabase)("guided sales", () => {
   it.each(["create", "link"] as const)(
     "records callback outcomes and confirms consultation conversion (%s)",
     async (decision) => {
-      const { resetMcpRateLimitForTests } = await import("../protocol.server");
-      resetMcpRateLimitForTests();
       useNativeOAuth();
       const actor = randomUUID(),
         campaign = randomUUID(),
@@ -4793,9 +4877,6 @@ describe.runIf(hasDatabase)("guided sales", () => {
     90000,
   );
   it("campaign operations bind reports to the owner, suppress premature follow-ups and remove personal details", async () => {
-    // Isolate this workflow from earlier RPC tests sharing the pre-auth IP bucket.
-    const { resetMcpRateLimitForTests } = await import("../protocol.server");
-    resetMcpRateLimitForTests();
     useNativeOAuth();
     const actor = randomUUID(),
       c = randomUUID(),

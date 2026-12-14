@@ -9,6 +9,7 @@ import { readyBriefingReplies } from "@/server/read-models/requested-reply-draft
 import { can } from "./access.server";
 import { visible } from "./briefing-access.server";
 import { handoffPlan, type ownedQuotes } from "./handoff.server";
+import { issuedLabel } from "@/server/commands/guided-issuance-status.server";
 import { missingReviewerSql } from "./checks.server";
 import {
   belongs,
@@ -133,7 +134,9 @@ export async function clientFacts(
       facts(
         number,
         q.updated_at,
-        words(q.status) + (blocked ? " · No eligible manager assigned" : ""),
+        q.issue_stage === "issued"
+          ? issuedLabel
+          : words(q.issue_stage ?? q.status) + (blocked ? " · No eligible manager assigned" : ""),
       ),
     );
     if (q.status !== "accepted" || !delivery || !can(ctx, "job_sheets.view")) continue;

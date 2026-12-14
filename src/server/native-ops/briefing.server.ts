@@ -79,7 +79,8 @@ async function readCurrentSignals(
   const unavailable: string[] = [];
   const candidates: Signal[] = [];
   for (const key of Object.keys(readers) as (keyof typeof readers)[]) {
-    if (view === "deals" && key !== "commercial" && key !== "drafts") continue;
+    if (view === "deals" && key !== "commercial" && key !== "drafts" && key !== "guidedDecisions")
+      continue;
     // COMMIT releases this bounded set of savepoints. Reusing the name makes
     // a rollback target only the latest reader, without a RELEASE round trip per source.
     await db.query("savepoint briefing_source");

@@ -13,8 +13,10 @@ import { query, queryOne, type Queryable } from "@/server/db/neon.server";
 import { denied } from "@/server/commands/sales-brief.server";
 import { eligibleReviewer } from "@/server/commands/sales-guard.server";
 import { permitted, canPreview } from "./access.server";
+import { issueStageSql, issuedLabel } from "@/server/commands/guided-issuance-status.server";
 
 type Candidate = {
+  issue_stage: "issued" | "expired" | "reconcile" | null;
   deal_id: string | null;
   deal_account: string | null;
   linked_account: string | null;
@@ -42,7 +44,8 @@ export async function ownedQuotes(ctx: RequestAuthorization, id?: string, db?: Q
   const owner = ctx.actor.profileId;
   const rows = await query<Candidate>(
     `select q.id,q.deal_id,d.account_id deal_account,l.account_id linked_account,c.account_id client_account,q.updated_at,q.sales_brief_id as brief_id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,ac.account_id contact_account,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
- q.issued_version_id,q.accepted_version_id,b.issued_quote_id,b.accepted_quote_id,q.sales_brief_id is not null guided
+ q.issued_version_id,q.accepted_version_id,b.issued_quote_id,b.accepted_quote_id,q.sales_brief_id is not null guided,
+ ${issueStageSql()} issue_stage
  from quotes q join profiles p on p.id=q.created_by and p.status='active'
  left join sales_briefs b on b.id=q.sales_brief_id
  left join account_contacts ac on ac.id=q.contact_id left join accounts ca on ca.id=ac.account_id
@@ -219,7 +222,7 @@ export async function handoffPlan(
   const checks: Check[] = [];
   const result = (title: string, next: string, sheet?: Sheet): HandoffPlan => ({
     kind: "handoff",
-    quoteStatus: q.status,
+    quoteStatus: q.issue_stage ?? q.status,
     sheetStatus: sheet?.status ?? null,
     number: q.number || "Quote " + q.id.slice(0, 8),
     title,
@@ -293,6 +296,11 @@ export async function handoffPlan(
   });
   if (!evidence?.issued)
     return result("Version review needed", "Ask the quote owner to reconcile the issued document.");
+  if (q.issue_stage === "issued")
+    return result(issuedLabel, "Open the issued PDF. The team handles sending separately.");
+  if (q.issue_stage === "expired") return result("Quote expired", "Ask Sales for a fresh review.");
+  if (q.issue_stage === "reconcile")
+    return result("Version review needed", "Verify the issue receipt with the quote owner.");
   if (q.status === "sent" || q.status === "viewed")
     return result(
       "Client acceptance needed",

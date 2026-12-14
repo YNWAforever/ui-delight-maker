@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { AdminError } from "@/lib/admin/errors";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import { requireResolvedCapability } from "@/server/auth/authorization.server";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
@@ -237,4 +238,16 @@ export async function guidedQuotationIssue(
     if (issued.status !== "issued") return denied();
     return issued;
   });
+}
+
+export type GuidedIssue = Awaited<ReturnType<typeof readGuidedIssue>>;
+
+export async function visibleGuidedIssue(db: Queryable, owner: string, id: string) {
+  try {
+    return await readGuidedIssue(db, owner, id);
+  } catch (error) {
+    if (error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code))
+      return null;
+    throw error;
+  }
 }
