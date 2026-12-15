@@ -360,6 +360,19 @@ function handleInitialize(
   });
 }
 
+// These sales tools register outside the main registry. Keep their private
+// inputs out of traces and use their actual MCP response for the audit outcome.
+function isSalesReviewTool(name: unknown) {
+  return (
+    isLeadTool(name) ||
+    isBriefTool(name) ||
+    isQuotationTool(name) ||
+    isRenewalDraftTool(name) ||
+    isCampaignOpsTool(name) ||
+    isOutcomeTool(name)
+  );
+}
+
 async function recordToolCall(
   deps: McpProtocolDeps,
   token: McpTokenResolution,
@@ -371,26 +384,11 @@ async function recordToolCall(
   // Arguments live only long enough to be digested; the canary in the protocol tests proves the
   // raw values never reach the audit record or the trace writer.
   const args = isRecord(params) && "arguments" in params ? params.arguments : undefined;
-  const digest = toolArgumentDigest(
-    "mcp",
-    tool,
-    tool === useCard ||
-      isLeadTool(tool) ||
-      isBriefTool(tool) ||
-      isQuotationTool(tool) ||
-      isCampaignOpsTool(tool) ||
-      isOutcomeTool(tool)
-      ? {}
-      : args,
-  );
+  const privateCall = tool === useCard || isSalesReviewTool(tool);
+  const digest = toolArgumentDigest("mcp", tool, privateCall ? {} : args);
   const known =
-    isOutcomeTool(tool) ||
-    isCampaignOpsTool(tool) ||
-    isQuotationTool(tool) ||
-    isBriefTool(tool) ||
-    isLeadTool(tool) ||
+    privateCall ||
     tool === formTool ||
-    tool === useCard ||
     tool === openCard ||
     availableMcpTools().some((entry) => entry.definition.name === tool);
   let errorCode: McpErrorCode | null = null;
@@ -671,12 +669,7 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
   const multiSourceRead =
     method === "tools/call" &&
     isRecord(params) &&
-    (isOutcomeTool(params.name) ||
-      isCampaignOpsTool(params.name) ||
-      isQuotationTool(params.name) ||
-      isRenewalDraftTool(params.name) ||
-      isBriefTool(params.name) ||
-      isLeadTool(params.name) ||
+    (isSalesReviewTool(params.name) ||
       (card && (params.name === openCard || params.name === useCard)) ||
       mcpToolsForContext(context).some(
         (tool) =>

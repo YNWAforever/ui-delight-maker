@@ -24,6 +24,7 @@ import {
 } from "@/server/auth/authorization.server";
 import { queryOne, query, transaction, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent } from "@/server/mcp/lead-draft-access.server";
+import { permitted } from "@/server/native-ops/access.server";
 import {
   buildRenewalPlan,
   renewalPlannerEnabled,
@@ -270,9 +271,10 @@ async function renewalSource(
 ): Promise<Source> {
   const row = await queryOne<Source>(
     `select e.id,e.client_id,e.product_id,e.owner,e.status,e.renewal_date::text,e.quote_id,
-       c.company_name,c.account_id,c.account_owner,c.account_owner client_owner,p.name product_name
-     from engagements e join clients c on c.id=e.client_id join products p on p.id=e.product_id
-     where e.id=$1 and e.owner=$2 and e.status in ('active','paused') for share of e,c`,
+       c.company_name,c.account_id,a.account_owner,c.account_owner client_owner,p.name product_name
+     from engagements e join clients c on c.id=e.client_id
+     join accounts a on a.id=c.account_id join products p on p.id=e.product_id
+     where e.id=$1 and e.owner=$2 and e.status in ('active','paused') for share of e,c,a`,
     [engagementId, auth.actor.profileId],
     db,
   );
@@ -282,40 +284,15 @@ async function renewalSource(
     !row.account_owner ||
     row.account_owner !== auth.actor.profileId ||
     row.client_owner !== auth.actor.profileId ||
-    !(await permittedRenewal(auth, "engagement", row.id, row.owner)) ||
-    !(await permittedRenewal(auth, "client", row.client_id, row.client_owner)) ||
-    !(await permittedRenewal(auth, "account", row.account_id, row.account_owner))
+    !permitted(auth, "engagement", row.id, row.owner) ||
+    !permitted(auth, "client", row.client_id, row.client_owner) ||
+    !permitted(auth, "account", row.account_id, row.account_owner)
   )
     throw new ProposalBlocked(
       "source_unavailable",
       "The engagement or its account is no longer available to this salesperson.",
     );
   return row;
-}
-
-async function permittedRenewal(
-  auth: RequestAuthorization,
-  type: "engagement" | "client" | "account" | "quote" | "job_sheet",
-  id: string,
-  owner: string,
-) {
-  const access = {
-    engagement: "engagements.view",
-    client: "accounts.view",
-    account: "accounts.view",
-    quote: "quotes.view",
-    job_sheet: "job_sheets.view",
-  } as const;
-  try {
-    requireResolvedCapability(auth, access[type], {
-      resourceType: type,
-      resourceId: id,
-      ownerProfileId: owner || undefined,
-    });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 async function baselineDetail(
@@ -340,8 +317,8 @@ async function baselineDetail(
     db,
   );
   if (!row) return null;
-  if (!(await permittedRenewal(auth, "quote", row.id, auth.actor.profileId))) return null;
-  if (row.job_id && !(await permittedRenewal(auth, "job_sheet", row.job_id, row.job_owner ?? "")))
+  if (!permitted(auth, "quote", row.id, auth.actor.profileId)) return null;
+  if (row.job_id && !permitted(auth, "job_sheet", row.job_id, row.job_owner ?? ""))
     return { ...row, job_id: null, job_reference: null, job_owner: null };
   return row;
 }
@@ -716,8 +693,9 @@ const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagemen
  deal.expected_close_date::text deal_expected_close_date,sqr.digest review_digest
  from sales_renewal_drafts d
  join sales_renewal_reviews r on r.id=d.review_id and r.owner_id=d.owner_id and r.engagement_id=d.engagement_id
- join clients cl on cl.id=d.client_id and cl.account_owner=d.owner_id
- join engagements e on e.id=d.engagement_id and e.owner=d.owner_id
+ join clients cl on cl.id=d.client_id and cl.account_id=d.account_id and cl.account_owner=d.owner_id
+ join accounts a on a.id=d.account_id and a.account_owner=d.owner_id
+ join engagements e on e.id=d.engagement_id and e.client_id=d.client_id and e.owner=d.owner_id
  join products p on p.id=e.product_id
  join quotes q on q.id=d.quote_id and q.sales_brief_id=d.brief_id and q.created_by=d.owner_id
    and q.client_id=d.client_id and q.account_id=d.account_id and q.deal_id=d.deal_id
@@ -725,6 +703,7 @@ const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagemen
  join sales_brief_versions sv on sv.brief_id=b.id and sv.version=b.version
  join sales_quote_reviews sqr on sqr.quote_id=q.id and sqr.brief_id=b.id and sqr.brief_version=b.version
  join deals deal on deal.id=d.deal_id and deal.quote_id=q.id and deal.owner=d.owner_id and deal.account_id=d.account_id
+   and deal.renewal_engagement_id=d.engagement_id
  join command_receipts c on c.id=d.receipt_id and c.actor_id=d.owner_id and c.scope='sales.renewal.draft'
    and c.idempotency_key=r.id::text and c.result->>'id'=d.id::text
    and c.result->>'digest'=encode(sha256(convert_to(d.proposal::text,'UTF8')),'hex')
@@ -732,6 +711,17 @@ const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagemen
  where d.owner_id=$1 and r.state='saved' and r.client_digest=$2 and r.consent_digest=$3`;
 
 async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow) {
+  if (
+    !permitted(a.auth, "account", row.account_id, row.owner_id) ||
+    !permitted(a.auth, "client", row.client_id, row.owner_id) ||
+    !permitted(a.auth, "engagement", row.engagement_id, row.owner_id) ||
+    !permitted(a.auth, "quote", row.quote_id, row.owner_id)
+  )
+    return null;
+  if (row.baseline_quote_id) {
+    const baseline = await baselineDetail(db, a.auth, row.baseline_quote_id, row.client_id);
+    if (!baseline || (row.source_job_id && row.source_job_id !== baseline.job_id)) return null;
+  }
   if ((await salesDigest(db, row.quote_id)) !== row.review_digest) return null;
   const reviewer = await eligibleReviewer(db, row.owner_id, row.quote_id);
   const approval = await queryOne<{ id: string; status: string }>(
@@ -841,12 +831,7 @@ export async function prepareRenewalDraft(owner: string, raw: unknown) {
     const a = await renewalAccess(owner, db);
     const existingDeal = await openOpportunity(db, input.engagement_id);
     if (existingDeal) {
-      const existing = await savedDraft(
-        db,
-        a,
-        "d.engagement_id=$4 and r.state='saved'",
-        input.engagement_id,
-      );
+      const existing = await savedDraft(db, a, "d.deal_id=$4", existingDeal.id);
       if (existing)
         return {
           ...existing,
@@ -999,12 +984,7 @@ export async function reviewRenewalDraft(owner: string, id: string, action?: "sa
         "update sales_renewal_reviews set state='superseded',sealed=null where id=$1 and state='pending'",
         [review.id],
       );
-      const existing = await savedDraft(
-        db,
-        a,
-        "d.engagement_id=$4 and r.state='saved'",
-        review.engagement_id,
-      );
+      const existing = await savedDraft(db, a, "d.deal_id=$4", existingDeal.id);
       if (existing) return { ...existing, saved: true };
       throw new Error("An open renewal opportunity already exists for this engagement.");
     }
