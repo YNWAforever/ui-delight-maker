@@ -1621,6 +1621,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           channel: "email",
           reportedSentAt: sentAt,
           followUpDate,
+          expectedSendId: "none",
           idempotencyKey: randomUUID(),
         }),
       ).rejects.toThrow();
@@ -1629,6 +1630,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           channel: "email",
           reportedSentAt: new Date(Date.parse(sentAt) - 86400000).toISOString(),
           followUpDate,
+          expectedSendId: "none",
           idempotencyKey: randomUUID(),
         }),
       ).rejects.toThrow();
@@ -1636,6 +1638,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         channel: "email" as const,
         reportedSentAt: sentAt,
         followUpDate,
+        expectedSendId: "none" as const,
         idempotencyKey: randomUUID(),
       };
       const [recorded, repeat] = await Promise.all([
@@ -1665,6 +1668,10 @@ describe.runIf(hasDatabase)("guided sales", () => {
         follow_up_due: followUpDate,
       });
       expect(sentItem.outcome_url).toContain("/api/guided-quotation-outcome?id=" + id);
+      const fullSentBrief = await rpc(f.solo, "get_daily_sales_briefing", {});
+      expect(
+        fullSentBrief.items.filter((item: { label: string }) => item.label === f.q.number),
+      ).toHaveLength(1);
       const copied = await rpc(f.solo, "check_job_sheet_status", {
         quote_number: f.q.number,
         include_copy: true,
@@ -1681,6 +1688,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         channel: "whatsapp",
         externalReference: "UAT thread",
         correction: true,
+        expectedSendId: recorded.sendId,
         idempotencyKey: randomUUID(),
       });
       expect(correction.sendId).not.toBe(recorded.sendId);
@@ -1696,9 +1704,28 @@ describe.runIf(hasDatabase)("guided sales", () => {
         ).rows[0],
       ).toEqual({ active_sends: 1, superseded_sends: 1, done_tasks: 1 });
       expect((await follow.outcomeReview(owner, id)).status).toBe("ready");
+      await db().query("update tasks set assigned_to=$2 where id=$1", [
+        correction.followUpTaskId,
+        otherId,
+      ]);
+      await expect(
+        follow.recordQuotationOutcome(owner, id, {
+          kind: "no_response",
+          nextFollowUpDate: "2099-09-30",
+          expectedSendId: correction.sendId,
+          expectedOutcomeId: "none",
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toThrow();
+      await db().query("update tasks set assigned_to=$2 where id=$1", [
+        correction.followUpTaskId,
+        owner,
+      ]);
       const noResponse = await follow.recordQuotationOutcome(owner, id, {
         kind: "no_response",
         nextFollowUpDate: "2099-09-30",
+        expectedSendId: correction.sendId,
+        expectedOutcomeId: "none",
         idempotencyKey: randomUUID(),
       });
       expect(noResponse).toMatchObject({
@@ -1709,6 +1736,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const interested = await follow.recordQuotationOutcome(owner, id, {
         kind: "interested",
         nextFollowUpDate: "2099-10-01",
+        expectedSendId: correction.sendId,
+        expectedOutcomeId: noResponse.outcomeId,
         idempotencyKey: randomUUID(),
       });
       expect(interested.followUpTaskId).toBe(noResponse.followUpTaskId);
@@ -1717,6 +1746,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
         summary: "Client requested a shorter schedule.",
         previousOutcomeId: interested.outcomeId,
         correction: true,
+        expectedSendId: correction.sendId,
+        expectedOutcomeId: interested.outcomeId,
         idempotencyKey: randomUUID(),
       });
       expect(changed).toMatchObject({ kind: "changes_requested", followUpTaskId: null });
@@ -1724,6 +1755,20 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(
         changedBrief.items.find((item: { label: string }) => item.label === f.q.number),
       ).toMatchObject({ reason: "Client requested changes", client_outcome: "changes_requested" });
+      const correctedAgain = await follow.recordQuotationOutcome(owner, id, {
+        kind: "declined",
+        summary: "Client later confirmed they will not proceed.",
+        previousOutcomeId: changed.outcomeId,
+        correction: true,
+        expectedSendId: correction.sendId,
+        expectedOutcomeId: changed.outcomeId,
+        idempotencyKey: randomUUID(),
+      });
+      expect(correctedAgain).toMatchObject({ kind: "declined", followUpTaskId: null });
+      const declinedBrief = await rpc(f.solo, "get_daily_sales_briefing", { view: "deals" });
+      expect(
+        declinedBrief.items.filter((item: { label: string }) => item.label === f.q.number),
+      ).toHaveLength(0);
       expect(
         (
           await db().query(
@@ -1740,6 +1785,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         follow.recordManualSend(owner, id, {
           ...input,
           correction: true,
+          expectedSendId: correction.sendId,
           idempotencyKey: randomUUID(),
         }),
       ).rejects.toThrow();

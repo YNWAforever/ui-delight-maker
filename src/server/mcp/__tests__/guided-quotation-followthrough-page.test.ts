@@ -140,6 +140,7 @@ it("records an exact signed send and follow-up once", async () => {
   };
   expect((await submit(sendUrl, { ...body, csrf: "0".repeat(64) })).status).toBe(403);
   expect((await submit(sendUrl, body, "https://other.example")).status).toBe(403);
+  expect((await submit(sendUrl, { ...body, binding: "wrong" })).status).toBe(403);
   mocks.session.mockResolvedValueOnce({ ...session, session: { id: "changed" } });
   expect((await submit(sendUrl, body)).status).toBe(403);
   const response = await submit(sendUrl, body);
@@ -150,6 +151,7 @@ it("records an exact signed send and follow-up once", async () => {
     followUpDate: "2026-12-17",
     externalReference: "UAT-thread",
     correction: false,
+    expectedSendId: "none",
     idempotencyKey: proof.review_id,
   });
   mocks.sendReview.mockResolvedValue({
@@ -183,6 +185,8 @@ it("records one client outcome and keeps terminal outcomes distinct from accepta
     summary: undefined,
     previousOutcomeId: undefined,
     correction: false,
+    expectedSendId: "send",
+    expectedOutcomeId: "none",
     idempotencyKey: proof.review_id,
   });
   const accepted = {
@@ -204,4 +208,43 @@ it("records one client outcome and keeps terminal outcomes distinct from accepta
   expect(receipt).toContain("Accounting verification required");
   expect(receipt).toContain("outcome-receipt");
   expect(receipt).not.toContain("Client accepted</strong>");
+});
+
+it("clears terminal follow-up dates and reopens contact reconciliation", async () => {
+  const html = await (await guidedOutcomePage(new Request(outcomeUrl))).text();
+  const proof = fields(html);
+  const response = await submit(outcomeUrl, {
+    ...proof,
+    kind: "changes_requested",
+    next_follow_up_date: "2026-12-18",
+    summary: "Please revise the webinar schedule.",
+    correction: "false",
+    previous_outcome: "",
+  });
+  expect(response.status).toBe(303);
+  expect(mocks.outcome).toHaveBeenCalledWith(
+    "owner",
+    id,
+    expect.objectContaining({
+      kind: "changes_requested",
+      summary: "Please revise the webinar schedule.",
+      nextFollowUpDate: undefined,
+      expectedSendId: "send",
+      expectedOutcomeId: "none",
+    }),
+  );
+  const wrong = {
+    id: "wrong",
+    send_id: "send",
+    kind: "wrong_contact",
+    summary: "Contact did not match.",
+    next_follow_up_date: null,
+    is_correction: false,
+    receipt_id: "wrong-receipt",
+    created_at: "2026-12-15T03:00:00.000Z",
+  };
+  mocks.outcomeReview.mockResolvedValue({ ...outcomeReview, outcomes: [wrong], latest: wrong });
+  const recovery = await (await guidedOutcomePage(new Request(outcomeUrl))).text();
+  expect(recovery).toContain('name="kind"');
+  expect(recovery).toContain("Awaiting client response");
 });

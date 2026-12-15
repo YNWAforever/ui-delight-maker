@@ -78,6 +78,7 @@ export async function guidedSendPage(request: Request) {
         expires <= Date.now()
       )
         return denied();
+      if (binding !== (data.existing?.id ?? "new")) return denied();
       verify(proof(reviewId + "." + expires + "." + binding));
       const result = await recordManualSend(owner, id, {
         channel: form.get("channel") as "email" | "whatsapp" | "other",
@@ -85,6 +86,7 @@ export async function guidedSendPage(request: Request) {
         followUpDate: form.get("follow_up_date") ?? "",
         externalReference: form.get("reference")?.trim() || undefined,
         correction: binding !== "new",
+        expectedSendId: data.existing?.id ?? "none",
         idempotencyKey: reviewId,
       });
       if (result.status !== "recorded") return denied();
@@ -160,13 +162,22 @@ export async function guidedOutcomePage(request: Request) {
         expires <= Date.now()
       )
         return denied();
+      const expectedBinding =
+        data.correctable && data.latest
+          ? data.latest.id
+          : `${data.send.id}:${data.latest?.id ?? "new"}`;
+      if (binding !== expectedBinding) return denied();
       verify(proof(reviewId + "." + expires + "." + binding));
+      const kind = form.get("kind") as QuotationOutcomeKind;
+      const continues = kind === "no_response" || kind === "interested";
       const result = await recordQuotationOutcome(owner, id, {
-        kind: form.get("kind") as QuotationOutcomeKind,
+        kind,
         summary: form.get("summary")?.trim() || undefined,
-        nextFollowUpDate: form.get("next_follow_up_date") || undefined,
+        nextFollowUpDate: continues ? form.get("next_follow_up_date") || undefined : undefined,
         previousOutcomeId: form.get("previous_outcome") || undefined,
         correction: form.get("correction") === "true",
+        expectedSendId: data.send.id,
+        expectedOutcomeId: data.latest?.id ?? "none",
         idempotencyKey: reviewId,
       });
       if (result.status !== "recorded") return denied();
@@ -176,12 +187,11 @@ export async function guidedOutcomePage(request: Request) {
     const terminal =
       !!latest &&
       ["changes_requested", "client_indicated_acceptance", "declined"].includes(latest.kind);
-    if (latest && !data.correctable && (terminal || latest.kind === "wrong_contact")) {
+    if (latest && !data.correctable && terminal) {
       return reviewPage(
         200,
         "Client outcome recorded",
-        `${outcomeReceipt(data)}
-        ${latest.kind === "wrong_contact" ? `<p><a href="?id=${esc(id)}">Resume after correction</a></p>` : ""}`,
+        `${outcomeReceipt(data)}<p><a href="?id=${esc(id)}&correct=${esc(latest.id)}">Correct this outcome</a></p>`,
         "Sales-reported",
       );
     }

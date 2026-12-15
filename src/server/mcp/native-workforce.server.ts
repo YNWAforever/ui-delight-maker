@@ -259,6 +259,19 @@ const handoff: McpTool = {
           ? await visibleGuidedIssue(db, auth.actor.profileId, matched[0].id)
           : null;
       const current = issue?.status === "issued" && issue.current ? issue : null;
+      const followthrough =
+        leadReader(ctx) && plan.send_url
+          ? {
+              send_url: plan.send_url,
+              outcome_url: plan.outcome_url,
+              send_receipt: plan.send_receipt,
+              follow_up_task: plan.follow_up_task,
+              follow_up_due: plan.follow_up_due,
+              client_outcome: plan.client_outcome,
+              client_outcome_receipt: plan.client_outcome_receipt,
+              issued_pdf_url: plan.issued_pdf_url,
+            }
+          : {};
       return {
         agent: "Job Sheet Assistant",
         read_only: true,
@@ -270,14 +283,7 @@ const handoff: McpTool = {
         ...(current ? receiptFields(current) : {}),
         ...(current && input.include_copy ? quotationCopy(current, new Date()) : {}),
         ...(current && input.include_copy && plan.follow_up_due ? followUpCopy(current) : {}),
-        send_url: plan.send_url,
-        outcome_url: plan.outcome_url,
-        send_receipt: plan.send_receipt,
-        follow_up_task: plan.follow_up_task,
-        follow_up_due: plan.follow_up_due,
-        client_outcome: plan.client_outcome,
-        client_outcome_receipt: plan.client_outcome_receipt,
-        issued_pdf_url: plan.issued_pdf_url,
+        ...followthrough,
         checks: plan.checks,
         next_action: plan.next,
         guidance:

@@ -28,6 +28,7 @@ const sendInput = z.strictObject({
   followUpDate: date,
   externalReference: z.string().trim().min(1).max(120).optional(),
   correction: z.boolean().default(false),
+  expectedSendId: z.union([z.uuid(), z.literal("none")]),
   idempotencyKey: z.uuid(),
 });
 const outcomeKind = z.enum([
@@ -44,6 +45,8 @@ const outcomeInput = z.strictObject({
   nextFollowUpDate: date.optional(),
   previousOutcomeId: z.uuid().optional(),
   correction: z.boolean().default(false),
+  expectedSendId: z.uuid(),
+  expectedOutcomeId: z.union([z.uuid(), z.literal("none")]),
   idempotencyKey: z.uuid(),
 });
 export type QuotationOutcomeKind = z.infer<typeof outcomeKind>;
@@ -94,7 +97,7 @@ async function issuedFor(db: Queryable, owner: string, id: string, lock: boolean
   const issue = await readGuidedIssue(db, owner, id, lock);
   if (issue.status !== "issued" || !issue.current) return denied();
   const profile = await queryOne<Profile>(
-    "select * from profiles where id=$1 and role='sales' and status='active'",
+    `select * from profiles where id=$1 and role='sales' and status='active' ${lock ? "for update" : ""}`,
     [owner],
     db,
   );
@@ -108,6 +111,19 @@ async function issuedFor(db: Queryable, owner: string, id: string, lock: boolean
     });
   const today = localDay(new Date(), "Asia/Singapore");
   if (issue.validUntil < today) return denied();
+  const brief = await queryOne<{
+    id: string;
+    created_by: string | null;
+    lead_id: string | null;
+    client_id: string | null;
+  }>(
+    `select id,created_by,lead_id,client_id from sales_briefs where id=$1 and created_by=$2 ${
+      lock ? "for update" : ""
+    }`,
+    [issue.briefId, owner],
+    db,
+  );
+  if (!brief) return denied();
   const links = await queryOne<{
     lead_id: string | null;
     client_id: string | null;
@@ -120,7 +136,29 @@ async function issuedFor(db: Queryable, owner: string, id: string, lock: boolean
     db,
   );
   if (!links) return denied();
-  return { issue, links, today };
+  if (
+    links.lead_id !== brief.lead_id ||
+    links.client_id !== brief.client_id ||
+    (!links.lead_id && !links.client_id)
+  )
+    return denied();
+  if (links.lead_id) {
+    const lead = await queryOne<{ assigned_to: string | null }>(
+      `select assigned_to from leads where id=$1 and assigned_to=$2 ${lock ? "for update" : ""}`,
+      [links.lead_id, owner],
+      db,
+    );
+    if (!lead) return denied();
+  }
+  if (links.client_id) {
+    const client = await queryOne<{ account_owner: string | null }>(
+      `select account_owner from clients where id=$1 and account_owner=$2 ${lock ? "for update" : ""}`,
+      [links.client_id, owner],
+      db,
+    );
+    if (!client) return denied();
+  }
+  return { issue, links, today, auth };
 }
 
 async function currentSend(db: Queryable, versionId: string) {
@@ -150,10 +188,10 @@ async function activeFollowup(db: Queryable, versionId: string) {
 }
 
 async function reviewFor(db: Queryable, owner: string, id: string, lock = false) {
-  const { issue, links, today } = await issuedFor(db, owner, id, lock);
+  const { issue, links, today, auth } = await issuedFor(db, owner, id, lock);
   const send = await currentSend(db, issue.versionId);
   const outcomes = send ? await outcomesFor(db, send.id) : [];
-  return { issue, links, today, send, outcomes, latest: outcomes.at(-1) ?? null };
+  return { issue, links, today, auth, send, outcomes, latest: outcomes.at(-1) ?? null };
 }
 
 export async function followthroughStatus(db: Queryable, owner: string, id: string) {
@@ -238,6 +276,8 @@ export async function recordManualSend(owner: string, id: string, raw: ManualSen
       payload: { quote: id, version: state.issue.versionId, ...parsed },
     });
     if (claim.kind === "replay") return claim.result as ReturnType<typeof sendResult>;
+    if ((state.send?.id ?? "none") !== parsed.expectedSendId)
+      throw new OperationError("CONFLICT", "Send review is stale. Request a fresh review.");
     if (state.send && !parsed.correction)
       throw new OperationError("CONFLICT", "Use the correction review for this issued version");
     if (state.send && state.outcomes.length)
@@ -400,6 +440,10 @@ export async function recordQuotationOutcome(
     });
     if (claim.kind === "replay") return claim.result as OutcomeResult;
     const latest = state.outcomes.at(-1) ?? null;
+    if (parsed.expectedSendId !== state.send.id)
+      throw new OperationError("CONFLICT", "Send evidence changed. Request a fresh review.");
+    if ((latest?.id ?? "none") !== parsed.expectedOutcomeId)
+      throw new OperationError("CONFLICT", "Client outcome changed. Request a fresh review.");
     if (parsed.correction) {
       if (!latest || latest.id !== parsed.previousOutcomeId)
         throw new OperationError("CONFLICT", "Only the latest outcome can be corrected");
@@ -408,12 +452,8 @@ export async function recordQuotationOutcome(
     else if (["declined", "changes_requested"].includes(latest?.kind ?? ""))
       throw new OperationError("INVALID_STATE", "This quotation has a terminal client outcome");
     let followup = await activeFollowup(db, state.issue.versionId);
-    if (
-      !followup &&
-      latest?.kind === "wrong_contact" &&
-      !parsed.correction &&
-      ["no_response", "interested"].includes(parsed.kind)
-    ) {
+    const continuesFollowUp = ["no_response", "interested"].includes(parsed.kind);
+    if (!followup && continuesFollowUp) {
       const task = await createTask(
         {
           title: `Follow up quotation ${state.issue.number} v${state.issue.version}`,
@@ -447,32 +487,55 @@ export async function recordQuotationOutcome(
       if (!inserted) throw new Error("Failed to reopen follow-up");
       followup = inserted;
     }
-    if (!followup)
+    if (!followup && continuesFollowUp)
       throw new OperationError("INVALID_STATE", "No active follow-up for this quotation");
-    if (parsed.kind === "no_response" || parsed.kind === "interested") {
+    if (followup) {
+      const task = await queryOne<Task>(
+        "select * from tasks where id=$1 for update",
+        [followup.task_id],
+        db,
+      );
+      if (!task || task.assigned_to !== owner) return denied();
+      requireResolvedCapability(state.auth, "tasks.update", {
+        resourceType: "task",
+        resourceId: task.id,
+        ownerProfileId: owner,
+      });
+      if (continuesFollowUp && task.status === "done")
+        throw new OperationError("INVALID_STATE", "The follow-up task has changed");
+    }
+    const nextFollowUpDate = continuesFollowUp ? parsed.nextFollowUpDate : undefined;
+    if (continuesFollowUp) {
       if (
-        !parsed.nextFollowUpDate ||
-        parsed.nextFollowUpDate < state.today ||
-        parsed.nextFollowUpDate > state.issue.validUntil
+        !nextFollowUpDate ||
+        nextFollowUpDate < state.today ||
+        nextFollowUpDate > state.issue.validUntil
       )
         throw new OperationError(
           "INVALID_INPUT",
           "Next follow-up date is required within quotation validity",
         );
       await db.query("update tasks set due_date=$2,status='open' where id=$1", [
-        followup.task_id,
-        parsed.nextFollowUpDate,
+        followup!.task_id,
+        nextFollowUpDate,
       ]);
       await db.query("update guided_quotation_followups set due_date=$2 where id=$1", [
-        followup.id,
-        parsed.nextFollowUpDate,
+        followup!.id,
+        nextFollowUpDate,
       ]);
     } else {
-      await db.query("update tasks set status='done' where id=$1", [followup.task_id]);
-      await db.query(
-        "update guided_quotation_followups set state='completed',closed_at=clock_timestamp() where id=$1",
-        [followup.id],
-      );
+      if (
+        ["changes_requested", "declined", "wrong_contact"].includes(parsed.kind) &&
+        !parsed.summary
+      )
+        throw new OperationError("INVALID_INPUT", "A factual note is required for this outcome");
+      if (followup) {
+        await db.query("update tasks set status='done' where id=$1", [followup.task_id]);
+        await db.query(
+          "update guided_quotation_followups set state='completed',closed_at=clock_timestamp() where id=$1",
+          [followup.id],
+        );
+      }
     }
     if (parsed.correction) {
       await db.query(
@@ -494,7 +557,7 @@ export async function recordQuotationOutcome(
         owner,
         parsed.kind,
         parsed.summary ?? null,
-        parsed.nextFollowUpDate ?? null,
+        nextFollowUpDate ?? null,
         latest?.id ?? null,
         parsed.correction,
         claim.id,
@@ -502,10 +565,11 @@ export async function recordQuotationOutcome(
       db,
     );
     if (!outcome) throw new Error("Failed to record outcome");
-    await db.query("update guided_quotation_followups set last_outcome_id=$2 where id=$1", [
-      followup.id,
-      outcome.id,
-    ]);
+    if (followup)
+      await db.query("update guided_quotation_followups set last_outcome_id=$2 where id=$1", [
+        followup.id,
+        outcome.id,
+      ]);
     await db.query(
       `insert into activity_logs(actor_type,actor_id,action,object_type,object_id,diff_data)
        values('user',$1,'quote.client_outcome_recorded','quote',$2,$3::jsonb)`,
@@ -517,8 +581,7 @@ export async function recordQuotationOutcome(
       receiptId: outcome.receipt_id,
       kind: outcome.kind,
       nextFollowUpDate: outcome.next_follow_up_date,
-      followUpTaskId:
-        parsed.kind === "no_response" || parsed.kind === "interested" ? followup.task_id : null,
+      followUpTaskId: continuesFollowUp && followup ? followup.task_id : null,
     };
     await completeCommandReceipt(db, claim.id, result);
     return result;

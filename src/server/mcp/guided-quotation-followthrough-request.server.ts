@@ -35,7 +35,10 @@ export async function guidedFollowthroughRequest(request: Request, route: "send"
   )
     return unavailable();
   const correct = url.searchParams.get("correct") ?? undefined;
-  if (correct !== undefined && (route !== "outcome" || !idPattern.test(correct)))
+  if (
+    correct !== undefined &&
+    ((route === "send" && correct !== "1") || (route === "outcome" && !idPattern.test(correct)))
+  )
     return unavailable();
   const proof = (payload: string) =>
     createHmac("sha256", Buffer.from(config.key, "hex"))

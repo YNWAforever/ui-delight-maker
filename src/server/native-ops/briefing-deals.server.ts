@@ -384,11 +384,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
             outcome_url: followed.outcomeUrl,
           });
         } else if (followed.stage === "declined") {
-          signals.push({
-            ...issued,
-            reason: "Client declined",
-            next: "No further follow-up is suggested for this issued version.",
-          });
+          continue;
         } else if (followed.stage === "wrong_contact") {
           signals.push({
             ...issued,

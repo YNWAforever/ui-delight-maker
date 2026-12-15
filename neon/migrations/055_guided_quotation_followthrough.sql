@@ -21,6 +21,32 @@ create unique index guided_quotation_one_active_send
 create index guided_quotation_send_history
   on guided_quotation_sends(quote_id,created_at desc);
 
+create or replace function guard_guided_quotation_send_integrity()
+returns trigger language plpgsql as $$
+begin
+  if tg_op = 'DELETE' then
+    raise exception 'Guided quotation send is immutable' using errcode = '23514';
+  end if;
+  if new.quote_id is distinct from old.quote_id
+    or new.brief_id is distinct from old.brief_id
+    or new.version_id is distinct from old.version_id
+    or new.owner_id is distinct from old.owner_id
+    or new.channel is distinct from old.channel
+    or new.reported_sent_at is distinct from old.reported_sent_at
+    or new.external_reference is distinct from old.external_reference
+    or new.receipt_id is distinct from old.receipt_id
+    or new.supersedes_id is distinct from old.supersedes_id
+    or new.created_at is distinct from old.created_at
+  then
+    raise exception 'Guided quotation send is immutable' using errcode = '23514';
+  end if;
+  return new;
+end;
+$$;
+create trigger guided_quotation_send_integrity
+before update or delete on guided_quotation_sends
+for each row execute function guard_guided_quotation_send_integrity();
+
 create table guided_quotation_outcomes (
   id uuid primary key default gen_random_uuid(),
   send_id uuid not null references guided_quotation_sends(id) on delete restrict,
@@ -53,7 +79,8 @@ create table guided_quotation_outcomes (
 create index guided_quotation_outcome_sequence
   on guided_quotation_outcomes(send_id,created_at,id);
 create unique index guided_quotation_uncorrected_current
-  on guided_quotation_outcomes(send_id) where superseded_at is null and is_correction;
+  on guided_quotation_outcomes(previous_outcome_id)
+  where superseded_at is null and is_correction;
 
 create table guided_quotation_followups (
   id uuid primary key default gen_random_uuid(),
