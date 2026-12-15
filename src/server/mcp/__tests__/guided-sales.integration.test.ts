@@ -1559,6 +1559,205 @@ describe.runIf(hasDatabase)("guided sales", () => {
     },
   );
 
+  it("records one manual send, one follow-up and the client outcome sequence", async () => {
+    useNativeOAuth();
+    const { createHash } = await import("node:crypto");
+    const gate = await import("../lead-draft-access.server");
+    const consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
+    const env = {
+      CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
+      CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
+      CLIENTOPS_GUIDED_QUOTE_REVIEWER: managerId,
+      CLIENTOPS_GUIDED_QUOTE_PDFS: "true",
+      CLIENTOPS_GUIDED_QUOTE_ISSUANCE: "true",
+      CLIENTOPS_QUOTE_FOLLOWTHROUGH: "true",
+      CLIENTOPS_OFFICIAL_QUOTATIONS: "true",
+      CLIENTOPS_QUOTATION_DRAFTS: "true",
+      CLIENTOPS_DEAL_FOLLOW_UP: "true",
+      CLIENTOPS_LEAD_DRAFTS: "true",
+      CLIENTOPS_LEAD_DRAFT_CLIENT: createHash("sha256").update("grok-uat").digest("hex"),
+      CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+      CLIENTOPS_LEAD_DRAFT_OWNER: "",
+      NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+      CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+    };
+    const original = Object.keys(env).map((key) => [key, process.env[key]] as const);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    try {
+      const f = await pilotPendingQuote();
+      const owner = f.soloId,
+        id = f.q.id;
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", owner);
+      const decision = await decideGuidedQuote({
+        approvalId: f.approval.id,
+        actor: managerId,
+        decision: "approve",
+        notes: "Approved for follow-through",
+        expectedVersion: f.approval.row_version,
+        expectedDigest: f.digest,
+      });
+      const expires = Date.now() + 3600000;
+      const saved = await guidedQuotationPdf(owner, id, { digest: f.digest, expires });
+      await db().query(
+        `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+         values($1,$2,$3,$4,$5,'Disposable follow-through grant')`,
+        [owner, id, decision.receiptId, saved.receipt, actorId],
+      );
+      const { guidedQuotationIssue } =
+        await import("@/server/commands/guided-quotation-issue.server");
+      const ready = await guidedQuotationIssue(owner, id);
+      if (ready.status !== "ready") throw Error("Issue review unavailable");
+      const issued = await guidedQuotationIssue(owner, id, { digest: ready.digest, expires });
+      if (issued.status !== "issued") throw Error("Issue failed");
+      const follow = await import("@/server/commands/guided-quotation-followthrough.server");
+      const review = await follow.sendReview(owner, id);
+      expect(review).toMatchObject({ status: "ready", existing: null, canCorrect: false });
+      const sentAt = new Date().toISOString(),
+        followUpDate = "2099-09-29";
+      await expect(
+        follow.recordManualSend(otherId, id, {
+          channel: "email",
+          reportedSentAt: sentAt,
+          followUpDate,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toThrow();
+      await expect(
+        follow.recordManualSend(owner, id, {
+          channel: "email",
+          reportedSentAt: new Date(Date.parse(sentAt) - 86400000).toISOString(),
+          followUpDate,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toThrow();
+      const input = {
+        channel: "email" as const,
+        reportedSentAt: sentAt,
+        followUpDate,
+        idempotencyKey: randomUUID(),
+      };
+      const [recorded, repeat] = await Promise.all([
+        follow.recordManualSend(owner, id, input),
+        follow.recordManualSend(owner, id, input),
+      ]);
+      expect(recorded).toEqual(repeat);
+      expect(recorded).toMatchObject({ status: "recorded", channel: "email", followUpDate });
+      expect(
+        (
+          await db().query(
+            `select count(*)::int sends,
+          (select count(*)::int from guided_quotation_followups where owner_id=$1 and state='active') active_tasks,
+          (select count(*)::int from command_receipts where scope=$2 and actor_id=$1) receipts,
+          (select count(*)::int from job_sheets where quote_id=$3) jobs
+          from guided_quotation_sends where owner_id=$1`,
+            [owner, follow.SEND_SCOPE, id],
+          )
+        ).rows[0],
+      ).toEqual({ sends: 1, active_tasks: 1, receipts: 1, jobs: 0 });
+      const sentBrief = await rpc(f.solo, "get_daily_sales_briefing", { view: "deals" });
+      const sentItem = sentBrief.items.find((item: { label: string }) => item.label === f.q.number);
+      expect(sentItem).toMatchObject({
+        reason: "Sent recorded by Sales · awaiting client response",
+        send_receipt: recorded.receiptId,
+        follow_up_task: recorded.followUpTaskId,
+        follow_up_due: followUpDate,
+      });
+      expect(sentItem.outcome_url).toContain("/api/guided-quotation-outcome?id=" + id);
+      const copied = await rpc(f.solo, "check_job_sheet_status", {
+        quote_number: f.q.number,
+        include_copy: true,
+      });
+      expect(copied).toMatchObject({
+        status: "Sent recorded by Sales · awaiting client response",
+        send_receipt: recorded.receiptId,
+        follow_up_due: followUpDate,
+      });
+      expect(copied.follow_up_email).toContain(f.q.number);
+      expect(copied.follow_up_whatsapp).toContain(f.q.number);
+      const correction = await follow.recordManualSend(owner, id, {
+        ...input,
+        channel: "whatsapp",
+        externalReference: "UAT thread",
+        correction: true,
+        idempotencyKey: randomUUID(),
+      });
+      expect(correction.sendId).not.toBe(recorded.sendId);
+      expect(
+        (
+          await db().query(
+            `select
+          (select count(*)::int from guided_quotation_sends where owner_id=$1 and superseded_at is null) active_sends,
+          (select count(*)::int from guided_quotation_sends where owner_id=$1 and superseded_at is not null) superseded_sends,
+          (select count(*)::int from tasks where assigned_to=$1 and status='done' and title like 'Follow up quotation %') done_tasks`,
+            [owner],
+          )
+        ).rows[0],
+      ).toEqual({ active_sends: 1, superseded_sends: 1, done_tasks: 1 });
+      expect((await follow.outcomeReview(owner, id)).status).toBe("ready");
+      const noResponse = await follow.recordQuotationOutcome(owner, id, {
+        kind: "no_response",
+        nextFollowUpDate: "2099-09-30",
+        idempotencyKey: randomUUID(),
+      });
+      expect(noResponse).toMatchObject({
+        kind: "no_response",
+        nextFollowUpDate: "2099-09-30",
+        followUpTaskId: correction.followUpTaskId,
+      });
+      const interested = await follow.recordQuotationOutcome(owner, id, {
+        kind: "interested",
+        nextFollowUpDate: "2099-10-01",
+        idempotencyKey: randomUUID(),
+      });
+      expect(interested.followUpTaskId).toBe(noResponse.followUpTaskId);
+      const changed = await follow.recordQuotationOutcome(owner, id, {
+        kind: "changes_requested",
+        summary: "Client requested a shorter schedule.",
+        previousOutcomeId: interested.outcomeId,
+        correction: true,
+        idempotencyKey: randomUUID(),
+      });
+      expect(changed).toMatchObject({ kind: "changes_requested", followUpTaskId: null });
+      const changedBrief = await rpc(f.solo, "get_daily_sales_briefing", { view: "deals" });
+      expect(
+        changedBrief.items.find((item: { label: string }) => item.label === f.q.number),
+      ).toMatchObject({ reason: "Client requested changes", client_outcome: "changes_requested" });
+      expect(
+        (
+          await db().query(
+            `select
+          (select count(*)::int from guided_quotation_outcomes where owner_id=$1 and superseded_at is null) active_outcomes,
+          (select count(*)::int from guided_quotation_followups where owner_id=$1 and state='active') active_followups,
+          (select status from tasks where id=$2) task_status,
+          (select count(*)::int from job_sheets where quote_id=$3) jobs`,
+            [owner, correction.followUpTaskId, id],
+          )
+        ).rows[0],
+      ).toEqual({ active_outcomes: 2, active_followups: 0, task_status: "done", jobs: 0 });
+      await expect(
+        follow.recordManualSend(owner, id, {
+          ...input,
+          correction: true,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toThrow();
+      await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,reason,granted_by)
+        values($1,'quotes.update','deny','Block follow-through',$2)`,
+        [owner, actorId],
+      );
+      await expect(follow.outcomeReview(owner, id)).rejects.toThrow();
+      await db().query("delete from permission_overrides where profile_id=$1", [owner]);
+      consent.mockRejectedValueOnce(new Error("consent revoked"));
+      await expect(follow.outcomeReview(owner, id)).rejects.toThrow();
+    } finally {
+      consent.mockRestore();
+      for (const [key, value] of original) vi.stubEnv(key, value);
+    }
+  }, 30000);
+
   it("persists currency on a guided edit and freezes the reviewed customer", async () => {
     const p = await proposal();
     const q = await saveSalesQuote(sales, p);

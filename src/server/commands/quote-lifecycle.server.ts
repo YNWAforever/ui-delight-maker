@@ -546,6 +546,19 @@ export async function acceptQuoteInTransaction(
       },
       db,
     );
+    await db.query(
+      `update tasks set status='done' where id in (
+         select task_id from guided_quotation_followups
+         where quote_id=$1 and state='active'
+       ) and status<>'done'`,
+      [quote.id],
+    );
+    await db.query(
+      `update guided_quotation_followups
+       set state='completed',closed_at=clock_timestamp()
+       where quote_id=$1 and state='active'`,
+      [quote.id],
+    );
     result = { quote: updated, jobSheet };
   }
   if (claim?.kind === "new") await completeCommandReceipt(db, claim.id, result);

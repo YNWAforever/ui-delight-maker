@@ -49,7 +49,9 @@ import { Route as ApiConsultationScopeReviewRouteImport } from './routes/api/con
 import { Route as ApiGuidedQuotationConversionRouteImport } from './routes/api/guided-quotation-conversion'
 import { Route as ApiGuidedQuotationIssueRouteImport } from './routes/api/guided-quotation-issue'
 import { Route as ApiGuidedQuotationIssuedPdfRouteImport } from './routes/api/guided-quotation-issued-pdf'
+import { Route as ApiGuidedQuotationOutcomeRouteImport } from './routes/api/guided-quotation-outcome'
 import { Route as ApiGuidedQuotationPdfRouteImport } from './routes/api/guided-quotation-pdf'
+import { Route as ApiGuidedQuotationSendRouteImport } from './routes/api/guided-quotation-send'
 import { Route as ApiGuidedQuoteApprovalRouteImport } from './routes/api/guided-quote-approval'
 import { Route as ApiLeadDraftReviewRouteImport } from './routes/api/lead-draft-review'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
@@ -298,9 +300,20 @@ const ApiGuidedQuotationIssuedPdfRoute =
     path: '/api/guided-quotation-issued-pdf',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiGuidedQuotationOutcomeRoute =
+  ApiGuidedQuotationOutcomeRouteImport.update({
+    id: '/api/guided-quotation-outcome',
+    path: '/api/guided-quotation-outcome',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiGuidedQuotationPdfRoute = ApiGuidedQuotationPdfRouteImport.update({
   id: '/api/guided-quotation-pdf',
   path: '/api/guided-quotation-pdf',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiGuidedQuotationSendRoute = ApiGuidedQuotationSendRouteImport.update({
+  id: '/api/guided-quotation-send',
+  path: '/api/guided-quotation-send',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiGuidedQuoteApprovalRoute = ApiGuidedQuoteApprovalRouteImport.update({
@@ -549,7 +562,9 @@ export interface FileRoutesByFullPath {
   '/api/guided-quotation-conversion': typeof ApiGuidedQuotationConversionRoute
   '/api/guided-quotation-issue': typeof ApiGuidedQuotationIssueRoute
   '/api/guided-quotation-issued-pdf': typeof ApiGuidedQuotationIssuedPdfRoute
+  '/api/guided-quotation-outcome': typeof ApiGuidedQuotationOutcomeRoute
   '/api/guided-quotation-pdf': typeof ApiGuidedQuotationPdfRoute
+  '/api/guided-quotation-send': typeof ApiGuidedQuotationSendRoute
   '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
@@ -631,7 +646,9 @@ export interface FileRoutesByTo {
   '/api/guided-quotation-conversion': typeof ApiGuidedQuotationConversionRoute
   '/api/guided-quotation-issue': typeof ApiGuidedQuotationIssueRoute
   '/api/guided-quotation-issued-pdf': typeof ApiGuidedQuotationIssuedPdfRoute
+  '/api/guided-quotation-outcome': typeof ApiGuidedQuotationOutcomeRoute
   '/api/guided-quotation-pdf': typeof ApiGuidedQuotationPdfRoute
+  '/api/guided-quotation-send': typeof ApiGuidedQuotationSendRoute
   '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
@@ -715,7 +732,9 @@ export interface FileRoutesById {
   '/api/guided-quotation-conversion': typeof ApiGuidedQuotationConversionRoute
   '/api/guided-quotation-issue': typeof ApiGuidedQuotationIssueRoute
   '/api/guided-quotation-issued-pdf': typeof ApiGuidedQuotationIssuedPdfRoute
+  '/api/guided-quotation-outcome': typeof ApiGuidedQuotationOutcomeRoute
   '/api/guided-quotation-pdf': typeof ApiGuidedQuotationPdfRoute
+  '/api/guided-quotation-send': typeof ApiGuidedQuotationSendRoute
   '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
@@ -800,7 +819,9 @@ export interface FileRouteTypes {
     | '/api/guided-quotation-conversion'
     | '/api/guided-quotation-issue'
     | '/api/guided-quotation-issued-pdf'
+    | '/api/guided-quotation-outcome'
     | '/api/guided-quotation-pdf'
+    | '/api/guided-quotation-send'
     | '/api/guided-quote-approval'
     | '/api/lead-draft-review'
     | '/api/mcp'
@@ -882,7 +903,9 @@ export interface FileRouteTypes {
     | '/api/guided-quotation-conversion'
     | '/api/guided-quotation-issue'
     | '/api/guided-quotation-issued-pdf'
+    | '/api/guided-quotation-outcome'
     | '/api/guided-quotation-pdf'
+    | '/api/guided-quotation-send'
     | '/api/guided-quote-approval'
     | '/api/lead-draft-review'
     | '/api/mcp'
@@ -965,7 +988,9 @@ export interface FileRouteTypes {
     | '/api/guided-quotation-conversion'
     | '/api/guided-quotation-issue'
     | '/api/guided-quotation-issued-pdf'
+    | '/api/guided-quotation-outcome'
     | '/api/guided-quotation-pdf'
+    | '/api/guided-quotation-send'
     | '/api/guided-quote-approval'
     | '/api/lead-draft-review'
     | '/api/mcp'
@@ -1042,7 +1067,9 @@ export interface RootRouteChildren {
   ApiGuidedQuotationConversionRoute: typeof ApiGuidedQuotationConversionRoute
   ApiGuidedQuotationIssueRoute: typeof ApiGuidedQuotationIssueRoute
   ApiGuidedQuotationIssuedPdfRoute: typeof ApiGuidedQuotationIssuedPdfRoute
+  ApiGuidedQuotationOutcomeRoute: typeof ApiGuidedQuotationOutcomeRoute
   ApiGuidedQuotationPdfRoute: typeof ApiGuidedQuotationPdfRoute
+  ApiGuidedQuotationSendRoute: typeof ApiGuidedQuotationSendRoute
   ApiGuidedQuoteApprovalRoute: typeof ApiGuidedQuoteApprovalRoute
   ApiLeadDraftReviewRoute: typeof ApiLeadDraftReviewRoute
   ApiMcpRoute: typeof ApiMcpRoute
@@ -1354,11 +1381,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiGuidedQuotationIssuedPdfRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/guided-quotation-outcome': {
+      id: '/api/guided-quotation-outcome'
+      path: '/api/guided-quotation-outcome'
+      fullPath: '/api/guided-quotation-outcome'
+      preLoaderRoute: typeof ApiGuidedQuotationOutcomeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/guided-quotation-pdf': {
       id: '/api/guided-quotation-pdf'
       path: '/api/guided-quotation-pdf'
       fullPath: '/api/guided-quotation-pdf'
       preLoaderRoute: typeof ApiGuidedQuotationPdfRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/guided-quotation-send': {
+      id: '/api/guided-quotation-send'
+      path: '/api/guided-quotation-send'
+      fullPath: '/api/guided-quotation-send'
+      preLoaderRoute: typeof ApiGuidedQuotationSendRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/guided-quote-approval': {
@@ -1830,7 +1871,9 @@ const rootRouteChildren: RootRouteChildren = {
   ApiGuidedQuotationConversionRoute: ApiGuidedQuotationConversionRoute,
   ApiGuidedQuotationIssueRoute: ApiGuidedQuotationIssueRoute,
   ApiGuidedQuotationIssuedPdfRoute: ApiGuidedQuotationIssuedPdfRoute,
+  ApiGuidedQuotationOutcomeRoute: ApiGuidedQuotationOutcomeRoute,
   ApiGuidedQuotationPdfRoute: ApiGuidedQuotationPdfRoute,
+  ApiGuidedQuotationSendRoute: ApiGuidedQuotationSendRoute,
   ApiGuidedQuoteApprovalRoute: ApiGuidedQuoteApprovalRoute,
   ApiLeadDraftReviewRoute: ApiLeadDraftReviewRoute,
   ApiMcpRoute: ApiMcpRoute,

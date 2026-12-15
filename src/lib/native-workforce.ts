@@ -49,4 +49,12 @@ export type HandoffPlan = {
   href: string;
   checks: Check[];
   sheet: string | null;
+  send_url?: string;
+  outcome_url?: string;
+  send_receipt?: string;
+  follow_up_task?: string;
+  follow_up_due?: string;
+  client_outcome?: string;
+  client_outcome_receipt?: string;
+  issued_pdf_url?: string;
 };
