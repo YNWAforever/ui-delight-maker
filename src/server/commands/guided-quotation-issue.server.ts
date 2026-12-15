@@ -38,6 +38,7 @@ async function recordedIssue(
   owner: string,
   id: string,
   origin: string,
+  consent: string,
   download: boolean,
 ) {
   const row = await queryOne<{
@@ -104,6 +105,7 @@ async function recordedIssue(
     status: "issued" as const,
     quoteId: id,
     versionId: row.version_id,
+    reviewDigest: sha256(JSON.stringify([consent, row.version_id, row.receipt_id, row.document])),
     briefId: row.brief_id,
     number: row.number,
     document: row.document,
@@ -138,7 +140,8 @@ export async function readGuidedIssue(
     db,
   );
   if (!state) return denied();
-  if (state.issued_version_id) return recordedIssue(db, owner, id, config.origin, download);
+  if (state.issued_version_id)
+    return recordedIssue(db, owner, id, config.origin, consent, download);
   const { source, stored, document, validUntil } = await verifiedGuidedPdf(db, owner, id, false);
   const { quote, auth } = source;
   const grant = await queryOne<Grant>(

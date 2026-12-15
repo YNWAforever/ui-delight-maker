@@ -42,11 +42,15 @@ const origin = "https://clientops-uat-20260930.vercel.app",
   outcomeUrl = origin + "/api/guided-quotation-outcome?id=" + id;
 const quote = {
   quoteId: id,
+  version: 1,
   versionId: "version",
+  receipt: "issuance-receipt",
+  reviewDigest: "ef".repeat(32),
   briefId: "brief",
   number: "Q202600198",
   document: {
     company: "Example Studio",
+    title: "Webinar registration campaign",
     currency: "HKD",
     total: 4800,
     validity: "Valid until 31 December 2026",
@@ -141,6 +145,16 @@ it("records an exact signed send and follow-up once", async () => {
   expect((await submit(sendUrl, { ...body, csrf: "0".repeat(64) })).status).toBe(403);
   expect((await submit(sendUrl, body, "https://other.example")).status).toBe(403);
   expect((await submit(sendUrl, { ...body, binding: "wrong" })).status).toBe(403);
+  mocks.sendReview.mockResolvedValueOnce({
+    ...sendReview,
+    quote: { ...quote, versionId: "replacement" },
+  });
+  expect((await submit(sendUrl, body)).status).toBe(403);
+  mocks.sendReview.mockResolvedValueOnce({
+    ...sendReview,
+    quote: { ...quote, reviewDigest: "ab".repeat(32) },
+  });
+  expect((await submit(sendUrl, body)).status).toBe(403);
   mocks.session.mockResolvedValueOnce({ ...session, session: { id: "changed" } });
   expect((await submit(sendUrl, body)).status).toBe(403);
   const response = await submit(sendUrl, body);
@@ -152,6 +166,7 @@ it("records an exact signed send and follow-up once", async () => {
     externalReference: "UAT-thread",
     correction: false,
     expectedSendId: "none",
+    review: { digest: quote.reviewDigest, expires: Number(proof.expires) },
     idempotencyKey: proof.review_id,
   });
   mocks.sendReview.mockResolvedValue({
@@ -162,6 +177,56 @@ it("records an exact signed send and follow-up once", async () => {
   const receipt = await (await guidedSendPage(new Request(sendUrl))).text();
   expect(receipt).toContain("send-receipt");
   expect(receipt).toContain("2026-12-17");
+  const repeated = await submit(sendUrl, body);
+  expect(repeated.status).toBe(303);
+  expect(repeated.headers.get("location")).toBe(sendUrl);
+  expect(mocks.send.mock.calls[1]).toEqual(mocks.send.mock.calls[0]);
+});
+
+it("shows the receipt after no response and resubmits the original review on retry", async () => {
+  const html = await (await guidedOutcomePage(new Request(outcomeUrl))).text();
+  const body = {
+    ...fields(html),
+    kind: "no_response",
+    next_follow_up_date: "2026-12-18",
+    summary: "",
+    correction: "false",
+    previous_outcome: "",
+  };
+  const response = await submit(outcomeUrl, body);
+  expect(response.status).toBe(303);
+  const latest = {
+    id: "5ad59948-2843-4551-9e88-d3403d7e789d",
+    send_id: "send",
+    kind: "no_response",
+    summary: null,
+    next_follow_up_date: "2026-12-18",
+    is_correction: false,
+    receipt_id: "outcome-receipt",
+    created_at: "2026-12-15T03:00:00.000Z",
+  };
+  mocks.outcomeReview.mockResolvedValue({
+    ...outcomeReview,
+    latest,
+    outcomes: [latest],
+    followup: { ...outcomeReview.followup, due_date: "2026-12-18", last_outcome_id: latest.id },
+  });
+  const receipt = await (
+    await guidedOutcomePage(new Request(response.headers.get("location")!))
+  ).text();
+  expect(receipt).toContain("outcome-receipt");
+  expect(receipt).toContain("2026-12-18");
+  expect(receipt).toContain(`correct=${latest.id}`);
+  expect(receipt).toContain('name="kind"');
+  expect((await submit(outcomeUrl, body)).status).toBe(303);
+  expect(mocks.outcome.mock.calls[1]).toEqual(mocks.outcome.mock.calls[0]);
+  const forgedCorrection = {
+    ...body,
+    ...fields(receipt),
+    correction: "true",
+    previous_outcome: latest.id,
+  };
+  expect((await submit(outcomeUrl, forgedCorrection)).status).toBe(403);
 });
 
 it("records one client outcome and keeps terminal outcomes distinct from acceptance", async () => {
@@ -187,6 +252,7 @@ it("records one client outcome and keeps terminal outcomes distinct from accepta
     correction: false,
     expectedSendId: "send",
     expectedOutcomeId: "none",
+    review: { digest: quote.reviewDigest, expires: Number(proof.expires) },
     idempotencyKey: proof.review_id,
   });
   const accepted = {
@@ -246,5 +312,6 @@ it("clears terminal follow-up dates and reopens contact reconciliation", async (
   mocks.outcomeReview.mockResolvedValue({ ...outcomeReview, outcomes: [wrong], latest: wrong });
   const recovery = await (await guidedOutcomePage(new Request(outcomeUrl))).text();
   expect(recovery).toContain('name="kind"');
-  expect(recovery).toContain("Awaiting client response");
+  expect(recovery).toContain("Contact needs review");
+  expect(recovery).toContain("wrong-receipt");
 });

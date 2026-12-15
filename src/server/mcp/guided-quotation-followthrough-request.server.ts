@@ -20,8 +20,8 @@ export async function guidedFollowthroughRequest(request: Request, route: "send"
     url.pathname !== path ||
     !id ||
     !idPattern.test(id) ||
-    url.searchParams.size < 1 ||
-    url.searchParams.size > 2 ||
+    url.searchParams.getAll("id").length !== 1 ||
+    url.searchParams.getAll("correct").length > 1 ||
     Array.from(url.searchParams.keys()).some((key) => key !== "id" && key !== "correct")
   )
     return unavailable();
@@ -40,16 +40,27 @@ export async function guidedFollowthroughRequest(request: Request, route: "send"
     ((route === "send" && correct !== "1") || (route === "outcome" && !idPattern.test(correct)))
   )
     return unavailable();
-  const proof = (payload: string) =>
+  const proof = (
+    quote: { versionId: string; receipt: string; reviewDigest: string },
+    reviewId: string,
+    expires: number,
+    binding: string,
+  ) =>
     createHmac("sha256", Buffer.from(config.key, "hex"))
       .update(
         JSON.stringify([
-          "guided-followthrough-v1",
+          "guided-followthrough-v2",
           path,
           id,
           config.owner,
           session.session.id,
-          payload,
+          quote.versionId,
+          quote.receipt,
+          quote.reviewDigest,
+          correct,
+          reviewId,
+          expires,
+          binding,
         ]),
       )
       .digest("hex");
@@ -95,14 +106,23 @@ export async function guidedFollowthroughRequest(request: Request, route: "send"
     if (new Set(keys).size !== keys.length || !keys.every((key) => allowed.has(key)))
       return unavailable();
   } else if (request.method !== "GET") return unavailable();
-  const verify = (token: string) => {
+  const verify = (quote: Parameters<typeof proof>[0]) => {
+    const reviewId = form?.get("review_id") ?? "";
+    const expires = Number(form?.get("expires"));
+    const binding = form?.get("binding") ?? "";
+    if (
+      form?.get("action") !== "record" ||
+      !idPattern.test(reviewId) ||
+      !Number.isSafeInteger(expires) ||
+      expires <= Date.now() ||
+      !binding
+    )
+      return unavailable();
+    const token = proof(quote, reviewId, expires, binding);
     const given = form?.get("csrf");
     if (!given || !/^[a-f0-9]{64}$/.test(given)) return unavailable();
-    try {
-      if (!timingSafeEqual(Buffer.from(given), Buffer.from(token))) return unavailable();
-    } catch {
-      return unavailable();
-    }
+    if (!timingSafeEqual(Buffer.from(given), Buffer.from(token))) return unavailable();
+    return { reviewId, binding, expires };
   };
   return { id, owner: config.owner, correct, form, proof, verify };
 }

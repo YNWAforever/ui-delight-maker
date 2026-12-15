@@ -22,6 +22,10 @@ export const outcomePath = (id: string) => "/api/guided-quotation-outcome?id=" +
 
 const channel = z.enum(["email", "whatsapp", "other"]);
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const reviewProof = z.strictObject({
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  expires: z.number().int(),
+});
 const sendInput = z.strictObject({
   channel,
   reportedSentAt: z.iso.datetime({ offset: true }),
@@ -29,6 +33,7 @@ const sendInput = z.strictObject({
   externalReference: z.string().trim().min(1).max(120).optional(),
   correction: z.boolean().default(false),
   expectedSendId: z.union([z.uuid(), z.literal("none")]),
+  review: reviewProof,
   idempotencyKey: z.uuid(),
 });
 const outcomeKind = z.enum([
@@ -47,6 +52,7 @@ const outcomeInput = z.strictObject({
   correction: z.boolean().default(false),
   expectedSendId: z.uuid(),
   expectedOutcomeId: z.union([z.uuid(), z.literal("none")]),
+  review: reviewProof,
   idempotencyKey: z.uuid(),
 });
 export type QuotationOutcomeKind = z.infer<typeof outcomeKind>;
@@ -187,8 +193,16 @@ async function activeFollowup(db: Queryable, versionId: string) {
   );
 }
 
-async function reviewFor(db: Queryable, owner: string, id: string, lock = false) {
+async function reviewFor(
+  db: Queryable,
+  owner: string,
+  id: string,
+  lock = false,
+  review?: z.infer<typeof reviewProof>,
+) {
   const { issue, links, today, auth } = await issuedFor(db, owner, id, lock);
+  if (review && (review.digest !== issue.reviewDigest || review.expires <= Date.now()))
+    return denied();
   const send = await currentSend(db, issue.versionId);
   const outcomes = send ? await outcomesFor(db, send.id) : [];
   return { issue, links, today, auth, send, outcomes, latest: outcomes.at(-1) ?? null };
@@ -268,7 +282,7 @@ function sendResult(row: SendRow, task: Task, followUpDate: string) {
 export async function recordManualSend(owner: string, id: string, raw: ManualSendInput) {
   const parsed = sendInput.parse(raw);
   return transaction(async (db) => {
-    const state = await reviewFor(db, owner, id, true);
+    const state = await reviewFor(db, owner, id, true, parsed.review);
     const claim = await claimCommandReceipt(db, {
       scope: SEND_SCOPE,
       actorId: owner,
@@ -430,7 +444,7 @@ export async function recordQuotationOutcome(
 ) {
   const parsed = outcomeInput.parse(raw);
   return transaction(async (db) => {
-    const state = await reviewFor(db, owner, id, true);
+    const state = await reviewFor(db, owner, id, true, parsed.review);
     if (!state.send) throw new AdminError("CONFLICT", "Record the manual send first");
     const claim = await claimCommandReceipt(db, {
       scope: OUTCOME_SCOPE,

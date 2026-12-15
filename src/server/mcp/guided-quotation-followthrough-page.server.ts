@@ -38,6 +38,13 @@ const proofFields = (proofToken: string, reviewId: string, expires: number, bind
    <input type="hidden" name="review_id" value="${reviewId}">
    <input type="hidden" name="expires" value="${expires}">
    <input type="hidden" name="binding" value="${esc(binding)}">`;
+function showReceipt(request: Request) {
+  const url = new URL(request.url);
+  url.searchParams.delete("correct");
+  const response = receiptRedirect(request);
+  response.headers.set("location", url.href);
+  return response;
+}
 function reviewHeader(
   q: {
     number: string;
@@ -52,11 +59,11 @@ function reviewHeader(
 function sendReceipt(data: Awaited<ReturnType<typeof sendReview>>) {
   const existing = data.existing!;
   return `<p><strong>Sent recorded by Sales.</strong> This confirms the salesperson used the issued version. It is not delivery or client acceptance.</p>
-  ${reviewHeader(data.quote)}
+  ${reviewHeader(data.quote, data.quote.version)}
   <dl><dt>Send receipt</dt><dd>${esc(existing.receipt_id)}</dd>
   <dt>Channel</dt><dd>${esc(existing.channel)}</dd>
   <dt>Reported sent</dt><dd>${esc(new Date(existing.reported_sent_at).toLocaleString("en-GB", { timeZone: "Asia/Singapore" }))} Singapore time</dd>
-  ${data.followup ? `<dt>Follow-up</dt><dd>${esc(data.followup.due_date)}</dd>` : ""}</dl>`;
+  ${data.followup ? `<dt>Follow-up</dt><dd>${esc(data.followup.due_date)}</dd><dt>Task</dt><dd>${esc(data.followup.task_id)}</dd>` : ""}</dl>`;
 }
 
 export async function guidedSendPage(request: Request) {
@@ -67,31 +74,23 @@ export async function guidedSendPage(request: Request) {
     );
     const data = await sendReview(owner, id);
     if (form) {
-      if (form.get("action") !== "record" || !/^\d{13}$/.test(form.get("expires") ?? ""))
-        return denied();
-      const reviewId = form.get("review_id") ?? "",
-        expires = Number(form.get("expires")),
-        binding = form.get("binding") ?? "";
-      if (
-        !/^[0-9a-f-]{36}$/.test(reviewId) ||
-        !Number.isSafeInteger(expires) ||
-        expires <= Date.now()
-      )
-        return denied();
-      if (binding !== (data.existing?.id ?? "new")) return denied();
-      verify(proof(reviewId + "." + expires + "." + binding));
+      const { reviewId, binding, expires } = verify(data.quote);
+      // The original signed predecessor lets the command distinguish retries
+      // from a different review that lost a race against this one.
       const result = await recordManualSend(owner, id, {
         channel: form.get("channel") as "email" | "whatsapp" | "other",
         reportedSentAt: singaporeIso(form.get("sent_date") ?? "", form.get("sent_time") ?? ""),
         followUpDate: form.get("follow_up_date") ?? "",
         externalReference: form.get("reference")?.trim() || undefined,
-        correction: binding !== "new",
-        expectedSendId: data.existing?.id ?? "none",
+        correction: correct === "1",
+        expectedSendId: binding,
+        review: { digest: data.quote.reviewDigest, expires },
         idempotencyKey: reviewId,
       });
       if (result.status !== "recorded") return denied();
-      return receiptRedirect(request);
+      return showReceipt(request);
     }
+    if (correct && !data.canCorrect) return denied();
     if (data.existing && !(data.canCorrect && correct)) {
       return reviewPage(
         200,
@@ -102,12 +101,14 @@ export async function guidedSendPage(request: Request) {
     }
     const reviewId = randomUUID(),
       expires = Date.now() + 3600000,
-      binding = data.existing?.id ?? "new",
+      binding = data.existing?.id ?? "none",
       q = data.quote;
     return reviewPage(
       200,
       data.existing ? "Correct manual send" : "Record manual send and follow-up",
-      `${reviewHeader(q, q.version)}<p><strong>Sent recorded by Sales.</strong> Confirm the exact file sent, then choose one follow-up date. This action does not send a message, create a job or record client acceptance.</p>
+      `${reviewHeader(q, q.version)}
+      <p>${esc(q.document.title)} · Issued ${esc(new Date(q.at).toLocaleString("en-GB", { timeZone: "Asia/Singapore" }))} Singapore time</p>
+      <p><strong>Sent recorded by Sales.</strong> Confirm the exact file sent, then choose one follow-up date. This records a test entry only.</p>
       <form method="post">
         <label>Channel<select name="channel"><option value="email">Email</option><option value="whatsapp">WhatsApp</option><option value="other">Other manual channel</option></select></label>
         <label>Sent date<input type="date" name="sent_date" required value="${localDate()}"></label>
@@ -115,7 +116,7 @@ export async function guidedSendPage(request: Request) {
         <label>Follow-up date<input type="date" name="follow_up_date" required min="${localDate()}" max="${esc(q.validUntil)}" value="${esc(data.defaultFollowUpDate)}"></label>
         <label>Optional thread reference<input name="reference" maxlength="120"></label>
         <button name="action" value="record">${data.existing ? "Save corrected send" : "Record send and follow-up"}</button>
-        ${proofFields(proof(reviewId + "." + expires + "." + binding), reviewId, expires, binding)}
+        ${proofFields(proof(q, reviewId, expires, binding), reviewId, expires, binding)}
       </form>`,
       "Sales · Test only",
     );
@@ -135,7 +136,7 @@ const labels: Record<string, string> = {
 function outcomeReceipt(data: Awaited<ReturnType<typeof outcomeReview>>) {
   const latest = data.latest!;
   return `<p><strong>${esc(labels[latest.kind] ?? latest.kind)}</strong></p>
-  ${reviewHeader(data.quote)}
+  ${reviewHeader(data.quote, data.quote.version)}
   <dl><dt>Outcome receipt</dt><dd>${esc(latest.receipt_id)}</dd>
   <dt>Recorded</dt><dd>${esc(new Date(latest.created_at).toLocaleString("en-GB", { timeZone: "Asia/Singapore" }))} Singapore time</dd>
   ${latest.next_follow_up_date ? `<dt>Next follow-up</dt><dd>${esc(latest.next_follow_up_date)}</dd>` : ""}
@@ -151,58 +152,54 @@ export async function guidedOutcomePage(request: Request) {
     );
     const data = await outcomeReview(owner, id, correct);
     if (form) {
-      if (form.get("action") !== "record" || !/^\d{13}$/.test(form.get("expires") ?? ""))
-        return denied();
-      const reviewId = form.get("review_id") ?? "",
-        expires = Number(form.get("expires")),
-        binding = form.get("binding") ?? "";
+      const { reviewId, binding, expires } = verify(data.quote);
+      const [expectedSendId, expectedOutcomeId] = binding.split(":");
       if (
-        !/^[0-9a-f-]{36}$/.test(reviewId) ||
-        !Number.isSafeInteger(expires) ||
-        expires <= Date.now()
+        form.get("correction") !== String(!!correct) ||
+        form.get("previous_outcome") !== (correct ?? "") ||
+        (correct && correct !== expectedOutcomeId)
       )
         return denied();
-      const expectedBinding =
-        data.correctable && data.latest
-          ? data.latest.id
-          : `${data.send.id}:${data.latest?.id ?? "new"}`;
-      if (binding !== expectedBinding) return denied();
-      verify(proof(reviewId + "." + expires + "." + binding));
       const kind = form.get("kind") as QuotationOutcomeKind;
       const continues = kind === "no_response" || kind === "interested";
       const result = await recordQuotationOutcome(owner, id, {
         kind,
         summary: form.get("summary")?.trim() || undefined,
         nextFollowUpDate: continues ? form.get("next_follow_up_date") || undefined : undefined,
-        previousOutcomeId: form.get("previous_outcome") || undefined,
-        correction: form.get("correction") === "true",
-        expectedSendId: data.send.id,
-        expectedOutcomeId: data.latest?.id ?? "none",
+        previousOutcomeId: correct,
+        correction: !!correct,
+        expectedSendId,
+        expectedOutcomeId,
+        review: { digest: data.quote.reviewDigest, expires },
         idempotencyKey: reviewId,
       });
       if (result.status !== "recorded") return denied();
-      return receiptRedirect(request);
+      return showReceipt(request);
     }
+    if (correct && !data.correctable) return denied();
     const latest = data.latest;
+    const receipt = latest
+      ? `${outcomeReceipt(data)}${data.correctable ? "" : `<p><a href="?id=${esc(id)}&correct=${esc(latest.id)}">Correct this outcome</a></p>`}`
+      : "";
     const terminal =
       !!latest &&
       ["changes_requested", "client_indicated_acceptance", "declined"].includes(latest.kind);
     if (latest && !data.correctable && terminal) {
-      return reviewPage(
-        200,
-        "Client outcome recorded",
-        `${outcomeReceipt(data)}<p><a href="?id=${esc(id)}&correct=${esc(latest.id)}">Correct this outcome</a></p>`,
-        "Sales-reported",
-      );
+      return reviewPage(200, "Client outcome recorded", receipt, "Sales-reported");
     }
     const reviewId = randomUUID(),
       expires = Date.now() + 3600000,
-      binding = data.correctable && latest ? latest.id : `${data.send.id}:${latest?.id ?? "new"}`;
+      binding = `${data.send.id}:${latest?.id ?? "none"}`;
     return reviewPage(
       200,
-      data.correctable ? "Correct client outcome" : "Record client outcome",
-      `${reviewHeader(data.quote)}
-      <p><strong>Awaiting client response · Sent recorded by Sales.</strong> Record what the client communicated. Do not paste the client message, addresses or attachments.</p>
+      data.correctable
+        ? "Correct client outcome"
+        : latest
+          ? "Client outcome recorded"
+          : "Record client outcome",
+      `${receipt || reviewHeader(data.quote, data.quote.version)}
+      ${latest && !data.correctable ? "<h2>Record the next outcome</h2>" : ""}
+      <p><strong>${latest?.kind === "wrong_contact" ? "Contact needs review" : "Awaiting client response · Sent recorded by Sales."}</strong> Use a short factual note. Omit client messages, addresses and attachments.</p>
       <form method="post">
         <label>Client outcome<select name="kind">
           <option value="no_response">No response</option><option value="interested">Interested or considering</option>
@@ -212,7 +209,7 @@ export async function guidedOutcomePage(request: Request) {
         <label>Next follow-up, when required<input type="date" name="next_follow_up_date" min="${localDate()}" max="${esc(data.quote.validUntil)}" value="${esc(data.correctable && latest ? (latest.next_follow_up_date ?? data.defaultFollowUpDate) : data.defaultFollowUpDate)}"></label>
         <label>Short factual note, when required<textarea name="summary" maxlength="1000"></textarea></label>
         <button name="action" value="record">${data.correctable ? "Save correction" : "Record client outcome"}</button>
-        ${proofFields(proof(reviewId + "." + expires + "." + binding), reviewId, expires, binding)}
+        ${proofFields(proof(data.quote, reviewId, expires, binding), reviewId, expires, binding)}
         <input type="hidden" name="correction" value="${data.correctable ? "true" : "false"}">
         <input type="hidden" name="previous_outcome" value="${esc(data.correctable && latest ? latest.id : "")}">
       </form>`,

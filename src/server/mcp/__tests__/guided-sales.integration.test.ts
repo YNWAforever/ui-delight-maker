@@ -1613,11 +1613,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
       if (issued.status !== "issued") throw Error("Issue failed");
       const follow = await import("@/server/commands/guided-quotation-followthrough.server");
       const review = await follow.sendReview(owner, id);
+      const proof = { digest: review.quote.reviewDigest, expires };
       expect(review).toMatchObject({ status: "ready", existing: null, canCorrect: false });
       const sentAt = new Date().toISOString(),
         followUpDate = "2099-09-29";
       await expect(
         follow.recordManualSend(otherId, id, {
+          review: proof,
           channel: "email",
           reportedSentAt: sentAt,
           followUpDate,
@@ -1627,6 +1629,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ).rejects.toThrow();
       await expect(
         follow.recordManualSend(owner, id, {
+          review: proof,
           channel: "email",
           reportedSentAt: new Date(Date.parse(sentAt) - 86400000).toISOString(),
           followUpDate,
@@ -1635,17 +1638,33 @@ describe.runIf(hasDatabase)("guided sales", () => {
         }),
       ).rejects.toThrow();
       const input = {
+        review: proof,
         channel: "email" as const,
         reportedSentAt: sentAt,
         followUpDate,
         expectedSendId: "none" as const,
         idempotencyKey: randomUUID(),
       };
+      await expect(
+        follow.recordManualSend(owner, id, {
+          ...input,
+          review: { ...proof, expires: Date.now() - 1 },
+        }),
+      ).rejects.toThrow();
+      consent.mockResolvedValueOnce("b".repeat(64));
+      await expect(follow.recordManualSend(owner, id, input)).rejects.toThrow();
       const [recorded, repeat] = await Promise.all([
         follow.recordManualSend(owner, id, input),
         follow.recordManualSend(owner, id, input),
       ]);
       expect(recorded).toEqual(repeat);
+      expect(await follow.recordManualSend(owner, id, input)).toEqual(recorded);
+      await expect(
+        follow.recordManualSend(owner, id, { ...input, channel: "whatsapp" }),
+      ).rejects.toThrow();
+      await expect(
+        follow.recordManualSend(owner, id, { ...input, idempotencyKey: randomUUID() }),
+      ).rejects.toThrow();
       expect(recorded).toMatchObject({ status: "recorded", channel: "email", followUpDate });
       expect(
         (
@@ -1710,6 +1729,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ]);
       await expect(
         follow.recordQuotationOutcome(owner, id, {
+          review: proof,
           kind: "no_response",
           nextFollowUpDate: "2099-09-30",
           expectedSendId: correction.sendId,
@@ -1721,19 +1741,31 @@ describe.runIf(hasDatabase)("guided sales", () => {
         correction.followUpTaskId,
         owner,
       ]);
-      const noResponse = await follow.recordQuotationOutcome(owner, id, {
-        kind: "no_response",
+      const responseInput = {
+        review: proof,
+        kind: "no_response" as const,
         nextFollowUpDate: "2099-09-30",
         expectedSendId: correction.sendId,
-        expectedOutcomeId: "none",
+        expectedOutcomeId: "none" as const,
         idempotencyKey: randomUUID(),
-      });
+      };
+      consent.mockResolvedValueOnce("b".repeat(64));
+      await expect(follow.recordQuotationOutcome(owner, id, responseInput)).rejects.toThrow();
+      const noResponse = await follow.recordQuotationOutcome(owner, id, responseInput);
+      expect(await follow.recordQuotationOutcome(owner, id, responseInput)).toEqual(noResponse);
+      await expect(
+        follow.recordQuotationOutcome(owner, id, {
+          ...responseInput,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toThrow();
       expect(noResponse).toMatchObject({
         kind: "no_response",
         nextFollowUpDate: "2099-09-30",
         followUpTaskId: correction.followUpTaskId,
       });
       const interested = await follow.recordQuotationOutcome(owner, id, {
+        review: proof,
         kind: "interested",
         nextFollowUpDate: "2099-10-01",
         expectedSendId: correction.sendId,
@@ -1742,6 +1774,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       });
       expect(interested.followUpTaskId).toBe(noResponse.followUpTaskId);
       const changed = await follow.recordQuotationOutcome(owner, id, {
+        review: proof,
         kind: "changes_requested",
         summary: "Client requested a shorter schedule.",
         previousOutcomeId: interested.outcomeId,
@@ -1756,6 +1789,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         changedBrief.items.find((item: { label: string }) => item.label === f.q.number),
       ).toMatchObject({ reason: "Client requested changes", client_outcome: "changes_requested" });
       const correctedAgain = await follow.recordQuotationOutcome(owner, id, {
+        review: proof,
         kind: "declined",
         summary: "Client later confirmed they will not proceed.",
         previousOutcomeId: changed.outcomeId,
