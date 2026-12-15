@@ -4,6 +4,7 @@ import type { Capability } from "@/lib/admin/types";
 const access: Readonly<Record<string, Capability>> = {
   campaign: "campaigns.view",
   quote: "quotes.view",
+  job_sheet: "job_sheets.view",
   client: "accounts.view",
   task: "tasks.view",
   lead: "leads.view",

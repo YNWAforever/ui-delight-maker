@@ -15,7 +15,7 @@ import { handoffPlan, ownedQuotes } from "./handoff.server";
 
 function authorize(
   ctx: RequestAuthorization,
-  kind: AssistantType | "briefing" | "client360" | "callback",
+  kind: AssistantType | "briefing" | "client360" | "callback" | "renewal",
 ) {
   if (!nativeCutover()) unavailable();
   guard(ctx, "agents.run");
@@ -36,6 +36,12 @@ function authorize(
     requireResolvedCapability(ctx, "leads.view", {});
     return;
   }
+  if (kind === "renewal") {
+    if (!salesEnabled()) unavailable();
+    for (const capability of ["engagements.view", "accounts.view", "quotes.view"] as const)
+      requireResolvedCapability(ctx, capability, {});
+    return;
+  }
   if (kind === "campaign") {
     if (!campaignPilotEnabled()) unavailable();
     for (const capability of ["campaigns.view", "contacts.view", "accounts.view"] as const)
@@ -48,7 +54,7 @@ function authorize(
 // Discovery and execution share the same current capabilities. Row decisions remain server-side.
 export function canUseWorkforce(
   ctx: RequestAuthorization,
-  kind: AssistantType | "briefing" | "client360" | "callback",
+  kind: AssistantType | "briefing" | "client360" | "callback" | "renewal",
 ) {
   try {
     authorize(ctx, kind);
