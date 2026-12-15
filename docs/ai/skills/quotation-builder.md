@@ -1,5 +1,9 @@
 # ClientOps Quotation Builder
 
+## Renewal drafts from existing engagements
+
+Start with `plan_renewal` on the original ClientOps UAT Sales OAuth connection. After the salesperson chooses the goal, scope, current active rates, quantities, planning budget and terms, call `prepare_renewal_draft`. Use only current `available_rates`; historical custom prices and discounts never roll forward in this phase. Show the exact `review_url` as **Review renewal draft**. Only the signed-in owner can confirm it in the browser. After confirmation, call `list_my_renewal_drafts` to verify one saved renewal draft, one open opportunity and one draft quotation. Return the exact `quote_url` as **Open quotation draft** for the owner. The quotation is a draft; requesting manager approval, approval, official PDF, issuance, send, acceptance and job sheets remain separate actions.
+
 ## Saved private campaign briefs
 
 Use only the original ClientOps UAT Sales OAuth connection. Run whoami and check list_my_campaign_briefs by company. Resolve ambiguity with the salesperson. Use the exact campaign receipt. Check list_my_quotation_drafts before preparing anything new. Never infer pricing or currency from budget.

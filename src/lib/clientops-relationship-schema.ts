@@ -60,6 +60,7 @@ export const CLIENTOPS_MIGRATION_PATHS = [
   "neon/migrations/053_guided_quotation_pdfs.sql",
   "neon/migrations/054_guided_quotation_issuance.sql",
   "neon/migrations/055_guided_quotation_followthrough.sql",
+  "neon/migrations/056_renewal_drafts.sql",
 ] as const;
 
 export const CLIENTOPS_REQUIRED_TABLES = [

@@ -1,6 +1,7 @@
 import { registerCampaignOps, isCampaignOpsTool } from "./campaign-operations.server";
 import { registerOutcomes, isOutcomeTool } from "./callback-outcomes.server";
 import { registerQuotationTools, isQuotationTool } from "./quotation-drafts.server";
+import { registerRenewalDraftTools, isRenewalDraftTool } from "./renewal-drafts.server";
 import { registerBriefTools, isBriefTool } from "./campaign-brief.server";
 import { registerLeadTools, isLeadTool } from "./lead-drafts.server";
 import { browserSaveKey } from "./callback-browser-mode.server";
@@ -325,6 +326,7 @@ export function createMcpServer(
   registerLeadTools(server, context);
   registerBriefTools(server, context);
   registerQuotationTools(server, context);
+  registerRenewalDraftTools(server, context);
   registerCampaignOps(server, context);
   registerOutcomes(server, context);
   return server;
@@ -672,6 +674,7 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
     (isOutcomeTool(params.name) ||
       isCampaignOpsTool(params.name) ||
       isQuotationTool(params.name) ||
+      isRenewalDraftTool(params.name) ||
       isBriefTool(params.name) ||
       isLeadTool(params.name) ||
       (card && (params.name === openCard || params.name === useCard)) ||

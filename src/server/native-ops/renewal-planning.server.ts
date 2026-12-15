@@ -7,6 +7,7 @@ import {
   renewalPlaySuggestions,
   renewalWindow,
   type RenewalBaselineLine,
+  type RenewalPlanInput,
   type RenewalRate,
 } from "@/lib/renewal-planning";
 import { localDay } from "@/lib/sales-briefing";
@@ -368,243 +369,254 @@ export async function planRenewal(
     requireResolvedCapability(ctx, capability, {});
   return transaction(async (db) => {
     await db.query("set transaction isolation level repeatable read, read only");
-    const profile = await queryOne<{ timezone: string | null }>(
-      "select timezone from profiles where id=$1 and role='sales' and status='active'",
-      [ctx.actor.profileId],
-      db,
-    );
-    if (!profile) throw new AdminError("FORBIDDEN", "Renewal preview unavailable");
-    const zone = profile.timezone || "Asia/Singapore";
-    const today = localDay(now, zone);
-    const all = await candidateRows(ctx, db);
-    const common = {
-      agent: "Sasha Renewal Planner",
-      read_only: true as const,
-      saved: false as const,
-      as_of: now.toISOString(),
-      local_date: today,
-      timezone: zone,
-      counts_as_forecast: false as const,
-    };
-    if (!input.engagement_id)
-      return {
-        ...common,
-        status: all.length ? ("choices" as const) : ("no_candidates" as const),
-        choices: all.map((row) => {
-          const view = engagementFacts(row, today);
-          return {
-            engagement_id: row.id,
-            client_id: row.client_id,
-            label: row.client_name + " · " + row.product_name,
-            engagement_status: row.status,
-            renewal_date: row.renewal_date,
-            renewal_window: view.window.code,
-            recorded_renewal_risk: row.renewal_risk,
-            detail:
-              (row.status === "paused" ? "Paused · confirm · " : "") +
-              view.window.label +
-              " · recorded " +
-              row.renewal_risk +
-              " risk",
-          };
-        }),
-      };
-    const selected = all.find((row) => row.id === input.engagement_id);
-    if (!selected)
-      return {
-        ...common,
-        status: "unavailable",
-        next_action:
-          "Check the reference and your current ownership. Do not infer a missing engagement.",
-      };
-    const engagement = engagementFacts(selected, today);
-    const baselineResult = await acceptedBaseline(ctx, db, selected, input.baseline_quote_id);
-    let baseline: Record<string, unknown> = {
-      status: "unavailable",
-      reason: "No unambiguous accepted quotation is available.",
-    };
-    let baselineForEstimate: {
-      total: number;
-      currency: string;
-      lines: RenewalBaselineLine[];
-    } | null = null;
-    if (baselineResult.status === "verified") {
-      const row = baselineResult.row;
-      const lines = baselineLines(row);
-      baselineForEstimate = {
-        total: Number(row.total_value),
-        currency: row.currency,
-        lines,
-      };
-      let jobReference: string | null = null;
-      const job = await queryOne<{
-        id: string;
-        job_number: string | null;
-        number: string;
-        sales_owner: string | null;
-      }>(
-        `select id,job_number,number,sales_owner from job_sheets
-         where quote_id=$1 and accepted_quote_version_id=$2 and sales_owner=$3
-         limit 1`,
-        [row.id, row.accepted_version_id, ctx.actor.profileId],
-        db,
-      );
-      if (job && permitted(ctx, "job_sheet", job.id, job.sales_owner ?? ""))
-        jobReference = job.job_number ?? job.number;
-      baseline = {
-        status: "verified",
-        quote_id: row.id,
-        quote_number: row.number,
-        accepted_version: row.version_number,
-        accepted_at: row.accepted_at,
-        currency: row.currency,
-        total: Number(row.total_value),
-        job_reference: jobReference,
-        priced_deliverables: lines.map((line) => ({
-          service: line.service,
-          quantity: line.quantity,
-          previous_rate_identity_known: !!line.rate_id,
-        })),
-        basis: "verified_accepted_evidence",
-      };
-    } else baseline = baselineResult;
-    const campaigns = await campaignEvidence(ctx, db, selected);
-    let rates: RenewalRate[] = [];
-    let catalogueUnavailable = false;
-    try {
-      const catalog = await salesCatalog(ctx, db);
-      rates = catalog.rates.map((rate) => ({
-        id: rate.id,
-        service: rate.service,
-        unit_price: rate.unit_price == null ? null : Number(rate.unit_price),
-        currency: rate.currency,
-        active: true,
-      }));
-    } catch {
-      catalogueUnavailable = true;
-    }
-    const availableRates = rates.map((rate) => ({
-      rate_id: rate.id,
-      service: rate.service,
-      unit_price: rate.unit_price,
-      currency: rate.currency,
-      basis: "current_active_standard_rate" as const,
-    }));
-    const estimate = catalogueUnavailable
-      ? {
-          read_only: true as const,
-          estimate_only: true as const,
-          state: "unavailable" as const,
-          currency: null,
-          lines: [],
-          total: null,
-          baseline_total: baselineForEstimate?.total ?? null,
-          change: null,
-          percent_change: null,
-          planned_budget: input.planned_budget ?? null,
-          budget_variance: null,
-          budget_over: false,
-          blockers: ["current_catalogue_unavailable"],
-        }
-      : estimateRenewal({
-          goal: input.goal,
-          selections: input.rate_lines,
-          planned_budget: input.planned_budget,
-          baseline: baselineForEstimate,
-          rates,
-        });
-    const recordedCampaigns = campaigns.campaigns.filter(
-      (campaign) => campaign.evidence_status === "recorded",
-    );
-    const explicitInterest = recordedCampaigns.length
-      ? recordedCampaigns.reduce(
-          (sum, campaign) => sum + (campaign.counts.explicit_consultation_interest ?? 0),
-          0,
-        )
-      : null;
-    const attended = recordedCampaigns.length
-      ? recordedCampaigns.reduce(
-          (sum, campaign) => sum + (campaign.counts.confirmed_attended ?? 0),
-          0,
-        )
-      : null;
-    const possiblePlays = renewalPlaySuggestions({
-      recorded_risk: selected.renewal_risk,
-      stale_touch: engagement.stale,
-      paused: selected.status === "paused",
-      confirmed_attended: attended,
-      explicit_interest: explicitInterest,
-      baseline_available: baselineResult.status === "verified",
-      window: engagement.window.code,
-    });
-    const informationNeeded = [
-      ...(!selected.renewal_date ? ["Confirm the renewal date with the client."] : []),
-      ...(selected.status === "paused"
-        ? ["Confirm whether the paused engagement should be renewed."]
-        : []),
-      ...(baselineResult.status !== "verified"
-        ? ["Select or verify one accepted quotation baseline."]
-        : []),
-      ...(campaigns.status === "unavailable"
-        ? [campaigns.reason]
-        : campaigns.status === "no_linked_campaign_evidence"
-          ? ["No verified linked campaign report is available; delivery counts are unknown."]
-          : campaigns.status === "partial"
-            ? ["Some linked campaign reports are incomplete; their counts remain unknown."]
-            : []),
-      ...(catalogueUnavailable
-        ? ["Current catalogue rates are unavailable, so no estimate can be prepared."]
-        : []),
-      ...(estimate.state === "needs_selection"
-        ? ["Choose a goal or current active catalogue rates for an estimate."]
-        : []),
-      ...(estimate.blockers.includes("baseline_lines_unavailable")
-        ? ["The accepted baseline has no recorded priced lines; choose current catalogue rates."]
-        : []),
-      ...(estimate.blockers.some((item) => item.startsWith("needs_rate_selection"))
-        ? ["Select a current active rate for historical or custom lines before pricing."]
-        : []),
-    ];
+    return buildRenewalPlan(db, ctx, input, now);
+  });
+}
+
+export async function buildRenewalPlan(
+  db: Queryable,
+  ctx: RequestAuthorization,
+  input: RenewalPlanInput,
+  now = new Date(),
+): Promise<Record<string, unknown>> {
+  if (!renewalPlannerEnabled() || ctx.actor.role !== "sales" || ctx.actor.status !== "active")
+    throw new AdminError("FORBIDDEN", "Renewal preview unavailable");
+  const profile = await queryOne<{ timezone: string | null }>(
+    "select timezone from profiles where id=$1 and role='sales' and status='active'",
+    [ctx.actor.profileId],
+    db,
+  );
+  if (!profile) throw new AdminError("FORBIDDEN", "Renewal preview unavailable");
+  const zone = profile.timezone || "Asia/Singapore";
+  const today = localDay(now, zone);
+  const all = await candidateRows(ctx, db);
+  const common = {
+    agent: "Sasha Renewal Planner",
+    read_only: true as const,
+    saved: false as const,
+    as_of: now.toISOString(),
+    local_date: today,
+    timezone: zone,
+    counts_as_forecast: false as const,
+  };
+  if (!input.engagement_id)
     return {
       ...common,
-      status: "preview",
-      engagement: {
-        engagement_id: selected.id,
-        client_id: selected.client_id,
-        client_name: selected.client_name,
-        ...engagement.facts,
+      status: all.length ? ("choices" as const) : ("no_candidates" as const),
+      choices: all.map((row) => {
+        const view = engagementFacts(row, today);
+        return {
+          engagement_id: row.id,
+          client_id: row.client_id,
+          label: row.client_name + " · " + row.product_name,
+          engagement_status: row.status,
+          renewal_date: row.renewal_date,
+          renewal_window: view.window.code,
+          recorded_renewal_risk: row.renewal_risk,
+          detail:
+            (row.status === "paused" ? "Paused · confirm · " : "") +
+            view.window.label +
+            " · recorded " +
+            row.renewal_risk +
+            " risk",
+        };
+      }),
+    };
+  const selected = all.find((row) => row.id === input.engagement_id);
+  if (!selected)
+    return {
+      ...common,
+      status: "unavailable",
+      next_action:
+        "Check the reference and your current ownership. Do not infer a missing engagement.",
+    };
+  const engagement = engagementFacts(selected, today);
+  const baselineResult = await acceptedBaseline(ctx, db, selected, input.baseline_quote_id);
+  let baseline: Record<string, unknown> = {
+    status: "unavailable",
+    reason: "No unambiguous accepted quotation is available.",
+  };
+  let baselineForEstimate: {
+    total: number;
+    currency: string;
+    lines: RenewalBaselineLine[];
+  } | null = null;
+  if (baselineResult.status === "verified") {
+    const row = baselineResult.row;
+    const lines = baselineLines(row);
+    baselineForEstimate = {
+      total: Number(row.total_value),
+      currency: row.currency,
+      lines,
+    };
+    let jobReference: string | null = null;
+    const job = await queryOne<{
+      id: string;
+      job_number: string | null;
+      number: string;
+      sales_owner: string | null;
+    }>(
+      `select id,job_number,number,sales_owner from job_sheets
+         where quote_id=$1 and accepted_quote_version_id=$2 and sales_owner=$3
+         limit 1`,
+      [row.id, row.accepted_version_id, ctx.actor.profileId],
+      db,
+    );
+    if (job && permitted(ctx, "job_sheet", job.id, job.sales_owner ?? ""))
+      jobReference = job.job_number ?? job.number;
+    baseline = {
+      status: "verified",
+      quote_id: row.id,
+      quote_number: row.number,
+      accepted_version: row.version_number,
+      accepted_at: row.accepted_at,
+      currency: row.currency,
+      total: Number(row.total_value),
+      job_reference: jobReference,
+      priced_deliverables: lines.map((line) => ({
+        service: line.service,
+        quantity: line.quantity,
+        previous_rate_identity_known: !!line.rate_id,
+      })),
+      basis: "verified_accepted_evidence",
+    };
+  } else baseline = baselineResult;
+  const campaigns = await campaignEvidence(ctx, db, selected);
+  let rates: RenewalRate[] = [];
+  let catalogueUnavailable = false;
+  try {
+    const catalog = await salesCatalog(ctx, db);
+    rates = catalog.rates.map((rate) => ({
+      id: rate.id,
+      service: rate.service,
+      unit_price: rate.unit_price == null ? null : Number(rate.unit_price),
+      currency: rate.currency,
+      active: true,
+    }));
+  } catch {
+    catalogueUnavailable = true;
+  }
+  const availableRates = rates.map((rate) => ({
+    rate_id: rate.id,
+    service: rate.service,
+    unit_price: rate.unit_price,
+    currency: rate.currency,
+    basis: "current_active_standard_rate" as const,
+  }));
+  const estimate = catalogueUnavailable
+    ? {
+        read_only: true as const,
+        estimate_only: true as const,
+        state: "unavailable" as const,
+        currency: null,
+        lines: [],
+        total: null,
+        baseline_total: baselineForEstimate?.total ?? null,
+        change: null,
+        percent_change: null,
+        planned_budget: input.planned_budget ?? null,
+        budget_variance: null,
+        budget_over: false,
+        blockers: ["current_catalogue_unavailable"],
+      }
+    : estimateRenewal({
+        goal: input.goal,
+        selections: input.rate_lines,
+        planned_budget: input.planned_budget,
+        baseline: baselineForEstimate,
+        rates,
+      });
+  const recordedCampaigns = campaigns.campaigns.filter(
+    (campaign) => campaign.evidence_status === "recorded",
+  );
+  const explicitInterest = recordedCampaigns.length
+    ? recordedCampaigns.reduce(
+        (sum, campaign) => sum + (campaign.counts.explicit_consultation_interest ?? 0),
+        0,
+      )
+    : null;
+  const attended = recordedCampaigns.length
+    ? recordedCampaigns.reduce(
+        (sum, campaign) => sum + (campaign.counts.confirmed_attended ?? 0),
+        0,
+      )
+    : null;
+  const possiblePlays = renewalPlaySuggestions({
+    recorded_risk: selected.renewal_risk,
+    stale_touch: engagement.stale,
+    paused: selected.status === "paused",
+    confirmed_attended: attended,
+    explicit_interest: explicitInterest,
+    baseline_available: baselineResult.status === "verified",
+    window: engagement.window.code,
+  });
+  const informationNeeded = [
+    ...(!selected.renewal_date ? ["Confirm the renewal date with the client."] : []),
+    ...(selected.status === "paused"
+      ? ["Confirm whether the paused engagement should be renewed."]
+      : []),
+    ...(baselineResult.status !== "verified"
+      ? ["Select or verify one accepted quotation baseline."]
+      : []),
+    ...(campaigns.status === "unavailable"
+      ? [campaigns.reason]
+      : campaigns.status === "no_linked_campaign_evidence"
+        ? ["No verified linked campaign report is available; delivery counts are unknown."]
+        : campaigns.status === "partial"
+          ? ["Some linked campaign reports are incomplete; their counts remain unknown."]
+          : []),
+    ...(catalogueUnavailable
+      ? ["Current catalogue rates are unavailable, so no estimate can be prepared."]
+      : []),
+    ...(estimate.state === "needs_selection"
+      ? ["Choose a goal or current active catalogue rates for an estimate."]
+      : []),
+    ...(estimate.blockers.includes("baseline_lines_unavailable")
+      ? ["The accepted baseline has no recorded priced lines; choose current catalogue rates."]
+      : []),
+    ...(estimate.blockers.some((item) => item.startsWith("needs_rate_selection"))
+      ? ["Select a current active rate for historical or custom lines before pricing."]
+      : []),
+  ];
+  return {
+    ...common,
+    status: "preview",
+    engagement: {
+      engagement_id: selected.id,
+      client_id: selected.client_id,
+      client_name: selected.client_name,
+      ...engagement.facts,
+      basis: "recorded_fact",
+    },
+    renewal_planning: {
+      window: engagement.window,
+      stale_touch: engagement.stale,
+      pacing: selected.status === "paused" ? "needs_confirmation" : engagement.window.code,
+    },
+    baseline,
+    delivery_evidence: campaigns,
+    recorded_signals: [
+      {
+        code: "recorded_renewal_risk",
+        value: selected.renewal_risk,
+        health_score: selected.health_score,
         basis: "recorded_fact",
       },
-      renewal_planning: {
-        window: engagement.window,
-        stale_touch: engagement.stale,
-        pacing: selected.status === "paused" ? "needs_confirmation" : engagement.window.code,
-      },
-      baseline,
-      delivery_evidence: campaigns,
-      recorded_signals: [
-        {
-          code: "recorded_renewal_risk",
-          value: selected.renewal_risk,
-          health_score: selected.health_score,
-          basis: "recorded_fact",
-        },
-        ...(engagement.stale
-          ? [
-              {
-                code: "stale_touch",
-                last_touch_at: selected.last_touch_at,
-                basis: "derived_from_recorded_date" as const,
-              },
-            ]
-          : []),
-      ],
-      possible_plays: possiblePlays,
-      information_needed: [...new Set(informationNeeded)],
-      available_rates: availableRates,
-      estimate,
-      guidance:
-        "Recorded facts and aggregate observations are separate from suggestions. Nothing was saved. An estimate is not a quotation, forecast, discount or client intent.",
-    };
-  });
+      ...(engagement.stale
+        ? [
+            {
+              code: "stale_touch",
+              last_touch_at: selected.last_touch_at,
+              basis: "derived_from_recorded_date" as const,
+            },
+          ]
+        : []),
+    ],
+    possible_plays: possiblePlays,
+    information_needed: [...new Set(informationNeeded)],
+    available_rates: availableRates,
+    estimate,
+    guidance:
+      "Recorded facts and aggregate observations are separate from suggestions. Nothing was saved. An estimate is not a quotation, forecast, discount or client intent.",
+  };
 }
