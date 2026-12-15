@@ -89,6 +89,12 @@ export function addLocalDays(localDate: string, days: number) {
   return date.toISOString().slice(0, 10);
 }
 
+export function renewalExpiryMillis(value: Date | string) {
+  const millis = new Date(value).getTime();
+  if (!Number.isFinite(millis)) throw new Error("Invalid renewal review expiry");
+  return millis;
+}
+
 export function plannedBudgetVariance(total: number, plannedBudget: number) {
   const cents = Math.round(plannedBudget * 100) - Math.round(total * 100);
   return {

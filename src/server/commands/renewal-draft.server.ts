@@ -4,6 +4,7 @@ import {
   addLocalDays,
   plannedBudgetVariance,
   renewalDraftInput,
+  renewalExpiryMillis,
   renewalGoalLabel,
   type RenewalDraftInput,
   type RenewalGoal,
@@ -937,7 +938,7 @@ export async function reviewRenewalDraft(owner: string, id: string, action?: "sa
       baseline_quote_id: string | null;
       sealed: string | null;
       state: "pending" | "cancelled" | "superseded" | "saved";
-      expires_at: Date;
+      expires_at: Date | string;
     }>(
       `select id,engagement_id,baseline_quote_id,sealed,state,expires_at
        from sales_renewal_reviews
@@ -989,7 +990,7 @@ export async function reviewRenewalDraft(owner: string, id: string, action?: "sa
         saved: false,
         proposal: rebuilt,
         preview: proposalSummary(rebuilt),
-        expires_at: Number(review.expires_at),
+        expires_at: renewalExpiryMillis(review.expires_at),
       };
     if (action !== "save") return denied();
     const existingDeal = await openOpportunity(db, review.engagement_id);

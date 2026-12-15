@@ -3,6 +3,7 @@ import {
   addLocalDays,
   plannedBudgetVariance,
   renewalDraftInput,
+  renewalExpiryMillis,
   renewalGoalLabel,
 } from "@/lib/renewal-draft";
 
@@ -96,6 +97,13 @@ describe("Phase 5B renewal draft commercial helpers", () => {
     expect(addLocalDays("2026-12-16", 30)).toBe("2027-01-15");
     expect(addLocalDays("2028-02-28", 1)).toBe("2028-02-29");
     expect(() => addLocalDays("16/12/2026", 30)).toThrow();
+  });
+
+  it("accepts both database Date and normalized ISO expiry values", () => {
+    const iso = "2026-12-15T20:33:16.218Z";
+    expect(renewalExpiryMillis(iso)).toBe(Date.parse(iso));
+    expect(renewalExpiryMillis(new Date(iso))).toBe(Date.parse(iso));
+    expect(() => renewalExpiryMillis("not-a-date")).toThrow();
   });
 
   it("uses plain salesperson labels for each planning goal", () => {
