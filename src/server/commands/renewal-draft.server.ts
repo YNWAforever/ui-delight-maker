@@ -176,6 +176,7 @@ type Proposal = {
   dependencies: string;
   rights: string;
   payment_terms: string;
+  terms_and_conditions: string | null;
   valid_days: number;
   valid_until: string;
   business_unit: string;
@@ -312,7 +313,9 @@ async function baselineDetail(
        from job_sheets js where js.quote_id=q.id and js.accepted_quote_version_id=q.accepted_version_id
        and js.sales_owner=$2 order by js.updated_at desc,js.id limit 1
      ) j on true
-     where q.id=$1 and q.status='accepted' and q.created_by=$2 and q.client_id=$3`,
+     join clients c on c.id=q.client_id
+     where q.id=$1 and q.status='accepted' and q.created_by=$2 and q.client_id=$3
+       and (q.account_id is null or q.account_id=c.account_id)`,
     [quoteId, auth.actor.profileId, clientId],
     db,
   );
@@ -351,6 +354,7 @@ async function buildProposal(
   input: RenewalDraftInput,
   now: Date,
 ): Promise<Proposal> {
+  requireResolvedCapability(auth, "accounts.create", {});
   const source = await renewalSource(db, auth, input.engagement_id);
   if (!source.account_id)
     throw new ProposalBlocked(
@@ -381,18 +385,15 @@ async function buildProposal(
     preview.baseline.status === "verified" && preview.baseline.quote_id
       ? await baselineDetail(db, auth, preview.baseline.quote_id, source.client_id)
       : null;
-  if (preview.baseline.status === "verified" && !baseline)
+  if (
+    !baseline &&
+    (input.baseline_quote_id || source.quote_id || preview.baseline.status !== "unavailable")
+  )
     throw new ProposalBlocked(
       "source_unavailable",
-      "The accepted baseline changed. Prepare a fresh renewal draft.",
+      "Select one eligible accepted quotation from a fresh renewal preview.",
     );
   const catalog = await salesCatalog(auth, db);
-  const rates = catalog.rates.map((rate) => ({
-    id: rate.id,
-    service: rate.service,
-    unit_price: rate.unit_price == null ? null : Number(rate.unit_price),
-    currency: rate.currency,
-  }));
   const chosen =
     input.lines?.map((line) => ({
       rate_id: line.rate_id,
@@ -415,6 +416,17 @@ async function buildProposal(
     );
   if (new Set(chosen.map((line) => line.rate_id)).size !== chosen.length)
     throw new ProposalBlocked("rate_unavailable", "Select each active rate once.");
+  // Preserve the reviewed catalogue rows until the quote and receipt commit.
+  const selectedRates = await query<Rate>(
+    `select id,service,unit_price,currency from pricing_templates
+     where active and id=any($1::uuid[]) order by id for share`,
+    [chosen.map((line) => line.rate_id)],
+    db,
+  );
+  const rates = selectedRates.map((rate) => ({
+    ...rate,
+    unit_price: rate.unit_price == null ? null : Number(rate.unit_price),
+  }));
   const chosenRates = chosen.map((line) =>
     rates.find(
       (rate) =>
@@ -463,6 +475,14 @@ async function buildProposal(
       "template_unavailable",
       "No active quotation template is available for this renewal.",
     );
+  const terms = await queryOne<{ default_terms_and_conditions: string | null }>(
+    `select default_terms_and_conditions from quote_templates
+     where id=$1 and active and business_unit=$2 for share`,
+    [template.id, template.business_unit],
+    db,
+  );
+  if (!terms)
+    throw new ProposalBlocked("template_unavailable", "Review the current quotation template.");
   const scope = scopeSchema.parse({
     title: input.title,
     objective: input.objective,
@@ -553,6 +573,7 @@ async function buildProposal(
     scope,
     template_id: template.id,
     business_unit: template.business_unit,
+    terms_and_conditions: terms.default_terms_and_conditions,
     valid_until: validUntil,
     planned_budget: input.planned_budget,
   };
@@ -582,6 +603,7 @@ async function buildProposal(
     dependencies: input.dependencies,
     rights: input.rights,
     payment_terms: input.payment_terms,
+    terms_and_conditions: terms.default_terms_and_conditions,
     valid_days: input.valid_days,
     valid_until: validUntil,
     business_unit: template.business_unit,
@@ -674,6 +696,7 @@ type SavedRenewalRow = {
   quote_total: string;
   quote_currency: string;
   quote_valid_until: string | null;
+  needs_repricing: boolean;
   deal_name: string;
   deal_stage: string;
   deal_status: string;
@@ -690,7 +713,8 @@ const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagemen
  cl.company_name,p.name product_name,q.number quote_number,q.status quote_status,q.total_value::text quote_total,
  q.currency quote_currency,q.valid_until::text quote_valid_until,deal.name deal_name,deal.stage deal_stage,
  deal.status deal_status,deal.value::text deal_value,deal.currency deal_currency,deal.probability::int deal_probability,
- deal.expected_close_date::text deal_expected_close_date,sqr.digest review_digest
+ deal.expected_close_date::text deal_expected_close_date,sqr.digest review_digest,
+ sqr.brief_version<>b.version needs_repricing
  from sales_renewal_drafts d
  join sales_renewal_reviews r on r.id=d.review_id and r.owner_id=d.owner_id and r.engagement_id=d.engagement_id
  join clients cl on cl.id=d.client_id and cl.account_id=d.account_id and cl.account_owner=d.owner_id
@@ -700,8 +724,7 @@ const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagemen
  join quotes q on q.id=d.quote_id and q.sales_brief_id=d.brief_id and q.created_by=d.owner_id
    and q.client_id=d.client_id and q.account_id=d.account_id and q.deal_id=d.deal_id
  join sales_briefs b on b.id=d.brief_id and b.client_id=d.client_id and b.created_by=d.owner_id
- join sales_brief_versions sv on sv.brief_id=b.id and sv.version=b.version
- join sales_quote_reviews sqr on sqr.quote_id=q.id and sqr.brief_id=b.id and sqr.brief_version=b.version
+ join sales_quote_reviews sqr on sqr.quote_id=q.id and sqr.brief_id=b.id
  join deals deal on deal.id=d.deal_id and deal.quote_id=q.id and deal.owner=d.owner_id and deal.account_id=d.account_id
    and deal.renewal_engagement_id=d.engagement_id
  join command_receipts c on c.id=d.receipt_id and c.actor_id=d.owner_id and c.scope='sales.renewal.draft'
@@ -776,6 +799,7 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow) {
       quote_id: row.quote_id,
       number: row.quote_number,
       status: row.quote_status,
+      needs_repricing: row.needs_repricing,
       total: Number(row.quote_total),
       currency: row.quote_currency,
       valid_until: row.quote_valid_until,

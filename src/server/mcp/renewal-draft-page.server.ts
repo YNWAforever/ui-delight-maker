@@ -77,6 +77,7 @@ ${details([
   ["Dependencies", proposal.dependencies],
   ["Usage rights", proposal.rights],
   ["Payment terms", proposal.payment_terms],
+  ["Quotation terms", proposal.terms_and_conditions || "No additional terms"],
   ["Quotation validity", proposal.valid_until + " (" + proposal.valid_days + " days)"],
 ])}
 <h2>Current-catalogue offer · ${currency}</h2>
@@ -181,6 +182,7 @@ ${details([
   ["Manager reviewer", quotation.reviewer || "Assigned after review"],
   ["Approval status", quotation.approval_status],
 ])}
+${quotation.needs_repricing ? "<p>The brief has changed. Review pricing before requesting approval.</p>" : ""}
 <h2>Draft lines</h2>
 ${r.lines
   .map(

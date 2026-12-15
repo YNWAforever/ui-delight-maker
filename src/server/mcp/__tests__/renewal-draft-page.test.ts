@@ -2,13 +2,17 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renewalDraftPage } from "../renewal-draft-page.server";
 
 const f = vi.hoisted(() => ({
-  request: vi.fn(),
+  session: vi.fn(),
   review: vi.fn(),
   enabled: vi.fn(() => true),
 }));
 
-vi.mock("../renewal-draft-request.server", () => ({
-  renewalDraftRequest: f.request,
+vi.mock("@/lib/auth/neon-auth.server", () => ({
+  getNeonAuthSession: f.session,
+}));
+
+vi.mock("../lead-draft-access.server", () => ({
+  leadConfig: () => ({ origin, owner: "sales", key: "ab".repeat(32) }),
 }));
 
 vi.mock("@/server/commands/renewal-draft.server", () => ({
@@ -19,7 +23,7 @@ vi.mock("@/server/commands/renewal-draft.server", () => ({
 const origin = "https://clientops-uat-20260930.vercel.app";
 const id = "26c458fa-e454-4e14-a905-8c191b5c6195";
 const reviewUrl = origin + "/api/renewal-review?id=" + id;
-const csrf = "a".repeat(64);
+let csrf: string;
 const receipt = "5d481769-9aec-47ea-aaa3-34bfbfc85369";
 
 const proposal = {
@@ -39,6 +43,7 @@ const proposal = {
   dependencies: "CRM access",
   rights: "Internal client use",
   payment_terms: "Monthly in advance",
+  terms_and_conditions: "Subject to <review>.",
   valid_days: 30,
   valid_until: "2027-01-15",
   currency: "HKD",
@@ -126,23 +131,23 @@ const saved = {
   client_url: origin + "/clients/27f18c94-55cb-44a5-9752-224ffbdf3c87",
 };
 
-function request(form?: "save" | "cancel" | "other", csrfValue = csrf) {
-  const params = form ? new URLSearchParams({ action: form, csrf: csrfValue }) : undefined;
-  f.request.mockResolvedValue({
-    c: { origin },
-    id,
-    actor: "sales",
-    form: params,
-    proof: () => csrf,
-    verify: (token: string) => {
-      if (params?.get("csrf") !== token) throw new Error("csrf");
-    },
+function request(form?: "save" | "cancel" | "other", csrfValue = csrf, source = origin) {
+  if (!form) return new Request(reviewUrl);
+  return new Request(reviewUrl, {
+    method: "POST",
+    headers: { origin: source },
+    body: new URLSearchParams({ action: form, csrf: csrfValue }),
   });
-  return new Request(reviewUrl, { method: form ? "POST" : "GET" });
 }
 
-beforeEach(() => {
-  f.request.mockReset();
+const session = {
+  session: { id: "sales-session" },
+  user: { id: "sales" },
+  profile: { id: "sales", role: "sales", status: "active" },
+};
+
+beforeEach(async () => {
+  f.session.mockResolvedValue(session);
   f.review.mockReset();
   f.enabled.mockReturnValue(true);
   f.review.mockResolvedValue({
@@ -151,6 +156,11 @@ beforeEach(() => {
     proposal,
     expires_at: Date.now() + 3600000,
   });
+  const html = await (await renewalDraftPage(request())).text();
+  const token = html.match(/name="csrf" value="([a-f0-9]{64})"/);
+  if (!token) throw new Error("Missing renewal review proof");
+  csrf = token[1];
+  f.review.mockClear();
 });
 
 afterEach(() => {
@@ -162,6 +172,7 @@ it("renders the exact renewal draft privately and rejects edited or unknown acti
   const html = await response.text();
   expect(response.headers.get("cache-control")).toContain("no-store");
   expect(html).toContain("&lt;script&gt;");
+  expect(html).toContain("Subject to &lt;review&gt;.");
   expect(html).toContain("28,000.00");
   expect(html).toContain("Q5AUAT1216");
   expect(html).toContain("J5AUAT1216");
@@ -170,7 +181,28 @@ it("renders the exact renewal draft privately and rejects edited or unknown acti
   f.review.mockClear();
   expect((await renewalDraftPage(request("other"))).status).toBe(403);
   expect((await renewalDraftPage(request("save", "b".repeat(64)))).status).toBe(403);
+  expect((await renewalDraftPage(request("save", csrf, "https://other.invalid"))).status).toBe(403);
+  f.session.mockResolvedValueOnce({ ...session, session: { id: "different-session" } });
+  expect((await renewalDraftPage(request("save"))).status).toBe(403);
+  f.session.mockResolvedValueOnce({ ...session, user: { id: "another-user" } });
+  expect((await renewalDraftPage(request("save"))).status).toBe(403);
   expect(f.review).not.toHaveBeenCalled();
+});
+
+it("shows an exact overrun and flags a later brief edit on the original receipt", async () => {
+  f.review.mockResolvedValueOnce({
+    ...saved,
+    status: "saved",
+    saved: true,
+    planned_budget: 27999.99,
+    budget_variance: -0.01,
+    over_budget: true,
+    quotation: { ...saved.quotation, needs_repricing: true },
+  });
+  const html = await (await renewalDraftPage(request())).text();
+  expect(html).toContain(receipt);
+  expect(html).toContain("Over by HKD 0.01");
+  expect(html).toContain("Review pricing");
 });
 
 it("shows the stored receipt and quotation handoff after confirmation", async () => {

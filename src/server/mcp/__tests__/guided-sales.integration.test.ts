@@ -6567,6 +6567,48 @@ describe.runIf(hasDatabase)("guided sales", () => {
         await rpc(owner, "prepare_renewal_draft", { ...input, title: "BASELINE RETAINER" }),
       ).toMatchObject({ status: "blocked", saved: false, reason: "duplicate_title" });
 
+      const selected = {
+        ...input,
+        lines: [{ rate_id: rateId, quantity: 1, description: service }],
+      };
+      expect
+        .soft(
+          await rpc(owner, "prepare_renewal_draft", {
+            ...selected,
+            baseline_quote_id: randomUUID(),
+          }),
+        )
+        .toMatchObject({ status: "blocked", saved: false });
+      const otherAccount = randomUUID();
+      await db().query("insert into accounts(id,name,account_owner) values($1,$2,$3)", [
+        otherAccount,
+        "Moved renewal " + suffix,
+        ownerId,
+      ]);
+      await db().query("update clients set account_id=$1 where id=$2", [otherAccount, clientId]);
+      await db().query("update accounts set account_owner=$1 where id=$2", [otherId, accountId]);
+      const movedPlan = await rpc(owner, "plan_renewal", {
+        engagement_id: engagementId,
+        baseline_quote_id: baselineQuoteId,
+        goal: "renew",
+      });
+      expect.soft(movedPlan.baseline.status).toBe("unavailable");
+      expect.soft(await rpc(owner, "prepare_renewal_draft", selected)).toMatchObject({
+        status: "blocked",
+        saved: false,
+      });
+      await db().query("update accounts set account_owner=$1 where id=$2", [ownerId, accountId]);
+      await db().query("update clients set account_id=$1 where id=$2", [accountId, clientId]);
+      await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,reason,granted_by)
+         values ($1,'accounts.create','deny','Block opportunity creation',$2)`,
+        [ownerId, actorId],
+      );
+      expect
+        .soft(await rpc(owner, "prepare_renewal_draft", selected))
+        .toMatchObject({ error: true });
+      await db().query("delete from permission_overrides where profile_id=$1", [ownerId]);
+
       const expiring = await rpc(owner, "prepare_renewal_draft", input);
       await db().query(
         "update sales_renewal_reviews set expires_at=now()-interval '1 second' where id=$1",
@@ -6635,6 +6677,25 @@ describe.runIf(hasDatabase)("guided sales", () => {
         saved: false,
         proposal: { total: 28000, currency: "HKD", over_budget: false },
       });
+      if (preview.status !== "preview") throw Error("Expected renewal preview");
+      const templateId = preview.proposal.template_id;
+      const originalTemplate = await db().query(
+        "select default_terms_and_conditions from quote_templates where id=$1",
+        [templateId],
+      );
+      const setTerms = "update quote_templates set default_terms_and_conditions=$2 where id=$1";
+      await db().query(setTerms, [templateId, "Revised renewal terms " + suffix]);
+      try {
+        expect.soft(await renewal.reviewRenewalDraft(ownerId, prepared.review_id)).toMatchObject({
+          status: "stale",
+          saved: false,
+        });
+      } finally {
+        await db().query(setTerms, [
+          templateId,
+          originalTemplate.rows[0].default_terms_and_conditions,
+        ]);
+      }
       await db().query("update pricing_templates set unit_price=29000 where id=$1", [rateId]);
       expect(await renewal.reviewRenewalDraft(ownerId, prepared.review_id)).toEqual({
         status: "stale",
@@ -6663,8 +6724,17 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const failure = vi
         .spyOn(commands, "completeCommandReceipt")
         .mockImplementation(async (connection, id, result) => {
-          if (result && typeof result === "object" && "dealId" in result)
+          if (result && typeof result === "object" && "dealId" in result) {
+            // A second transaction must be unable to change the reviewed terms or price.
+            const editable = await db().query(
+              `select
+                 exists(select 1 from pricing_templates where id=$1 for update skip locked) rate,
+                 exists(select 1 from quote_templates where id=$2 for update skip locked) template`,
+              [rateId, templateId],
+            );
+            expect.soft(editable.rows[0]).toEqual({ rate: false, template: false });
             throw new Error("Renewal receipt write failed");
+          }
           return complete(connection, id, result);
         });
       try {
@@ -6827,6 +6897,53 @@ describe.runIf(hasDatabase)("guided sales", () => {
         tool: "list_my_renewal_drafts",
         status: "error",
       });
+      const revisedScope = await db().query(
+        `select v.scope-'customer_name' as scope from sales_brief_versions v
+         join quotes q on q.sales_brief_id=v.brief_id where q.id=$1 and v.version=1`,
+        [saved.quotation.quote_id],
+      );
+      await saveBrief(owner, {
+        briefId: linked.sales_brief_id,
+        version: 1,
+        scope: { ...revisedScope.rows[0].scope, timeline: "Updated schedule" },
+        receiptId: randomUUID(),
+      });
+      const reopened = await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" });
+      expect.soft(reopened.items[0]).toMatchObject({
+        receipt: saved.receipt,
+        quotation: { quote_id: saved.quotation.quote_id, needs_repricing: true },
+      });
+      await expect
+        .soft(renewal.reviewRenewalDraft(ownerId, prepared.review_id, "save"))
+        .resolves.toMatchObject({ saved: true, receipt: saved.receipt });
+
+      const secondEngagement = randomUUID();
+      await db().query(
+        `insert into engagements(id,client_id,product_id,owner,billing_period,start_date,renewal_date,status)
+         values($1,$2,$3,$4,'monthly','2026-01-02','2027-01-11','active')`,
+        [secondEngagement, clientId, productId, ownerId],
+      );
+      const cents = await rpc(owner, "prepare_renewal_draft", {
+        ...selected,
+        engagement_id: secondEngagement,
+        title: title + " extra",
+        planned_budget: 27999.99,
+      });
+      const overrun = await renewal.reviewRenewalDraft(ownerId, cents.review_id, "save");
+      expect(overrun).toMatchObject({ saved: true, over_budget: true, budget_variance: -0.01 });
+      const stored = await db().query(
+        `select v.scope->>'budget' as budget,r.over_budget from sales_renewal_drafts d
+         join sales_quote_reviews r on r.quote_id=d.quote_id
+         join sales_brief_versions v on v.brief_id=r.brief_id and v.version=r.brief_version
+         where d.review_id=$1`,
+        [cents.review_id],
+      );
+      expect(stored.rows).toEqual([{ budget: "27999.99", over_budget: true }]);
+      expect(
+        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items,
+      ).toContainEqual(
+        expect.objectContaining({ engagement_id: secondEngagement, budget_variance: -0.01 }),
+      );
       await db().query(
         `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
          values ($1,'accounts.view','deny','client',$2,'Restrict renewal evidence',$3)`,

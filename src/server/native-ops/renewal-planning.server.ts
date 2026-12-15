@@ -90,52 +90,27 @@ async function acceptedBaseline(
   engagement: EngagementRow,
   selectedQuoteId?: string,
 ) {
-  if (selectedQuoteId) {
-    const selected = await queryOne<BaselineRow>(
-      `select q.id,q.number,q.currency,q.total_value::text,q.accepted_version_id,q.accepted_at::text,
-         v.version_number,v.snapshot,r.pricing
-       from quotes q join quote_versions v on v.id=q.accepted_version_id and v.quote_id=q.id and v.reason='accepted'
-       left join sales_quote_reviews r on r.quote_id=q.id
-       where q.id=$1 and q.status='accepted' and q.created_by=$2 and q.client_id=$3::uuid`,
-      [selectedQuoteId, ctx.actor.profileId, engagement.client_id],
-      db,
-    );
-    if (!selected || !permitted(ctx, "quote", selected.id, ctx.actor.profileId))
-      return {
-        status: "unavailable" as const,
-        reason:
-          "Selected baseline quotation is not an eligible accepted quote for this engagement.",
-      };
-    return { status: "verified" as const, row: selected };
-  }
-  if (engagement.quote_id) {
-    const recorded = await queryOne<BaselineRow>(
-      `select q.id,q.number,q.currency,q.total_value::text,q.accepted_version_id,q.accepted_at::text,
-         v.version_number,v.snapshot,r.pricing
-       from quotes q join quote_versions v on v.id=q.accepted_version_id and v.quote_id=q.id and v.reason='accepted'
-       left join sales_quote_reviews r on r.quote_id=q.id
-       where q.id=$1 and q.status='accepted' and q.created_by=$2 and q.client_id=$3::uuid`,
-      [engagement.quote_id, ctx.actor.profileId, engagement.client_id],
-      db,
-    );
-    return recorded && permitted(ctx, "quote", recorded.id, ctx.actor.profileId)
-      ? { status: "verified" as const, row: recorded }
-      : {
-          status: "unavailable" as const,
-          reason: "The engagement quotation is not an eligible accepted baseline.",
-        };
-  }
+  const requestedId = selectedQuoteId ?? engagement.quote_id;
   const matches = await query<BaselineRow>(
     `select q.id,q.number,q.currency,q.total_value::text,q.accepted_version_id,q.accepted_at::text,
        v.version_number,v.snapshot,r.pricing
      from quotes q join quote_versions v on v.id=q.accepted_version_id and v.quote_id=q.id and v.reason='accepted'
      left join sales_quote_reviews r on r.quote_id=q.id
-     where q.status='accepted' and q.created_by=$1 and q.client_id=$2`,
-    [ctx.actor.profileId, engagement.client_id],
+     where q.status='accepted' and q.created_by=$1 and q.client_id=$2
+       and (q.account_id is null or q.account_id=$3)
+       and ($4::uuid is null or q.id=$4)`,
+    [ctx.actor.profileId, engagement.client_id, engagement.account_id, requestedId],
     db,
   );
   const eligible = matches.filter((row) => permitted(ctx, "quote", row.id, ctx.actor.profileId));
   if (eligible.length === 1) return { status: "verified" as const, row: eligible[0] };
+  if (requestedId)
+    return {
+      status: "unavailable" as const,
+      reason: selectedQuoteId
+        ? "Selected baseline quotation is not an eligible accepted quote for this engagement."
+        : "The engagement quotation is not an eligible accepted baseline.",
+    };
   if (eligible.length > 1)
     return {
       status: "ambiguous" as const,
