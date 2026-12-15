@@ -1838,6 +1838,313 @@ describe.runIf(hasDatabase)("guided sales", () => {
     }
   }, 30000);
 
+  it("saves an atomic guided replacement, reuses its draft and blocks approval after original acceptance", async () => {
+    useNativeOAuth();
+    const { createHash } = await import("node:crypto");
+    const gate = await import("../lead-draft-access.server");
+    const consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
+    const env = {
+      CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
+      CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
+      CLIENTOPS_GUIDED_QUOTE_REVIEWER: managerId,
+      CLIENTOPS_GUIDED_QUOTE_PDFS: "true",
+      CLIENTOPS_GUIDED_QUOTE_ISSUANCE: "true",
+      CLIENTOPS_GUIDED_QUOTE_REVISIONS: "true",
+      CLIENTOPS_QUOTE_FOLLOWTHROUGH: "true",
+      CLIENTOPS_OFFICIAL_QUOTATIONS: "true",
+      CLIENTOPS_QUOTATION_DRAFTS: "true",
+      CLIENTOPS_DEAL_FOLLOW_UP: "true",
+      CLIENTOPS_LEAD_DRAFTS: "true",
+      CLIENTOPS_LEAD_DRAFT_CLIENT: createHash("sha256").update("grok-uat").digest("hex"),
+      CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+      CLIENTOPS_LEAD_DRAFT_OWNER: "",
+      NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+      CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+    };
+    const original = Object.keys(env).map((key) => [key, process.env[key]] as const);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    try {
+      const f = await pilotPendingQuote();
+      const owner = f.soloId,
+        id = f.q.id;
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", owner);
+      const decision = await decideGuidedQuote({
+        approvalId: f.approval.id,
+        actor: managerId,
+        decision: "approve",
+        notes: "Approved for revision testing",
+        expectedVersion: f.approval.row_version,
+        expectedDigest: f.digest,
+      });
+      const expires = Date.now() + 3600000;
+      const pdf = await guidedQuotationPdf(owner, id, { digest: f.digest, expires });
+      await db().query(
+        `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+         values($1,$2,$3,$4,$5,'Disposable revision grant')`,
+        [owner, id, decision.receiptId, pdf.receipt, actorId],
+      );
+      const { guidedQuotationIssue } =
+        await import("@/server/commands/guided-quotation-issue.server");
+      const ready = await guidedQuotationIssue(owner, id);
+      if (ready.status !== "ready") throw Error("Issue review unavailable");
+      const issued = await guidedQuotationIssue(owner, id, { digest: ready.digest, expires });
+      if (issued.status !== "issued") throw Error("Issue failed");
+      const follow = await import("@/server/commands/guided-quotation-followthrough.server");
+      const sent = await follow.recordManualSend(owner, id, {
+        channel: "email",
+        reportedSentAt: new Date().toISOString(),
+        followUpDate: "2099-09-29",
+        expectedSendId: "none",
+        review: { digest: issued.reviewDigest, expires },
+        idempotencyKey: randomUUID(),
+      });
+      const changed = await follow.recordQuotationOutcome(owner, id, {
+        kind: "changes_requested",
+        summary: "Client requested a shorter workshop and an added follow-up clinic.",
+        expectedSendId: sent.sendId,
+        expectedOutcomeId: "none",
+        review: { digest: issued.reviewDigest, expires },
+        idempotencyKey: randomUUID(),
+      });
+      const rev = await import("@/server/commands/guided-quotation-revision.server");
+      const initial = await rev.revisionState(owner, id);
+      if (initial.status !== "editable_new" || !initial.seed)
+        throw Error("Revision review missing");
+      expect(initial.original).toMatchObject({ quoteId: id, total: 900 });
+      expect(initial.reviewer?.id).toBe(managerId);
+      const newBrief = await rpc(f.solo, "get_daily_sales_briefing", { view: "deals" });
+      expect(
+        newBrief.items.find((item: { label: string }) => item.label === f.q.number),
+      ).toMatchObject({
+        reason: "Client requested changes",
+        revision_url: initial.revisionUrl,
+        client_outcome_receipt: changed.receiptId,
+      });
+      const closed = { ...initial.seed.scope };
+      closed.deliverables = [
+        ...closed.deliverables,
+        {
+          service: "Follow-up clinic",
+          description: "One online review",
+          quantity: 1,
+          rights: "30 days",
+          kind: "priced" as const,
+        },
+      ];
+      const draft = {
+        ...initial.seed,
+        scope: closed,
+        prices: [
+          ...initial.seed.prices,
+          { rateId: null, expectedRate: null, unitPrice: 500, discount: 0, reason: "Added clinic" },
+        ],
+        deliverableKeys: [...initial.seed.deliverableKeys, "new-clinic"],
+      };
+      const review = { expectedState: initial.binding, idempotencyKey: randomUUID() };
+      for (const [overrides, message] of [
+        [{ scope: { ...closed, budget: 2500 } }, /original confirmed budget/],
+        [
+          {
+            prices: [...draft.prices.slice(0, -1), { ...draft.prices.at(-1)!, reason: "" }],
+          },
+          /Explain each custom rate/,
+        ],
+        [
+          {
+            prices: [
+              ...draft.prices.slice(0, -1),
+              { ...draft.prices.at(-1)!, unitPrice: 2000, reason: "Large added scope" },
+            ],
+          },
+          /Acknowledge the budget overrun/,
+        ],
+      ] as [Partial<typeof draft>, RegExp][])
+        await expect(
+          rev.saveGuidedRevision(
+            owner,
+            id,
+            { ...draft, ...overrides },
+            { ...review, idempotencyKey: randomUUID() },
+          ),
+        ).rejects.toThrow(message);
+      expect(
+        (
+          await db().query("select count(*)::int n from quotes where sales_brief_id=$1", [
+            f.brief.id,
+          ])
+        ).rows[0].n,
+      ).toBe(1);
+      const saved = await rev.saveGuidedRevision(owner, id, draft, review);
+      expect(saved).toMatchObject({
+        status: "saved",
+        sourceQuoteId: id,
+        mode: "created",
+        scopeChanged: true,
+        total: 1400,
+      });
+      expect(saved.delta).toMatchObject({
+        baseline_total: 900,
+        proposed_total: 1400,
+        change: 500,
+        percent_change: 55.56,
+        over_budget: false,
+      });
+      expect(await rev.saveGuidedRevision(owner, id, draft, review)).toEqual(saved);
+      const replacementId = saved.quoteId;
+      expect(
+        (
+          await db().query(
+            `select q.parent_quote_id,q.status,r.replaces_id,r.brief_version,b.version current_version,
+             (select reviewer_id from sales_quote_reviewer_assignments a where a.quote_id=q.id and a.revoked_at is null) reviewer
+             from quotes q join sales_quote_reviews r on r.quote_id=q.id join sales_briefs b on b.id=q.sales_brief_id where q.id=$1`,
+            [replacementId],
+          )
+        ).rows[0],
+      ).toMatchObject({
+        parent_quote_id: id,
+        status: "revised",
+        replaces_id: id,
+        brief_version: 2,
+        current_version: 2,
+        reviewer: managerId,
+      });
+      const editState = await rev.revisionState(owner, id);
+      if (editState.status !== "editable_draft" || !editState.seed)
+        throw Error("Editable replacement missing");
+      expect(editState.replacement).toMatchObject({
+        quoteId: replacementId,
+        saveReceipt: editState.savedReceipt?.id ?? null,
+      });
+      const edited = {
+        ...draft,
+        scope: { ...draft.scope, timeline: "Three weeks" },
+        prices: [
+          ...draft.prices.slice(0, -1),
+          { ...draft.prices.at(-1)!, unitPrice: 600, reason: "Expanded clinic" },
+        ],
+      };
+      const editedResult = await rev.saveGuidedRevision(owner, id, edited, {
+        expectedState: editState.binding,
+        idempotencyKey: randomUUID(),
+      });
+      expect(editedResult).toMatchObject({ mode: "updated", quoteId: replacementId, total: 1500 });
+      expect(editedResult.delta).toMatchObject({
+        baseline_total: 900,
+        proposed_total: 1500,
+        change: 600,
+      });
+      expect(
+        (
+          await db().query(
+            `select (select count(*)::int from quotes where sales_brief_id=$1) quotes,
+             (select count(*)::int from sales_brief_versions where brief_id=$1) versions,
+             (select count(*)::int from job_sheets where quote_id=$2) jobs`,
+            [f.brief.id, id],
+          )
+        ).rows[0],
+      ).toEqual({ quotes: 2, versions: 3, jobs: 0 });
+      // The price-only edit updates the same replacement row. The earlier timeline edit created the third brief version.
+      const readyState = await rev.revisionState(owner, id);
+      if (readyState.status !== "editable_draft" || !readyState.seed)
+        throw Error("Saved replacement missing");
+      const draftBrief = await rpc(f.solo, "get_daily_sales_briefing", { view: "deals" });
+      expect(
+        draftBrief.items.find((item: { label: string }) => item.label === saved.number),
+      ).toMatchObject({
+        reason: "Replacement draft saved by Sales",
+        replacement_reference: saved.number,
+        replacement_status: "draft",
+        revision_receipt: readyState.savedReceipt?.id,
+        revision_url: readyState.revisionUrl,
+        revision_delta: {
+          currency: "HKD",
+          baseline_total: 900,
+          proposed_total: 1500,
+          change: 600,
+        },
+      });
+      const draftHandoff = await rpc(f.solo, "check_job_sheet_status", {
+        quote_number: f.q.number,
+      });
+      expect(draftHandoff).toMatchObject({
+        status: "Replacement draft saved by Sales",
+        replacement_reference: saved.number,
+        revision_receipt: readyState.savedReceipt?.id,
+        revision_delta: { baseline_total: 900, proposed_total: 1500, change: 600 },
+      });
+      const draftClient = await rpc(f.solo, "get_client_360", { quote_number: f.q.number });
+      expect(JSON.stringify(draftClient.quotes)).toContain("saved as replacement draft");
+      const requestReview = { expectedState: readyState.binding, idempotencyKey: randomUUID() };
+      const requested = await rev.requestGuidedRevisionApproval(owner, id, requestReview);
+      expect(requested).toMatchObject({
+        status: "requested",
+        quoteId: replacementId,
+        approvalStatus: "pending",
+        reviewerId: managerId,
+        total: 1500,
+      });
+      expect(await rev.requestGuidedRevisionApproval(owner, id, requestReview)).toEqual(requested);
+      const pending = await rev.revisionState(owner, id);
+      expect(pending.status).toBe("pending_review");
+      expect(pending.canSave).toBe(false);
+      const pendingBrief = await rpc(f.solo, "get_daily_sales_briefing", { view: "deals" });
+      expect(
+        pendingBrief.items.find((item: { label: string }) => item.label === saved.number),
+      ).toMatchObject({
+        reason: "Pending review",
+        replacement_status: "pending_review",
+        approval_request_receipt: pending.requestReceipt?.id,
+        revision_delta: { baseline_total: 900, proposed_total: 1500, change: 600 },
+      });
+      await expect(
+        rev.saveGuidedRevision(owner, id, edited, {
+          expectedState: initial.binding,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toThrow();
+      await acceptQuoteCommand(accounting, {
+        id,
+        acceptanceEvidence: { reference: "UAT signed original" },
+      });
+      const blocked = await rev.revisionState(owner, id);
+      expect(blocked).toMatchObject({
+        status: "change_order_required",
+        canSave: false,
+        canRequestApproval: false,
+      });
+      const blockedBrief = await rpc(f.solo, "get_daily_sales_briefing", { view: "deals" });
+      expect(
+        blockedBrief.items.find(
+          (item: { reason: string }) => item.reason === "Change-order review required",
+        ),
+      ).toMatchObject({
+        replacement_reference: saved.number,
+        client_outcome_receipt: changed.receiptId,
+      });
+      const blockedHandoff = await rpc(f.solo, "check_job_sheet_status", {
+        quote_number: f.q.number,
+      });
+      expect(blockedHandoff.status).toBe("Change-order review required");
+      await expect(
+        rev.saveGuidedRevision(owner, id, edited, {
+          expectedState: pending.binding,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toThrow();
+      await expect(
+        rev.requestGuidedRevisionApproval(owner, id, {
+          expectedState: pending.binding,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toThrow();
+    } finally {
+      consent.mockRestore();
+      for (const [key, value] of original) vi.stubEnv(key, value);
+    }
+  }, 90000);
+
   it("persists currency on a guided edit and freezes the reviewed customer", async () => {
     const p = await proposal();
     const q = await saveSalesQuote(sales, p);

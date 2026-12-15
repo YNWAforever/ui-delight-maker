@@ -9,6 +9,10 @@ import {
   guidedManagerReviewUrl,
   guidedQuoteDecisionEnabled,
 } from "@/server/commands/guided-quote-decision.server";
+import {
+  loadRevisionState,
+  revisionEnabled,
+} from "@/server/commands/guided-quotation-revision.server";
 import { missingReviewerSql } from "./checks.server";
 import { can, permitted } from "./access.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
@@ -141,6 +145,21 @@ export const commercial: Reader = async (ctx, day, db) => {
     const pilotReview =
       q && guidedQuoteDecisionEnabled() ? await guidedManagerLinkReady(db, id, q.id, a.id) : null;
     if (pilotReview?.pilot) {
+      const revision = q && revisionEnabled() ? await loadRevisionState(db, id, q.id) : null;
+      if (revision?.status === "change_order_required") continue;
+      const rawDelta = revision?.savedReceipt?.result.delta as
+        | {
+            currency: string;
+            baseline_total: number;
+            proposed_total: number;
+            change: number;
+            percent_change: number | null;
+          }
+        | undefined;
+      const replacement = revision?.replacement as {
+        number?: string | null;
+        status?: string;
+      } | null;
       const ready = pilotReview.ready && a.status === "pending" && q!.status === "pending_approval";
       const deadline = Date.parse(a.created) + SLA_HOURS * 3600000;
       results.push({
@@ -163,6 +182,26 @@ export const commercial: Reader = async (ctx, day, db) => {
           : "Ask an administrator to check the reviewer assignment before a decision.",
         ...(dealFollowUp() ? { action_url: quoteLink(q!.id) } : {}),
         ...(ready ? { manager_url: guidedManagerReviewUrl(a.id) } : {}),
+        ...(revision?.status === "pending_review"
+          ? {
+              revision_url: revision.revisionUrl,
+              revision_receipt: revision.savedReceipt?.id,
+              approval_request_receipt: revision.requestReceipt?.id,
+              replacement_reference: replacement?.number ?? undefined,
+              replacement_status: "pending_review" as const,
+              ...(rawDelta
+                ? {
+                    revision_delta: {
+                      currency: rawDelta.currency,
+                      baseline_total: rawDelta.baseline_total,
+                      proposed_total: rawDelta.proposed_total,
+                      change: rawDelta.change,
+                      percent_change: rawDelta.percent_change,
+                    },
+                  }
+                : {}),
+            }
+          : {}),
       });
       continue;
     }

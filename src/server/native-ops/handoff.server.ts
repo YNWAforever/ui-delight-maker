@@ -16,6 +16,10 @@ import { permitted, canPreview } from "./access.server";
 import { issueStageSql, issuedLabel } from "@/server/commands/guided-issuance-status.server";
 import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
 import { visibleGuidedIssue } from "@/server/commands/guided-quotation-issue.server";
+import {
+  loadRevisionState,
+  revisionEnabled,
+} from "@/server/commands/guided-quotation-revision.server";
 
 type Candidate = {
   issue_stage: "issued" | "expired" | "reconcile" | null;
@@ -239,6 +243,97 @@ export async function handoffPlan(
     sheet: sheet?.number ?? null,
     ...extra,
   });
+  const revision =
+    q.guided && revisionEnabled() ? await loadRevisionState(db, ctx.actor.profileId, q.id) : null;
+  if (
+    revision &&
+    [
+      "editable_new",
+      "editable_draft",
+      "rejected",
+      "pending_review",
+      "approved_unissued",
+      "change_order_required",
+    ].includes(revision.status)
+  ) {
+    const replacement = revision.replacement as {
+      number?: string | null;
+      status?: string;
+    } | null;
+    const raw = revision.savedReceipt?.result.delta as
+      | {
+          currency: string;
+          baseline_total: number;
+          proposed_total: number;
+          change: number;
+          percent_change: number | null;
+        }
+      | undefined;
+    const extra: Partial<HandoffPlan> = {
+      revision_url: revision.revisionUrl,
+      revision_receipt: revision.savedReceipt?.id,
+      approval_request_receipt: revision.requestReceipt?.id,
+      replacement_reference: replacement?.number ?? undefined,
+      replacement_status:
+        revision.status === "editable_new" || revision.status === "change_order_required"
+          ? undefined
+          : revision.status === "editable_draft"
+            ? "draft"
+            : revision.status,
+      ...(raw
+        ? {
+            revision_delta: {
+              currency: raw.currency,
+              baseline_total: raw.baseline_total,
+              proposed_total: raw.proposed_total,
+              change: raw.change,
+              percent_change: raw.percent_change,
+            },
+          }
+        : {}),
+    };
+    if (revision.status === "editable_new")
+      return result(
+        "Client requested changes",
+        "Review the client's factual note and prepare a replacement through the signed revision workspace. The original remains eligible for acceptance while valid.",
+        undefined,
+        extra,
+      );
+    if (revision.status === "editable_draft")
+      return result(
+        "Replacement draft saved by Sales",
+        "Review the saved changes or request manager approval in your signed browser. This is not approved or issued, and the original remains eligible for acceptance while valid.",
+        undefined,
+        extra,
+      );
+    if (revision.status === "rejected")
+      return result(
+        "Changes requested",
+        "Review the manager’s feedback and prepare the next replacement in the signed revision workspace.",
+        undefined,
+        extra,
+      );
+    if (revision.status === "pending_review")
+      return result(
+        "Replacement awaiting manager review",
+        "Share the Manager review link with the assigned manager. The original remains eligible for acceptance while valid.",
+        undefined,
+        extra,
+      );
+    if (revision.status === "approved_unissued")
+      return result(
+        "Replacement approved internally",
+        "Prepare the official PDF and issue the approved replacement through the signed Sales browser. The original remains eligible for acceptance while valid.",
+        undefined,
+        extra,
+      );
+    return result(
+      "Change-order review required",
+      "The original was accepted or has a job sheet. Keep the accepted quotation and job intact and ask an authorized person to review the proposed change order.",
+      undefined,
+      extra,
+    );
+  }
   if (q.accepted_quote_id && q.accepted_quote_id !== q.id)
     return result(
       "Change order review",

@@ -48,6 +48,18 @@ export type Signal = {
   follow_up_due?: string;
   client_outcome?: string;
   client_outcome_receipt?: string;
+  revision_url?: string;
+  revision_receipt?: string;
+  replacement_reference?: string;
+  replacement_status?: "draft" | "pending_review" | "rejected" | "approved_unissued";
+  revision_delta?: {
+    currency: string;
+    baseline_total: number;
+    proposed_total: number;
+    change: number;
+    percent_change: number | null;
+  };
+  approval_request_receipt?: string;
   conversion_receipt?: string;
   decision_receipt?: string;
   reviewer_notes?: string;

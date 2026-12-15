@@ -171,12 +171,18 @@ export async function saveSalesQuote(
       }
     }
     await db.query("update quotes set sales_brief_id=$1 where id=$2", [input.briefId, quote.id]);
-    if (!edit && previous?.status === "rejected" && quoteReviewerPilotEnabled())
+    if (
+      !edit &&
+      previous &&
+      ["rejected", "sent", "viewed", "expired"].includes(previous.status) &&
+      quoteReviewerPilotEnabled()
+    )
       await db.query(
         `insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason)
-         select $1,$2,reviewer_id,'Inherited from rejected UAT quotation pilot'
+         select $1,$2,reviewer_id,'Inherited from prior UAT quotation pilot'
          from sales_quote_reviewer_assignments
-         where quote_id=$3 and owner_id=$2 and revoked_at is null`,
+         where quote_id=$3 and owner_id=$2 and revoked_at is null
+         order by assigned_at desc,id desc limit 1`,
         [quote.id, actor, previous.id],
       );
     await db.query(

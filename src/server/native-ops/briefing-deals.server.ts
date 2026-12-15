@@ -22,6 +22,10 @@ import {
   visibleGuidedIssue,
 } from "@/server/commands/guided-quotation-issue.server";
 import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
+import {
+  loadRevisionState,
+  revisionEnabled,
+} from "@/server/commands/guided-quotation-revision.server";
 import { issuedLabel } from "@/server/commands/guided-issuance-status.server";
 import { receiptFields } from "./issued-quotation.server";
 import type { Signal } from "@/lib/sales-briefing";
@@ -294,6 +298,15 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
   );
   const signals: Signal[] = [];
   for (const row of rows) {
+    if (revisionEnabled()) {
+      const revision = await loadRevisionState(db, ctx.actor.profileId, row.id);
+      if (
+        ["editable_new", "editable_draft", "rejected", "change_order_required"].includes(
+          revision.status,
+        )
+      )
+        continue;
+    }
     if (
       !visible(ctx, "human_approval", row.approval_id) ||
       !visible(ctx, "sales_brief", row.brief_id)
@@ -441,6 +454,128 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
             pdf_receipt: row.conversion_receipt!,
             conversion_receipt: row.conversion_receipt!,
           }
+        : {}),
+    });
+  }
+  return signals;
+};
+
+export const guidedRevisions: Reader = async (ctx, _day, db) => {
+  if (
+    !dealFollowUp() ||
+    !revisionEnabled() ||
+    !can(ctx, "quotes.view") ||
+    !can(ctx, "approvals.view")
+  )
+    return [];
+  const owned = await ownedQuotes(ctx, undefined, db);
+  const families = new Map<string, (typeof owned)[number]>();
+  for (const quote of owned)
+    if (quote.guided && quote.brief_id && !families.has(quote.brief_id))
+      families.set(quote.brief_id, quote);
+  const signals: Signal[] = [];
+  for (const [briefId, quote] of families) {
+    const state = await loadRevisionState(db, ctx.actor.profileId, quote.id);
+    if (
+      state.status !== "editable_new" &&
+      state.status !== "editable_draft" &&
+      state.status !== "rejected" &&
+      state.status !== "change_order_required"
+    )
+      continue;
+    const original = state.original;
+    if (!original) continue;
+    const replacement = state.replacement as {
+      number?: string | null;
+      quoteId?: string;
+      status?: string;
+    } | null;
+    const rawDelta = state.savedReceipt?.result.delta as
+      | {
+          currency: string;
+          baseline_total: number;
+          proposed_total: number;
+          change: number;
+          percent_change: number | null;
+        }
+      | undefined;
+    const revisionDelta = rawDelta
+      ? {
+          currency: rawDelta.currency,
+          baseline_total: rawDelta.baseline_total,
+          proposed_total: rawDelta.proposed_total,
+          change: rawDelta.change,
+          percent_change: rawDelta.percent_change,
+        }
+      : undefined;
+    const created =
+      state.savedReceipt?.createdAt ??
+      state.originalOutcome?.createdAt ??
+      new Date(0).toISOString();
+    const label =
+      state.status === "editable_new" || state.status === "change_order_required"
+        ? original.number
+        : replacement?.number;
+    if (state.status === "change_order_required") {
+      signals.push({
+        key: "quote:" + briefId + ":revision",
+        kind: "quote",
+        priority: 2,
+        created: stamp(created),
+        due: null,
+        group: "my_actions",
+        owner: "Authorized reviewer",
+        label:
+          label && /^Q[0-9]{5,16}(?:-[0-9a-z]{1,12})?$/i.test(label)
+            ? label
+            : displayRef(ctx, "Quote", replacement?.quoteId ?? quote.id),
+        reason: "Change-order review required",
+        next: "Keep the accepted quotation and job intact. Ask an authorized person to review the proposed change order.",
+        replacement_reference: replacement?.number ?? undefined,
+        client_outcome_receipt: state.originalOutcome?.receiptId,
+      });
+      continue;
+    }
+    const draft = state.status === "editable_draft" || state.status === "rejected";
+    signals.push({
+      key: "quote:" + briefId + ":revision",
+      kind: "quote",
+      priority: 2,
+      created: stamp(created),
+      due: null,
+      group: "my_actions",
+      owner: "You",
+      label:
+        label && /^Q[0-9]{5,16}(?:-[0-9a-z]{1,12})?$/i.test(label)
+          ? label
+          : displayRef(ctx, "Quote", quote.id),
+      reason:
+        state.status === "editable_new"
+          ? "Client requested changes"
+          : state.status === "editable_draft"
+            ? "Replacement draft saved by Sales"
+            : "Changes requested",
+      next:
+        state.status === "editable_new"
+          ? "Review the client's factual note and prepare a replacement through the signed revision workspace."
+          : state.status === "editable_draft"
+            ? "Review the saved changes or request manager approval in your signed browser."
+            : "Review the manager’s feedback and prepare the next replacement in the signed revision workspace.",
+      action_url: state.revisionUrl,
+      revision_url: state.revisionUrl,
+      client_outcome: "changes_requested",
+      client_outcome_receipt: state.originalOutcome?.receiptId,
+      ...(draft
+        ? {
+            revision_receipt: state.savedReceipt?.id,
+            replacement_reference: replacement?.number ?? undefined,
+            replacement_status:
+              state.status === "rejected" ? ("rejected" as const) : ("draft" as const),
+            revision_delta: revisionDelta,
+          }
+        : {}),
+      ...(state.status === "rejected"
+        ? { reviewer_notes: state.assignedReviewer?.notes ?? "" }
         : {}),
     });
   }
