@@ -12,7 +12,7 @@ import { handoffPlan, type ownedQuotes } from "./handoff.server";
 import { issuedLabel } from "@/server/commands/guided-issuance-status.server";
 import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
 import {
-  loadRevisionState,
+  optionalRevisionState,
   revisionEnabled,
 } from "@/server/commands/guided-quotation-revision.server";
 import { missingReviewerSql } from "./checks.server";
@@ -157,36 +157,38 @@ export async function clientFacts(
                         ? issuedLabel
                         : words(q.issue_stage ?? q.status);
     if (q.guided && revisionEnabled()) {
-      const revision = await loadRevisionState(db, actor, q.id);
-      const originalNumber = revision.original?.number ?? q.number ?? "original quotation";
-      const replacement = revision.replacement as {
-        quoteId?: string;
-        number?: string | null;
-      } | null;
-      const replacementNumber = replacement?.number ?? "linked replacement";
-      const isReplacement = replacement?.quoteId === q.id;
-      if (revision.status === "editable_new")
-        quoteStage = "Client requested changes · replacement not prepared";
-      else if (revision.status === "editable_draft")
-        quoteStage = isReplacement
-          ? `Replacement draft for ${originalNumber} · saved by Sales · not approved or issued`
-          : `Original issued · eligible for acceptance while valid · ${replacementNumber} saved as replacement draft`;
-      else if (revision.status === "rejected")
-        quoteStage = isReplacement
-          ? "Changes requested · replacement returned by assigned manager"
-          : `Original issued · eligible for acceptance while valid · ${replacementNumber} rejected by assigned manager`;
-      else if (revision.status === "pending_review")
-        quoteStage = isReplacement
-          ? "Replacement awaiting manager review · not approved or issued"
-          : `Original issued · eligible for acceptance while valid · ${replacementNumber} awaiting manager review`;
-      else if (revision.status === "approved_unissued")
-        quoteStage = isReplacement
-          ? "Replacement approved internally · not issued"
-          : `Original issued · eligible for acceptance while valid · ${replacementNumber} approved but unissued`;
-      else if (revision.status === "change_order_required")
-        quoteStage = isReplacement
-          ? "Proposed replacement · change-order review required · not issued"
-          : "Original accepted · proposed replacement requires change-order review and will not be issued";
+      const revision = await optionalRevisionState(db, actor, q.id);
+      if (revision) {
+        const originalNumber = revision.original?.number ?? q.number ?? "original quotation";
+        const replacement = revision.replacement as {
+          quoteId?: string;
+          number?: string | null;
+        } | null;
+        const replacementNumber = replacement?.number ?? "linked replacement";
+        const isReplacement = replacement?.quoteId === q.id;
+        if (revision.status === "editable_new")
+          quoteStage = "Client requested changes · replacement not prepared";
+        else if (revision.status === "editable_draft")
+          quoteStage = isReplacement
+            ? `Replacement draft for ${originalNumber} · saved by Sales · not approved or issued`
+            : `Original issued · eligible for acceptance while valid · ${replacementNumber} saved as replacement draft`;
+        else if (revision.status === "rejected")
+          quoteStage = isReplacement
+            ? "Changes requested · replacement returned by assigned manager"
+            : `Original issued · eligible for acceptance while valid · ${replacementNumber} rejected by assigned manager`;
+        else if (revision.status === "pending_review")
+          quoteStage = isReplacement
+            ? "Replacement awaiting manager review · not approved or issued"
+            : `Original issued · eligible for acceptance while valid · ${replacementNumber} awaiting manager review`;
+        else if (revision.status === "approved_unissued")
+          quoteStage = isReplacement
+            ? "Replacement approved internally · not issued"
+            : `Original issued · eligible for acceptance while valid · ${replacementNumber} approved but unissued`;
+        else if (revision.status === "change_order_required")
+          quoteStage = isReplacement
+            ? "Proposed replacement · change-order review required · not issued"
+            : "Original accepted · proposed replacement requires change-order review and will not be issued";
+      }
     }
     result.quotes.push(
       facts(number, q.updated_at, quoteStage + (blocked ? " · No eligible manager assigned" : "")),

@@ -23,7 +23,7 @@ import {
 } from "@/server/commands/guided-quotation-issue.server";
 import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
 import {
-  loadRevisionState,
+  optionalRevisionState,
   revisionEnabled,
 } from "@/server/commands/guided-quotation-revision.server";
 import { issuedLabel } from "@/server/commands/guided-issuance-status.server";
@@ -299,8 +299,9 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
   const signals: Signal[] = [];
   for (const row of rows) {
     if (revisionEnabled()) {
-      const revision = await loadRevisionState(db, ctx.actor.profileId, row.id);
+      const revision = await optionalRevisionState(db, ctx.actor.profileId, row.id);
       if (
+        revision &&
         ["editable_new", "editable_draft", "rejected", "change_order_required"].includes(
           revision.status,
         )
@@ -475,7 +476,8 @@ export const guidedRevisions: Reader = async (ctx, _day, db) => {
       families.set(quote.brief_id, quote);
   const signals: Signal[] = [];
   for (const [briefId, quote] of families) {
-    const state = await loadRevisionState(db, ctx.actor.profileId, quote.id);
+    const state = await optionalRevisionState(db, ctx.actor.profileId, quote.id);
+    if (!state) continue;
     if (
       state.status !== "editable_new" &&
       state.status !== "editable_draft" &&

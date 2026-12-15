@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { AdminError } from "@/lib/admin/errors";
 import {
   changedScopeLabels,
   revisionBasisIssues,
@@ -544,6 +545,17 @@ async function candidateState(
 export async function revisionState(owner: string, id: string) {
   if (!revisionEnabled()) return denied();
   return transaction((db) => loadRevisionState(db, owner, id));
+}
+
+/** Briefing sources skip unrelated or unissued quotations without making the whole source partial. */
+export async function optionalRevisionState(db: Queryable, owner: string, id: string) {
+  try {
+    return await loadRevisionState(db, owner, id);
+  } catch (error) {
+    if (error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code))
+      return null;
+    throw error;
+  }
 }
 
 export async function revisionCatalog(owner: string) {

@@ -1590,6 +1590,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const owner = f.soloId,
         id = f.q.id;
       vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", owner);
+      const pendingBrief = await rpc(f.solo, "get_daily_sales_briefing", { view: "deals" });
+      expect(pendingBrief.unavailable_sources).not.toContain("guidedRevisions");
+      expect(pendingBrief.unavailable_sources).not.toContain("commercial");
       const decision = await decideGuidedQuote({
         approvalId: f.approval.id,
         actor: managerId,
@@ -1598,6 +1601,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expectedVersion: f.approval.row_version,
         expectedDigest: f.digest,
       });
+      const approvedBrief = await rpc(f.solo, "get_daily_sales_briefing", { view: "deals" });
+      expect(approvedBrief.unavailable_sources).not.toContain("guidedRevisions");
+      expect(approvedBrief.unavailable_sources).not.toContain("commercial");
       const expires = Date.now() + 3600000;
       const saved = await guidedQuotationPdf(owner, id, { digest: f.digest, expires });
       await db().query(

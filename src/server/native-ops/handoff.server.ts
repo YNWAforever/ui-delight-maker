@@ -17,7 +17,7 @@ import { issueStageSql, issuedLabel } from "@/server/commands/guided-issuance-st
 import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
 import { visibleGuidedIssue } from "@/server/commands/guided-quotation-issue.server";
 import {
-  loadRevisionState,
+  optionalRevisionState,
   revisionEnabled,
 } from "@/server/commands/guided-quotation-revision.server";
 
@@ -244,7 +244,9 @@ export async function handoffPlan(
     ...extra,
   });
   const revision =
-    q.guided && revisionEnabled() ? await loadRevisionState(db, ctx.actor.profileId, q.id) : null;
+    q.guided && revisionEnabled()
+      ? await optionalRevisionState(db, ctx.actor.profileId, q.id)
+      : null;
   if (
     revision &&
     [

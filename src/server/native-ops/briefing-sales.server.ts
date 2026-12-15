@@ -10,7 +10,7 @@ import {
   guidedQuoteDecisionEnabled,
 } from "@/server/commands/guided-quote-decision.server";
 import {
-  loadRevisionState,
+  optionalRevisionState,
   revisionEnabled,
 } from "@/server/commands/guided-quotation-revision.server";
 import { missingReviewerSql } from "./checks.server";
@@ -145,7 +145,7 @@ export const commercial: Reader = async (ctx, day, db) => {
     const pilotReview =
       q && guidedQuoteDecisionEnabled() ? await guidedManagerLinkReady(db, id, q.id, a.id) : null;
     if (pilotReview?.pilot) {
-      const revision = q && revisionEnabled() ? await loadRevisionState(db, id, q.id) : null;
+      const revision = q && revisionEnabled() ? await optionalRevisionState(db, id, q.id) : null;
       if (revision?.status === "change_order_required") continue;
       const rawDelta = revision?.savedReceipt?.result.delta as
         | {
