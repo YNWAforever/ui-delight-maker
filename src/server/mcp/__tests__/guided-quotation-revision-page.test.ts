@@ -288,6 +288,17 @@ it("reviews a signed proposal without saving, then saves the confirmed values on
     expect.objectContaining({ scope: expect.objectContaining({ timeline: "Three weeks" }) }),
     { expectedState: binding, idempotencyKey: base.review_id },
   );
+  // The owner's second click may hit a page whose old binding is now stale.
+  // It still reaches the idempotent command and returns the original receipt.
+  mocks.state.mockResolvedValue({
+    ...state,
+    status: "editable_draft",
+    binding: "ab".repeat(32),
+    savedReceipt: { id: "original-save-receipt", result: {}, createdAt: "2026-12-15T13:27:12Z" },
+  });
+  expect((await post({ ...saveProof, ...fields(), action: "save" })).status).toBe(303);
+  expect(mocks.save).toHaveBeenCalledTimes(2);
+  expect(mocks.save.mock.calls[1]).toEqual(mocks.save.mock.calls[0]);
 });
 
 it("keeps request approval as a separate signed action and shows read-only states", async () => {

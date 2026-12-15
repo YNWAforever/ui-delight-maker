@@ -26,8 +26,7 @@ const denied = (
 ) =>
   reviewPage(403, "Quotation revision unavailable", `<p>${esc(message)}</p>`, "Quotation revision");
 
-async function readFormDraft(form: URLSearchParams, state: WorkspaceState): Promise<RevisionDraft> {
-  if (!state.seed) throw new OperationError("INVALID_STATE", "This quotation cannot be revised.");
+async function readFormDraft(form: URLSearchParams): Promise<RevisionDraft> {
   const text = (name: string, fallback = "") => form.get(name) ?? fallback;
   const numbers = new Set<number>();
   for (const key of form.keys()) {
@@ -404,7 +403,18 @@ export async function guidedRevisionPage(request: Request) {
     if (action !== "review" && action !== "save") throw new Error("action");
     verify(action, values);
     const state = await revisionState(owner, id);
-    if (!revisionAvailable(state) || !state.seed) return denied();
+    if (!revisionAvailable(state)) return denied();
+    const draft = await readFormDraft(form);
+    if (action === "save") {
+      // The command claims the idempotency key before checking the state digest,
+      // so a second click returns the original committed receipt.
+      await saveGuidedRevision(owner, id, draft, {
+        expectedState: binding,
+        idempotencyKey: reviewId,
+      });
+      return receiptRedirect(request);
+    }
+    if (!state.seed) return denied();
     if (state.binding !== binding)
       return reviewPage(
         409,
@@ -413,14 +423,6 @@ export async function guidedRevisionPage(request: Request) {
         "Quotation revision",
       );
     const catalog = await revisionCatalog(owner);
-    const draft = await readFormDraft(form, state);
-    if (action === "save") {
-      await saveGuidedRevision(owner, id, draft, {
-        expectedState: binding,
-        idempotencyKey: reviewId,
-      });
-      return receiptRedirect(request);
-    }
     const preview = await previewGuidedRevision(owner, id, draft);
     if (!revisionAvailable(preview) || !("preview" in preview)) return denied();
     return workspace(state, catalog, route, {
