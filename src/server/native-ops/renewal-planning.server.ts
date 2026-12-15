@@ -6,6 +6,7 @@ import {
   renewalPlanInput,
   renewalPlaySuggestions,
   renewalWindow,
+  type RenewalBaselineLine,
   type RenewalRate,
 } from "@/lib/renewal-planning";
 import { localDay } from "@/lib/sales-briefing";
@@ -94,15 +95,8 @@ async function acceptedBaseline(
          v.version_number,v.snapshot,r.pricing
        from quotes q join quote_versions v on v.id=q.accepted_version_id and v.quote_id=q.id and v.reason='accepted'
        left join sales_quote_reviews r on r.quote_id=q.id
-       where q.id=$1 and q.status='accepted' and q.created_by=$3
-         and (q.client_id=$2::uuid or ($5::uuid is not null and q.account_id=$5::uuid))`,
-      [
-        selectedQuoteId,
-        engagement.client_id,
-        ctx.actor.profileId,
-        engagement.quote_id,
-        engagement.account_id,
-      ],
+       where q.id=$1 and q.status='accepted' and q.created_by=$2 and q.client_id=$3::uuid`,
+      [selectedQuoteId, ctx.actor.profileId, engagement.client_id],
       db,
     );
     if (!selected || !permitted(ctx, "quote", selected.id, ctx.actor.profileId))
@@ -119,8 +113,8 @@ async function acceptedBaseline(
          v.version_number,v.snapshot,r.pricing
        from quotes q join quote_versions v on v.id=q.accepted_version_id and v.quote_id=q.id and v.reason='accepted'
        left join sales_quote_reviews r on r.quote_id=q.id
-       where q.id=$1 and q.status='accepted' and q.created_by=$2`,
-      [engagement.quote_id, ctx.actor.profileId],
+       where q.id=$1 and q.status='accepted' and q.created_by=$2 and q.client_id=$3::uuid`,
+      [engagement.quote_id, ctx.actor.profileId, engagement.client_id],
       db,
     );
     return recorded && permitted(ctx, "quote", recorded.id, ctx.actor.profileId)
@@ -157,15 +151,32 @@ async function acceptedBaseline(
   };
 }
 
+function baselineLineException(line: Record<string, unknown>) {
+  if (line.exception === true) return true;
+  const discount = Number(line.discount ?? 0);
+  if (Number.isFinite(discount) && discount !== 0) return true;
+  const standard = line.standard == null ? null : Number(line.standard);
+  const gross = line.gross == null ? null : Number(line.gross);
+  return (
+    standard != null &&
+    gross != null &&
+    Number.isFinite(standard) &&
+    Number.isFinite(gross) &&
+    Math.round(standard * 100) !== Math.round(gross * 100)
+  );
+}
+
 function baselineLines(row: BaselineRow) {
   const pricing = Array.isArray(row.pricing) ? row.pricing : [];
   if (pricing.length)
     return pricing.map((raw) => {
       const line = raw as Record<string, unknown>;
+      const rateId = line.rateId ?? line.rate_id;
       return {
         service: String(line.service ?? ""),
         quantity: Number(line.quantity ?? 0),
-        rate_id: line.rateId == null ? null : String(line.rateId),
+        rate_id: rateId == null ? null : String(rateId),
+        pricing_exception: baselineLineException(line),
       };
     });
   try {
@@ -175,6 +186,7 @@ function baselineLines(row: BaselineRow) {
         service: line.service,
         quantity: line.qty,
         rate_id: null,
+        pricing_exception: false,
       })) ?? []
     );
   } catch {
@@ -193,6 +205,20 @@ async function campaignEvidence(
       reason:
         "No verified account link is recorded, so related campaign evidence was not inferred.",
       campaigns: [],
+      totals: {
+        campaigns: 0,
+        recorded_campaigns: 0,
+        incomplete_campaigns: 0,
+        sessions: 0,
+        counts: {
+          registered: null,
+          confirmed_attended: null,
+          confirmed_no_show: null,
+          explicit_consultation_interest: null,
+          unresolved_participants: null,
+        },
+        basis: "aggregate_observation" as const,
+      },
     };
   const rows = await query<{
     id: string;
@@ -217,8 +243,8 @@ async function campaignEvidence(
        (select count(*)::int from campaign_report_issues i join campaign_sessions s on s.id=i.session_id
          where s.campaign_id=c.id and i.resolved_at is null) open_report_issues,
        (count(distinct p.member_id) filter(where p.registration='registered'))::int registered,
-       (count(distinct p.member_id) filter(where p.attendance='attended'))::int attended,
-       (count(distinct p.member_id) filter(where p.attendance='no_show'))::int no_show,
+       (count(distinct p.member_id) filter(where p.registration='registered' and p.attendance='attended' and not p.unresolved))::int attended,
+       (count(distinct p.member_id) filter(where p.registration='registered' and not p.unresolved and (p.attendance='no_show' or p.attendance='unknown')))::int no_show,
        (count(distinct p.member_id) filter(where p.consultation and p.registration<>'cancelled' and not p.unresolved))::int explicit_interest,
        (count(distinct p.member_id) filter(where p.unresolved))::int unresolved
      from campaigns c join campaign_members m on m.campaign_id=c.id and m.account_id=$2
@@ -229,41 +255,71 @@ async function campaignEvidence(
     db,
   );
   const visibleRows = rows.filter((row) => visible(ctx, "campaign", row.id));
-  const campaigns = visibleRows.map((row) => ({
-    campaign_id: row.id,
-    campaign_name: row.name,
-    campaign_type: row.type,
-    campaign_status: row.status,
-    starts_at: row.starts_at,
-    ends_at: row.ends_at,
-    source_updated_at: row.updated_at,
-    basis: "aggregate_observation" as const,
-    sessions: row.sessions,
-    counts: {
-      registered: row.registered,
-      confirmed_attended: row.attended,
-      confirmed_no_show: row.no_show,
-      explicit_consultation_interest: row.explicit_interest,
-      unresolved_participants: row.unresolved,
-    },
-    evidence_status:
+  const campaigns = visibleRows.map((row) => {
+    const evidenceStatus =
       row.unfinalized_sessions > 0 || row.open_report_issues > 0
         ? ("partial" as const)
         : row.sessions > 0
           ? ("recorded" as const)
-          : ("no_session_report" as const),
-    coverage: {
-      unfinalized_sessions: row.unfinalized_sessions,
-      open_report_issues: row.open_report_issues,
-    },
-  }));
+          : ("no_session_report" as const);
+    const complete = evidenceStatus === "recorded";
+    return {
+      campaign_id: row.id,
+      campaign_name: row.name,
+      campaign_type: row.type,
+      campaign_status: row.status,
+      starts_at: row.starts_at,
+      ends_at: row.ends_at,
+      source: "Linked ClientOps campaign report (aggregate only)",
+      source_updated_at: row.updated_at,
+      basis: "aggregate_observation" as const,
+      sessions: row.sessions,
+      counts: {
+        registered: complete ? row.registered : null,
+        confirmed_attended: complete ? row.attended : null,
+        confirmed_no_show: complete ? row.no_show : null,
+        explicit_consultation_interest: complete ? row.explicit_interest : null,
+        unresolved_participants: complete ? row.unresolved : null,
+      },
+      evidence_status: evidenceStatus,
+      coverage: {
+        unfinalized_sessions: row.unfinalized_sessions,
+        open_report_issues: row.open_report_issues,
+      },
+    };
+  });
+  const recordedCampaigns = campaigns.filter((campaign) => campaign.evidence_status === "recorded");
+  const allRecorded = campaigns.length > 0 && recordedCampaigns.length === campaigns.length;
+  const sumCount = (
+    key:
+      | "registered"
+      | "confirmed_attended"
+      | "confirmed_no_show"
+      | "explicit_consultation_interest"
+      | "unresolved_participants",
+  ) =>
+    allRecorded ? campaigns.reduce((sum, campaign) => sum + (campaign.counts[key] ?? 0), 0) : null;
   return {
     status: !campaigns.length
       ? ("no_linked_campaign_evidence" as const)
-      : campaigns.some((campaign) => campaign.evidence_status === "partial")
+      : campaigns.some((campaign) => campaign.evidence_status !== "recorded")
         ? ("partial" as const)
         : ("recorded" as const),
     campaigns,
+    totals: {
+      campaigns: campaigns.length,
+      recorded_campaigns: recordedCampaigns.length,
+      incomplete_campaigns: campaigns.length - recordedCampaigns.length,
+      sessions: campaigns.reduce((sum, campaign) => sum + campaign.sessions, 0),
+      counts: {
+        registered: sumCount("registered"),
+        confirmed_attended: sumCount("confirmed_attended"),
+        confirmed_no_show: sumCount("confirmed_no_show"),
+        explicit_consultation_interest: sumCount("explicit_consultation_interest"),
+        unresolved_participants: sumCount("unresolved_participants"),
+      },
+      basis: "aggregate_observation" as const,
+    },
   };
 }
 
@@ -284,7 +340,10 @@ function engagementFacts(row: EngagementRow, today: string) {
       start_date: row.start_date,
       renewal_date: row.renewal_date,
       renewal_window: window.code,
-      renewal_window_label: window.label,
+      renewal_window_label:
+        row.status === "paused" && window.code !== "unknown"
+          ? "Paused engagement · " + window.label.toLowerCase() + " · confirm renewal status"
+          : window.label,
       recorded_health_score: row.health_score,
       recorded_renewal_risk: row.renewal_risk,
       recorded_risk_reasoning: row.risk_reasoning,
@@ -341,7 +400,12 @@ export async function planRenewal(
             renewal_date: row.renewal_date,
             renewal_window: view.window.code,
             recorded_renewal_risk: row.renewal_risk,
-            detail: view.window.label + " · recorded " + row.renewal_risk + " risk",
+            detail:
+              (row.status === "paused" ? "Paused · confirm · " : "") +
+              view.window.label +
+              " · recorded " +
+              row.renewal_risk +
+              " risk",
           };
         }),
       };
@@ -362,7 +426,7 @@ export async function planRenewal(
     let baselineForEstimate: {
       total: number;
       currency: string;
-      lines: Array<{ service: string; quantity: number; rate_id: string | null }>;
+      lines: RenewalBaselineLine[];
     } | null = null;
     if (baselineResult.status === "verified") {
       const row = baselineResult.row;
@@ -373,12 +437,19 @@ export async function planRenewal(
         lines,
       };
       let jobReference: string | null = null;
-      const job = await queryOne<{ id: string; job_number: string | null; number: string }>(
-        "select id,job_number,number from job_sheets where quote_id=$1 limit 1",
-        [row.id],
+      const job = await queryOne<{
+        id: string;
+        job_number: string | null;
+        number: string;
+        sales_owner: string | null;
+      }>(
+        `select id,job_number,number,sales_owner from job_sheets
+         where quote_id=$1 and accepted_quote_version_id=$2 and sales_owner=$3
+         limit 1`,
+        [row.id, row.accepted_version_id, ctx.actor.profileId],
         db,
       );
-      if (job && permitted(ctx, "job_sheet", job.id, ctx.actor.profileId))
+      if (job && permitted(ctx, "job_sheet", job.id, job.sales_owner ?? ""))
         jobReference = job.job_number ?? job.number;
       baseline = {
         status: "verified",
@@ -412,6 +483,13 @@ export async function planRenewal(
     } catch {
       catalogueUnavailable = true;
     }
+    const availableRates = rates.map((rate) => ({
+      rate_id: rate.id,
+      service: rate.service,
+      unit_price: rate.unit_price,
+      currency: rate.currency,
+      basis: "current_active_standard_rate" as const,
+    }));
     const estimate = catalogueUnavailable
       ? {
           read_only: true as const,
@@ -435,20 +513,27 @@ export async function planRenewal(
           baseline: baselineForEstimate,
           rates,
         });
-    const explicitInterest = Math.max(
-      0,
-      ...campaigns.campaigns.map((campaign) => campaign.counts.explicit_consultation_interest),
+    const recordedCampaigns = campaigns.campaigns.filter(
+      (campaign) => campaign.evidence_status === "recorded",
     );
-    const attended = Math.max(
-      0,
-      ...campaigns.campaigns.map((campaign) => campaign.counts.confirmed_attended),
-    );
+    const explicitInterest = recordedCampaigns.length
+      ? recordedCampaigns.reduce(
+          (sum, campaign) => sum + (campaign.counts.explicit_consultation_interest ?? 0),
+          0,
+        )
+      : null;
+    const attended = recordedCampaigns.length
+      ? recordedCampaigns.reduce(
+          (sum, campaign) => sum + (campaign.counts.confirmed_attended ?? 0),
+          0,
+        )
+      : null;
     const possiblePlays = renewalPlaySuggestions({
       recorded_risk: selected.renewal_risk,
       stale_touch: engagement.stale,
       paused: selected.status === "paused",
-      confirmed_attended: campaigns.campaigns.length ? attended : null,
-      explicit_interest: campaigns.campaigns.length ? explicitInterest : null,
+      confirmed_attended: attended,
+      explicit_interest: explicitInterest,
       baseline_available: baselineResult.status === "verified",
       window: engagement.window.code,
     });
@@ -460,11 +545,21 @@ export async function planRenewal(
       ...(baselineResult.status !== "verified"
         ? ["Select or verify one accepted quotation baseline."]
         : []),
-      ...(campaigns.status !== "recorded"
-        ? ["Delivery evidence is absent or incomplete; treat counts as unknown or partial."]
+      ...(campaigns.status === "unavailable"
+        ? [campaigns.reason]
+        : campaigns.status === "no_linked_campaign_evidence"
+          ? ["No verified linked campaign report is available; delivery counts are unknown."]
+          : campaigns.status === "partial"
+            ? ["Some linked campaign reports are incomplete; their counts remain unknown."]
+            : []),
+      ...(catalogueUnavailable
+        ? ["Current catalogue rates are unavailable, so no estimate can be prepared."]
         : []),
       ...(estimate.state === "needs_selection"
         ? ["Choose a goal or current active catalogue rates for an estimate."]
+        : []),
+      ...(estimate.blockers.includes("baseline_lines_unavailable")
+        ? ["The accepted baseline has no recorded priced lines; choose current catalogue rates."]
         : []),
       ...(estimate.blockers.some((item) => item.startsWith("needs_rate_selection"))
         ? ["Select a current active rate for historical or custom lines before pricing."]
@@ -506,6 +601,7 @@ export async function planRenewal(
       ],
       possible_plays: possiblePlays,
       information_needed: [...new Set(informationNeeded)],
+      available_rates: availableRates,
       estimate,
       guidance:
         "Recorded facts and aggregate observations are separate from suggestions. Nothing was saved. An estimate is not a quotation, forecast, discount or client intent.",

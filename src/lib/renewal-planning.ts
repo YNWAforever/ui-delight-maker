@@ -121,6 +121,7 @@ export type RenewalBaselineLine = {
   service: string;
   quantity: number;
   rate_id: string | null;
+  pricing_exception?: boolean;
 };
 export type RenewalBaseline = {
   total: number;
@@ -141,6 +142,7 @@ export function estimateRenewal(input: {
     if (!input.baseline) blockers.push("baseline_unavailable");
     else {
       const mapped: RenewalSelection[] = [];
+      if (!input.baseline.lines.length) blockers.push("baseline_lines_unavailable");
       for (const line of input.baseline.lines) {
         if (!line.rate_id) {
           blockers.push("needs_rate_selection:" + line.service);
@@ -150,7 +152,11 @@ export function estimateRenewal(input: {
         if (
           !rate?.active ||
           rate.unit_price == null ||
-          rate.currency !== input.baseline!.currency
+          rate.currency !== input.baseline!.currency ||
+          rate.service.trim().toLowerCase() !== line.service.trim().toLowerCase() ||
+          line.pricing_exception ||
+          !Number.isInteger(line.quantity) ||
+          line.quantity <= 0
         ) {
           blockers.push("needs_rate_selection:" + line.service);
           continue;

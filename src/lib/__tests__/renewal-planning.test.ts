@@ -124,6 +124,59 @@ describe("Phase 5A current-catalogue estimate", () => {
     });
   });
 
+  it("blocks renew-similar when rate identity no longer matches service or historical price was exceptional", () => {
+    const serviceMismatch = {
+      ...baseline,
+      lines: [{ service: "Renamed workshop", quantity: 2, rate_id: "r1" }],
+    };
+    expect(estimateRenewal({ goal: "renew", baseline: serviceMismatch, rates })).toMatchObject({
+      state: "unavailable",
+      total: null,
+      blockers: ["needs_rate_selection:Renamed workshop"],
+    });
+    const historicalCustom = {
+      ...baseline,
+      lines: [
+        {
+          service: "Campaign management",
+          quantity: 2,
+          rate_id: "r1",
+          pricing_exception: true,
+        },
+      ],
+    };
+    expect(estimateRenewal({ goal: "renew", baseline: historicalCustom, rates })).toMatchObject({
+      state: "unavailable",
+      total: null,
+      blockers: ["needs_rate_selection:Campaign management"],
+    });
+  });
+
+  it("keeps an unavailable renew-similar baseline explicit when no priced lines or active rate remain", () => {
+    expect(
+      estimateRenewal({
+        goal: "renew",
+        baseline: { total: 1800, currency: "HKD", lines: [] },
+        rates,
+      }),
+    ).toMatchObject({
+      state: "unavailable",
+      total: null,
+      blockers: ["baseline_lines_unavailable"],
+    });
+    expect(
+      estimateRenewal({
+        goal: "renew",
+        baseline: { ...baseline, lines: [baseline.lines[0]] },
+        rates: rates.map((rate) => (rate.id === "r1" ? { ...rate, active: false } : rate)),
+      }),
+    ).toMatchObject({
+      state: "unavailable",
+      total: null,
+      blockers: ["needs_rate_selection:Campaign management"],
+    });
+  });
+
   it("prices only explicit active rate selections and compares baseline and budget", () => {
     expect(
       estimateRenewal({
