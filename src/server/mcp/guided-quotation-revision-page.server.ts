@@ -52,7 +52,8 @@ async function readFormDraft(form: URLSearchParams, state: WorkspaceState): Prom
     const kind = text(`d_${index}_kind`) as "priced" | "included" | "excluded";
     const unitRaw = text(`d_${index}_unit_price`).trim();
     const reason = text(`d_${index}_reason`).trim();
-    if (!key && !service && !description && !rights && !unitRaw && !reason) continue;
+    if (key.startsWith("new-") && !service && !description && !rights && !unitRaw && !reason)
+      continue;
     if (!key || !/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(key))
       throw new OperationError(
         "INVALID_INPUT",
