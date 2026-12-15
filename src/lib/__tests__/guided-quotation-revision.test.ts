@@ -147,4 +147,10 @@ describe("guided quotation revision delta", () => {
     expect(revisionDraftSchema.safeParse(draft).success).toBe(false);
     expect(revisionDraftSchema.safeParse({ ...draft, deliverableKeys: keys }).success).toBe(true);
   });
+  it("does not report an unchanged line when an older stored price omitted its rights field", () => {
+    const legacyLines = lines.map(({ rights: _rights, ...line }) => line);
+    const delta = revisionDelta(scope, legacyLines, keys, scope, lines, keys);
+    expect(delta).toMatchObject({ baseline_total: 2000, proposed_total: 2000, change: 0 });
+    expect(delta.lines).toEqual({ added: [], removed: [], changed: [] });
+  });
 });

@@ -67,12 +67,13 @@ export function tagRevisionLines(
     .filter(({ deliverable }) => deliverable.kind === "priced");
   return lines.slice(0, priced.length).map((raw, index) => {
     const line = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const deliverable = priced[index]?.deliverable;
     return {
       key: priced[index]?.key ?? "orig-" + index,
       service: String(line.service ?? ""),
       quantity: Number(line.quantity ?? 0),
       description: String(line.description ?? ""),
-      rights: String(line.rights ?? ""),
+      rights: String(line.rights ?? deliverable?.rights ?? ""),
       rateId: line.rateId == null ? null : String(line.rateId),
       standard: line.standard == null ? null : Number(line.standard),
       gross: Number(line.gross ?? 0),
