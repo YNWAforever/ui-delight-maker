@@ -95,6 +95,13 @@ export type GuidedApprovalReviewView = {
   };
 };
 
+export type GuidedApprovalReviewBinding = {
+  reviewId: string;
+  state: GuidedApprovalReviewView["state"];
+  digest: string;
+  reviewerId: string;
+};
+
 export type GuidedApprovalReviewResult =
   | { state: "review"; review: GuidedApprovalReviewView }
   | {
@@ -1249,6 +1256,30 @@ export async function readGuidedApprovalReview(
         });
       }
       return reviewView(db, review, access.auth);
+    });
+  } catch (error) {
+    if (isDenied(error)) return null;
+    throw error;
+  }
+}
+
+export async function readGuidedApprovalReviewBinding(
+  owner: string,
+  reviewId: string,
+): Promise<GuidedApprovalReviewBinding | null> {
+  try {
+    return await transaction(async (db) => {
+      await db.query("set transaction isolation level repeatable read, read only");
+      const access = await readOnlyAccess(owner, db);
+      if (!access) return null;
+      const review = await reviewById(db, owner, reviewId, false);
+      if (!review) return null;
+      return {
+        reviewId: review.id,
+        state: review.state === "pending" && review.expired ? "expired" : review.state,
+        digest: review.snapshot_digest,
+        reviewerId: review.reviewer_id,
+      };
     });
   } catch (error) {
     if (isDenied(error)) return null;

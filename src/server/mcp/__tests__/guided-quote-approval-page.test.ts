@@ -13,6 +13,7 @@ const f = vi.hoisted(() => ({
   session: vi.fn(),
   enabled: vi.fn(() => true),
   read: vi.fn(),
+  binding: vi.fn(),
   confirm: vi.fn(),
 }));
 
@@ -27,6 +28,7 @@ vi.mock("../lead-draft-access.server", () => ({
 vi.mock("@/server/commands/guided-quote-approval.server", () => ({
   guidedApprovalSubmissionEnabled: f.enabled,
   readGuidedApprovalReview: f.read,
+  readGuidedApprovalReviewBinding: f.binding,
   confirmGuidedApprovalReview: f.confirm,
 }));
 
@@ -37,6 +39,17 @@ const digest = "a".repeat(64);
 const sessionId = "sales-session";
 const csrfLabel = "guided-quote-approval-page-v1";
 let csrf: string;
+
+const singaporeTime = (value: string) =>
+  new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Singapore",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(Date.parse(value));
 
 const session = {
   session: { id: sessionId },
@@ -115,8 +128,14 @@ const confirmed: GuidedApprovalReviewView = {
   current: { quoteStatus: "pending_approval", approvalStatus: "pending" },
 };
 
-const csrfFrom = (html: string) =>
-  html.match(/name="csrf" value="([a-f0-9]{64})"/)?.[1] ?? "";
+const binding = {
+  reviewId: id,
+  state: "pending" as const,
+  digest,
+  reviewerId: "reviewer-id",
+};
+
+const csrfFrom = (html: string) => html.match(/name="csrf" value="([a-f0-9]{64})"/)?.[1] ?? "";
 
 const expectedProof = createHmac("sha256", Buffer.from("ab".repeat(32), "hex"))
   .update(
@@ -159,11 +178,13 @@ beforeEach(async () => {
   f.session.mockResolvedValue(session);
   f.enabled.mockReturnValue(true);
   f.read.mockResolvedValue(pending);
+  f.binding.mockResolvedValue(binding);
   f.confirm.mockResolvedValue({ state: "review", review: confirmed });
   const html = await (await guidedQuoteApprovalPage(new Request(route))).text();
   csrf = csrfFrom(html);
   if (!csrf) throw new Error("Missing guided approval form proof");
   f.read.mockClear();
+  f.binding.mockClear();
   f.confirm.mockClear();
 });
 
@@ -187,6 +208,8 @@ it("renders the private pending summary, pricing and internal reasons without co
   expect(html).toContain("brief v3");
   expect(html).toContain("UAT &lt;Manager&gt; &amp; Co");
   expect(html).toContain("2027-01-15");
+  expect(html).toContain(singaporeTime(pending.expiresAt));
+  expect(html).not.toContain(pending.expiresAt);
   expect(html).toContain("CRM &lt;Retainer&gt;");
   expect(html).toContain("Monthly &lt;support&gt; &amp; reporting");
   expect(html).toContain("10% discount");
@@ -198,6 +221,15 @@ it("renders the private pending summary, pricing and internal reasons without co
   expect(html).toContain("does not issue or send the quotation");
   expect(html).not.toContain("Maple <script>");
   expect(html).not.toContain("Internal <reason>");
+  expect(html).not.toContain("Proposed total");
+  expect(html).toContain("Technical audit details");
+  expect(html).toContain("Review link ID");
+  expect(html).toContain(id);
+  expect(html).not.toContain("reviewer-id");
+  expect(html).not.toContain(summary.quoteId);
+  expect(html.match(/Q202600009/g)).toHaveLength(1);
+  expect(html.match(/brief v3/g)).toHaveLength(1);
+  expect(html.match(/UAT &lt;Manager&gt; &amp; Co/g)).toHaveLength(1);
   expect(html.match(/>Submit for approval<\/button>/g)).toHaveLength(1);
   expect(html).toContain('name="action" value="submit"');
   expect(html).toContain(`name="csrf" value="${csrf}"`);
@@ -262,6 +294,18 @@ it("shows standard, fixed and discounted pricing with exact totals and reasons",
   expect(html).toContain("Retention &amp; support");
 });
 
+it("escapes special-character currency once", async () => {
+  f.read.mockResolvedValueOnce({
+    ...pending,
+    summary: { ...summary, currency: "HKD & <USD>" },
+  });
+  const html = await (await guidedQuoteApprovalPage(new Request(route))).text();
+  expect(html).toContain("Standard rate HKD &amp; &lt;USD&gt; 1,100.00");
+  expect(html).toContain("Total · HKD &amp; &lt;USD&gt; 1,980.00");
+  expect(html).toContain("HKD &amp; &lt;USD&gt; 2,000.00");
+  expect(html).not.toContain("&amp;amp;");
+});
+
 it("verifies the bound proof, redirects on confirmation and preserves the same receipt on replay", async () => {
   expect(csrf).toBe(expectedProof);
   const confirmedResponse = await guidedQuoteApprovalPage(
@@ -288,14 +332,30 @@ it("verifies the bound proof, redirects on confirmation and preserves the same r
   expect(receiptResponse.headers.get("cache-control")).toContain("no-store");
   expect(receiptResponse.headers.get("referrer-policy")).toBe("same-origin");
   expect(receiptResponse.headers.get("x-frame-options")).toBe("DENY");
-  expect(html).toContain("Sent for the assigned manager's approval");
+  expect(html).toContain("<h1>Sent for the assigned manager's approval</h1>");
+  expect(html.match(/Sent for the assigned manager's approval/g)).toHaveLength(2);
+  expect(html).not.toContain("<h2>Sent for the assigned manager's approval</h2>");
   expect(html).toContain(receipt.receiptId);
   expect(html).toContain(receipt.approvalId);
+  expect(html).toContain(receipt.reviewId);
+  expect(html).toContain("Approval request ID");
+  expect(html).toContain("Submission receipt ID");
+  expect(html).toContain("Quote number");
+  expect(html).toContain("Reviewer");
+  expect(html).toContain("Technical audit details");
+  expect(html).toContain("Review link ID");
   expect(html).toContain("UAT &lt;Manager&gt; &amp; Co");
-  expect(html).toContain(receipt.confirmedAt);
+  expect(html).toContain(singaporeTime(receipt.confirmedAt));
+  expect(html).toContain("Singapore time");
+  expect(html).not.toContain(receipt.confirmedAt);
   expect(html).toContain("Q202600009");
   expect(html).toContain("HKD 1,980.00");
   expect(html).toContain("Pending manager approval");
+  expect(html).not.toContain("pending_approval");
+  expect(html).not.toContain(receipt.digest);
+  expect(html).not.toContain(receipt.reviewerId);
+  expect(html).not.toContain(summary.quoteId);
+  expect(html).not.toContain("Submitted by");
   expect(html).not.toContain("UAT <Manager>");
   expect(html).not.toContain("Internal pricing reason");
   expect(html).not.toContain("Internal <reason>");
@@ -308,7 +368,7 @@ it("shows pending, approved and changes-requested current states without changin
     ["pending_approval", "pending", "Pending manager approval"],
     ["approved", "approved", "Approved"],
     ["rejected", "rejected", "Changes requested"],
-    ["issued", "approved", "Approved"],
+    ["issued", "approved", "Approved · quotation issued"],
   ] as const;
   for (const [quoteStatus, approvalStatus, label] of states) {
     f.read.mockResolvedValueOnce({
@@ -316,8 +376,8 @@ it("shows pending, approved and changes-requested current states without changin
       current: { quoteStatus, approvalStatus },
     });
     const html = await (await guidedQuoteApprovalPage(new Request(route))).text();
-    expect(html).toContain(label);
-    expect(html).toContain(quoteStatus);
+    expect(html).toContain(`<dt>Status</dt><dd>${label}</dd>`);
+    expect(html).not.toContain("pending_approval");
     expect(html).toContain(receipt.receiptId);
     expect(html).not.toContain("Internal pricing reason");
     expect(html).not.toContain("<form");
@@ -329,28 +389,31 @@ it.each([
   ["expired", "Approval request expired"],
   ["cancelled", "Approval request cancelled"],
   ["superseded", "Approval request superseded"],
-] as const)("shows a no-write message and blocks submission for a %s review", async (state, title) => {
-  f.read.mockResolvedValue({ ...pending, state });
-  const page = await guidedQuoteApprovalPage(new Request(route));
-  const html = await page.text();
-  expect(page.status).toBe(410);
-  expect(html).toContain(title);
-  expect(html).toContain("Nothing was submitted");
-  expect(html).not.toContain("Submit for approval");
-  expect(html).not.toContain("<form");
-  expect(html).not.toContain("Internal pricing reason");
-  expect(f.confirm).not.toHaveBeenCalled();
+] as const)(
+  "shows a no-write message and blocks submission for a %s review",
+  async (state, title) => {
+    f.read.mockResolvedValue({ ...pending, state });
+    const page = await guidedQuoteApprovalPage(new Request(route));
+    const html = await page.text();
+    expect(page.status).toBe(410);
+    expect(html).toContain(title);
+    expect(html).toContain("Nothing was submitted");
+    expect(html).not.toContain("Submit for approval");
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("Internal pricing reason");
+    expect(f.confirm).not.toHaveBeenCalled();
 
-  f.confirm.mockResolvedValueOnce({
-    state: "blocked",
-    reason: state === "expired" ? "review_expired" : "review_unavailable",
-    message: "Private blocked detail",
-  });
-  const blocked = await guidedQuoteApprovalPage(post());
-  expect(blocked.status).toBe(410);
-  expect(await blocked.text()).toContain("Nothing was submitted");
-  expect(f.confirm).toHaveBeenCalledWith("sales", id);
-});
+    f.confirm.mockResolvedValueOnce({
+      state: "blocked",
+      reason: state === "expired" ? "review_expired" : "review_unavailable",
+      message: "Private blocked detail",
+    });
+    const blocked = await guidedQuoteApprovalPage(post());
+    expect(blocked.status).toBe(410);
+    expect(await blocked.text()).toContain("Nothing was submitted");
+    expect(f.confirm).toHaveBeenCalledWith("sales", id);
+  },
+);
 
 it.each([
   ["quote_changed", 409],
@@ -361,7 +424,6 @@ it.each([
   ["not_ready", 409],
   ["no_reviewer", 409],
   ["review_expired", 410],
-  ["review_unavailable", 410],
 ] as const)("maps %s confirmation blocks to %i without leaking details", async (reason, status) => {
   f.confirm.mockResolvedValueOnce({
     state: "blocked",
@@ -377,6 +439,70 @@ it.each([
   expect(html).not.toContain("Internal");
   expect(html).not.toContain("<form");
   expect(f.confirm).toHaveBeenCalledWith("sales", id);
+});
+
+it.each(["quote_changed", "reviewer_unavailable", "existing_approval"] as const)(
+  "reaches confirmation and maps stale %s to 409 when the ready view is hidden",
+  async (reason) => {
+    f.read.mockResolvedValueOnce(null);
+    f.binding.mockResolvedValueOnce(binding);
+    f.confirm.mockResolvedValueOnce({
+      state: "blocked",
+      reason,
+      message: "Private <blocked> detail",
+    } satisfies GuidedApprovalReviewResult);
+    const response = await guidedQuoteApprovalPage(post());
+    const html = await response.text();
+    expect(response.status).toBe(409);
+    expect(html).toContain("Nothing was submitted");
+    expect(html).not.toContain("Maple");
+    expect(html).not.toContain("Internal");
+    expect(html).not.toContain("Private");
+    expect(f.binding).toHaveBeenCalledWith("sales", id);
+    expect(f.confirm).toHaveBeenCalledWith("sales", id);
+  },
+);
+
+it("keeps access refusals and invalid proofs at 403 when the ready view is hidden", async () => {
+  f.read.mockResolvedValue(null);
+  f.binding.mockResolvedValueOnce(null);
+  expect((await guidedQuoteApprovalPage(post())).status).toBe(403);
+  expect(f.binding).toHaveBeenCalledWith("sales", id);
+  expect(f.confirm).not.toHaveBeenCalled();
+
+  f.binding.mockResolvedValueOnce(binding);
+  expect((await guidedQuoteApprovalPage(post({ csrf: "b".repeat(64) }))).status).toBe(403);
+  expect(f.confirm).not.toHaveBeenCalled();
+
+  f.binding.mockResolvedValueOnce({ ...binding, reviewerId: "other-reviewer" });
+  expect((await guidedQuoteApprovalPage(post())).status).toBe(403);
+  expect(f.confirm).not.toHaveBeenCalled();
+});
+
+it("keeps a non-terminal review_unavailable result denied and maps supersession to 410", async () => {
+  f.confirm.mockResolvedValueOnce({
+    state: "blocked",
+    reason: "review_unavailable",
+    message: "Private <message> & detail",
+  } satisfies GuidedApprovalReviewResult);
+  const deniedResponse = await guidedQuoteApprovalPage(post());
+  expect(deniedResponse.status).toBe(403);
+  expect(await deniedResponse.text()).not.toContain("Private");
+  expect(f.confirm).toHaveBeenCalledWith("sales", id);
+
+  f.read.mockResolvedValueOnce(null);
+  f.binding
+    .mockResolvedValueOnce(binding)
+    .mockResolvedValueOnce({ ...binding, state: "superseded" });
+  f.confirm.mockResolvedValueOnce({
+    state: "blocked",
+    reason: "review_unavailable",
+    message: "Private <message> & detail",
+  } satisfies GuidedApprovalReviewResult);
+  const superseded = await guidedQuoteApprovalPage(post());
+  expect(superseded.status).toBe(410);
+  expect(await superseded.text()).toContain("Approval request superseded");
+  expect(f.confirm).toHaveBeenCalledTimes(2);
 });
 
 it("refuses invalid sessions, origins, forms, CSRF and methods before confirmation", async () => {

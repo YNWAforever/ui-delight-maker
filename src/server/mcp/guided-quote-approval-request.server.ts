@@ -3,8 +3,7 @@ import { getNeonAuthSession } from "@/lib/auth/neon-auth.server";
 import { guidedApprovalSubmissionEnabled } from "@/server/commands/guided-quote-approval.server";
 import { leadConfig } from "./lead-draft-access.server";
 
-const uuidPattern =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const tokenPattern = /^[a-f0-9]{64}$/;
 
 function unavailable(): never {
