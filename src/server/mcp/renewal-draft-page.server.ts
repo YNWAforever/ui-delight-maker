@@ -49,6 +49,26 @@ function counts(value: unknown) {
   };
 }
 
+function offerLine(
+  line: RenewalDraftProposal["lines"][number] | RenewalDraftSaved["lines"][number],
+  currency: string,
+) {
+  const amount = (value: number) => esc(currency) + " " + money(value);
+  const gross = "gross" in line ? line.gross : line.unit_rate;
+  const label =
+    line.discount > 0 ? `proposed discount ${line.discount}%` : "proposed fixed unit price";
+  const comparison =
+    line.exception && line.standard != null
+      ? `<div>Current standard ${amount(line.standard)}</div>`
+      : "";
+  return `<section class="message"><strong>${esc(line.service)}</strong><p>${esc(line.description)}</p>
+${comparison}<div>${line.quantity} × ${amount(gross)} · ${line.exception ? label : "standard current rate"}</div>
+${line.exception ? `<div>Net unit ${amount(line.net)}</div>` : ""}
+<div>Line total <strong>${amount(line.total)}</strong></div>
+${"rights" in line ? `<p>${esc(line.rights)}</p>` : ""}
+${line.exception ? `<p>Pricing reason: ${esc(line.reason)}</p>` : ""}</section>`;
+}
+
 function show(proposal: RenewalDraftProposal) {
   const evidence = counts(proposal.delivery_evidence);
   const totals =
@@ -59,6 +79,8 @@ function show(proposal: RenewalDraftProposal) {
       : null;
   const baseline = proposal.baseline;
   const currency = esc(proposal.currency);
+  const exceptionCount = proposal.lines.filter((line) => line.exception).length;
+  const hasExceptions = exceptionCount > 0;
   return `<h2>${esc(proposal.company)}</h2>
 <p>${esc(proposal.goal_label)} · ${esc(proposal.product_name)} · ${esc(proposal.business_unit)}</p>
 <p><strong>Private renewal draft.</strong> Saving creates an internal opportunity and a draft quotation for review. The quotation still needs manager approval before issuance or client contact.</p>
@@ -80,17 +102,13 @@ ${details([
   ["Quotation terms", proposal.terms_and_conditions || "No additional terms"],
   ["Quotation validity", proposal.valid_until + " (" + proposal.valid_days + " days)"],
 ])}
-<h2>Current-catalogue offer · ${currency}</h2>
-${proposal.lines
-  .map(
-    (
-      line,
-    ) => `<section class="message"><strong>${esc(line.service)}</strong><p>${esc(line.description)}</p>
-<div>${line.quantity} × ${esc(currency)} ${money(line.gross)} · standard current rate</div>
-<div>Line total <strong>${esc(currency)} ${money(line.total)}</strong></div>
-<p>${esc(line.rights)}</p></section>`,
-  )
-  .join("")}
+<h2>${hasExceptions ? "Proposed renewal offer" : "Current-catalogue offer"} · ${currency}</h2>
+${
+  hasExceptions
+    ? `<p><strong>${exceptionCount} pricing ${exceptionCount === 1 ? "exception requires" : "exceptions require"} assigned manager approval.</strong></p>`
+    : ""
+}
+${proposal.lines.map((line) => offerLine(line, proposal.currency)).join("")}
 <h2>Total and planning budget · ${currency} ${money(proposal.total)}</h2>
 ${details([
   ["Planned budget", currency + " " + money(proposal.planned_budget)],
@@ -184,14 +202,7 @@ ${details([
 ])}
 ${quotation.needs_repricing ? "<p>The brief has changed. Review pricing before requesting approval.</p>" : ""}
 <h2>Draft lines</h2>
-${r.lines
-  .map(
-    (
-      line,
-    ) => `<section class="message"><strong>${esc(line.service)}</strong><p>${esc(line.description)}</p>
-<div>${line.quantity} × ${esc(r.currency)} ${money(line.unit_rate)} · line total <strong>${esc(r.currency)} ${money(line.total)}</strong></div></section>`,
-  )
-  .join("")}
+${r.lines.map((line) => offerLine(line, r.currency)).join("")}
 <p><a href="${esc(quotation.quote_url)}">Open quotation draft</a></p>
 <p><a href="${esc(r.client_url)}">Open client record</a></p>
 <p>No manager approval request, issued version, send record, client contact or new job was created.</p>`;
@@ -221,6 +232,12 @@ export async function renewalDraftPage(request: Request) {
         409,
         "Renewal review out of date",
         "<p>Current ClientOps records changed. Ask Sasha for a fresh renewal draft. Nothing was saved.</p>",
+      );
+    if (result.status === "blocked" && result.reason === "exceptions_disabled")
+      return page(
+        409,
+        "Flexible renewal pricing is disabled",
+        "<p>This UAT environment is not accepting proposed custom prices or discounts. No renewal draft, opportunity or quotation was created.</p>",
       );
     if (result.status === "blocked")
       return page(

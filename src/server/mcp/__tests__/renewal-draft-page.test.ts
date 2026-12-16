@@ -174,6 +174,8 @@ it("renders the exact renewal draft privately and rejects edited or unknown acti
   expect(html).toContain("&lt;script&gt;");
   expect(html).toContain("Subject to &lt;review&gt;.");
   expect(html).toContain("28,000.00");
+  expect(html).toContain("standard current rate");
+  expect(html).not.toContain("pricing exception");
   expect(html).toContain("Q5AUAT1216");
   expect(html).toContain("J5AUAT1216");
   expect(html).toContain("Save renewal draft and quotation");
@@ -230,4 +232,75 @@ it("shows a stale or cancelled review without saving", async () => {
   expect(await cancelled.text()).toContain(
     "No renewal draft, opportunity or quotation was created.",
   );
+});
+
+it("shows exact fixed and discounted net prices and private reasons before save and on replay", async () => {
+  const standard = {
+    ...proposal.lines[0],
+    standard: 28000,
+    net: 28000,
+    discount: 0,
+    reason: "",
+    exception: false,
+  };
+  const fixed = {
+    ...standard,
+    gross: 24000,
+    net: 24000,
+    total: 24000,
+    exception: true,
+    reason: "Budget <review>",
+  };
+  const discounted = {
+    ...standard,
+    quantity: 2,
+    discount: 10,
+    net: 25200,
+    total: 50400,
+    exception: true,
+    reason: "Retention & support",
+  };
+  const lines = [standard, fixed, discounted];
+  const totals = { total: 102400, planned_budget: 105000, budget_variance: 2600 };
+  f.review.mockResolvedValueOnce({
+    status: "preview",
+    expires_at: Date.now() + 3600000,
+    proposal: { ...proposal, ...totals, lines },
+  });
+  const preview = await (await renewalDraftPage(request())).text();
+  expect(preview).toContain("2 pricing exceptions require assigned manager approval");
+  expect(preview).toContain("Remaining HKD 2,600.00");
+  expect(preview).toContain("HKD 102,400.00");
+  expect(preview).toContain("probability 0");
+  f.review.mockResolvedValueOnce({
+    status: "saved",
+    ...saved,
+    ...totals,
+    lines: lines.map((line) => ({ ...line, unit_rate: line.gross })),
+  });
+  const replay = await (await renewalDraftPage(request())).text();
+  expect(replay).toContain(receipt);
+  expect(replay).not.toContain("<form");
+  for (const html of [preview, replay]) {
+    expect(html).toContain("Current standard HKD 28,000.00");
+    expect(html).toContain("proposed fixed unit price");
+    expect(html).toContain("Net unit HKD 24,000.00");
+    expect(html).toContain("proposed discount 10%");
+    expect(html).toContain("Net unit HKD 25,200.00");
+    expect(html).toContain("HKD 50,400.00");
+    expect(html).toContain("Budget &lt;review&gt;");
+    expect(html).toContain("Retention &amp; support");
+  }
+});
+
+it.each([
+  ["exceptions_disabled", "Flexible renewal pricing is disabled"],
+  ["duplicate_title", "Renewal title unavailable"],
+])("blocks %s without a save form", async (reason, title) => {
+  f.review.mockResolvedValueOnce({ status: "blocked", saved: false, reason });
+  const response = await renewalDraftPage(request());
+  expect(response.status).toBe(409);
+  const html = await response.text();
+  expect(html).toContain(title);
+  expect(html).not.toContain("<form");
 });

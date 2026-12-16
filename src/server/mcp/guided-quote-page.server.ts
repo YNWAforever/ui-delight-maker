@@ -41,7 +41,7 @@ function show(view: GuidedQuoteReview) {
      (
        line,
      ) => `<section class="message"><strong>${esc(line.service)}</strong><p>${esc(line.description)}</p>
- <div>${line.quantity} × ${money(line.gross)} · ${line.discount}% discount</div>
+ <div>${line.quantity} × ${money(line.gross)} · ${line.discount > 0 ? `${line.discount}% discount` : line.exception ? "proposed fixed unit price" : "standard price"}</div>
  <div>Net unit ${money(line.net)} · Line total <strong>${money(line.total)}</strong></div>
  <p>${line.standard === null ? "Unlisted price" : "Standard rate " + money(line.standard)}${line.exception ? " · Manager review required" : ""}</p>
  ${line.reason ? "<p>Shared pricing reason: " + esc(line.reason) + "</p>" : ""}</section>`,
