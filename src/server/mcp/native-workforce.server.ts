@@ -15,6 +15,9 @@ import {
   receiptFields,
 } from "@/server/native-ops/issued-quotation.server";
 import { getBriefing } from "@/server/native-ops/briefing.server";
+import { commercialWithGuidedApproval } from "@/server/native-ops/briefing-sales.server";
+import { guidedDecisions } from "@/server/native-ops/briefing-deals.server";
+import { attachGuidedApprovalDecisionEvidence } from "@/server/native-ops/guided-approval-signals.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Choice } from "@/lib/native-workforce";
 import { z } from "zod";
@@ -315,17 +318,28 @@ const briefing: McpTool = {
     name: "get_daily_sales_briefing",
     title: "Daily Sales Briefing · my priorities",
     description:
-      "Read-only personal briefing for today. No arguments for the five highest priorities. Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. For deal follow-up use view=deals, recheck the reference and show the returned action_url. For issuance show issue_url as Review and issue quotation. Only the signed-in owner can confirm. Recheck for issue_receipt, issued_version and issued_pdf_url. Label seeded_approval as test data. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. " +
+      "Read-only personal briefing for today. No arguments for the five highest priorities. Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. For deal follow-up use view=deals, recheck the reference and show the returned action_url. An ordinary briefing creates no approval review. For an eligible guided draft, prepare one private review with prepare_quotation_draft using only approval_quote_number. Show the exact returned approval_review_url as Review and submit for approval, repeat the exact quotation total, validity, reviewer and any pricing exception reason from approval_summary, and explain that only the signed-in salesperson can submit it in their browser. After submission, recheck and require pending status with the matching approval_request_receipt and manager_url before saying it was submitted. Never predict success after a timeout, open the link, submit it, decide approval or describe approval as issuance or sending. After a separate manager decision, report Approved internally with decision_receipt and the PDF next step, or Changes requested with the shared reviewer_notes and revise action. For issuance show issue_url as Review and issue quotation. Only the signed-in owner can confirm. Recheck for issue_receipt, issued_version and issued_pdf_url. Label seeded_approval as test data. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. " +
       instructions,
   },
   inputSchema: briefingInput,
   async handler(ctx, args) {
     requireOAuth(ctx, true);
-    return getBriefing(
-      ctx.authorization,
-      args,
-      leadReader(ctx) ? {} : { drafts: async () => [], guidedDecisions: async () => [] },
-    );
+    const input = briefingInput.parse(args);
+    if (!leadReader(ctx))
+      return getBriefing(ctx.authorization, args, {
+        drafts: async () => [],
+        guidedDecisions: async () => [],
+      });
+    if (input.view !== "deals") return getBriefing(ctx.authorization, args);
+    return getBriefing(ctx.authorization, args, {
+      commercial: commercialWithGuidedApproval,
+      guidedDecisions: async (auth, day, db) =>
+        attachGuidedApprovalDecisionEvidence(
+          db,
+          auth.actor.profileId,
+          await guidedDecisions(auth, day, db),
+        ),
+    });
   },
 };
 const clientView: McpTool = {

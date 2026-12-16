@@ -5,6 +5,7 @@ import {
   guidedQuoteReview,
 } from "@/server/commands/guided-quote-decision.server";
 import { getBriefing } from "@/server/native-ops/briefing.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
 import { assignApproval } from "@/server/repositories/approvals";
 import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.server";
 import { createInbound } from "@/server/commands/sales-brief.server";
@@ -28,7 +29,7 @@ import {
   prepareGuidedApprovalReview,
   readGuidedApprovalReview,
 } from "@/server/commands/guided-quote-approval.server";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool, types as pgTypes } from "pg";
 import { transaction, type Queryable } from "@/server/db/neon.server";
@@ -9205,5 +9206,759 @@ describe.runIf(hasDatabase)("guided sales", () => {
       });
       expect(complete).toBe(commands.completeCommandReceipt);
     }, 30000);
+
+    describe("guided approval in Sasha readers", () => {
+      const origin = "https://clientops-uat-20260930.vercel.app",
+        submissionPath = "/api/guided-quote-submission?id=",
+        managerPath = "/api/guided-quote-approval?id=",
+        readerClient = createHash("sha256").update("grok-uat").digest("hex"),
+        consentDigest = "a".repeat(64);
+
+      beforeEach(() => {
+        vi.stubEnv("CLIENTOPS_LEAD_DRAFT_CLIENT", readerClient);
+        vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVISIONS", "false");
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_PDFS", "true");
+        vi.stubEnv("CLIENTOPS_OFFICIAL_QUOTATIONS", "true");
+        vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "true");
+        vi.stubEnv("CLIENTOPS_CAMPAIGN_BRIEFS", "true");
+        vi.stubEnv("CLIENTOPS_RENEWAL_PLANNER", "true");
+        vi.stubEnv("CLIENTOPS_RENEWAL_DRAFTS", "true");
+      });
+
+      function familyOf(f: Awaited<ReturnType<typeof approvalFixture>>) {
+        return f.q.sales_brief_id ?? f.q.id;
+      }
+
+      async function reviewRows(quoteId: string) {
+        return (
+          await db().query(
+            "select id,state from guided_quote_approval_reviews where quote_id=$1 order by created_at,id",
+            [quoteId],
+          )
+        ).rows as Array<{ id: string; state: string }>;
+      }
+
+      async function briefingByKey(key: string) {
+        return rpc(sales, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: refFor(salesId, key),
+        });
+      }
+
+      async function listedRenewalFixture() {
+        const f = await renewalApprovalFixture(),
+          listingCompany = "Listed Renewal <" + randomUUID().slice(0, 8) + "> & Co",
+          draft = (
+            await db().query(
+              "select id,receipt_id,deal_id,quote_id,review_id from sales_renewal_drafts where quote_id=$1",
+              [f.q.id],
+            )
+          ).rows[0] as {
+            id: string;
+            receipt_id: string;
+            deal_id: string;
+            quote_id: string;
+            review_id: string;
+          },
+          proposal = {
+            company: listingCompany,
+            goal: "renew",
+            goal_label: "Renew",
+            title: "Renewal approval <title>",
+            objective: "Continue the monthly CRM operating rhythm",
+            audience: "Retention team",
+            kpi: "Monthly review delivered on schedule",
+            timeline: "Twelve months",
+            exclusions: "Paid media",
+            dependencies: "Client assets",
+            rights: "Internal client use",
+            payment_terms: "Monthly in advance",
+            valid_until: "2099-10-01",
+            business_unit: "fimmick",
+            currency: "HKD",
+            lines: [],
+            total: 1980,
+            planned_budget: 2500,
+            source_hash: "b".repeat(64),
+          };
+        await db().query("update sales_renewal_drafts set proposal=$2::jsonb where id=$1", [
+          draft.id,
+          JSON.stringify(proposal),
+        ]);
+        const digest = (
+          await db().query(
+            "select encode(sha256(convert_to(proposal::text,'UTF8')),'hex') digest from sales_renewal_drafts where id=$1",
+            [draft.id],
+          )
+        ).rows[0].digest as string;
+        await db().query(
+          "update sales_renewal_reviews set client_digest=$2,consent_digest=$3 where id=$1",
+          [draft.review_id, readerClient, consentDigest],
+        );
+        await db().query(
+          `update command_receipts set scope='sales.renewal.draft',idempotency_key=$2,result=$3::jsonb where id=$1`,
+          [
+            draft.receipt_id,
+            draft.review_id,
+            JSON.stringify({
+              id: draft.id,
+              quoteId: draft.quote_id,
+              dealId: draft.deal_id,
+              digest,
+            }),
+          ],
+        );
+        return { ...f, listingCompany };
+      }
+
+      it("prepares a selected draft explicitly and returns the same review through the read-only briefing", async () => {
+        const f = await approvalFixture(),
+          family = familyOf(f),
+          routeKey = "quote:" + family + ":routing";
+
+        const ordinary = await briefingByKey(routeKey);
+        expect(ordinary.items).toHaveLength(1);
+        expect(ordinary.items[0]).toMatchObject({
+          kind: "quote",
+          reason: "Draft ready for manager review",
+          group: "my_actions",
+          owner: "You",
+        });
+        expect(ordinary.items[0].approval_review_url).toBeUndefined();
+        expect(ordinary.items[0].approval_summary).toBeUndefined();
+        expect(ordinary.items[0].next).toMatch(/prepare/i);
+        expect(await reviewRows(f.q.id)).toEqual([]);
+
+        expect(
+          await rpc(sales, "prepare_quotation_draft", {
+            approval_quote_number: f.q.number,
+            currency: "HKD",
+          }),
+        ).toEqual({ error: true });
+        expect(
+          await rpc(sales, "prepare_quotation_draft", { approval_quote_number: "not-a-quote" }),
+        ).toEqual({ error: true });
+        expect(await reviewRows(f.q.id)).toEqual([]);
+
+        const prepared = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(prepared).toMatchObject({
+          status: "awaiting_browser",
+          saved: false,
+          review_state: "pending",
+        });
+        const reviewId = new URL(prepared.approval_review_url).searchParams.get("id")!;
+        expect(prepared.approval_review_url).toBe(origin + submissionPath + reviewId);
+        expect(prepared.approval_review_url).not.toContain("/api/guided-quote-approval");
+        expect(prepared).not.toHaveProperty("digest");
+        expect(prepared).not.toHaveProperty("binding");
+        expect(prepared).not.toHaveProperty("reviewerId");
+        expect(JSON.stringify(prepared)).not.toContain(f.digest);
+        expect(prepared.approval_summary).toEqual({
+          quoteId: f.q.id,
+          quoteNumber: f.q.number,
+          company: "Atlas & <Studio>",
+          businessUnit: "fimmick",
+          briefTitle: "Launch <Plan>",
+          briefVersion: 1,
+          currency: "HKD",
+          total: 1980,
+          validUntil: "2099-10-01",
+          reviewer: { id: managerId, name: managerId },
+          pricing: [
+            {
+              service: "Creative",
+              description: "Launch video",
+              quantity: 2,
+              standard: null,
+              gross: 1100,
+              discount: 10,
+              net: 990,
+              total: 1980,
+              exception: true,
+              reason: "Internal <reason> & margin",
+            },
+          ],
+          budget: 2000,
+          budgetVariance: 20,
+          scope: {
+            objective: "Grow <enquiries> & win",
+            audience: "Retail teams",
+            timeline: "Two weeks",
+            kpi: "300 enquiries",
+            dependencies: "Client's assets & <links>",
+            exclusions: "Paid media",
+          },
+        });
+        expect(JSON.stringify(prepared)).toContain("Atlas & <Studio>");
+        expect(JSON.stringify(prepared)).toContain("Internal <reason> & margin");
+        expect(JSON.stringify(prepared)).not.toMatch(/&lt;|&gt;|&amp;/);
+
+        const regular = await rpc(sales, "get_daily_sales_briefing", {});
+        expect(JSON.stringify(regular)).not.toContain("approval_review_url");
+        expect(JSON.stringify(regular)).not.toContain("approval_summary");
+        expect(JSON.stringify(regular)).not.toContain("Internal <reason> & margin");
+        expect(JSON.stringify(regular)).not.toContain("1980");
+        for (const item of regular.items) {
+          expect(item.approval_review_url).toBeUndefined();
+          expect(item.approval_summary).toBeUndefined();
+        }
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const rechecked = await briefingByKey(routeKey);
+          expect(rechecked.items).toHaveLength(1);
+          expect(rechecked.items[0]).toMatchObject({
+            reason: "Draft ready for manager review",
+            approval_review_url: prepared.approval_review_url,
+            approval_review_expires_at: prepared.approval_review_expires_at,
+            approval_summary: prepared.approval_summary,
+          });
+          expect(rechecked.items[0].approval_request_receipt).toBeUndefined();
+          expect(rechecked.items[0].next).toMatch(/Review and submit for approval/);
+        }
+        expect(await reviewRows(f.q.id)).toEqual([{ id: reviewId, state: "pending" }]);
+        expect(await approvalEvidence(f.q.id, reviewId)).toEqual({
+          approvals: 0,
+          receipts: 0,
+          versions: 0,
+          pdfs: 0,
+          issues: 0,
+          sends: 0,
+          followups: 0,
+          jobs: 0,
+        });
+
+        const replay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(replay.approval_review_url).toBe(prepared.approval_review_url);
+        expect(await reviewRows(f.q.id)).toEqual([{ id: reviewId, state: "pending" }]);
+      }, 60000);
+
+      it("reports the matching receipt while pending, then manager approval or rejection without extra claims", async () => {
+        const f = await approvalFixture(),
+          family = familyOf(f),
+          prepared = await rpc(sales, "prepare_quotation_draft", {
+            approval_quote_number: f.q.number,
+          }),
+          reviewId = new URL(prepared.approval_review_url).searchParams.get("id")!,
+          confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, reviewId)),
+          receipt = confirmed.receipt!;
+        expect(confirmed.state).toBe("confirmed");
+
+        const pending = await briefingByKey("quote:" + family + ":review");
+        expect(pending.items).toHaveLength(1);
+        expect(pending.items[0]).toMatchObject({
+          kind: "review",
+          reason: "Pending review",
+          group: "waiting_on_others",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+        expect(pending.items[0].approval_review_url).toBeUndefined();
+        expect(JSON.stringify(pending)).not.toContain(f.digest);
+        const pendingReplay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(pendingReplay).toMatchObject({
+          status: "pending_approval",
+          review_state: "confirmed",
+          approval_status: "pending",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+        expect(pendingReplay.approval_review_url).toBeUndefined();
+        const approvalRow = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            receipt.approvalId,
+          ])
+        ).rows[0];
+        const decision = await decideGuidedQuote({
+          approvalId: receipt.approvalId,
+          actor: managerId,
+          decision: "approve",
+          notes: "Approved <internally> & UAT",
+          expectedVersion: approvalRow.row_version,
+          expectedDigest: f.digest,
+        });
+        const approved = await briefingByKey("quote:" + family + ":decision");
+        expect(approved.items).toHaveLength(1);
+        expect(approved.items[0]).toMatchObject({
+          kind: "quote",
+          reason: "Approved internally",
+          decision: "approved",
+          decision_receipt: decision.receiptId,
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          conversion_url: origin + "/api/guided-quotation-conversion?id=" + f.q.id,
+        });
+        expect(approved.items[0].reason).not.toMatch(/issued|sent/i);
+        expect(approved.items[0].issue_url).toBeUndefined();
+        expect(approved.items[0].issued_version).toBeUndefined();
+        expect(approved.items[0].send_url).toBeUndefined();
+        const approvedReplay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(approvedReplay).toMatchObject({
+          status: "approved",
+          review_state: "confirmed",
+          approval_status: "approved",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          decision_receipt: decision.receiptId,
+        });
+        expect(approvedReplay.approval_review_url).toBeUndefined();
+
+        const rejectedFixture = await approvalFixture(),
+          rejectedFamily = familyOf(rejectedFixture),
+          rejectedPrepared = reviewOf(
+            await prepareGuidedApprovalReview(salesId, rejectedFixture.q.id),
+          ),
+          rejectedConfirmed = reviewOf(
+            await confirmGuidedApprovalReview(salesId, rejectedPrepared.reviewId),
+          ),
+          rejectedApprovalId = rejectedConfirmed.receipt!.approvalId,
+          rejectedRow = (
+            await db().query("select row_version from human_approvals where id=$1", [
+              rejectedApprovalId,
+            ])
+          ).rows[0],
+          notes = "Add the confirmed <registration> link & resend";
+        const rejected = await decideGuidedQuote({
+          approvalId: rejectedApprovalId,
+          actor: managerId,
+          decision: "reject",
+          notes,
+          expectedVersion: rejectedRow.row_version,
+          expectedDigest: rejectedFixture.digest,
+        });
+        expect(
+          (
+            await db().query("select status,approved_by from quotes where id=$1", [
+              rejectedFixture.q.id,
+            ])
+          ).rows[0],
+        ).toEqual({ status: "rejected", approved_by: null });
+        const changed = await briefingByKey("quote:" + rejectedFamily + ":decision");
+        expect(changed.items).toHaveLength(1);
+        expect(changed.items[0]).toMatchObject({
+          reason: "Changes requested",
+          decision: "rejected",
+          decision_receipt: rejected.receiptId,
+          approval_id: rejectedApprovalId,
+          approval_request_receipt: rejectedConfirmed.receipt!.receiptId,
+          reviewer_name: managerId,
+          reviewer_notes: notes,
+          action_url: origin + "/quotes/" + rejectedFixture.q.id,
+        });
+        expect(changed.items[0].issue_url).toBeUndefined();
+        expect(changed.items[0].send_url).toBeUndefined();
+        expect(JSON.stringify(changed)).not.toContain(rejectedFixture.digest);
+        const rejectedReplay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: rejectedFixture.q.number,
+        });
+        expect(rejectedReplay).toMatchObject({
+          status: "rejected",
+          review_state: "confirmed",
+          approval_status: "rejected",
+          approval_id: rejectedApprovalId,
+          approval_request_receipt: rejectedConfirmed.receipt!.receiptId,
+          reviewer_name: managerId,
+          decision_receipt: rejected.receiptId,
+          reviewer_notes: notes,
+        });
+        expect(rejectedReplay.approval_review_url).toBeUndefined();
+      }, 60000);
+
+      it("withholds submission links from other owners, existing approvals and blocked reviewers", async () => {
+        const foreign = await approvalFixture();
+        await db().query("update leads set assigned_to=$2 where id=$1", [foreign.leadId, otherId]);
+        await db().query("update sales_briefs set created_by=$2 where id=$1", [
+          foreign.brief.id,
+          otherId,
+        ]);
+        await db().query("update quotes set created_by=$2 where id=$1", [foreign.q.id, otherId]);
+        const foreignAttempt = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: foreign.q.number,
+        });
+        expect(foreignAttempt).toMatchObject({ status: "blocked", saved: false });
+        expect(foreignAttempt.approval_review_url).toBeUndefined();
+        expect(await reviewRows(foreign.q.id)).toEqual([]);
+        const foreignBriefing = await briefingByKey("quote:" + familyOf(foreign) + ":routing");
+        expect(foreignBriefing.items).toEqual([]);
+
+        const legacy = await approvalFixture();
+        const legacyApproval = await requestQuoteApprovalCommand(sales, {
+          id: legacy.q.id,
+          assignedTo: managerId,
+          expectedDigest: legacy.digest,
+        });
+        const legacyAttempt = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: legacy.q.number,
+        });
+        expect(legacyAttempt.approval_review_url).toBeUndefined();
+        expect(await reviewRows(legacy.q.id)).toEqual([]);
+        const legacySignal = await briefingByKey("quote:" + familyOf(legacy) + ":review");
+        expect(legacySignal.items).toHaveLength(1);
+        expect(legacySignal.items[0]).toMatchObject({
+          reason: "Pending review",
+          manager_url: origin + managerPath + legacyApproval.id,
+        });
+        expect(legacySignal.items[0].approval_id).toBeUndefined();
+        expect(legacySignal.items[0].approval_request_receipt).toBeUndefined();
+        expect(legacySignal.items[0].approval_review_url).toBeUndefined();
+        const legacyRow = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            legacyApproval.id,
+          ])
+        ).rows[0];
+        const legacyDecision = await decideGuidedQuote({
+          approvalId: legacyApproval.id,
+          actor: managerId,
+          decision: "reject",
+          notes: "Legacy <rejection> feedback",
+          expectedVersion: legacyRow.row_version,
+          expectedDigest: legacy.digest,
+        });
+        const legacyChanged = await briefingByKey("quote:" + familyOf(legacy) + ":decision");
+        expect(legacyChanged.items[0]).toMatchObject({
+          reason: "Changes requested",
+          decision_receipt: legacyDecision.receiptId,
+          reviewer_notes: "Legacy <rejection> feedback",
+        });
+        expect(legacyChanged.items[0].approval_id).toBeUndefined();
+        expect(legacyChanged.items[0].approval_request_receipt).toBeUndefined();
+
+        const approvedQuote = await approvalFixture();
+        const approvedReview = reviewOf(
+          await prepareGuidedApprovalReview(salesId, approvedQuote.q.id),
+        );
+        const approvedConfirmed = reviewOf(
+          await confirmGuidedApprovalReview(salesId, approvedReview.reviewId),
+        );
+        const approvedApprovalId = approvedConfirmed.receipt!.approvalId;
+        const approvedRow = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            approvedApprovalId,
+          ])
+        ).rows[0];
+        await decideGuidedQuote({
+          approvalId: approvedApprovalId,
+          actor: managerId,
+          decision: "approve",
+          notes: "Approved before checking readers.",
+          expectedVersion: approvedRow.row_version,
+          expectedDigest: approvedQuote.digest,
+        });
+        const approvedAttempt = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: approvedQuote.q.number,
+        });
+        expect(approvedAttempt).toMatchObject({
+          status: "approved",
+          review_state: "confirmed",
+          approval_id: approvedApprovalId,
+          approval_request_receipt: approvedConfirmed.receipt!.receiptId,
+          reviewer_name: managerId,
+        });
+        expect(approvedAttempt.approval_review_url).toBeUndefined();
+        expect(await reviewRows(approvedQuote.q.id)).toEqual([
+          { id: approvedReview.reviewId, state: "confirmed" },
+        ]);
+
+        const blocked = await approvalFixture(),
+          blockedReview = reviewOf(await prepareGuidedApprovalReview(salesId, blocked.q.id));
+        const offered = await briefingByKey("quote:" + familyOf(blocked) + ":routing");
+        expect(offered.items[0].approval_review_url).toBe(
+          origin + submissionPath + blockedReview.reviewId,
+        );
+        await db().query(
+          "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+          [blocked.q.id],
+        );
+        const hidden = await briefingByKey("quote:" + familyOf(blocked) + ":routing");
+        expect(hidden.items).toHaveLength(1);
+        expect(hidden.items[0].approval_review_url).toBeUndefined();
+        expect(hidden.items[0].approval_summary).toBeUndefined();
+        const blockedAttempt = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: blocked.q.number,
+        });
+        expect(blockedAttempt).toMatchObject({ status: "blocked", saved: false });
+        expect(blockedAttempt.approval_review_url).toBeUndefined();
+        expect(await reviewRows(blocked.q.id)).toEqual([
+          { id: blockedReview.reviewId, state: "pending" },
+        ]);
+      }, 90000);
+
+      it("lists the same prepared review and verified receipt for a saved renewal draft", async () => {
+        const f = await listedRenewalFixture(),
+          listed = async () => rpc(sales, "list_my_renewal_drafts", { company: f.listingCompany });
+        const initial = await listed();
+        expect(initial.items).toHaveLength(1);
+        expect(initial.items[0].progress).toMatchObject({
+          stage: "draft",
+          label: "Draft saved",
+          quote_url: origin + "/quotes/" + f.q.id,
+        });
+        expect(initial.items[0].progress.approval_review_url).toBeUndefined();
+        expect(initial.items[0].progress.next_action).toMatch(/prepare/i);
+        expect(initial.items[0].progress.next_action).toMatch(/Review and submit for approval/);
+
+        const prepared = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        const reviewId = new URL(prepared.approval_review_url).searchParams.get("id")!;
+        const drafted = await listed();
+        expect(drafted.items[0].progress).toMatchObject({
+          stage: "draft",
+          approval_review_url: prepared.approval_review_url,
+          approval_review_expires_at: prepared.approval_review_expires_at,
+          approval_summary: prepared.approval_summary,
+        });
+        expect(drafted.items[0].progress.approval_request_receipt).toBeUndefined();
+
+        const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, reviewId));
+        const receipt = confirmed.receipt!;
+        const pending = await listed();
+        expect(pending.items[0].progress).toMatchObject({
+          stage: "awaiting_manager",
+          label: "Awaiting assigned manager",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+        const archived = await listed();
+        expect(archived.items[0].progress).toMatchObject({
+          stage: "awaiting_manager",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+        expect(archived.items[0].progress.approval_review_url).toBeUndefined();
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+
+        const refusedFixture = await listedRenewalFixture(),
+          refusedPrepared = reviewOf(
+            await prepareGuidedApprovalReview(salesId, refusedFixture.q.id),
+          ),
+          refusedConfirmed = reviewOf(
+            await confirmGuidedApprovalReview(salesId, refusedPrepared.reviewId),
+          ),
+          refusedApprovalId = refusedConfirmed.receipt!.approvalId,
+          refusedRow = (
+            await db().query("select row_version from human_approvals where id=$1", [
+              refusedApprovalId,
+            ])
+          ).rows[0],
+          notes = "Revise the <renewal> scope & rates";
+        const rejected = await decideGuidedQuote({
+          approvalId: refusedApprovalId,
+          actor: managerId,
+          decision: "reject",
+          notes,
+          expectedVersion: refusedRow.row_version,
+          expectedDigest: refusedFixture.digest,
+        });
+        expect(
+          (
+            await db().query("select status,approved_by from quotes where id=$1", [
+              refusedFixture.q.id,
+            ])
+          ).rows[0],
+        ).toEqual({ status: "rejected", approved_by: null });
+        const refusedList = await rpc(sales, "list_my_renewal_drafts", {
+          company: refusedFixture.listingCompany,
+        });
+        expect(refusedList.items).toHaveLength(1);
+        expect(refusedList.items[0].progress).toMatchObject({
+          stage: "changes_requested",
+          label: "Changes requested",
+          decision_receipt: rejected.receiptId,
+          approval_id: refusedApprovalId,
+          approval_request_receipt: refusedConfirmed.receipt!.receiptId,
+          reviewer_name: managerId,
+          reviewer_notes: notes,
+          quote_url: origin + "/quotes/" + refusedFixture.q.id,
+        });
+        expect(refusedList.items[0].progress.next_action).toMatch(/revise/i);
+        expect(JSON.stringify(refusedList)).not.toContain(refusedFixture.digest);
+      }, 90000);
+
+      it("stops new reviews and links when the submission flag is off while keeping approval history readable", async () => {
+        const confirmedFixture = await approvalFixture(),
+          confirmedPrepared = reviewOf(
+            await prepareGuidedApprovalReview(salesId, confirmedFixture.q.id),
+          ),
+          confirmed = reviewOf(
+            await confirmGuidedApprovalReview(salesId, confirmedPrepared.reviewId),
+          ),
+          receipt = confirmed.receipt!,
+          preparedOnly = await approvalFixture(),
+          preparedReview = reviewOf(await prepareGuidedApprovalReview(salesId, preparedOnly.q.id)),
+          untouched = await approvalFixture();
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+
+        const refused = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: untouched.q.number,
+        });
+        expect(refused).toEqual({ error: true });
+        expect(await reviewRows(untouched.q.id)).toEqual([]);
+        const offTools = (await rpc(sales)) as Array<{
+          name: string;
+          description: string;
+          inputSchema: { properties?: Record<string, unknown>; required?: string[] };
+        }>;
+        const offPrepare = offTools.find((tool) => tool.name === "prepare_quotation_draft")!;
+        expect(offPrepare.inputSchema.properties).not.toHaveProperty("approval_quote_number");
+        expect(offPrepare.inputSchema.properties).toHaveProperty("campaign_receipt");
+        expect(offPrepare.inputSchema.required).toEqual(
+          expect.arrayContaining([
+            "campaign_receipt",
+            "business_unit",
+            "currency",
+            "valid_days",
+            "payment_terms",
+            "rights",
+            "exclusions",
+            "lines",
+          ]),
+        );
+        expect(offPrepare.description).not.toContain("approval_review_url");
+        expect(offPrepare.description).not.toContain("approval_quote_number");
+
+        const draftSignal = await briefingByKey("quote:" + familyOf(preparedOnly) + ":routing");
+        expect(draftSignal.items).toHaveLength(1);
+        expect(draftSignal.items[0].approval_review_url).toBeUndefined();
+        expect(draftSignal.items[0].approval_review_expires_at).toBeUndefined();
+        expect(draftSignal.items[0].approval_summary).toBeUndefined();
+        expect(await reviewRows(preparedOnly.q.id)).toEqual([
+          { id: preparedReview.reviewId, state: "pending" },
+        ]);
+
+        const pendingSignal = await briefingByKey(
+          "quote:" + familyOf(confirmedFixture) + ":review",
+        );
+        expect(pendingSignal.items[0]).toMatchObject({
+          reason: "Pending review",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+        expect(pendingSignal.items[0].approval_review_url).toBeUndefined();
+        const pendingRow = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            receipt.approvalId,
+          ])
+        ).rows[0];
+        const decided = await decideGuidedQuote({
+          approvalId: receipt.approvalId,
+          actor: managerId,
+          decision: "approve",
+          notes: "Approved while the submission flag is off.",
+          expectedVersion: pendingRow.row_version,
+          expectedDigest: confirmedFixture.digest,
+        });
+        const decidedSignal = await briefingByKey(
+          "quote:" + familyOf(confirmedFixture) + ":decision",
+        );
+        expect(decidedSignal.items[0]).toMatchObject({
+          reason: "Approved internally",
+          decision_receipt: decided.receiptId,
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+        });
+        expect(decidedSignal.items[0].approval_review_url).toBeUndefined();
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+        const readable = await briefingByKey("quote:" + familyOf(confirmedFixture) + ":decision");
+        expect(readable.items[0]).toMatchObject({
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+        });
+      }, 90000);
+
+      it("keeps the advertised OAuth read-only tool surface and object schema", async () => {
+        const tools = (await rpc(sales)) as Array<{
+          name: string;
+          description: string;
+          inputSchema: Record<string, unknown>;
+          annotations?: Record<string, unknown>;
+        }>;
+        const names = tools.map((tool) => tool.name);
+        expect(names).toEqual(
+          expect.arrayContaining([
+            "get_daily_sales_briefing",
+            "prepare_quotation_draft",
+            "list_my_renewal_drafts",
+          ]),
+        );
+        expect(
+          names.filter((name) => /(submit|approve|approval|decid|issue|send)/i.test(name)),
+        ).toEqual([]);
+        const prepareTool = tools.find((tool) => tool.name === "prepare_quotation_draft")!;
+        expect(prepareTool.annotations?.readOnlyHint).toBe(false);
+        expect(prepareTool.inputSchema.type).toBe("object");
+        expect(prepareTool.inputSchema.properties).toMatchObject({
+          approval_quote_number: expect.any(Object),
+          campaign_receipt: expect.any(Object),
+        });
+        expect(prepareTool.inputSchema).not.toHaveProperty("anyOf");
+        expect(prepareTool.inputSchema).not.toHaveProperty("oneOf");
+        expect(prepareTool.description).toContain("approval_review_url");
+        expect(prepareTool.description).toContain("Review and submit for approval");
+        expect(prepareTool.description).toContain("approval_quote_number");
+        const briefingTool = tools.find((tool) => tool.name === "get_daily_sales_briefing")!;
+        expect(briefingTool.annotations?.readOnlyHint).toBe(true);
+        expect(briefingTool.description).toContain("approval_review_url");
+        expect(briefingTool.description).toContain("approval_request_receipt");
+        const renewalListTool = tools.find((tool) => tool.name === "list_my_renewal_drafts")!;
+        expect(renewalListTool.description).toContain("approval_review_url");
+        expect(renewalListTool.description).toContain("approval_request_receipt");
+
+        const personal = (await rpc(sales, undefined, undefined, "personal")) as Array<{
+          name: string;
+        }>;
+        expect(personal.map((tool) => tool.name)).not.toContain("prepare_quotation_draft");
+        const who = await rpc(sales, "whoami");
+        expect(who.token).toMatchObject({ kind: "oauth", scopes: ["read"] });
+
+        const reviewFixture = await approvalFixture();
+        const review = reviewOf(await prepareGuidedApprovalReview(salesId, reviewFixture.q.id));
+        const otherConnection = await rpc(
+          sales,
+          "get_daily_sales_briefing",
+          {
+            view: "deals",
+            reference: refFor(salesId, "quote:" + familyOf(reviewFixture) + ":routing"),
+          },
+          "oauth",
+          "other-client",
+        );
+        expect(otherConnection.items).toHaveLength(1);
+        expect(otherConnection.items[0].approval_review_url).toBeUndefined();
+        expect(otherConnection.items[0].approval_summary).toBeUndefined();
+        expect(JSON.stringify(otherConnection)).not.toContain(review.reviewId);
+        expect(
+          (
+            (await rpc(sales, undefined, undefined, "oauth", "other-client")) as Array<{
+              name: string;
+            }>
+          ).map((tool) => tool.name),
+        ).not.toContain("prepare_quotation_draft");
+      }, 30000);
+    });
   });
 });

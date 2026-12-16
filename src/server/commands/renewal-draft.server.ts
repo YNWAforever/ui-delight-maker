@@ -34,6 +34,10 @@ import { eligibleReviewer, quoteReviewerPilotEnabled, salesDigest } from "./sale
 import { saveSalesQuote, salesCatalog } from "./sales-quote.server";
 import { renewalProgress } from "./renewal-progress.server";
 import { renewalFollowthroughEnabled } from "./guided-quote-subject.server";
+import {
+  guidedApprovalEnabledFor,
+  guidedApprovalReviewsForQuotes,
+} from "@/server/native-ops/guided-approval-signals.server";
 
 import { renewalDraftEnabled, renewalExceptionsEnabled } from "./renewal-pricing.server";
 export { renewalDraftEnabled, renewalExceptionsEnabled };
@@ -1311,14 +1315,30 @@ export async function listRenewalDrafts(owner: string, company?: string) {
       [owner, a.c.client, a.binding, company?.trim() || null],
       db,
     );
+    const followthrough = renewalFollowthroughEnabled();
+    const reviews =
+      followthrough && guidedApprovalEnabledFor(owner)
+        ? await guidedApprovalReviewsForQuotes(
+            db,
+            owner,
+            rows.map((row) => row.quote_id),
+          )
+        : null;
     const items = [];
     for (const row of rows) {
       const summary = await savedSummary(db, a, row, true);
       if (summary)
         items.push({
           ...summary,
-          ...(renewalFollowthroughEnabled()
-            ? { progress: await renewalProgress(db, a.auth, row.quote_id) }
+          ...(followthrough
+            ? {
+                progress: await renewalProgress(
+                  db,
+                  a.auth,
+                  row.quote_id,
+                  reviews ? (reviews.get(row.quote_id) ?? null) : undefined,
+                ),
+              }
             : {}),
         });
     }

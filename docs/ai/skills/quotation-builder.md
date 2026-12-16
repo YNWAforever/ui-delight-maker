@@ -26,6 +26,14 @@ Use whoami and list_my_quotation_drafts on the original UAT Sales connector. Mat
 
 For an approved quotation, show the exact conversion_url as **Review official quotation**. Explain that only the salesperson may confirm creation of one linked UAT lead and one numbered unissued quote. For converted, show the number, decision and conversion receipts, and exact pdf_url as **Download unissued PDF**. Only use the pinned HTTPS UAT origin and /api/quotation-conversion or /api/quotation-pdf with a single id. Never re-create or alter URLs, open a browser, submit, issue or send. Check the current official status separately from the pre-issue PDF.
 
+## Guided approval submission on UAT
+
+Use only the original read-only Sales OAuth connection on isolated UAT with `CLIENTOPS_GUIDED_APPROVAL_SUBMISSION=true`. No new tool or permission exists. For one exact owned current quotation draft, call the existing `prepare_quotation_draft` with only `{ "approval_quote_number": "Q..." }`. Never combine it with campaign quotation fields. When the flag is off, the tool keeps its original campaign-only schema and description. See `docs/ai/guided-quote-approval-uat.md`.
+
+Show the exact returned `approval_review_url` as **Review and submit for approval**. Repeat the exact quotation total, validity, reviewer and any pricing exception reason from `approval_summary`, and explain that only the signed-in salesperson can submit at `/api/guided-quote-submission?id=<review UUID>` in their browser. Never open the link, submit it, decide approval, predict success after a timeout or describe approval as issuance or sending. The review expires after 30 minutes and never after quotation validity.
+
+After submission, recheck the deals briefing or `list_my_renewal_drafts`. Require pending status with the matching `approval_request_receipt`, `approval_id`, `reviewer_name` and `manager_url` before saying it was submitted. The assigned manager decides separately on the existing `/api/guided-quote-approval` page. Approval reads **Approved internally** with its decision receipt and unissued PDF next step. Rejection reads **Changes requested** with shared `reviewer_notes` and the revise action. Submission evidence remains readable after the decision. Pre-6B approvals without a confirmed guided review never show a fabricated receipt.
+
 ## Existing active leads or clients
 
 Use privately to turn a selected commercial brief into draft options. Use only ClientOps UAT OAuth. Call whoami, resolve the lead or client, then get_sales_workspace. Ask which project if ambiguous. Use the current brief version and the latest accessible quote. Stop if an accepted job would need a change order.
