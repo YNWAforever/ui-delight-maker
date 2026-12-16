@@ -1,0 +1,69 @@
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { renewalDraftInput } from "@/lib/renewal-draft";
+import type { McpToolContext } from "@/lib/mcp/tools.server";
+import {
+  listRenewalDrafts,
+  prepareRenewalDraft,
+  renewalDraftEnabled,
+} from "@/server/commands/renewal-draft.server";
+import { leadReader } from "./lead-draft-access.server";
+
+const prepare = "prepare_renewal_draft";
+const list = "list_my_renewal_drafts";
+
+export const isRenewalDraftTool = (name: unknown) => name === prepare || name === list;
+
+async function result(work: () => Promise<unknown>) {
+  try {
+    return { content: [{ type: "text" as const, text: JSON.stringify(await work()) }] };
+  } catch {
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text" as const,
+          text: "No renewal draft verified. Check the engagement, its account, baseline, current active rates and planning details, then ask for a fresh preview. Do not retry automatically if an opportunity may already exist.",
+        },
+      ],
+    };
+  }
+}
+
+export function registerRenewalDraftTools(server: McpServer, ctx: McpToolContext) {
+  if (!leadReader(ctx) || !renewalDraftEnabled()) return;
+  const owner = ctx.authorization.actor.profileId;
+  server.registerTool(
+    prepare,
+    {
+      title: "Prepare a private renewal draft for browser confirmation",
+      description:
+        "Use one exact engagement_id from plan_renewal. Base the brief on that preview and current ClientOps evidence. Supply the goal, title, objective, audience, KPI, timeline, exclusions, dependencies, usage rights, payment terms, validity days and planning budget. Select only current active rates from plan_renewal.available_rates with positive integer quantities and a clear description per line. For renew with lines omitted, the server uses verified standard baseline rates; custom, discounted, inactive or mismatched historical lines block the draft. Returns the exact review_url as Review renewal draft. Only the signed-in salesperson can confirm it in their browser. This call writes a private expiring review only. After confirmation, use list_my_renewal_drafts to verify the saved renewal draft, opportunity and quotation draft.",
+      inputSchema: renewalDraftInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) => result(() => prepareRenewalDraft(owner, args)),
+  );
+  server.registerTool(
+    list,
+    {
+      title: "Track my saved renewal drafts, opportunities and quotation drafts",
+      description:
+        "Read up to five saved renewal drafts owned by the signed-in salesperson, optionally filtered by company. Each item verifies its receipt, opportunity, sales brief and quotation. Report the current quotation status and return its exact quote_url for the signed-in salesperson. When needs_repricing is true, flag that the brief changed and pricing needs review before approval. Only a manager may approve the quotation.",
+      inputSchema: z.strictObject({
+        company: z.string().trim().min(1).max(255).optional(),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+        idempotentHint: true,
+      },
+    },
+    async (args) => result(() => listRenewalDrafts(owner, args.company)),
+  );
+}
