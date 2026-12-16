@@ -15,7 +15,12 @@ import { GUIDED_DECISION_SCOPE, guidedManagerReviewUrl } from "./guided-quote-de
 import { guidedQuoteSubject } from "./guided-quote-subject.server";
 import { requestQuoteApprovalInTransaction } from "./quote-lifecycle.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
-import { activePilotReviewer, quoteReviewerPilotEnabled, salesDigest } from "./sales-guard.server";
+import {
+  activePilotReviewer,
+  eligibleReviewer,
+  quoteReviewerPilotEnabled,
+  salesDigest,
+} from "./sales-guard.server";
 
 export const GUIDED_APPROVAL_REQUEST_SCOPE = "quote.guided_approval_request";
 
@@ -419,11 +424,47 @@ async function renewalOwnershipCurrent(
   return !row || (row.owner_id === owner && row.active);
 }
 
+async function lockOwnershipRows(db: Queryable, quote: QuoteRow): Promise<void> {
+  if (quote.lead_id) {
+    await db.query("select id from leads where id=$1 for share", [quote.lead_id]);
+  }
+  if (!quote.client_id) return;
+  const client = await queryOne<{ account_id: string | null }>(
+    "select account_id from clients where id=$1 for share",
+    [quote.client_id],
+    db,
+  );
+  if (client?.account_id) {
+    await db.query("select id from accounts where id=$1 for share", [client.account_id]);
+  }
+  const renewal = await queryOne<{
+    id: string;
+    engagement_id: string;
+    client_id: string;
+    account_id: string;
+  }>(
+    `select id,engagement_id,client_id,account_id
+       from sales_renewal_drafts
+      where quote_id=$1 or brief_id=$2
+      order by id limit 1
+      for share`,
+    [quote.id, quote.sales_brief_id],
+    db,
+  );
+  if (!renewal) return;
+  await db.query("select id from engagements where id=$1 for share", [renewal.engagement_id]);
+  await db.query("select id from accounts where id=$1 for share", [renewal.account_id]);
+  await db.query("select id from clients where id=$1 for share", [renewal.client_id]);
+}
+
 async function guidedApprovalReviewer(db: Queryable, owner: string, quoteId: string) {
   const configured = process.env.CLIENTOPS_GUIDED_QUOTE_REVIEWER;
   if (!configured) return null;
-  const reviewer = await activePilotReviewer(db, owner, quoteId);
-  return reviewer?.id === configured ? reviewer : null;
+  const [pilot, eligible] = await Promise.all([
+    activePilotReviewer(db, owner, quoteId),
+    eligibleReviewer(db, owner, quoteId),
+  ]);
+  return pilot && eligible && pilot.id === eligible.id && pilot.id === configured ? pilot : null;
 }
 
 async function currentQuoteSubject(
@@ -527,6 +568,82 @@ function approvalLines(value: unknown): GuidedApprovalLine[] | null {
   return lines;
 }
 
+function summaryResult(value: unknown): GuidedApprovalSummary | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  const labels = ["quoteId", "quoteNumber", "company", "businessUnit", "briefTitle", "currency"];
+  for (const label of labels)
+    if (typeof row[label] !== "string" || !String(row[label]).trim()) return null;
+  const total = finiteNumber(row.total);
+  if (
+    total === null ||
+    total < 0 ||
+    !Number.isInteger(row.briefVersion) ||
+    Number(row.briefVersion) <= 0 ||
+    (row.validUntil !== null && typeof row.validUntil !== "string")
+  )
+    return null;
+  const reviewer =
+    row.reviewer && typeof row.reviewer === "object" && !Array.isArray(row.reviewer)
+      ? (row.reviewer as Record<string, unknown>)
+      : null;
+  if (
+    !reviewer ||
+    typeof reviewer.id !== "string" ||
+    !reviewer.id.trim() ||
+    typeof reviewer.name !== "string" ||
+    !reviewer.name.trim()
+  )
+    return null;
+  const pricing = approvalLines(row.pricing);
+  if (!pricing) return null;
+  const budget = row.budget === null ? null : finiteNumber(row.budget);
+  const budgetVariance = row.budgetVariance === null ? null : finiteNumber(row.budgetVariance);
+  if (
+    (row.budget !== null && budget === null) ||
+    (budget === null && budgetVariance !== null) ||
+    (budget !== null && budgetVariance === null)
+  )
+    return null;
+  const rawScope =
+    row.scope && typeof row.scope === "object" && !Array.isArray(row.scope)
+      ? (row.scope as Record<string, unknown>)
+      : null;
+  if (!rawScope) return null;
+  const scopeKeys = [
+    "objective",
+    "audience",
+    "timeline",
+    "kpi",
+    "dependencies",
+    "exclusions",
+  ] as const;
+  for (const key of scopeKeys) if (typeof rawScope[key] !== "string") return null;
+  return {
+    quoteId: row.quoteId as string,
+    quoteNumber: row.quoteNumber as string,
+    company: row.company as string,
+    businessUnit: row.businessUnit as string,
+    briefTitle: row.briefTitle as string,
+    briefVersion: Number(row.briefVersion),
+    currency: row.currency as string,
+    total,
+    validUntil: row.validUntil as string | null,
+    reviewer: { id: reviewer.id as string, name: reviewer.name as string },
+    pricing,
+    budget,
+    budgetVariance,
+    scope: {
+      objective: rawScope.objective as string,
+      audience: rawScope.audience as string,
+      timeline: rawScope.timeline as string,
+      kpi: rawScope.kpi as string,
+      dependencies: rawScope.dependencies as string,
+      exclusions: rawScope.exclusions as string,
+    },
+  };
+}
+
 function buildSummary(
   row: SnapshotRow,
   review: Pick<ReviewRow, "quote_id" | "reviewer_id">,
@@ -574,12 +691,7 @@ function buildSummary(
   };
 }
 
-async function reviewerName(
-  db: Queryable,
-  reviewerId: string,
-  override?: string,
-): Promise<string | null> {
-  if (override) return override;
+async function reviewerName(db: Queryable, reviewerId: string): Promise<string | null> {
   const profile = await queryOne<Pick<Profile, "id" | "name">>(
     "select id,name from profiles where id=$1",
     [reviewerId],
@@ -591,10 +703,9 @@ async function reviewerName(
 async function loadHistorySummary(
   db: Queryable,
   review: ReviewRow,
-  confirmedReviewerName?: string,
 ): Promise<{ summary: GuidedApprovalSummary; quoteStatus: string } | null> {
   const row = await snapshotRow(db, review.owner_id, review.quote_id);
-  const name = await reviewerName(db, review.reviewer_id, confirmedReviewerName);
+  const name = await reviewerName(db, review.reviewer_id);
   if (!row || !name) return null;
   const built = buildSummary(row, review, name);
   if (!built) return null;
@@ -701,9 +812,7 @@ type ReceiptLinkRow = {
   approval_assigned_to: string | null;
   approval_context: unknown;
   quote_id: string;
-  quote_number: string | null;
-  quote_currency: string;
-  quote_total: string | number | null;
+  quote_status: string;
   quote_owner: string | null;
 };
 
@@ -750,10 +859,16 @@ function receiptResult(value: unknown): GuidedApprovalReceipt | null {
   };
 }
 
-async function verifiedReceipt(
+type VerifiedConfirmation = {
+  receipt: GuidedApprovalReceipt;
+  summary: GuidedApprovalSummary;
+  quoteStatus: string;
+};
+
+async function verifiedConfirmation(
   db: Queryable,
   review: ReviewRow,
-): Promise<GuidedApprovalReceipt | null> {
+): Promise<VerifiedConfirmation | null> {
   if (
     review.state !== "confirmed" ||
     !review.confirmed_at ||
@@ -770,8 +885,7 @@ async function verifiedReceipt(
        a.id approval_id,a.approval_type,a.status approval_status,
        a.requested_by approval_requested_by,a.assigned_to approval_assigned_to,
        a.context_data approval_context,
-       q.id quote_id,q.number quote_number,q.currency quote_currency,
-       q.total_value quote_total,q.created_by quote_owner
+       q.id quote_id,q.status quote_status,q.created_by quote_owner
      from guided_quote_approval_reviews r
      join command_receipts c on c.id=r.receipt_id
      join human_approvals a on a.id=r.approval_id
@@ -783,7 +897,14 @@ async function verifiedReceipt(
   );
   if (!row) return null;
   const receipt = receiptResult(row.receipt_result);
-  if (!receipt) return null;
+  const stored =
+    row.receipt_result &&
+    typeof row.receipt_result === "object" &&
+    !Array.isArray(row.receipt_result)
+      ? (row.receipt_result as Record<string, unknown>)
+      : null;
+  const summary = stored ? summaryResult(stored.snapshot) : null;
+  if (!receipt || !summary) return null;
   const context =
     row.approval_context &&
     typeof row.approval_context === "object" &&
@@ -798,14 +919,11 @@ async function verifiedReceipt(
     row.receipt_key !== review.id ||
     row.approval_id !== review.approval_id ||
     row.approval_type !== "quote_send" ||
-    !["pending", "escalated", "approved", "rejected"].includes(row.approval_status) ||
+    !["pending", "escalated", "approved", "rejected", "superseded"].includes(row.approval_status) ||
     row.approval_requested_by !== review.owner_id ||
     row.approval_assigned_to !== review.reviewer_id ||
     row.quote_id !== review.quote_id ||
     row.quote_owner !== review.owner_id ||
-    row.quote_number !== receipt.quoteNumber ||
-    row.quote_currency !== receipt.currency ||
-    Number(row.quote_total) !== receipt.total ||
     !row.review_confirmed_at ||
     receipt.reviewId !== review.id ||
     receipt.approvalId !== review.approval_id ||
@@ -820,10 +938,17 @@ async function verifiedReceipt(
     context.quote_number !== receipt.quoteNumber ||
     context.currency !== receipt.currency ||
     Number(context.total_value) !== receipt.total ||
+    summary.quoteId !== review.quote_id ||
+    summary.quoteNumber !== receipt.quoteNumber ||
+    summary.currency !== receipt.currency ||
+    summary.total !== receipt.total ||
+    summary.briefVersion !== receipt.briefVersion ||
+    summary.reviewer.id !== receipt.reviewerId ||
+    summary.reviewer.name !== receipt.reviewerName ||
     Date.parse(receipt.confirmedAt) !== Date.parse(iso(row.review_confirmed_at))
   )
     return null;
-  return receipt;
+  return { receipt, summary, quoteStatus: row.quote_status };
 }
 
 function mappedApprovalStatus(status: string): "none" | "pending" | "approved" | "rejected" {
@@ -836,11 +961,13 @@ async function currentApprovalState(
   db: Queryable,
   review: ReviewRow,
   quoteStatus: string,
+  auth: RequestAuthorization,
 ): Promise<GuidedApprovalReviewView["current"]> {
   const approval = review.approval_id
     ? await approvalById(db, review.approval_id)
     : await latestApprovalForQuote(db, review.quote_id);
   if (!approval) return { quoteStatus, approvalStatus: "none" };
+  if (!approvalViewAllowed(auth, approval)) return { quoteStatus, approvalStatus: "none" };
   const status = mappedApprovalStatus(approval.status);
   if (status === "none") return { quoteStatus, approvalStatus: "none" };
   let decisionReceiptId: string | undefined;
@@ -880,14 +1007,19 @@ async function currentApprovalState(
 async function reviewView(
   db: Queryable,
   review: ReviewRow,
+  auth: RequestAuthorization,
   prepared?: { summary: GuidedApprovalSummary; quoteStatus: string },
 ): Promise<GuidedApprovalReviewView | null> {
   let receipt: GuidedApprovalReceipt | null = null;
+  let loaded: { summary: GuidedApprovalSummary; quoteStatus: string } | null;
   if (review.state === "confirmed") {
-    receipt = await verifiedReceipt(db, review);
-    if (!receipt) return null;
+    const confirmation = await verifiedConfirmation(db, review);
+    if (!confirmation) return null;
+    receipt = confirmation.receipt;
+    loaded = { summary: confirmation.summary, quoteStatus: confirmation.quoteStatus };
+  } else {
+    loaded = prepared ?? (await loadHistorySummary(db, review));
   }
-  const loaded = prepared ?? (await loadHistorySummary(db, review, receipt?.reviewerName));
   if (!loaded) return null;
   const state = review.state === "pending" && review.expired ? "expired" : review.state;
   return {
@@ -898,7 +1030,7 @@ async function reviewView(
     reviewerId: review.reviewer_id,
     summary: loaded.summary,
     receipt,
-    current: await currentApprovalState(db, review, loaded.quoteStatus),
+    current: await currentApprovalState(db, review, loaded.quoteStatus, auth),
   };
 }
 
@@ -998,7 +1130,7 @@ export async function prepareGuidedApprovalReview(
       const confirmed = await confirmedReviewForQuote(db, owner, quote.id);
       if (confirmed) {
         if (!(await linkApprovalPermission(db, access.auth, confirmed))) return unavailable();
-        const view = await reviewView(db, confirmed);
+        const view = await reviewView(db, confirmed, access.auth);
         if (view) return { state: "review", review: view };
         if (confirmed.approval_id) {
           const approval = await approvalById(db, confirmed.approval_id);
@@ -1042,7 +1174,7 @@ export async function prepareGuidedApprovalReview(
           pending.brief_version === brief.version &&
           pending.snapshot_digest === evidence.digest
         ) {
-          const view = await reviewView(db, pending, {
+          const view = await reviewView(db, pending, access.auth, {
             summary: evidence.summary,
             quoteStatus: quote.status,
           });
@@ -1068,7 +1200,7 @@ export async function prepareGuidedApprovalReview(
         db,
       );
       if (!inserted) throw new Error("Failed to prepare guided approval review");
-      const view = await reviewView(db, inserted, {
+      const view = await reviewView(db, inserted, access.auth, {
         summary: evidence.summary,
         quoteStatus: quote.status,
       });
@@ -1102,7 +1234,7 @@ export async function readGuidedApprovalReview(
         if (!approval || !approvalViewAllowed(access.auth, approval)) return null;
       }
       if (review.state === "pending") {
-        if (review.expired) return reviewView(db, review);
+        if (review.expired) return reviewView(db, review, access.auth);
         const brief = await loadBrief(db, quote.sales_brief_id, false);
         if (!brief || brief.created_by !== owner) return null;
         const evidence = await evidencePermission(
@@ -1111,12 +1243,12 @@ export async function readGuidedApprovalReview(
           await evaluateReadyEvidence(db, owner, quote, brief, review),
         );
         if (!evidence.ok) return null;
-        return reviewView(db, review, {
+        return reviewView(db, review, access.auth, {
           summary: evidence.summary,
           quoteStatus: quote.status,
         });
       }
-      return reviewView(db, review);
+      return reviewView(db, review, access.auth);
     });
   } catch (error) {
     if (isDenied(error)) return null;
@@ -1143,6 +1275,7 @@ export async function confirmGuidedApprovalReview(
       if (!brief) return unavailable();
       if (brief.created_by !== owner) return quoteChanged();
       if (!briefReadAllowed(access.auth, owner, brief.id)) return unavailable();
+      await lockOwnershipRows(db, quote);
       if (!(await currentQuoteSubject(db, owner, access.auth, quote))) return quoteChanged();
 
       const review = await reviewById(db, owner, reviewId, true);
@@ -1150,7 +1283,7 @@ export async function confirmGuidedApprovalReview(
 
       if (review.state === "confirmed") {
         if (!(await linkApprovalPermission(db, access.auth, review))) return unavailable();
-        const view = await reviewView(db, review);
+        const view = await reviewView(db, review, access.auth);
         return view ? { state: "review", review: view } : unavailable();
       }
       if (review.state !== "pending") return unavailable();
@@ -1245,16 +1378,13 @@ export async function confirmGuidedApprovalReview(
         digest: review.snapshot_digest,
         confirmedAt: iso(confirmed.confirmed_at),
       };
-      await completeCommandReceipt(db, claim.id, receipt);
+      await completeCommandReceipt(db, claim.id, { ...receipt, snapshot: evidence.summary });
       const updated = await reviewById(db, owner, review.id, false);
       if (!updated)
         throw new ApprovalBlocked(
           blocked("review_unavailable", "This approval review is unavailable."),
         );
-      const view = await reviewView(db, updated, {
-        summary: evidence.summary,
-        quoteStatus: "pending_approval",
-      });
+      const view = await reviewView(db, updated, access.auth);
       if (!view)
         throw new ApprovalBlocked(
           blocked("review_unavailable", "This approval review is unavailable."),
@@ -1313,7 +1443,8 @@ export async function getGuidedApprovalReceiptForApproval(
     !(await linkApprovalPermission(db, access.auth, review))
   )
     return null;
-  return verifiedReceipt(db, review);
+  const confirmation = await verifiedConfirmation(db, review);
+  return confirmation?.receipt ?? null;
 }
 
 /**
@@ -1344,7 +1475,7 @@ export async function getGuidedApprovalReviewForQuote(
   const confirmed = await confirmedReviewForQuote(db, owner, quote.id);
   if (confirmed) {
     if (!(await linkApprovalPermission(db, access.auth, confirmed))) return null;
-    return reviewView(db, confirmed);
+    return reviewView(db, confirmed, access.auth);
   }
   const pending = await pendingReviewForQuote(db, owner, quote.id, false);
   if (!pending || pending.expired) return null;
@@ -1354,7 +1485,7 @@ export async function getGuidedApprovalReviewForQuote(
     await evaluateReadyEvidence(db, owner, quote, brief, pending),
   );
   if (!evidence.ok) return null;
-  const view = await reviewView(db, pending, {
+  const view = await reviewView(db, pending, access.auth, {
     summary: evidence.summary,
     quoteStatus: quote.status,
   });

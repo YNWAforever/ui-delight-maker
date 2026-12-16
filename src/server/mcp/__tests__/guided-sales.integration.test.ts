@@ -8790,6 +8790,33 @@ describe.runIf(hasDatabase)("guided sales", () => {
         vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
       }
 
+      const conflictingManager = "approval-pilot-" + randomUUID();
+      await db().query(
+        "insert into profiles(id,email,name,role,status) values($1,$2,$1,'manager','active')",
+        [conflictingManager, conflictingManager + "@example.invalid"],
+      );
+      const reviewerMismatch = await approvalFixture({ pilotAssignment: false });
+      await db().query(
+        "insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason) values($1,$2,$3,'Conflicting pilot reviewer UAT test')",
+        [reviewerMismatch.q.id, salesId, conflictingManager],
+      );
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", conflictingManager);
+      try {
+        expect(
+          blockedOf(await prepareGuidedApprovalReview(salesId, reviewerMismatch.q.id)).reason,
+        ).toBe("no_reviewer");
+        expect(
+          (
+            await db().query(
+              "select count(*)::int count from guided_quote_approval_reviews where quote_id=$1",
+              [reviewerMismatch.q.id],
+            )
+          ).rows[0].count,
+        ).toBe(0);
+      } finally {
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
+      }
+
       const plain = await db().query(
         `insert into quotes(lead_id,status,currency,valid_until,line_items,created_by)
          values($1,'draft','HKD','2099-10-01','[]'::jsonb,$2) returning id`,
@@ -8968,6 +8995,156 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(pendingRead?.state).toBe("pending");
       expect((await pendingReviewRow(pendingReview.reviewId)).state).toBe("pending");
       expect((await pendingReviewRow(confirmedReview.reviewId)).state).toBe("confirmed");
+    }, 30000);
+
+    it("locks renewal ownership rows and revalidates a racing ownership change", async () => {
+      async function assertOwnershipRace(table: "accounts" | "engagements", updateSql: string) {
+        const f = await renewalApprovalFixture();
+        const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+        const id = table === "accounts" ? f.accountId : f.engagementId;
+        const gate = await db().connect();
+        let pendingConfirm: ReturnType<typeof confirmGuidedApprovalReview> | null = null;
+        let released = false;
+        try {
+          await gate.query("begin");
+          await gate.query(`select id from ${table} where id=$1 for update`, [id]);
+          pendingConfirm = confirmGuidedApprovalReview(salesId, prepared.reviewId);
+          let waiting = false;
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const row = (
+              await db().query<{ count: number }>(
+                `select count(*)::int count
+                   from pg_stat_activity
+                  where datname=current_database() and pid<>pg_backend_pid()
+                    and wait_event_type='Lock'
+                    and query ilike $1 and query ilike '%for share%'`,
+                [`%from ${table}%`],
+              )
+            ).rows[0];
+            if (row.count > 0) {
+              waiting = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          expect(waiting).toBe(true);
+          await gate.query(updateSql, [id, otherId]);
+          await gate.query("commit");
+          released = true;
+          const blocked = blockedOf(await pendingConfirm);
+          expect(blocked.reason).toBe("quote_changed");
+          expect(await approvalEvidence(f.q.id, prepared.reviewId)).toMatchObject({
+            approvals: 0,
+            receipts: 0,
+          });
+          expect((await pendingReviewRow(prepared.reviewId)).state).toBe("pending");
+        } finally {
+          if (!released) await gate.query("rollback").catch(() => undefined);
+          gate.release();
+          if (!released && pendingConfirm) await pendingConfirm.catch(() => undefined);
+        }
+      }
+
+      await assertOwnershipRace("accounts", "update accounts set account_owner=$2 where id=$1");
+      await assertOwnershipRace("engagements", "update engagements set owner=$2 where id=$1");
+    }, 30000);
+
+    it("preserves confirmed receipt and snapshot terms independently of live edits", async () => {
+      const f = await approvalFixture();
+      const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+      const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+      const receipt = confirmed.receipt!;
+      const summary = confirmed.summary;
+      const stored = (
+        await db().query("select result from command_receipts where id=$1", [receipt.receiptId])
+      ).rows[0].result;
+      expect(stored).toMatchObject({ ...receipt, snapshot: summary });
+
+      await transaction(async (mutateDb) => {
+        await mutateDb.query("alter table quotes disable trigger quote_commercial_integrity_guard");
+        try {
+          await mutateDb.query(
+            `update quotes
+                set total_value=9999.50,currency='USD',valid_until='2100-01-15'::date
+              where id=$1`,
+            [f.q.id],
+          );
+          await mutateDb.query(
+            "update sales_quote_reviews set pricing=jsonb_set(pricing,'{0,reason}',to_jsonb($2::text)) where quote_id=$1",
+            [f.q.id, "Live edited reason after confirmation"],
+          );
+        } finally {
+          await mutateDb.query(
+            "alter table quotes enable trigger quote_commercial_integrity_guard",
+          );
+        }
+      });
+      expect(
+        (await db().query("select total_value,currency from quotes where id=$1", [f.q.id])).rows[0],
+      ).toMatchObject({ total_value: 9999.5, currency: "USD" });
+
+      expect(await readGuidedApprovalReview(salesId, prepared.reviewId)).toEqual(confirmed);
+      expect(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).toEqual({
+        state: "review",
+        review: confirmed,
+      });
+      expect(await getGuidedApprovalReceiptForApproval(db(), receipt.approvalId)).toEqual(receipt);
+      expect(await getGuidedApprovalReviewForQuote(db(), salesId, f.q.id)).toEqual(confirmed);
+    }, 30000);
+
+    it("hides resolved approval details through a closed review without approval-specific access", async () => {
+      const f = await approvalFixture();
+      const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+      const approval = await requestQuoteApprovalCommand(sales, {
+        id: f.q.id,
+        assignedTo: managerId,
+        expectedDigest: f.digest,
+      });
+      const decision = await decideGuidedQuote({
+        approvalId: approval.id,
+        actor: managerId,
+        decision: "approve",
+        notes: "Private <reviewer> note after review",
+        expectedVersion: approval.row_version,
+        expectedDigest: f.digest,
+      });
+      await db().query(
+        "update guided_quote_approval_reviews set state='superseded' where id=$1 and state='pending'",
+        [prepared.reviewId],
+      );
+      const visible = await readGuidedApprovalReview(salesId, prepared.reviewId);
+      expect(visible?.state).toBe("superseded");
+      expect(visible?.current).toMatchObject({
+        quoteStatus: "approved",
+        approvalStatus: "approved",
+        approvalId: approval.id,
+        decisionReceiptId: decision.receiptId,
+        reviewerNotes: "Private <reviewer> note after review",
+      });
+
+      await db().query(
+        `insert into permission_overrides(
+           profile_id,capability,effect,resource_type,resource_id,reason,granted_by
+         ) values($1,'approvals.view','deny','human_approval',$2,'Hide approval details UAT test',$3)`,
+        [salesId, approval.id, actorId],
+      );
+      try {
+        const hidden = await readGuidedApprovalReview(salesId, prepared.reviewId);
+        expect(hidden?.state).toBe("superseded");
+        expect(hidden?.current).toEqual({
+          quoteStatus: "approved",
+          approvalStatus: "none",
+        });
+        expect(JSON.stringify(hidden)).not.toContain(approval.id);
+        expect(JSON.stringify(hidden)).not.toContain(decision.receiptId);
+        expect(JSON.stringify(hidden)).not.toContain("Private <reviewer> note after review");
+      } finally {
+        await db().query(
+          "delete from permission_overrides where profile_id=$1 and reason='Hide approval details UAT test'",
+          [salesId],
+        );
+      }
     }, 30000);
 
     it("rolls back approval, quote transition, receipt and confirmation together, then retries once", async () => {
