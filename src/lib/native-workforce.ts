@@ -57,4 +57,16 @@ export type HandoffPlan = {
   client_outcome?: string;
   client_outcome_receipt?: string;
   issued_pdf_url?: string;
+  revision_url?: string;
+  revision_receipt?: string;
+  replacement_reference?: string;
+  replacement_status?: string;
+  revision_delta?: {
+    currency: string;
+    baseline_total: number;
+    proposed_total: number;
+    change: number;
+    percent_change: number | null;
+  };
+  approval_request_receipt?: string;
 };

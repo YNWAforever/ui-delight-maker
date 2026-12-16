@@ -272,6 +272,18 @@ const handoff: McpTool = {
               issued_pdf_url: plan.issued_pdf_url,
             }
           : {};
+      const revision = {
+        ...(plan.revision_url ? { revision_url: plan.revision_url } : {}),
+        ...(plan.revision_receipt ? { revision_receipt: plan.revision_receipt } : {}),
+        ...(plan.replacement_reference
+          ? { replacement_reference: plan.replacement_reference }
+          : {}),
+        ...(plan.replacement_status ? { replacement_status: plan.replacement_status } : {}),
+        ...(plan.revision_delta ? { revision_delta: plan.revision_delta } : {}),
+        ...(plan.approval_request_receipt
+          ? { approval_request_receipt: plan.approval_request_receipt }
+          : {}),
+      };
       return {
         agent: "Job Sheet Assistant",
         read_only: true,
@@ -284,6 +296,7 @@ const handoff: McpTool = {
         ...(current && input.include_copy ? quotationCopy(current, new Date()) : {}),
         ...(current && input.include_copy && plan.follow_up_due ? followUpCopy(current) : {}),
         ...followthrough,
+        ...revision,
         checks: plan.checks,
         next_action: plan.next,
         guidance:

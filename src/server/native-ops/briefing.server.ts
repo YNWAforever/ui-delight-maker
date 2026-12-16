@@ -7,12 +7,18 @@ import { guard } from "./repository.server";
 import { tasks, leads, consultations, replies } from "./briefing-inbox.server";
 import { commercial, renewals } from "./briefing-sales.server";
 import { refFor, type Reader } from "./briefing-access.server";
-import { draftSignals, dealFollowUp, guidedDecisions } from "./briefing-deals.server";
+import {
+  draftSignals,
+  dealFollowUp,
+  guidedDecisions,
+  guidedRevisions,
+} from "./briefing-deals.server";
 const readers = {
   tasks,
   commercial,
   drafts: draftSignals,
   guidedDecisions,
+  guidedRevisions,
   consultations,
   replies,
   leads,
@@ -79,7 +85,13 @@ async function readCurrentSignals(
   const unavailable: string[] = [];
   const candidates: Signal[] = [];
   for (const key of Object.keys(readers) as (keyof typeof readers)[]) {
-    if (view === "deals" && key !== "commercial" && key !== "drafts" && key !== "guidedDecisions")
+    if (
+      view === "deals" &&
+      key !== "commercial" &&
+      key !== "drafts" &&
+      key !== "guidedDecisions" &&
+      key !== "guidedRevisions"
+    )
       continue;
     // COMMIT releases this bounded set of savepoints. Reusing the name makes
     // a rollback target only the latest reader, without a RELEASE round trip per source.
