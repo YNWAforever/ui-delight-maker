@@ -63,6 +63,7 @@ export const CLIENTOPS_MIGRATION_PATHS = [
   "neon/migrations/056_renewal_drafts.sql",
   "neon/migrations/057_renewal_guided_quotations.sql",
   "neon/migrations/058_renewal_acceptances.sql",
+  "neon/migrations/059_guided_quote_approval_reviews.sql",
 ] as const;
 
 export const CLIENTOPS_REQUIRED_TABLES = [
@@ -114,6 +115,7 @@ export const CLIENTOPS_REQUIRED_TABLES = [
   "work_delegations",
   "admin_audit_logs",
   "command_receipts",
+  "guided_quote_approval_reviews",
   "approval_message_handoffs",
   "governed_reply_dispatches",
   "bulk_operations",
