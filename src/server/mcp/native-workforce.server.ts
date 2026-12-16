@@ -28,6 +28,7 @@ import { withWorkSnapshot, workChoices } from "@/server/native-ops/workforce.ser
 import { campaignPlan } from "@/server/native-ops/campaign.server";
 import { handoffPlan } from "@/server/native-ops/handoff.server";
 import { renewalPlanInput } from "@/lib/renewal-planning";
+import { renewalExceptionsEnabled } from "@/server/commands/renewal-pricing.server";
 import { planRenewal, renewalPlannerEnabled } from "@/server/native-ops/renewal-planning.server";
 
 const term = z.string().trim().min(1).max(160);
@@ -370,7 +371,43 @@ const renewal: McpTool = {
   inputSchema: renewalPlanInput,
   async handler(ctx, args) {
     requireOAuth(ctx, renewalPlannerEnabled() && leadReader(ctx));
-    return planRenewal(ctx.authorization, args);
+    const plan = await planRenewal(ctx.authorization, args);
+    if (!renewalExceptionsEnabled() || plan.status !== "preview") return plan;
+    // Some MCP hosts cache tools/list across deployments. The estimate stays catalogue-only.
+    return {
+      ...plan,
+      proposal_pricing: {
+        tool: "prepare_renewal_draft",
+        field: "lines[].pricing",
+        modes: ["standard", "custom_unit_price", "discount"],
+        default_mode: "standard",
+        custom_unit_price: {
+          required_fields: ["mode", "unit_price", "reason"],
+          positive: true,
+          differs_from_standard: true,
+        },
+        discount: {
+          required_fields: ["mode", "discount", "reason"],
+          percent_above: 0,
+          percent_below: 100,
+        },
+        mutually_exclusive: true,
+        decimal_places: 2,
+        exception_reason: {
+          required: true,
+          minimum_characters: 3,
+          maximum_characters: 500,
+          internal: true,
+          supplied_by: "salesperson",
+        },
+        requires_sales_confirmation: true,
+        requires_browser_save: true,
+        requires_manager_approval: true,
+        estimate_basis: "current_catalogue_only",
+        cached_schema_policy:
+          "If lines[].pricing is unavailable in your connector, request a tool refresh. Never substitute standard pricing or put the reason in client-facing text.",
+      },
+    };
   },
 };
 export function availableWorkforceTools(): readonly McpTool[] {

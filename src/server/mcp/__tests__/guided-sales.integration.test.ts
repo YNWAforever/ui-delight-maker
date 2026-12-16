@@ -7262,6 +7262,41 @@ describe.runIf(hasDatabase)("guided sales", () => {
         ...input,
         lines: [{ rate_id: rateId, quantity: 1, description: service }],
       };
+      const definition = (await rpc(owner)).find(
+        (tool: { name: string }) => tool.name === "prepare_renewal_draft",
+      );
+      const pricingSchema = definition.inputSchema.properties.lines.items.properties.pricing;
+      expect(JSON.stringify(pricingSchema)).toContain("custom_unit_price");
+      expect(JSON.stringify(pricingSchema)).toContain("reason");
+      const catalogueInput = {
+        engagement_id: input.engagement_id,
+        baseline_quote_id: input.baseline_quote_id,
+        goal: input.goal,
+        planned_budget: 30000,
+        rate_lines: [{ rate_id: rateId, quantity: 1 }],
+      };
+      const catalogue = await rpc(owner, "plan_renewal", catalogueInput);
+      expect(catalogue).toMatchObject({
+        estimate: { total: 28000, currency: "HKD" },
+        proposal_pricing: {
+          tool: "prepare_renewal_draft",
+          field: "lines[].pricing",
+          modes: ["standard", "custom_unit_price", "discount"],
+          exception_reason: {
+            required: true,
+            minimum_characters: 3,
+            maximum_characters: 500,
+            internal: true,
+          },
+          requires_sales_confirmation: true,
+          requires_manager_approval: true,
+        },
+      });
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "false");
+      expect(await rpc(owner, "plan_renewal", catalogueInput)).not.toHaveProperty(
+        "proposal_pricing",
+      );
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "true");
       const customEngagement = randomUUID();
       const discountEngagement = randomUUID();
       for (const [id, date] of [

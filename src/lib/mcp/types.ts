@@ -70,7 +70,7 @@ export type McpProtocolVersion = (typeof MCP_PROTOCOL_VERSIONS)[number];
 export const LATEST_MCP_PROTOCOL_VERSION: McpProtocolVersion = MCP_PROTOCOL_VERSIONS[0];
 
 export const MCP_SERVER_NAME = "fimmick-clientops";
-export const MCP_SERVER_VERSION = "1.0.0";
+export const MCP_SERVER_VERSION = "1.1.0";
 
 /** JSON-RPC 2.0 error codes used by the connector. */
 export const MCP_JSON_RPC_ERRORS = {
