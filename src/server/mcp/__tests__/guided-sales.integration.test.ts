@@ -6377,13 +6377,20 @@ describe.runIf(hasDatabase)("guided sales", () => {
       CLIENTOPS_CAMPAIGN_PILOT: "true",
       CLIENTOPS_RENEWAL_PLANNER: "true",
       CLIENTOPS_RENEWAL_DRAFTS: "true",
+      CLIENTOPS_RENEWAL_FOLLOWTHROUGH: "true",
+      CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
+      CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
+      CLIENTOPS_GUIDED_QUOTE_PDFS: "true",
+      CLIENTOPS_GUIDED_QUOTE_ISSUANCE: "true",
+      CLIENTOPS_QUOTE_FOLLOWTHROUGH: "true",
+      CLIENTOPS_OFFICIAL_QUOTATIONS: "true",
+      CLIENTOPS_QUOTATION_DRAFTS: "true",
       CLIENTOPS_LEAD_DRAFTS: "true",
       CLIENTOPS_LEAD_DRAFT_OWNER: ownerId,
       CLIENTOPS_LEAD_DRAFT_CLIENT: readerClient,
       CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
       CLIENTOPS_CALLBACK_SAVE_KEY: "ab".repeat(32),
       CLIENTOPS_CALLBACK_REHEARSAL_KEY: "ef".repeat(32),
-      CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
       CLIENTOPS_GUIDED_QUOTE_REVIEWER: managerId,
       NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
       CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
@@ -6871,7 +6878,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         renewal_draft_id: saved.renewal_draft_id,
         quotation: { quote_id: saved.quotation.quote_id },
       });
-      const listed = await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" });
+      const listed = await renewal.listRenewalDrafts(ownerId, "Maple Quay");
       expect(listed.items).toHaveLength(1);
       expect(listed.items[0]).toMatchObject({
         renewal_draft_id: saved.renewal_draft_id,
@@ -6897,6 +6904,217 @@ describe.runIf(hasDatabase)("guided sales", () => {
         tool: "list_my_renewal_drafts",
         status: "error",
       });
+      expect(
+        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
+      ).toMatchObject({ progress: { stage: "draft" } });
+      const renewalApproval = await requestQuoteApprovalCommand(owner, {
+        id: saved.quotation.quote_id,
+        assignedTo: managerId,
+        expectedDigest: linked.digest,
+      });
+      expect(
+        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
+      ).toMatchObject({ progress: { stage: "awaiting_manager" } });
+      const renewalDecision = await decideGuidedQuote({
+        approvalId: renewalApproval.id,
+        actor: managerId,
+        decision: "approve",
+        notes: "Internal renewal test approval",
+        expectedVersion: renewalApproval.row_version,
+        expectedDigest: linked.digest,
+      });
+      expect(
+        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
+      ).toMatchObject({ progress: { stage: "approved_pdf_needed" } });
+      const { guidedQuotationPdf } = await import("@/server/commands/guided-quotation-pdf.server");
+      const { guidedQuotationIssue } =
+        await import("@/server/commands/guided-quotation-issue.server");
+      const renewalPdf = await guidedQuotationPdf(ownerId, saved.quotation.quote_id, {
+        digest: linked.digest,
+        expires: Date.now() + 3600000,
+      });
+      if (renewalPdf.status !== "converted") throw Error("Renewal PDF unavailable");
+      expect(renewalPdf).toMatchObject({
+        issued: false,
+        document: { company: "Maple Quay Studio [Phase 5B UAT] " + suffix },
+      });
+      const renewalPdfRow = await db().query(
+        "select lead_id,client_id,owner_id from guided_quotation_pdfs where quote_id=$1",
+        [saved.quotation.quote_id],
+      );
+      expect(renewalPdfRow.rows).toEqual([
+        { lead_id: null, client_id: clientId, owner_id: ownerId },
+      ]);
+      expect(
+        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
+      ).toMatchObject({
+        progress: {
+          stage: "issuance_authorization_needed",
+          official_pdf_receipt: renewalPdf.receipt,
+        },
+      });
+      await db().query(
+        `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+         values($1,$2,$3,$4,$5,'Disposable renewal issuance')`,
+        [ownerId, saved.quotation.quote_id, renewalDecision.receiptId, renewalPdf.receipt, actorId],
+      );
+      expect(
+        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
+      ).toMatchObject({ progress: { stage: "ready_to_issue" } });
+      const renewalIssueReady = await guidedQuotationIssue(ownerId, saved.quotation.quote_id);
+      if (renewalIssueReady.status !== "ready") throw Error("Renewal issue review unavailable");
+      const issuedRenewal = await guidedQuotationIssue(ownerId, saved.quotation.quote_id, {
+        digest: renewalIssueReady.digest,
+        expires: Date.now() + 3600000,
+      });
+      expect(issuedRenewal).toMatchObject({
+        status: "issued",
+        current: true,
+        version: 1,
+        number: saved.quotation.number,
+        decision: renewalDecision.receiptId,
+        internal: renewalPdf.receipt,
+      });
+      if (issuedRenewal.status !== "issued") throw Error("Renewal issue unavailable");
+      expect(await guidedQuotationIssue(ownerId, saved.quotation.quote_id)).toEqual(issuedRenewal);
+      expect(
+        (
+          await db().query(
+            `select (select count(*)::int from quote_versions where quote_id=$1 and reason='issued') issued,
+               (select count(*)::int from job_sheets where quote_id=$1) jobs,
+               (select count(*)::int from command_receipts where actor_id=$2 and scope='sales.guided_quotation.issue') receipts`,
+            [saved.quotation.quote_id, ownerId],
+          )
+        ).rows[0],
+      ).toEqual({ issued: 1, jobs: 0, receipts: 1 });
+      const { recordManualSend, recordQuotationOutcome } =
+        await import("@/server/commands/guided-quotation-followthrough.server");
+      const renewalSend = await recordManualSend(ownerId, saved.quotation.quote_id, {
+        channel: "email",
+        reportedSentAt: new Date().toISOString(),
+        followUpDate: "2026-12-18",
+        expectedSendId: "none",
+        review: { digest: issuedRenewal.reviewDigest, expires: Date.now() + 3600000 },
+        idempotencyKey: randomUUID(),
+      });
+      expect(renewalSend).toMatchObject({ status: "recorded", followUpDate: "2026-12-18" });
+      expect(
+        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
+      ).toMatchObject({ progress: { stage: "awaiting_client_response" } });
+      const firstOutcome = await recordQuotationOutcome(ownerId, saved.quotation.quote_id, {
+        kind: "interested",
+        nextFollowUpDate: "2026-12-21",
+        expectedSendId: renewalSend.sendId,
+        expectedOutcomeId: "none",
+        review: { digest: issuedRenewal.reviewDigest, expires: Date.now() + 3600000 },
+        idempotencyKey: randomUUID(),
+      });
+      const indicated = await recordQuotationOutcome(ownerId, saved.quotation.quote_id, {
+        kind: "client_indicated_acceptance",
+        summary: "UAT client indicated acceptance of the issued renewal.",
+        expectedSendId: renewalSend.sendId,
+        expectedOutcomeId: firstOutcome.outcomeId,
+        review: { digest: issuedRenewal.reviewDigest, expires: Date.now() + 3600000 },
+        idempotencyKey: randomUUID(),
+      });
+      expect(indicated).toMatchObject({ status: "recorded", kind: "client_indicated_acceptance" });
+      expect(
+        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
+      ).toMatchObject({
+        progress: {
+          stage: "acceptance_pending",
+          accounting_url:
+            "https://clientops-uat-20260930.vercel.app/api/renewal-acceptance?id=" +
+            saved.quotation.quote_id +
+            "&version=" +
+            issuedRenewal.versionId,
+        },
+      });
+      const accounting = context(accountingId, "accounting");
+      await expect(
+        acceptQuoteCommand(accounting, {
+          id: saved.quotation.quote_id,
+          issuedVersionId: issuedRenewal.versionId,
+          acceptanceEvidence: { reference: "Bypass should fail" },
+        }),
+      ).rejects.toThrow();
+      const { getRenewalAcceptanceReview, acceptVerifiedRenewal } =
+        await import("@/server/commands/renewal-acceptance.server");
+      expect(
+        await getRenewalAcceptanceReview(
+          accounting,
+          saved.quotation.quote_id,
+          issuedRenewal.versionId,
+        ),
+      ).toMatchObject({
+        status: "ready",
+        number: saved.quotation.number,
+        total: 28000,
+        currency: "HKD",
+        version: 1,
+      });
+      const verifiedAcceptance = await acceptVerifiedRenewal(accounting, {
+        quoteId: saved.quotation.quote_id,
+        issuedVersionId: issuedRenewal.versionId,
+        evidence: { kind: "signed_document", reference: "UAT signed renewal" },
+      });
+      expect(verifiedAcceptance).toMatchObject({
+        status: "accepted",
+        quoteId: saved.quotation.quote_id,
+        issuedVersionId: issuedRenewal.versionId,
+        dealId: saved.opportunity.deal_id,
+        dealStage: "won",
+      });
+      expect(
+        await acceptVerifiedRenewal(accounting, {
+          quoteId: saved.quotation.quote_id,
+          issuedVersionId: issuedRenewal.versionId,
+          evidence: { kind: "signed_document", reference: "UAT signed renewal" },
+        }),
+      ).toEqual(verifiedAcceptance);
+      const newJob = (
+        await db().query(
+          `select quote_id,status,accounting_owner,sales_owner,total_amount::numeric::text,accepted_quote_version_id
+           from job_sheets where id=$1`,
+          [verifiedAcceptance.jobSheetId],
+        )
+      ).rows[0];
+      expect(newJob).toEqual({
+        quote_id: saved.quotation.quote_id,
+        status: "accounting_review",
+        accounting_owner: accountingId,
+        sales_owner: ownerId,
+        total_amount: "28000.00",
+        accepted_quote_version_id: verifiedAcceptance.acceptedVersionId,
+      });
+      expect(
+        (
+          await db().query(
+            `select (select status from deals where id=$1) deal_status,
+               (select probability from deals where id=$1) probability,
+               (select status from job_sheets where id=$2) original_job,
+               (select count(*)::int from guided_quotation_acceptances where quote_id=$3) acceptances,
+               (select count(*)::int from job_sheets where quote_id=$3) jobs`,
+            [saved.opportunity.deal_id, jobId, saved.quotation.quote_id],
+          )
+        ).rows[0],
+      ).toEqual({
+        deal_status: "won",
+        probability: 100,
+        original_job: "draft",
+        acceptances: 1,
+        jobs: 1,
+      });
+      expect(
+        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
+      ).toMatchObject({
+        progress: {
+          stage: "acceptance_verified",
+          acceptance_receipt: verifiedAcceptance.receiptId,
+          job_sheet: { id: verifiedAcceptance.jobSheetId, status: "accounting_review" },
+          opportunity_status: "won",
+        },
+      });
       const revisedScope = await db().query(
         `select v.scope-'customer_name' as scope from sales_brief_versions v
          join quotes q on q.sales_brief_id=v.brief_id where q.id=$1 and v.version=1`,
@@ -6912,6 +7130,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect.soft(reopened.items[0]).toMatchObject({
         receipt: saved.receipt,
         quotation: { quote_id: saved.quotation.quote_id, needs_repricing: true },
+        progress: { stage: "acceptance_verified", opportunity_status: "won" },
       });
       await expect
         .soft(renewal.reviewRenewalDraft(ownerId, prepared.review_id, "save"))

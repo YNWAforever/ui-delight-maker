@@ -26,8 +26,15 @@ export const issuedEvidence = `
     and a.status='approved' and a.approval_type='quote_send' and a.requested_by=g.owner_id
     and a.assigned_to<>a.requested_by and a.context_data->>'sales_digest'=p.approved_digest
     and a.context_data->>'quote_id'=i.quote_id::text and d.result->>'approvalId'=a.id::text
+  left join leads l on l.id=q.lead_id and q.client_id is null
+  left join clients cl on cl.id=q.client_id and q.lead_id is null
+  left join accounts cla on cla.id=cl.account_id
   where i.quote_id=q.id and i.version_id=q.issued_version_id and g.owner_id=q.created_by
-    and a.assigned_to=q.approved_by and p.lead_id=q.lead_id and v.created_by=g.owner_id
+    and a.assigned_to=q.approved_by and v.created_by=g.owner_id
+    and p.lead_id is not distinct from q.lead_id and p.client_id is not distinct from q.client_id
+    and ((q.lead_id is not null and q.client_id is null and l.assigned_to=g.owner_id)
+      or (q.lead_id is null and q.client_id is not null and cl.account_owner=g.owner_id
+        and q.account_id=cl.account_id and cla.account_owner=g.owner_id))
     and v.snapshot->>'id'=q.id::text and v.snapshot->>'number'=q.number
     and v.snapshot->>'currency'=q.currency and v.snapshot->'line_items'=q.line_items
     and v.snapshot->'total_value'=to_jsonb(q.total_value)

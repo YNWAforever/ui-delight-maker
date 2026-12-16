@@ -408,6 +408,7 @@ export async function handoffPlan(
     const extra = {
       send_url: followed?.sendUrl,
       outcome_url: followed?.outcomeUrl,
+      accounting_url: followed?.accountingUrl,
       send_receipt: followed?.send?.receipt_id,
       follow_up_task: followed?.followup?.task_id,
       follow_up_due: followed?.followup?.due_date,

@@ -51,6 +51,7 @@ export type HandoffPlan = {
   sheet: string | null;
   send_url?: string;
   outcome_url?: string;
+  accounting_url?: string;
   send_receipt?: string;
   follow_up_task?: string;
   follow_up_due?: string;

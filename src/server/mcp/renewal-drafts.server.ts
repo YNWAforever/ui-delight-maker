@@ -53,7 +53,7 @@ export function registerRenewalDraftTools(server: McpServer, ctx: McpToolContext
     {
       title: "Track my saved renewal drafts, opportunities and quotation drafts",
       description:
-        "Read up to five saved renewal drafts owned by the signed-in salesperson, optionally filtered by company. Each item verifies its receipt, opportunity, sales brief and quotation. Report the current quotation status and return its exact quote_url for the signed-in salesperson. When needs_repricing is true, flag that the brief changed and pricing needs review before approval. Only a manager may approve the quotation.",
+        "Read up to five saved renewal drafts owned by the signed-in salesperson, optionally filtered by company. Each item verifies its receipt, opportunity, sales brief and quotation, and reports read-only progress from draft through manager approval, official PDF, issuance, manual send, follow-up and client outcome. After verified Accounting acceptance it reports the new job status and won opportunity. Return only the current stage and next owner/action. A separate assigned manager decides approval and a separate active Accounting user verifies client acceptance. Never infer delivery, acceptance or Accounting sign-off.",
       inputSchema: z.strictObject({
         company: z.string().trim().min(1).max(255).optional(),
       }),

@@ -1,0 +1,296 @@
+import { guidedManagerReviewUrl } from "./guided-quote-decision.server";
+import { guidedQuoteSubject, renewalFollowthroughEnabled } from "./guided-quote-subject.server";
+import { visibleGuidedIssue } from "./guided-quotation-issue.server";
+import { followthroughStatus } from "./guided-quotation-followthrough.server";
+import { guidedQuotationPdfEnabled } from "./guided-quotation-pdf.server";
+import { queryOne, type Queryable } from "@/server/db/neon.server";
+import type { RequestAuthorization } from "@/server/auth/authorization.server";
+import { denied } from "./sales-brief.server";
+
+const origin = "https://clientops-uat-20260930.vercel.app";
+
+export type RenewalProgressStage =
+  | "draft"
+  | "awaiting_manager"
+  | "changes_requested"
+  | "approved_pdf_needed"
+  | "unissued_pdf_ready"
+  | "issuance_authorization_needed"
+  | "ready_to_issue"
+  | "issued"
+  | "awaiting_client_response"
+  | "follow_up_due"
+  | "acceptance_pending"
+  | "acceptance_verified"
+  | "accounting_accepted"
+  | "declined"
+  | "wrong_contact"
+  | "expired"
+  | "reconcile";
+
+export type RenewalProgress = {
+  stage: RenewalProgressStage;
+  label: string;
+  next_owner: "Sales" | "Assigned manager" | "Operations" | "Accounting";
+  next_action: string;
+  quote_url: string;
+  manager_url?: string;
+  pdf_url?: string;
+  issue_url?: string;
+  issued_pdf_url?: string;
+  decision_receipt?: string;
+  official_pdf_receipt?: string;
+  issuance_receipt?: string;
+  issued_version?: number;
+  send_url?: string;
+  outcome_url?: string;
+  accounting_url?: string;
+  send_receipt?: string;
+  follow_up_task_id?: string;
+  follow_up_due?: string;
+  client_outcome_receipt?: string;
+  acceptance_receipt?: string;
+  job_sheet?: { id: string; number: string; status: string };
+  opportunity_status?: "open" | "won";
+};
+
+/** Read-only projection of the existing approval, PDF and issuance evidence. */
+export async function renewalProgress(
+  db: Queryable,
+  auth: RequestAuthorization,
+  quoteId: string,
+): Promise<RenewalProgress> {
+  if (!renewalFollowthroughEnabled()) return denied();
+  const owner = auth.actor.profileId;
+  const quote = await queryOne<{
+    id: string;
+    created_by: string | null;
+    lead_id: string | null;
+    client_id: string | null;
+    number: string | null;
+    status: string;
+    approved_by: string | null;
+  }>(
+    `select id,created_by,lead_id,client_id,number,status,approved_by
+     from quotes where id=$1 and created_by=$2`,
+    [quoteId, owner],
+    db,
+  );
+  if (!quote) return denied();
+  if (!(await guidedQuoteSubject(db, auth, quote))) return denied();
+  const base = {
+    quote_url: origin + "/quotes/" + quote.id,
+  };
+  const accepted = await queryOne<{
+    receipt_id: string;
+    status: string;
+    job_id: string;
+    job_number: string;
+    deal_status: string;
+  }>(
+    `select a.receipt_id,j.status,j.id job_id,coalesce(j.job_number,j.number) job_number,deal.status deal_status
+     from guided_quotation_acceptances a join job_sheets j on j.id=a.job_sheet_id
+     join sales_renewal_drafts d on d.id=a.renewal_draft_id
+     join deals deal on deal.id=d.deal_id
+     where a.quote_id=$1 and a.sales_owner_id=$2`,
+    [quote.id, owner],
+    db,
+  );
+  if (accepted) {
+    const accountingAccepted = accepted.status === "accepted";
+    return {
+      ...base,
+      stage: accountingAccepted ? "accounting_accepted" : "acceptance_verified",
+      label: accountingAccepted
+        ? "Accounting accepted"
+        : "Acceptance verified · " + accepted.job_number + " created",
+      next_owner: "Accounting",
+      next_action: accountingAccepted
+        ? "Accounting completed sign-off. Changes go through Accounting."
+        : "Accounting reviews the new job sheet, billing and sign-off separately.",
+      acceptance_receipt: accepted.receipt_id,
+      job_sheet: { id: accepted.job_id, number: accepted.job_number, status: accepted.status },
+      opportunity_status: accepted.deal_status === "won" ? "won" : "open",
+    };
+  }
+  if (quote.status === "draft" || quote.status === "revised")
+    return {
+      ...base,
+      stage: "draft",
+      label: "Draft saved",
+      next_owner: "Sales",
+      next_action:
+        "Review the saved renewal quotation and request approval in your signed-in Sales browser.",
+    };
+  const approval = await queryOne<{ id: string; status: string }>(
+    `select id,status from human_approvals where approval_type='quote_send'
+       and context_data->>'quote_id'=$1 order by created_at desc,id desc limit 1`,
+    [quote.id],
+    db,
+  );
+  const decision = approval
+    ? await queryOne<{ id: string }>(
+        `select id from command_receipts where scope='quote.guided_decision'
+           and actor_id=$1 and idempotency_key=$2 and result is not null limit 1`,
+        [approval.status === "rejected" ? quote.approved_by : quote.approved_by, approval.id],
+        db,
+      )
+    : null;
+  if (quote.status === "pending_approval")
+    return {
+      ...base,
+      stage: "awaiting_manager",
+      label: "Awaiting assigned manager",
+      next_owner: "Assigned manager",
+      next_action: "The assigned manager must sign in separately and review the quotation.",
+      ...(approval ? { manager_url: guidedManagerReviewUrl(approval.id) } : {}),
+    };
+  if (quote.status === "rejected")
+    return {
+      ...base,
+      stage: "changes_requested",
+      label: "Changes requested",
+      next_owner: "Sales",
+      next_action: "Review the manager’s feedback and revisit the renewal quotation.",
+      ...(decision ? { decision_receipt: decision.id } : {}),
+    };
+  const pdfEnabled = guidedQuotationPdfEnabled();
+  const pdf = pdfEnabled
+    ? await queryOne<{ quote_id: string; conversion_receipt: string }>(
+        "select quote_id,conversion_receipt from guided_quotation_pdfs where quote_id=$1",
+        [quote.id],
+        db,
+      )
+    : null;
+  if (quote.status === "approved" && !pdf)
+    return {
+      ...base,
+      stage: "approved_pdf_needed",
+      label: "Approved internally · PDF needed",
+      next_owner: "Sales",
+      next_action:
+        "Review the official renewal quotation and confirm PDF creation in your signed-in Sales browser.",
+      pdf_url: origin + "/api/guided-quotation-pdf?id=" + quote.id,
+    };
+  if (quote.status === "approved" && pdf) {
+    const issue = await visibleGuidedIssue(db, owner, quote.id);
+    if (issue?.status === "ready")
+      return {
+        ...base,
+        stage: "ready_to_issue",
+        label: "Ready for issuance",
+        next_owner: "Sales",
+        next_action: "Review and issue the approved renewal in your signed-in Sales browser.",
+        pdf_url: origin + "/api/guided-quotation-pdf?id=" + quote.id,
+        issue_url: issue.reviewUrl,
+        official_pdf_receipt: pdf.conversion_receipt,
+        decision_receipt: issue.decision,
+      };
+    return {
+      ...base,
+      stage: "issuance_authorization_needed",
+      label: "Unissued official PDF ready · Issuance authorization needed",
+      next_owner: "Operations",
+      next_action:
+        "Review the unissued PDF. Issuance needs an active UAT operator grant for this quotation.",
+      pdf_url: origin + "/api/guided-quotation-pdf?id=" + quote.id,
+      official_pdf_receipt: pdf.conversion_receipt,
+    };
+  }
+  const issue = await visibleGuidedIssue(db, owner, quote.id);
+  if (issue?.status === "issued") {
+    if (!issue.current)
+      return {
+        ...base,
+        stage: issue.number === quote.number ? "expired" : "reconcile",
+        label: "Issued version needs review",
+        next_owner: "Sales",
+        next_action: "Check the current issued version and validity with Sasha.",
+        issued_pdf_url: issue.url,
+      };
+    const followed = await followthroughStatus(db, owner, quote.id);
+    const issued = {
+      ...base,
+      label: "Issued · Sending unconfirmed",
+      next_owner: "Sales" as const,
+      next_action:
+        "Download the issued renewal PDF. Record the manual send separately after the team sends it.",
+      pdf_url: origin + "/api/guided-quotation-pdf?id=" + quote.id,
+      issue_url: issue.reviewUrl,
+      issued_pdf_url: issue.url,
+      decision_receipt: issue.decision,
+      official_pdf_receipt: issue.internal,
+      issuance_receipt: issue.receipt,
+      issued_version: issue.version,
+      send_url: followed?.sendUrl,
+      send_receipt: followed?.send?.receipt_id,
+      follow_up_task_id: followed?.followup?.task_id,
+      follow_up_due: followed?.followup?.due_date,
+      client_outcome_receipt: followed?.latest?.receipt_id,
+      opportunity_status: "open" as const,
+    };
+    if (!followed || followed.stage === "send_required")
+      return { ...issued, stage: "issued" as const };
+    if (followed.stage === "awaiting_response")
+      return {
+        ...issued,
+        stage: "awaiting_client_response" as const,
+        label: "Sent recorded by Sales · awaiting client response",
+        next_action: "Follow up on " + (followed.followup?.due_date ?? "the agreed date") + ".",
+      };
+    if (followed.stage === "follow_up_due")
+      return {
+        ...issued,
+        stage: "follow_up_due" as const,
+        label: "Quotation follow-up due",
+        outcome_url: followed.outcomeUrl,
+        next_action: "Record the client outcome in your signed-in Sales browser.",
+      };
+    if (followed.stage === "changes_requested")
+      return {
+        ...issued,
+        stage: "changes_requested" as const,
+        label: "Client requested changes",
+        next_action: "Review the client note and prepare a replacement through guided revisions.",
+      };
+    if (followed.stage === "acceptance_pending")
+      return {
+        ...issued,
+        stage: "acceptance_pending" as const,
+        label: "Client indicated acceptance · Accounting verification required",
+        next_owner: "Accounting" as const,
+        next_action:
+          "Share the returned Accounting review link. A separate authorized Accounting user must verify the original evidence.",
+        accounting_url: followed.accountingUrl,
+        outcome_url: followed.outcomeUrl,
+      };
+    if (followed.stage === "declined")
+      return {
+        ...issued,
+        stage: "declined" as const,
+        label: "Client declined",
+        next_action: "No further follow-up is suggested for this issued version.",
+      };
+    if (followed.stage === "wrong_contact")
+      return {
+        ...issued,
+        stage: "wrong_contact" as const,
+        label: "Contact needs review",
+        outcome_url: followed.outcomeUrl,
+        next_action: "Check the recipient and evidence before restarting follow-up.",
+      };
+    return {
+      ...issued,
+      stage: "reconcile" as const,
+      label: "Renewal follow-up needs reconciliation",
+      next_action: "Check the recorded send, task and receipt with the renewal owner.",
+    };
+  }
+  return {
+    ...base,
+    stage: quote.status === "expired" ? "expired" : "reconcile",
+    label: "Renewal needs reconciliation",
+    next_owner: "Sales",
+    next_action: "Ask Sasha to recheck the current renewal evidence before proceeding.",
+  };
+}

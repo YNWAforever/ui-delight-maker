@@ -14,6 +14,7 @@ import { denied } from "./sales-brief.server";
 import { officialEnabled } from "./quotation-draft.server";
 import { salesDigest } from "./sales-guard.server";
 import type { OfficialDocument } from "./quotation-pdf.server";
+import { guidedQuoteSubject, type GuidedQuoteSubject } from "./guided-quote-subject.server";
 
 export const GUIDED_PDF_SCOPE = "sales.guided_quotation.pdf";
 const commercial = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.approved_by,q.lead_id,q.client_id,q.account_id,q.deal_id,q.contact_id,q.currency,q.total_value,q.line_items,q.valid_until,q.quote_template_id,q.business_unit,q.cover_text,q.assumptions,q.payment_terms,q.terms_and_conditions,q.document_sections,q.parent_quote_id)::text,'UTF8')),'hex')`;
@@ -24,7 +25,7 @@ export function guidedQuotationPdfEnabled() {
 type Source = {
   auth: RequestAuthorization;
   quote: Quote & { sales_brief_id: string; business_unit: string; quote_template_id: string };
-  lead: { id: string; company_name: string; assigned_to: string };
+  subject: GuidedQuoteSubject;
   scope: Scope;
   approvedDigest: string;
   decisionReceipt: string;
@@ -54,6 +55,7 @@ type Stored = {
   bytes?: Buffer;
   company: string;
   lead_id: string;
+  client_id: string | null;
   owner_id: string;
 };
 function isoDate(value: string | Date) {
@@ -104,7 +106,6 @@ async function sourceFor(db: Queryable, owner: string, id: string, lock = true):
     !quote.sales_brief_id ||
     !quote.business_unit ||
     !quote.quote_template_id ||
-    !quote.lead_id ||
     !quote.number
   )
     return denied();
@@ -115,17 +116,8 @@ async function sourceFor(db: Queryable, owner: string, id: string, lock = true):
   });
   if (!["approved", "sent", "viewed", "accepted", "expired"].includes(quote.status))
     return denied();
-  const lead = await queryOne<{ id: string; company_name: string; assigned_to: string }>(
-    "select id,company_name,assigned_to from leads where id=$1",
-    [quote.lead_id],
-    db,
-  );
-  if (!lead || lead.assigned_to !== owner) return denied();
-  requireResolvedCapability(auth, "leads.view", {
-    resourceType: "lead",
-    resourceId: lead.id,
-    ownerProfileId: owner,
-  });
+  const subject = await guidedQuoteSubject(db, auth, quote);
+  if (!subject) return denied();
   const review = await queryOne<{
     scope: unknown;
     customer_name: string | null;
@@ -139,7 +131,7 @@ async function sourceFor(db: Queryable, owner: string, id: string, lock = true):
     [quote.id, quote.quote_template_id, quote.business_unit],
     db,
   );
-  if (!review?.template_id || review.customer_name !== lead.company_name) return denied();
+  if (!review?.template_id || review.customer_name !== subject.name) return denied();
   const parsed = scopeSchema.safeParse(review.scope);
   if (!parsed.success) return denied();
   if ((await salesDigest(db, quote.id)) !== review.digest) return denied();
@@ -189,7 +181,7 @@ async function sourceFor(db: Queryable, owner: string, id: string, lock = true):
       business_unit: quote.business_unit,
       quote_template_id: quote.quote_template_id,
     },
-    lead,
+    subject,
     scope: parsed.data,
     approvedDigest: review.digest,
     decisionReceipt: decision.receipt_id,
@@ -220,7 +212,7 @@ function documentFor(source: Source): OfficialDocument {
   );
   return {
     number,
-    company: source.lead.company_name,
+    company: source.subject.name,
     title: scope.title,
     unit,
     currency: q.currency,
@@ -236,9 +228,8 @@ function documentFor(source: Source): OfficialDocument {
 async function storedRecord(db: Queryable, source: Source, includeBytes: boolean) {
   const q = source.quote;
   const record = await queryOne<Stored>(
-    `select g.quote_id,q.status official_status,q.issued_version_id is not null issued,q.number,l.company_name company,g.snapshot doc,g.conversion_receipt receipt,g.pdf_digest,g.commercial_digest${includeBytes ? ",g.pdf bytes" : ""},g.lead_id,g.owner_id
+    `select g.quote_id,q.status official_status,q.issued_version_id is not null issued,q.number,g.snapshot doc,g.conversion_receipt receipt,g.pdf_digest,g.commercial_digest${includeBytes ? ",g.pdf bytes" : ""},g.lead_id,g.client_id,g.owner_id
      from guided_quotation_pdfs g join quotes q on q.id=g.quote_id and q.created_by=g.owner_id and q.approved_by=$2
-     join leads l on l.id=g.lead_id and l.assigned_to=g.owner_id
      join command_receipts c on c.id=g.conversion_receipt and c.actor_id=g.owner_id and c.scope=$3 and c.idempotency_key=g.quote_id::text
        and c.result->>'quoteId'=g.quote_id::text and c.result->>'digest'=g.approved_digest and c.result->>'pdf'=g.pdf_digest
        and c.result->>'decision'=g.decision_receipt::text
@@ -261,10 +252,14 @@ async function storedRecord(db: Queryable, source: Source, includeBytes: boolean
     return null;
   }
   const doc = record.doc;
+  const subjectMatches =
+    source.subject.kind === "lead"
+      ? record.lead_id === source.subject.id && record.client_id === null
+      : record.lead_id === null && record.client_id === source.subject.id;
   if (
+    !subjectMatches ||
     doc.number !== record.number ||
-    doc.company !== record.company ||
-    doc.company !== source.lead.company_name ||
+    doc.company !== source.subject.name ||
     doc.total !== Number(q.total_value) ||
     doc.currency !== q.currency ||
     doc.title !== source.scope.title
@@ -366,15 +361,16 @@ export async function guidedQuotationPdf(
     const { renderOfficialPdf } = await import("./quotation-pdf.server");
     const bytes = await renderOfficialPdf(doc);
     const inserted = await queryOne<{ commercial_digest: string; snapshot_hash: string }>(
-      `insert into guided_quotation_pdfs(quote_id,owner_id,lead_id,decision_receipt,conversion_receipt,approved_digest,commercial_digest,snapshot,pdf,pdf_digest)
-       select q.id,$2,$3,$4,$5,$6,${commercial},$7::jsonb,$8,$9 from quotes q
-       where q.id=$1 and q.created_by=$2 and q.approved_by=$10 and q.status='approved' and q.issued_version_id is null
-         and clock_timestamp()<to_timestamp($11::double precision/1000)
+      `insert into guided_quotation_pdfs(quote_id,owner_id,lead_id,client_id,decision_receipt,conversion_receipt,approved_digest,commercial_digest,snapshot,pdf,pdf_digest)
+       select q.id,$2,$3,$4,$5,$6,$7,${commercial},$8::jsonb,$9,$10 from quotes q
+       where q.id=$1 and q.created_by=$2 and q.approved_by=$11 and q.status='approved' and q.issued_version_id is null
+         and clock_timestamp()<to_timestamp($12::double precision/1000)
        returning commercial_digest,encode(sha256(convert_to(snapshot::text,'UTF8')),'hex') snapshot_hash`,
       [
         source.quote.id,
         owner,
-        source.lead.id,
+        source.subject.kind === "lead" ? source.subject.id : null,
+        source.subject.kind === "client" ? source.subject.id : null,
         source.decisionReceipt,
         ticket.id,
         source.approvedDigest,
