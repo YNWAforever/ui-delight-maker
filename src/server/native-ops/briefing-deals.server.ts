@@ -12,12 +12,16 @@ import { savedLeadBindings } from "@/server/commands/lead-draft.server";
 import { verifiedBriefSql } from "@/server/commands/campaign-brief.server";
 import { consultationQuotesEnabled } from "@/server/commands/consultation-quote.server";
 import { salesEnabled } from "@/server/commands/sales-brief.server";
+import {
+  GUIDED_DECISION_SCOPE,
+  guidedQuoteDecisionEnabled,
+} from "@/server/commands/guided-quote-decision.server";
 import type { Signal } from "@/lib/sales-briefing";
 import { query, type Queryable } from "@/server/db/neon.server";
 import { can } from "./access.server";
 import { displayName } from "./client-360-access.server";
 import { type Reader, visible, eligibleLeadIds, stamp, displayRef } from "./briefing-access.server";
-import type { ownedQuotes } from "./handoff.server";
+import { ownedQuotes } from "./handoff.server";
 const uat = "https://clientops-uat-20260930.vercel.app";
 export const dealFollowUp = () => salesEnabled() && process.env.CLIENTOPS_DEAL_FOLLOW_UP === "true";
 export const quoteLink = (id: string) => uat + "/quotes/" + id;
@@ -230,3 +234,58 @@ function privateDraftPermissions(
     ),
   );
 }
+
+export const guidedDecisions: Reader = async (ctx, _day, db) => {
+  if (!dealFollowUp() || !guidedQuoteDecisionEnabled() || !can(ctx, "quotes.view")) return [];
+  const owned = await ownedQuotes(ctx, undefined, db);
+  const candidates = owned.filter(
+    (q) => q.guided && (q.status === "approved" || q.status === "rejected") && !q.issued_version_id,
+  );
+  if (!candidates.length) return [];
+  const rows = await query<{
+    id: string;
+    brief_id: string;
+    number: string | null;
+    status: "approved" | "rejected";
+    reviewer_notes: string | null;
+    decided_at: string;
+    receipt_id: string;
+  }>(
+    `select q.id,q.sales_brief_id brief_id,q.number,q.status,a.reviewer_notes,a.decided_at,r.id receipt_id
+     from quotes q
+     join lateral(select id,assigned_to,reviewer_notes,decided_at from human_approvals
+       where approval_type='quote_send' and context_data->>'quote_id'=q.id::text
+       and status in ('approved','rejected') order by decided_at desc,id desc limit 1) a on true
+     join lateral(select id from command_receipts
+       where scope=$2 and actor_id=a.assigned_to and idempotency_key=a.id::text
+       and result is not null and result->>'quoteId'=q.id::text and result->>'decision'=q.status
+       order by created_at desc limit 1) r on true
+     where q.id=any($1::uuid[]) and not exists(
+       select 1 from quotes newer where newer.sales_brief_id=q.sales_brief_id
+       and (newer.created_at,newer.id)>(q.created_at,q.id))`,
+    [candidates.map((q) => q.id), GUIDED_DECISION_SCOPE],
+    db,
+  );
+  return rows.map<Signal>((row) => ({
+    key: "quote:" + row.brief_id + ":decision",
+    kind: "quote",
+    priority: 2,
+    created: stamp(row.decided_at),
+    due: null,
+    group: "my_actions",
+    owner: "You",
+    label:
+      row.number && /^Q[0-9]{5,16}(?:-[0-9a-z]{1,12})?$/i.test(row.number)
+        ? row.number
+        : displayRef(ctx, "Quote", row.id),
+    reason: row.status === "approved" ? "Approved internally" : "Changes requested",
+    next:
+      row.status === "approved"
+        ? "Prepare the official quotation for internal review. No client delivery yet."
+        : "Review the manager’s feedback, revise the quotation and request a new browser-confirmed review.",
+    action_url: quoteLink(row.id),
+    decision: row.status,
+    decision_receipt: row.receipt_id,
+    reviewer_notes: row.reviewer_notes ?? "",
+  }));
+};

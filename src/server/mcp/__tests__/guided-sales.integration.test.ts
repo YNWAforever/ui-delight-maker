@@ -1,5 +1,11 @@
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
 import { assertCopySource } from "@/server/commands/sales-guard.server";
+import {
+  decideGuidedQuote,
+  guidedQuoteReview,
+} from "@/server/commands/guided-quote-decision.server";
+import { getBriefing } from "@/server/native-ops/briefing.server";
+import { assignApproval } from "@/server/repositories/approvals";
 import { createInbound } from "@/server/commands/sales-brief.server";
 import { availableMcpTools, executeMcpTool } from "@/lib/mcp/tools.server";
 import {
@@ -316,6 +322,79 @@ describe.runIf(hasDatabase)("guided sales", () => {
   async function issue(id: string) {
     await route(id);
     return issueQuoteCommand(issuer, { id });
+  }
+  async function pilotPendingQuote() {
+    const soloId = "pilot-" + randomUUID(),
+      solo = context(soloId, "sales");
+    await db().query(
+      "insert into profiles(id,email,name,role,status)values($1,$2,$1,'sales','active')",
+      [soloId, soloId + "@example.invalid"],
+    );
+    const lead = (
+      await db().query(
+        "insert into leads(company_name,assigned_to,source,status)values('Fictional Pilot Studio',$1,'email','new') returning id",
+        [soloId],
+      )
+    ).rows[0].id as string;
+    const brief = await saveBrief(solo, {
+      leadId: lead,
+      version: 0,
+      scope,
+      receiptId: randomUUID(),
+    });
+    const templateId = (
+      await db().query(
+        "select id from quote_templates where active and business_unit='fimmick' limit 1",
+      )
+    ).rows[0].id as string;
+    const q = await saveSalesQuote(solo, {
+      briefId: brief.id,
+      version: 1,
+      templateId,
+      prices: [
+        { rateId: null, unitPrice: 500, discount: 10, reason: "Fictional UAT rehearsal package" },
+      ],
+      paymentTerms: "30 days",
+      validUntil: "2099-10-01",
+      overBudget: false,
+      receiptId: randomUUID(),
+    });
+    await db().query(
+      "insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason)values($1,$2,$3,'Private UAT quotation approval pilot')",
+      [q.id, soloId, managerId],
+    );
+    const review = await getSalesReview(solo, q.id);
+    if (!review?.digest || review.reviewer?.id !== managerId) throw Error("Pilot reviewer missing");
+    const approval = await requestQuoteApprovalCommand(solo, {
+      id: q.id,
+      assignedTo: managerId,
+      expectedDigest: review.digest,
+    });
+    return { soloId, solo, brief, q, approval, digest: review.digest };
+  }
+  async function cleanupPilot(f: Awaited<ReturnType<typeof pilotPendingQuote>>) {
+    await db().query("delete from activity_logs where object_type='approval' and object_id=$1", [
+      f.approval.id,
+    ]);
+    await db()
+      .query("delete from notifications where object_type='approval' and object_id=$1", [
+        f.approval.id,
+      ])
+      .catch(() => undefined);
+    await db().query(
+      "delete from command_receipts where actor_id=$1 or (actor_id=$2 and scope='quote.guided_decision')",
+      [f.soloId, managerId],
+    );
+    await db().query(
+      "delete from human_approvals where context_data->>'quote_id'=any(select id::text from quotes where created_by=$1)",
+      [f.soloId],
+    );
+    await db().query("delete from sales_quote_reviewer_assignments where owner_id=$1", [f.soloId]);
+    await db().query(
+      "delete from sales_quote_reviews where quote_id in (select id from quotes where created_by=$1)",
+      [f.soloId],
+    );
+    await db().query("delete from quotes where created_by=$1", [f.soloId]);
   }
   it("computes net prices, validates currency, reasons, overages and keeps internal notes private", async () => {
     const proposalInput = await proposal();
@@ -686,6 +765,290 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await db().query("delete from quotes where created_by=$1", [soloId]);
     }
   });
+  it("guided quotation manager approves or rejects once and blocks the ordinary decision path", async () => {
+    useNativeOAuth();
+    vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "true");
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "true");
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
+    const approved = await pilotPendingQuote(),
+      rejected = await pilotPendingQuote();
+    try {
+      await expect(
+        assignApproval({ id: approved.approval.id, assignedTo: managerId }, issuer),
+      ).rejects.toThrow();
+      await expect(
+        decideQuoteSendCommand(issuer, {
+          id: approved.q.id,
+          approvalId: approved.approval.id,
+          decision: "approved",
+          expectedVersion: approved.approval.row_version,
+          notes: "Attempt through ordinary queue",
+        }),
+      ).rejects.toThrow();
+      expect(
+        (await db().query("select status from human_approvals where id=$1", [approved.approval.id]))
+          .rows[0].status,
+      ).toBe("pending");
+      const pendingView = await guidedQuoteReview(db(), approved.approval.id);
+      expect(pendingView).toMatchObject({
+        approvalStatus: "pending",
+        number: approved.q.number,
+        total: 900,
+        company: "Fictional Pilot Studio",
+        pendingReady: true,
+        assignmentRevoked: false,
+      });
+      const input = {
+        approvalId: approved.approval.id,
+        actor: managerId,
+        decision: "approve" as const,
+        notes: "Approved internally for the UAT rehearsal.",
+        expectedVersion: approved.approval.row_version,
+        expectedDigest: approved.digest,
+      };
+      const result = await decideGuidedQuote(input);
+      expect(result).toMatchObject({
+        approvalId: approved.approval.id,
+        quoteId: approved.q.id,
+        decision: "approved",
+        reviewerId: managerId,
+      });
+      expect(await decideGuidedQuote(input)).toEqual(result);
+      expect(
+        (
+          await db().query("select status,approved_by,issued_version_id from quotes where id=$1", [
+            approved.q.id,
+          ])
+        ).rows[0],
+      ).toEqual({ status: "approved", approved_by: managerId, issued_version_id: null });
+      expect(
+        (
+          await db().query(
+            "select status,reviewer_notes,row_version from human_approvals where id=$1",
+            [approved.approval.id],
+          )
+        ).rows[0],
+      ).toEqual({
+        status: "approved",
+        reviewer_notes: input.notes,
+        row_version: approved.approval.row_version + 1,
+      });
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from command_receipts where scope='quote.guided_decision' and actor_id=$1 and idempotency_key=$2",
+            [managerId, approved.approval.id],
+          )
+        ).rows[0].count,
+      ).toBe(1);
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from activity_logs where object_type='approval' and object_id=$1",
+            [approved.approval.id],
+          )
+        ).rows[0].count,
+      ).toBe(1);
+      expect(
+        (
+          await db().query("select count(*)::int count from quote_versions where quote_id=$1", [
+            approved.q.id,
+          ])
+        ).rows[0].count,
+      ).toBe(0);
+      await expect(decideGuidedQuote({ ...input, decision: "reject" })).rejects.toThrow();
+
+      await expect(
+        decideGuidedQuote({
+          approvalId: rejected.approval.id,
+          actor: salesId,
+          decision: "approve",
+          expectedVersion: rejected.approval.row_version,
+          expectedDigest: rejected.digest,
+        }),
+      ).rejects.toThrow();
+      await expect(
+        decideGuidedQuote({
+          approvalId: rejected.approval.id,
+          actor: managerId,
+          decision: "reject",
+          notes: " ",
+          expectedVersion: rejected.approval.row_version,
+          expectedDigest: rejected.digest,
+        }),
+      ).rejects.toThrow();
+      await expect(
+        decideGuidedQuote({
+          approvalId: rejected.approval.id,
+          actor: managerId,
+          decision: "approve",
+          expectedVersion: rejected.approval.row_version,
+          expectedDigest: "0".repeat(64),
+        }),
+      ).rejects.toThrow();
+      await expect(
+        decideGuidedQuote({
+          approvalId: rejected.approval.id,
+          actor: managerId,
+          decision: "approve",
+          expectedVersion: rejected.approval.row_version + 1,
+          expectedDigest: rejected.digest,
+        }),
+      ).rejects.toThrow();
+      await db().query(
+        "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+        [rejected.q.id],
+      );
+      await expect(
+        decideGuidedQuote({
+          approvalId: rejected.approval.id,
+          actor: managerId,
+          decision: "approve",
+          expectedVersion: rejected.approval.row_version,
+          expectedDigest: rejected.digest,
+        }),
+      ).rejects.toThrow();
+      await db().query(
+        "update sales_quote_reviewer_assignments set revoked_at=null where quote_id=$1",
+        [rejected.q.id],
+      );
+      const refusal = await decideGuidedQuote({
+        approvalId: rejected.approval.id,
+        actor: managerId,
+        decision: "reject",
+        notes: "Please add the confirmed registration link before approval.",
+        expectedVersion: rejected.approval.row_version,
+        expectedDigest: rejected.digest,
+      });
+      expect(refusal.decision).toBe("rejected");
+      expect(
+        (await db().query("select status,approved_by from quotes where id=$1", [rejected.q.id]))
+          .rows[0],
+      ).toEqual({ status: "rejected", approved_by: null });
+      await db().query(
+        "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+        [approved.q.id],
+      );
+      const receiptAfterRevoke = await guidedQuoteReview(db(), approved.approval.id);
+      expect(receiptAfterRevoke).toMatchObject({
+        approvalStatus: "approved",
+        assignmentRevoked: true,
+        notes: input.notes,
+      });
+      expect(receiptAfterRevoke?.decisionReceiptId).toBe(result.receiptId);
+    } finally {
+      vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "false");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "false");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", "");
+      await cleanupPilot(approved);
+      await cleanupPilot(rejected);
+    }
+  }, 30000);
+  it("guided quotation rejection appears once to Sales and a revised quotation inherits its reviewer", async () => {
+    useNativeOAuth();
+    vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "true");
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "true");
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
+    vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+    const f = await pilotPendingQuote();
+    try {
+      const pending = await getBriefing(f.solo, { page: 1 });
+      expect(pending.partial).toBe(false);
+      const waiting = pending.items.filter(
+        (item) => item.kind === "review" || item.kind === "quote",
+      );
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0]).toMatchObject({
+        group: "waiting_on_others",
+        owner: "Manager",
+        reason: "Pending review",
+      });
+      expect(waiting[0].manager_url).toBe(
+        "https://clientops-uat-20260930.vercel.app/api/guided-quote-approval?id=" + f.approval.id,
+      );
+      expect(JSON.stringify(pending)).not.toContain("Fictional UAT rehearsal package");
+      const decision = await decideGuidedQuote({
+        approvalId: f.approval.id,
+        actor: managerId,
+        decision: "reject",
+        notes: "Please add the confirmed registration link before approval.",
+        expectedVersion: f.approval.row_version,
+        expectedDigest: f.digest,
+      });
+      const after = await getBriefing(f.solo, { page: 1 });
+      const changed = after.items.filter((item) => item.kind === "quote" || item.kind === "review");
+      expect(changed).toHaveLength(1);
+      expect(changed[0]).toMatchObject({
+        group: "my_actions",
+        owner: "You",
+        reason: "Changes requested",
+        decision: "rejected",
+        decision_receipt: decision.receiptId,
+        reviewer_notes: "Please add the confirmed registration link before approval.",
+      });
+      expect(changed[0].manager_url).toBeUndefined();
+      const outsider = await getBriefing(context(otherId, "sales"), { page: 1 });
+      expect(JSON.stringify(outsider)).not.toContain("Fictional Pilot Studio");
+      expect(JSON.stringify(outsider)).not.toContain("confirmed registration link");
+      const revised = await saveSalesQuote(f.solo, {
+        briefId: f.brief.id,
+        version: 1,
+        templateId: (await db().query("select quote_template_id from quotes where id=$1", [f.q.id]))
+          .rows[0].quote_template_id,
+        prices: [
+          {
+            rateId: null,
+            unitPrice: 550,
+            discount: 10,
+            reason: "Fictional UAT rehearsal package updated",
+          },
+        ],
+        paymentTerms: "30 days",
+        validUntil: "2099-10-01",
+        overBudget: false,
+        previousId: f.q.id,
+        receiptId: randomUUID(),
+      });
+      expect(
+        (
+          await db().query(
+            "select reviewer_id,revoked_at from sales_quote_reviewer_assignments where quote_id=$1",
+            [revised.id],
+          )
+        ).rows[0],
+      ).toEqual({ reviewer_id: managerId, revoked_at: null });
+      const nextReview = await getSalesReview(f.solo, revised.id);
+      expect(nextReview?.reviewer).toEqual({ id: managerId, name: managerId });
+      const nextApproval = await requestQuoteApprovalCommand(f.solo, {
+        id: revised.id,
+        assignedTo: managerId,
+        expectedDigest: nextReview!.digest,
+      });
+      const fresh = await getBriefing(f.solo, { page: 1 });
+      const current = fresh.items.filter((item) => item.kind === "quote" || item.kind === "review");
+      expect(current).toHaveLength(1);
+      expect(current[0]).toMatchObject({
+        group: "waiting_on_others",
+        reason: "Pending review",
+      });
+      expect(current[0].manager_url).toContain(nextApproval.id);
+      expect(current[0].decision_receipt).toBeUndefined();
+      await db().query(
+        "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+        [revised.id],
+      );
+      const revoked = await getBriefing(f.solo, { page: 1 });
+      const blocked = revoked.items.find((item) => item.reason === "Reviewer needs attention");
+      expect(blocked).toMatchObject({ group: "my_actions", owner: "You" });
+      expect(blocked?.manager_url).toBeUndefined();
+    } finally {
+      vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "false");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "false");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", "");
+      vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "false");
+      await cleanupPilot(f);
+    }
+  }, 30000);
   it("persists currency on a guided edit and freezes the reviewed customer", async () => {
     const p = await proposal();
     const q = await saveSalesQuote(sales, p);

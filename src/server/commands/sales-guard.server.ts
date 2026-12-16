@@ -14,16 +14,29 @@ export function pilotError(message: string): never {
 export function quoteReviewerPilotEnabled() {
   return nativeCutover() && process.env.CLIENTOPS_QUOTATION_QUOTE_PILOT === "true";
 }
-export async function eligibleReviewer(db: Queryable, owner: string, quoteId: string) {
-  const manager = (
-    await db.query<{ id: string; name: string }>(
-      `select m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
- where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
- and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$2))`,
-      [owner, quoteId],
-    )
-  ).rows[0];
-  if (manager || !quoteReviewerPilotEnabled()) return manager ?? null;
+export type PilotReviewerAssignment = {
+  id: string;
+  quote_id: string;
+  owner_id: string;
+  reviewer_id: string;
+  reason: string;
+  assigned_at: string;
+  revoked_at: string | null;
+};
+export async function pilotAssignment(db: Queryable, owner: string, quoteId: string) {
+  return (
+    (
+      await db.query<PilotReviewerAssignment>(
+        `select id,quote_id,owner_id,reviewer_id,reason,assigned_at,revoked_at
+ from sales_quote_reviewer_assignments where owner_id=$1 and quote_id=$2
+ order by (revoked_at is null) desc,assigned_at desc,id desc limit 1`,
+        [owner, quoteId],
+      )
+    ).rows[0] ?? null
+  );
+}
+export async function activePilotReviewer(db: Queryable, owner: string, quoteId: string) {
+  if (!quoteReviewerPilotEnabled()) return null;
   return (
     (
       await db.query<{ id: string; name: string }>(
@@ -37,6 +50,18 @@ export async function eligibleReviewer(db: Queryable, owner: string, quoteId: st
       )
     ).rows[0] ?? null
   );
+}
+export async function eligibleReviewer(db: Queryable, owner: string, quoteId: string) {
+  const manager = (
+    await db.query<{ id: string; name: string }>(
+      `select m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
+ where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
+ and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$2))`,
+      [owner, quoteId],
+    )
+  ).rows[0];
+  if (manager || !quoteReviewerPilotEnabled()) return manager ?? null;
+  return activePilotReviewer(db, owner, quoteId);
 }
 export const salesDigestSql = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.lead_id,q.client_id,q.contact_id,q.account_id,q.deal_id,q.parent_quote_id,q.business_unit,q.quote_template_id,q.valid_until,q.currency,q.line_items,q.total_value,q.payment_terms,q.document_sections,q.assumptions,q.cover_text,q.terms_and_conditions,r.pricing,r.brief_version,r.replaces_id,r.over_budget,v.scope)::text,'UTF8')),'hex')`;
 // Only the commercial projection enters the digest. Mutable status fields must not invalidate a decision.
@@ -87,7 +112,7 @@ async function lockFamily(db: Queryable, q: GuidedQuote) {
     pilotError("Quote differs from the reviewed scope. Prepare a fresh draft.");
   return b;
 }
-async function ready(db: Queryable, q: GuidedQuote) {
+export async function assertGuidedQuoteReady(db: Queryable, q: GuidedQuote) {
   const family = await lockFamily(db, q);
   if (!family.name_ok) pilotError("Customer name changed. Refresh the brief and review again.");
   if (family.version !== family.brief_version || family.replaces_id !== family.issued_quote_id)
@@ -104,7 +129,7 @@ export async function reviewSubmission(
   if (!q.sales_brief_id) return null;
   if (!q.created_by || q.created_by !== ctx.actor.profileId)
     pilotError("Only the salesperson who owns this quote can submit it");
-  const family = await ready(db, q);
+  const family = await assertGuidedQuoteReady(db, q);
   const reviewer = await eligibleReviewer(db, q.created_by, q.id);
   if (!reviewer || assignedTo !== reviewer.id)
     pilotError("No eligible assigned manager. Ask an administrator to check the reporting line.");
@@ -127,14 +152,14 @@ export async function validateSalesDecision(
       (await eligibleReviewer(db, q.created_by, q.id))?.id !== ctx.actor.profileId
     )
       pilotError("The assigned manager has changed");
-    const family = await ready(db, q);
+    const family = await assertGuidedQuoteReady(db, q);
     if ((approval.context_data as Record<string, unknown>).sales_digest !== family.digest)
       pilotError("Review no longer matches this version");
   }
 }
 export async function registerIssue(db: Queryable, q: GuidedQuote) {
   if (!q.sales_brief_id) return;
-  const family = await ready(db, q);
+  const family = await assertGuidedQuoteReady(db, q);
   const receipt = await db.query(
     "select id from human_approvals where approval_type='quote_send' and status='approved' and context_data->>'quote_id'=$1 and context_data->>'sales_digest'=$2 and assigned_to=$3 and requested_by<>assigned_to",
     [q.id, family.digest, q.approved_by],

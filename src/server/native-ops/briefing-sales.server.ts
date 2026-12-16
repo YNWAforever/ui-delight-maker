@@ -4,6 +4,11 @@ import { AdminError } from "@/lib/admin/errors";
 import { localDay, type Signal } from "@/lib/sales-briefing";
 import { query } from "@/server/db/neon.server";
 import { salesEnabled } from "@/server/commands/sales-brief.server";
+import {
+  guidedManagerLinkReady,
+  guidedManagerReviewUrl,
+  guidedQuoteDecisionEnabled,
+} from "@/server/commands/guided-quote-decision.server";
 import { missingReviewerSql } from "./checks.server";
 import { can, permitted } from "./access.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
@@ -133,6 +138,34 @@ export const commercial: Reader = async (ctx, day, db) => {
     const family = q?.brief_id ?? q?.id;
     if (family && families.has(family)) continue;
     if (family) families.add(family);
+    const pilotReview =
+      q && guidedQuoteDecisionEnabled() ? await guidedManagerLinkReady(db, id, q.id, a.id) : null;
+    if (pilotReview?.pilot) {
+      const ready = pilotReview.ready && a.status === "pending" && q!.status === "pending_approval";
+      const deadline = Date.parse(a.created) + SLA_HOURS * 3600000;
+      results.push({
+        key: family ? "quote:" + family + ":review" : "review:" + a.id,
+        kind: "review",
+        subject: subjectFor(q!),
+        label: quoteLabel(q!.number, displayRef(ctx, "Review", a.id)),
+        group: ready ? "waiting_on_others" : "my_actions",
+        reason: ready
+          ? "Pending review"
+          : a.status === "escalated"
+            ? "Review needs reconciliation"
+            : "Reviewer needs attention",
+        priority: 2,
+        created: stamp(a.created),
+        due: ready ? localDay(new Date(deadline), day.zone) : null,
+        owner: ready ? roleName(a.role) : "You",
+        next: ready
+          ? "Share the Manager review link with the assigned manager. They sign in separately to decide."
+          : "Ask an administrator to check the reviewer assignment before a decision.",
+        ...(dealFollowUp() ? { action_url: quoteLink(q!.id) } : {}),
+        ...(ready ? { manager_url: guidedManagerReviewUrl(a.id) } : {}),
+      });
+      continue;
+    }
     const requested = a.status === "escalated",
       mine = requested || a.reviewer === id;
     const deadline = Date.parse(a.created) + SLA_HOURS * 3600000;
