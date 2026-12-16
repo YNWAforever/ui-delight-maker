@@ -165,6 +165,29 @@ export async function registerIssue(db: Queryable, q: GuidedQuote) {
     [q.id, family.digest, q.approved_by],
   );
   if (receipt.rows.length !== 1) pilotError("A matching independent review is required");
+  // Keep the live opportunity on the prior issue until this transaction commits.
+  if (q.client_id && q.parent_quote_id) {
+    const renewal = await queryOne<{ deal_id: string; quote_id: string }>(
+      "select deal_id,quote_id from sales_renewal_drafts where brief_id=$1",
+      [q.sales_brief_id],
+      db,
+    );
+    if (renewal) {
+      const advanced = await queryOne<{ id: string }>(
+        `update deals d set quote_id=q.id,value=q.total_value,updated_at=clock_timestamp()
+         from quotes q,quotes prior,sales_renewal_drafts r
+         where q.id=$1 and prior.id=$2 and r.brief_id=q.sales_brief_id and prior.sales_brief_id=r.brief_id
+           and d.id=r.deal_id and d.id=q.deal_id and d.quote_id=prior.id and d.value=prior.total_value
+           and d.status='open' and d.stage='proposal' and d.renewal_engagement_id=r.engagement_id
+           and d.owner=r.owner_id and d.owner=q.created_by and d.account_id=q.account_id
+           and d.account_id=r.account_id and q.client_id=r.client_id and d.currency=q.currency
+         returning d.id`,
+        [q.id, family.issued_quote_id ?? renewal.quote_id],
+        db,
+      );
+      if (!advanced) pilotError("The renewal opportunity changed. Reconcile before issuance.");
+    }
+  }
   await db.query("update sales_briefs set issued_quote_id=$1 where id=$2", [
     q.id,
     q.sales_brief_id,

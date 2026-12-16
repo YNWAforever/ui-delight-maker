@@ -25,6 +25,7 @@ import { requestQuoteApprovalInTransaction } from "./quote-lifecycle.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { eligibleReviewer, salesDigest } from "./sales-guard.server";
 import { denied, saveBrief } from "./sales-brief.server";
+import { checkRenewalEdit } from "./renewal-pricing.server";
 import { salesCatalog, saveSalesQuote } from "./sales-quote.server";
 
 export const REVISION_SAVE_SCOPE = "sales.guided_quotation.revision.save";
@@ -504,7 +505,7 @@ async function candidateState(
   let offer: ReturnType<typeof calculateSalesOffer>;
   try {
     candidate.prices = candidate.prices.map((price) => {
-      if (!price.rateId) return price;
+      if (!price.rateId || (lock && price.expectedRate != null)) return price;
       const selected = rates.find((rate) => rate.id === price.rateId);
       return {
         ...price,
@@ -518,6 +519,9 @@ async function candidateState(
       error instanceof Error ? error.message : "Review the catalogue rate.",
     );
   }
+  const previousId = state.replacement?.quoteId ?? original.quoteId;
+  if (typeof previousId !== "string") return denied();
+  await checkRenewalEdit(db, state.briefId, owner, previousId, offer);
   if (offer.aboveBudget && !candidate.overBudget)
     throw new OperationError("INVALID_INPUT", "Acknowledge the budget overrun before saving.");
   const today = new Intl.DateTimeFormat("en-CA", {

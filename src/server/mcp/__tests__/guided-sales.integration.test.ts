@@ -24,7 +24,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool, types as pgTypes } from "pg";
 import type { Queryable } from "@/server/db/neon.server";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   handleMcpRequest,
@@ -6366,75 +6366,80 @@ describe.runIf(hasDatabase)("guided sales", () => {
     }
   }, 45000);
 
-  it("browser-confirmed renewal drafts create one linked opportunity and quotation handoff", async () => {
-    useNativeOAuth();
-    const { createHash } = await import("node:crypto");
-    const readerClient = createHash("sha256").update("grok-uat").digest("hex");
-    const ownerId = "renewal-draft-" + randomUUID();
-    const owner = context(ownerId, "sales");
-    for (const [key, value] of Object.entries({
-      CLIENTOPS_SALES_PILOT: "true",
-      CLIENTOPS_CAMPAIGN_PILOT: "true",
-      CLIENTOPS_RENEWAL_PLANNER: "true",
-      CLIENTOPS_RENEWAL_DRAFTS: "true",
-      CLIENTOPS_RENEWAL_FOLLOWTHROUGH: "true",
-      CLIENTOPS_RENEWAL_EXCEPTIONS: "true",
-      CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
-      CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
-      CLIENTOPS_GUIDED_QUOTE_PDFS: "true",
-      CLIENTOPS_GUIDED_QUOTE_ISSUANCE: "true",
-      CLIENTOPS_QUOTE_FOLLOWTHROUGH: "true",
-      CLIENTOPS_OFFICIAL_QUOTATIONS: "true",
-      CLIENTOPS_QUOTATION_DRAFTS: "true",
-      CLIENTOPS_LEAD_DRAFTS: "true",
-      CLIENTOPS_LEAD_DRAFT_OWNER: ownerId,
-      CLIENTOPS_LEAD_DRAFT_CLIENT: readerClient,
-      CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
-      CLIENTOPS_CALLBACK_SAVE_KEY: "ab".repeat(32),
-      CLIENTOPS_CALLBACK_REHEARSAL_KEY: "ef".repeat(32),
-      CLIENTOPS_GUIDED_QUOTE_REVIEWER: managerId,
-      NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
-      CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
-      CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
-      CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
-    }))
-      vi.stubEnv(key, value);
-    const gate = await import("../lead-draft-access.server");
-    const consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
-    const renewal = await import("@/server/commands/renewal-draft.server");
-    const suffix = randomUUID().slice(0, 8);
-    const accountId = randomUUID(),
-      clientId = randomUUID(),
-      productId = randomUUID(),
-      engagementId = randomUUID(),
-      rateId = randomUUID(),
-      baselineBriefId = randomUUID(),
-      baselineQuoteId = randomUUID(),
-      baselineVersionId = randomUUID(),
-      jobId = randomUUID(),
-      campaignId = randomUUID(),
-      sessionId = randomUUID(),
-      memberOne = randomUUID(),
-      memberTwo = randomUUID();
-    const service = "UAT renewal management " + suffix;
-    const title = "Maple Quay renewal 2027 " + suffix;
-    const input = {
-      engagement_id: engagementId,
-      baseline_quote_id: baselineQuoteId,
-      goal: "renew" as const,
-      title,
-      objective: "Continue the monthly CRM operating rhythm for the next renewal term.",
-      audience: "Client marketing and sales operations leads",
-      kpi: "Monthly review delivered on schedule",
-      timeline: "Twelve months",
-      exclusions: "Paid media spend",
-      dependencies: "Client CRM and reporting access",
-      rights: "Internal client use",
-      payment_terms: "Monthly in advance",
-      valid_days: 30,
-      planned_budget: 30000,
-    };
-    try {
+  describe("existing client renewals", () => {
+    beforeEach(useNativeOAuth);
+
+    async function renewalFixture() {
+      const { createHash } = await import("node:crypto");
+      const readerClient = createHash("sha256").update("grok-uat").digest("hex");
+      const ownerId = "renewal-draft-" + randomUUID();
+      const owner = context(ownerId, "sales");
+      for (const [key, value] of Object.entries({
+        CLIENTOPS_SALES_PILOT: "true",
+        CLIENTOPS_CAMPAIGN_PILOT: "true",
+        CLIENTOPS_RENEWAL_PLANNER: "true",
+        CLIENTOPS_RENEWAL_DRAFTS: "true",
+        CLIENTOPS_RENEWAL_FOLLOWTHROUGH: "true",
+        CLIENTOPS_GUIDED_QUOTE_REVISIONS: "true",
+        CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
+        CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
+        CLIENTOPS_GUIDED_QUOTE_PDFS: "true",
+        CLIENTOPS_GUIDED_QUOTE_ISSUANCE: "true",
+        CLIENTOPS_QUOTE_FOLLOWTHROUGH: "true",
+        CLIENTOPS_OFFICIAL_QUOTATIONS: "true",
+        CLIENTOPS_QUOTATION_DRAFTS: "true",
+        CLIENTOPS_LEAD_DRAFTS: "true",
+        CLIENTOPS_LEAD_DRAFT_OWNER: ownerId,
+        CLIENTOPS_LEAD_DRAFT_CLIENT: readerClient,
+        CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+        CLIENTOPS_CALLBACK_SAVE_KEY: "ab".repeat(32),
+        CLIENTOPS_CALLBACK_REHEARSAL_KEY: "ef".repeat(32),
+        CLIENTOPS_GUIDED_QUOTE_REVIEWER: managerId,
+        NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+        CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+      }))
+        vi.stubEnv(key, value);
+      const gate = await import("../lead-draft-access.server");
+      const consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
+      const renewal = await import("@/server/commands/renewal-draft.server");
+      const suffix = randomUUID().slice(0, 8);
+      const accountId = randomUUID(),
+        clientId = randomUUID(),
+        productId = randomUUID(),
+        engagementId = randomUUID(),
+        rateId = randomUUID(),
+        baselineBriefId = randomUUID(),
+        baselineQuoteId = randomUUID(),
+        baselineVersionId = randomUUID(),
+        jobId = randomUUID(),
+        campaignId = randomUUID(),
+        sessionId = randomUUID(),
+        memberOne = randomUUID(),
+        memberTwo = randomUUID();
+      const service = "UAT renewal management " + suffix;
+      const title = "Maple Quay renewal 2027 " + suffix;
+      const input = {
+        engagement_id: engagementId,
+        baseline_quote_id: baselineQuoteId,
+        goal: "renew" as const,
+        title,
+        objective: "Continue the monthly CRM operating rhythm for the next renewal term.",
+        audience: "Client marketing and sales operations leads",
+        kpi: "Monthly review delivered on schedule",
+        timeline: "Twelve months",
+        exclusions: "Paid media spend",
+        dependencies: "Client CRM and reporting access",
+        rights: "Internal client use",
+        payment_terms: "Monthly in advance",
+        valid_days: 30,
+        planned_budget: 30000,
+      };
+      onTestFinished(() => {
+        consent.mockRestore();
+        vi.unstubAllEnvs();
+      });
       await db().query(
         "insert into profiles(id,email,name,role,status,timezone) values($1,$2,$1,'sales','active','Asia/Singapore')",
         [ownerId, ownerId + "@example.invalid"],
@@ -6554,6 +6559,41 @@ describe.runIf(hasDatabase)("guided sales", () => {
          values($1,$2,$3,'registered','attended',true),($1,$2,$4,'registered','attended',false)`,
         [sessionId, campaignId, memberOne, memberTwo],
       );
+      return {
+        ownerId,
+        owner,
+        renewal,
+        suffix,
+        accountId,
+        clientId,
+        productId,
+        engagementId,
+        rateId,
+        baselineQuoteId,
+        jobId,
+        service,
+        title,
+        input,
+      };
+    }
+
+    it("browser-confirmed renewal drafts create one linked opportunity and quotation handoff", async () => {
+      const {
+        ownerId,
+        owner,
+        renewal,
+        suffix,
+        accountId,
+        clientId,
+        productId,
+        engagementId,
+        rateId,
+        baselineQuoteId,
+        jobId,
+        service,
+        title,
+        input,
+      } = await renewalFixture();
       const tools = (await rpc(owner)).map((tool: { name: string }) => tool.name);
       expect(tools).toEqual(
         expect.arrayContaining(["plan_renewal", "prepare_renewal_draft", "list_my_renewal_drafts"]),
@@ -7191,6 +7231,37 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ).toContainEqual(
         expect.objectContaining({ engagement_id: secondEngagement, budget_variance: -0.01 }),
       );
+      await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+         values ($1,'accounts.view','deny','client',$2,'Restrict renewal evidence',$3)`,
+        [ownerId, clientId, actorId],
+      );
+      const restricted = await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" });
+      expect.soft(restricted.items).toHaveLength(0);
+      await db().query("delete from permission_overrides where profile_id=$1", [ownerId]);
+      await db().query("update accounts set account_owner=$1 where id=$2", [otherId, accountId]);
+      const reassigned = await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" });
+      expect.soft(reassigned.items).toHaveLength(0);
+      await expect(renewal.reviewRenewalDraft(ownerId, prepared.review_id)).rejects.toThrow(
+        "Sales record unavailable",
+      );
+      expect(
+        (
+          await db().query("select count(*)::int n from deals where renewal_engagement_id=$1", [
+            engagementId,
+          ])
+        ).rows[0].n,
+      ).toBe(1);
+    }, 90000);
+
+    it("saves fixed and discounted renewal proposals and blocks stale or disabled exceptions", async () => {
+      const { ownerId, owner, renewal, clientId, productId, rateId, service, title, input } =
+        await renewalFixture();
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "true");
+      const selected = {
+        ...input,
+        lines: [{ rate_id: rateId, quantity: 1, description: service }],
+      };
       const customEngagement = randomUUID();
       const discountEngagement = randomUUID();
       for (const [id, date] of [
@@ -7421,30 +7492,301 @@ describe.runIf(hasDatabase)("guided sales", () => {
       });
       await renewal.reviewRenewalDraft(ownerId, standardReview.review_id, "cancel");
       vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "true");
+    }, 90000);
+
+    it("binds flexible renewal evidence through replacement issuance and Accounting", async () => {
+      const { ownerId, owner, renewal, rateId, service, input, jobId, baselineQuoteId } =
+        await renewalFixture();
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "true");
+      const extraRate = randomUUID(),
+        normalRate = randomUUID();
       await db().query(
-        `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
-         values ($1,'accounts.view','deny','client',$2,'Restrict renewal evidence',$3)`,
-        [ownerId, clientId, actorId],
+        `insert into pricing_templates(id,service,currency,unit_price,active) values($1,$2,'HKD',100.05,true),($3,$4,'HKD',30.50,true)`,
+        [extraRate, "Reporting " + extraRate, normalRate, "Hosting " + normalRate],
       );
-      const restricted = await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" });
-      expect.soft(restricted.items).toHaveLength(0);
-      await db().query("delete from permission_overrides where profile_id=$1", [ownerId]);
-      await db().query("update accounts set account_owner=$1 where id=$2", [otherId, accountId]);
-      const reassigned = await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" });
-      expect.soft(reassigned.items).toHaveLength(0);
-      await expect(renewal.reviewRenewalDraft(ownerId, prepared.review_id)).rejects.toThrow(
-        "Sales record unavailable",
+      const fixedReason = "INTERNAL-RENEWAL-REASON-ONLY fixed";
+      const discountReason = "INTERNAL-RENEWAL-REASON-ONLY discount";
+      const preview = await rpc(owner, "prepare_renewal_draft", {
+        ...input,
+        lines: [
+          {
+            rate_id: rateId,
+            description: service,
+            quantity: 1,
+            pricing: { mode: "custom_unit_price", unit_price: 24000, reason: fixedReason },
+          },
+          {
+            rate_id: extraRate,
+            description: "Reporting",
+            quantity: 3,
+            pricing: { mode: "discount", discount: 10, reason: discountReason },
+          },
+          { rate_id: normalRate, description: "Hosting", quantity: 1 },
+        ],
+      });
+      expect(preview.preview).toMatchObject({
+        total: 24300.65,
+        pricing_exceptions_count: 2,
+        lines: [{ net: 24000 }, { net: 90.05, total: 270.15 }, { net: 30.5, exception: false }],
+      });
+      const [saved, replay] = await Promise.all([
+        renewal.reviewRenewalDraft(ownerId, preview.review_id, "save"),
+        renewal.reviewRenewalDraft(ownerId, preview.review_id, "save"),
+      ]);
+      if (saved.status !== "saved") throw Error("Expected saved proposal");
+      expect(replay).toMatchObject({ receipt: saved.receipt });
+      expect(saved.opportunity).toMatchObject({ value: 24300.65, probability: 0 });
+      const originalId = saved.quotation.quote_id;
+      const { guidedQuotationIssue } =
+        await import("@/server/commands/guided-quotation-issue.server");
+      const { recordManualSend, recordQuotationOutcome } =
+        await import("@/server/commands/guided-quotation-followthrough.server");
+      const { quotationCopy, followUpCopy } =
+        await import("@/server/native-ops/issued-quotation.server");
+      const { PDFDocument, PDFRawStream, decodePDFRawStream } = await import("pdf-lib");
+      const expires = Date.now() + 3600000;
+      async function issueAndRecord(
+        id: string,
+        price: number,
+        reason: string,
+        kind: "changes_requested" | "client_indicated_acceptance",
+      ) {
+        const digest = await salesDigest(db(), id);
+        const approval = await requestQuoteApprovalCommand(owner, {
+          id,
+          assignedTo: managerId,
+          expectedDigest: digest,
+        });
+        expect(approval.context_data).toMatchObject({ sales_digest: digest });
+        const view = await guidedQuoteReview(db(), approval.id);
+        expect(view?.pricing).toMatchObject([
+          { standard: 28000, gross: price, net: price, reason },
+          { discount: 10, net: 90.05, reason: discountReason },
+          { exception: false },
+        ]);
+        const decision = {
+          approvalId: approval.id,
+          actor: managerId,
+          decision: "approve" as const,
+          notes: "Internal manager decision",
+          expectedVersion: approval.row_version,
+          expectedDigest: digest,
+        };
+        await expect(decideGuidedQuote({ ...decision, actor: otherId })).rejects.toThrow();
+        const approved = await decideGuidedQuote(decision);
+        if (id === originalId) {
+          const original = (
+            await db().query("select pricing from sales_quote_reviews where quote_id=$1", [id])
+          ).rows[0].pricing;
+          for (const [index, change] of [
+            [0, { reason: "Changed reason" }],
+            [0, { gross: 23000 }],
+            [1, { discount: 11 }],
+          ] as const) {
+            const altered = structuredClone(original);
+            Object.assign(altered[index], change);
+            await db().query("update sales_quote_reviews set pricing=$2 where quote_id=$1", [
+              id,
+              JSON.stringify(altered),
+            ]);
+            await expect(guidedQuotationPdf(ownerId, id, { digest, expires })).rejects.toThrow();
+          }
+          await db().query("update sales_quote_reviews set pricing=$2 where quote_id=$1", [
+            id,
+            JSON.stringify(original),
+          ]);
+        }
+        const pdf = await guidedQuotationPdf(ownerId, id, { digest, expires });
+        if (pdf.status !== "converted") throw Error("Missing renewal PDF");
+        await db().query(
+          `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason) values($1,$2,$3,$4,$5,'Disposable exception issuance')`,
+          [ownerId, id, approved.receiptId, pdf.receipt, actorId],
+        );
+        const ready = await guidedQuotationIssue(ownerId, id);
+        if (ready.status !== "ready") throw Error("Missing issue review");
+        const issued = await guidedQuotationIssue(ownerId, id, { digest: ready.digest, expires });
+        if (issued.status !== "issued") throw Error("Missing issued renewal");
+        const download = await guidedQuotationIssue(ownerId, id, undefined, true);
+        if (download.status !== "issued") throw Error("Missing issued download");
+        expect(download.receipt).toEqual(issued.receipt);
+        const total = price + 300.65;
+        const copy = quotationCopy(issued, new Date());
+        const formatted = total.toLocaleString("en-US", { minimumFractionDigits: 2 });
+        expect(copy.email).toContain(formatted);
+        const internal =
+          /INTERNAL-RENEWAL|Manager review required|28,000|28000|10%|Internal manager decision|pricing exception/i;
+        expect(
+          JSON.stringify([pdf.document, issued.document, copy, followUpCopy(issued)]),
+        ).not.toMatch(internal);
+        for (const document of [pdf.document, issued.document])
+          expect(document).toMatchObject({
+            total,
+            lines: [{ rate: price }, { qty: 3, rate: 90.05, total: 270.15 }, { rate: 30.5 }],
+          });
+        const unissued = await guidedQuotationPdf(ownerId, id, undefined, true);
+        for (const bytes of [unissued.pdf!, download.pdf!]) {
+          const parsed = await PDFDocument.load(bytes);
+          const text = parsed.context
+            .enumerateIndirectObjects()
+            .flatMap(([, obj]) => {
+              if (!(obj instanceof PDFRawStream)) return [];
+              const stream = Buffer.from(decodePDFRawStream(obj).decode()).toString("latin1");
+              return Array.from(stream.matchAll(/<([0-9A-Fa-f]+)> Tj/g), (match) =>
+                Buffer.from(match[1], "hex").toString("latin1"),
+              );
+            })
+            .join(" ");
+          expect(text).toContain(formatted);
+          expect(text).toContain("90.05");
+          expect(text).not.toMatch(internal);
+        }
+        const review = { digest: issued.reviewDigest, expires };
+        const send = await recordManualSend(ownerId, id, {
+          channel: "email",
+          reportedSentAt: new Date().toISOString(),
+          followUpDate: issued.validUntil,
+          expectedSendId: "none",
+          review,
+          idempotencyKey: randomUUID(),
+        });
+        await recordQuotationOutcome(ownerId, id, {
+          kind,
+          summary: "Fictional client response",
+          expectedSendId: send.sendId,
+          expectedOutcomeId: "none",
+          review,
+          idempotencyKey: randomUUID(),
+        });
+        return issued;
+      }
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "false");
+      const initialEdit = {
+        ...(
+          await db().query(
+            'select sales_brief_id "briefId",quote_template_id "templateId" from quotes where id=$1',
+            [originalId],
+          )
+        ).rows[0],
+        version: 1,
+        previousId: originalId,
+        previousDigest: await salesDigest(db(), originalId),
+        prices: [
+          { rateId, expectedRate: 28000, unitPrice: 23500, discount: 0, reason: fixedReason },
+          {
+            rateId: extraRate,
+            expectedRate: 100.05,
+            unitPrice: 100.05,
+            discount: 10,
+            reason: discountReason,
+          },
+          { rateId: normalRate, expectedRate: 30.5, unitPrice: 30.5, discount: 0, reason: "" },
+        ],
+        paymentTerms: input.payment_terms,
+        validUntil: saved.valid_until,
+        overBudget: false,
+        receiptId: randomUUID(),
+      };
+      await expect(saveSalesQuote(owner, initialEdit)).rejects.toThrow(/disabled/);
+      const first = await issueAndRecord(originalId, 24000, fixedReason, "changes_requested");
+      const rev = await import("@/server/commands/guided-quotation-revision.server");
+      const state = await rev.revisionState(ownerId, originalId);
+      if (!state.seed) throw Error("Missing replacement form");
+      const newReason = "INTERNAL-RENEWAL-REASON-ONLY revised";
+      const replacement = {
+        ...state.seed,
+        prices: [
+          { ...state.seed.prices[0], unitPrice: 23000, reason: newReason },
+          ...state.seed.prices.slice(1),
+        ],
+      };
+      const review = { expectedState: state.binding, idempotencyKey: randomUUID() };
+      await expect(rev.previewGuidedRevision(ownerId, originalId, replacement)).rejects.toThrow(
+        /disabled/,
       );
+      await expect(
+        rev.saveGuidedRevision(ownerId, originalId, replacement, review),
+      ).rejects.toThrow(/disabled/);
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "true");
+      for (const change of [
+        { reason: "x" },
+        { discount: 5 },
+        { unitPrice: 0 },
+        { rateId: null, expectedRate: null },
+      ]) {
+        await expect(
+          rev.previewGuidedRevision(ownerId, originalId, {
+            ...replacement,
+            prices: [{ ...replacement.prices[0], ...change }, ...replacement.prices.slice(1)],
+          }),
+        ).rejects.toThrow();
+      }
+      const reviewed = await rev.previewGuidedRevision(ownerId, originalId, replacement);
+      await db().query("update pricing_templates set unit_price=29000 where id=$1", [rateId]);
+      await expect(
+        rev.saveGuidedRevision(ownerId, originalId, reviewed.preview.draft, review),
+      ).rejects.toThrow(/standard rate changed/);
+      await db().query("update pricing_templates set unit_price=28000 where id=$1", [rateId]);
+      const revised = await rev.saveGuidedRevision(ownerId, originalId, replacement, review);
+      expect(revised.total).toBe(23300.65);
+      expect(await guidedQuotationIssue(ownerId, originalId)).toMatchObject({
+        current: true,
+        versionId: first.versionId,
+      });
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "false");
+      const second = await issueAndRecord(
+        revised.quoteId,
+        23000,
+        newReason,
+        "client_indicated_acceptance",
+      );
+      expect(await guidedQuotationIssue(ownerId, originalId)).toMatchObject({ current: false });
+      const accounting = context(accountingId, "accounting");
+      const { getRenewalAcceptanceReview, acceptVerifiedRenewal } =
+        await import("@/server/commands/renewal-acceptance.server");
       expect(
-        (
-          await db().query("select count(*)::int n from deals where renewal_engagement_id=$1", [
-            engagementId,
-          ])
-        ).rows[0].n,
-      ).toBe(1);
-    } finally {
-      consent.mockRestore();
-      vi.unstubAllEnvs();
-    }
-  }, 90000);
+        await getRenewalAcceptanceReview(accounting, revised.quoteId, second.versionId),
+      ).toMatchObject({
+        status: "ready",
+        total: 23300.65,
+        lines: [{ unitPrice: 23000 }, { unitPrice: 90.05 }, { unitPrice: 30.5 }],
+      });
+      await expect(
+        acceptQuoteCommand(accounting, {
+          id: revised.quoteId,
+          issuedVersionId: second.versionId,
+          acceptanceEvidence: { reference: "Bypass" },
+        }),
+      ).rejects.toThrow(/Accounting verification/);
+      const accepted = await acceptVerifiedRenewal(accounting, {
+        quoteId: revised.quoteId,
+        issuedVersionId: second.versionId,
+        evidence: { kind: "signed_document", reference: "Disposable sales evidence" },
+      });
+      const final = await db().query(
+        `select j.total_amount::text amount,d.value::text value,d.status,d.quote_id,old.quote_id baseline,old.status original_status,
+      (select count(*)::int from job_sheets where quote_id=$3) jobs from job_sheets j join deals d on d.id=$1 join job_sheets old on old.id=$2 where j.id=$4`,
+        [saved.opportunity.deal_id, jobId, revised.quoteId, accepted.jobSheetId],
+      );
+      expect(final.rows).toEqual([
+        {
+          amount: "23300.65",
+          value: "23300.65",
+          status: "won",
+          quote_id: revised.quoteId,
+          baseline: baselineQuoteId,
+          original_status: "draft",
+          jobs: 1,
+        },
+      ]);
+      expect((await renewal.listRenewalDrafts(ownerId)).items[0]).toMatchObject({
+        receipt: saved.receipt,
+        progress: { stage: "acceptance_verified" },
+        quotation: { quote_id: revised.quoteId, total: 23300.65 },
+      });
+      expect(await renewal.reviewRenewalDraft(ownerId, preview.review_id, "save")).toMatchObject({
+        receipt: saved.receipt,
+        total: 24300.65,
+      });
+    }, 90000);
+  });
 });

@@ -279,6 +279,14 @@ it("reviews a signed proposal without saving, then saves the confirmed values on
   expect(mocks.save).not.toHaveBeenCalled();
   const saveProof = hidden(previewHtml);
   expect(saveProof.csrf).not.toBe(base.csrf);
+  const changedReason = await post({
+    ...saveProof,
+    ...fields(),
+    action: "save",
+    d_0_reason: "Changed after review",
+  });
+  expect(changedReason.status).toBe(403);
+  expect(mocks.save).not.toHaveBeenCalled();
   const saved = await post({ ...saveProof, ...fields(), action: "save" });
   expect(saved.status).toBe(303);
   expect(saved.headers.get("location")).toBe(url);

@@ -23,7 +23,7 @@ const reviewText = (max: number) =>
 export const renewalGoal = z.enum(["renew", "expand", "reduce", "re_engage"]);
 export type RenewalGoal = z.infer<typeof renewalGoal>;
 
-export const pricingReason = z
+const pricingReason = z
   .string()
   .refine((value) => !/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(value), {
     message: "Keep the pricing reason on one line without control characters",

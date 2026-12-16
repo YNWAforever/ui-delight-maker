@@ -405,8 +405,8 @@ export async function acceptQuoteInTransaction(
 ): Promise<AcceptQuoteResult> {
   const quote = await lockQuoteAndAuthorize(db, context, input.id, ["job_sheets.accept"]);
   const renewal = await queryOne<{ id: string }>(
-    "select id from sales_renewal_drafts where quote_id=$1",
-    [quote.id],
+    "select id from sales_renewal_drafts where quote_id=$1 or brief_id=$2",
+    [quote.id, quote.sales_brief_id ?? null],
     db,
   );
   if (renewal && verification !== "renewal_acceptance")

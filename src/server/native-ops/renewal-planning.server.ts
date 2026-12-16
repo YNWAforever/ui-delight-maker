@@ -1,5 +1,5 @@
 import { AdminError } from "@/lib/admin/errors";
-import { nativeCutover } from "@/lib/native-cutover";
+import { renewalPlannerEnabled } from "@/server/commands/renewal-pricing.server";
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
 import {
   estimateRenewal,
@@ -20,8 +20,7 @@ import { permitted } from "./access.server";
 import { visible } from "./briefing-access.server";
 import { isEngagementStale } from "@/lib/retention-sweep-utils";
 
-export const renewalPlannerEnabled = () =>
-  nativeCutover() && process.env.CLIENTOPS_RENEWAL_PLANNER === "true";
+export { renewalPlannerEnabled };
 
 type EngagementRow = {
   id: string;

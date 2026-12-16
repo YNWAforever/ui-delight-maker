@@ -1,3 +1,4 @@
+import type { RevisionDraft } from "@/lib/guided-quotation-revision";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { getNeonAuthSession } from "@/lib/auth/neon-auth.server";
 import { revisionEnabled } from "@/server/commands/guided-quotation-revision.server";
@@ -70,6 +71,7 @@ export async function guidedRevisionRequest(request: Request) {
   const verify = (
     action: "review" | "save" | "request",
     values: { reviewId: string; expires: number; binding: string },
+    draft?: RevisionDraft,
   ) => {
     if (
       !form ||
@@ -81,7 +83,8 @@ export async function guidedRevisionRequest(request: Request) {
       return unavailable();
     const given = form.get("csrf");
     if (!given || !/^[a-f0-9]{64}$/.test(given)) return unavailable();
-    const expected = proof(values.reviewId, values.expires, values.binding, action);
+    const signedAction = action === "save" ? JSON.stringify([action, draft]) : action;
+    const expected = proof(values.reviewId, values.expires, values.binding, signedAction);
     if (!timingSafeEqual(Buffer.from(given), Buffer.from(expected))) return unavailable();
     return action;
   };

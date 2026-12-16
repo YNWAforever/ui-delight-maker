@@ -26,10 +26,7 @@ import {
 import { queryOne, query, transaction, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent } from "@/server/mcp/lead-draft-access.server";
 import { permitted } from "@/server/native-ops/access.server";
-import {
-  buildRenewalPlan,
-  renewalPlannerEnabled,
-} from "@/server/native-ops/renewal-planning.server";
+import { buildRenewalPlan } from "@/server/native-ops/renewal-planning.server";
 import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied, saveBrief } from "./sales-brief.server";
@@ -38,20 +35,11 @@ import { saveSalesQuote, salesCatalog } from "./sales-quote.server";
 import { renewalProgress } from "./renewal-progress.server";
 import { renewalFollowthroughEnabled } from "./guided-quote-subject.server";
 
+import { renewalDraftEnabled, renewalExceptionsEnabled } from "./renewal-pricing.server";
+export { renewalDraftEnabled, renewalExceptionsEnabled };
+
 const renewalScope = "sales.renewal.draft";
 type SavedQuote = Awaited<ReturnType<typeof saveSalesQuote>>;
-
-export function renewalDraftEnabled() {
-  return renewalPlannerEnabled() && process.env.CLIENTOPS_RENEWAL_DRAFTS === "true";
-}
-
-export function renewalExceptionsEnabled() {
-  return (
-    renewalDraftEnabled() &&
-    renewalFollowthroughEnabled() &&
-    process.env.CLIENTOPS_RENEWAL_EXCEPTIONS === "true"
-  );
-}
 
 type Access = {
   c: NonNullable<ReturnType<typeof leadConfig>>;
@@ -799,10 +787,14 @@ type SavedRenewalRow = {
   deal_probability: number;
   deal_expected_close_date: string | null;
   review_digest: string;
+  current_pricing: Proposal["lines"];
 };
 
-const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagement_id,d.client_id,d.account_id,d.baseline_quote_id,
- d.source_job_id,d.brief_id,d.quote_id,d.deal_id,d.proposal,d.created_at::text,
+const savedSelect = (
+  current: boolean,
+) => `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagement_id,d.client_id,d.account_id,d.baseline_quote_id,
+ d.source_job_id,d.brief_id,q.id quote_id,d.deal_id,d.proposal,d.created_at::text,
+ sqr.pricing current_pricing,
  encode(sha256(convert_to(d.proposal::text,'UTF8')),'hex') proposal_digest,
  cl.company_name,p.name product_name,q.number quote_number,q.status quote_status,q.total_value::text quote_total,
  q.currency quote_currency,q.valid_until::text quote_valid_until,deal.name deal_name,deal.stage deal_stage,
@@ -815,11 +807,11 @@ const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagemen
  join accounts a on a.id=d.account_id and a.account_owner=d.owner_id
  join engagements e on e.id=d.engagement_id and e.client_id=d.client_id and e.owner=d.owner_id
  join products p on p.id=e.product_id
- join quotes q on q.id=d.quote_id and q.sales_brief_id=d.brief_id and q.created_by=d.owner_id
-   and q.client_id=d.client_id and q.account_id=d.account_id and q.deal_id=d.deal_id
  join sales_briefs b on b.id=d.brief_id and b.client_id=d.client_id and b.created_by=d.owner_id
+ join quotes q on q.id=${current ? "coalesce(b.issued_quote_id,d.quote_id)" : "d.quote_id"} and q.sales_brief_id=d.brief_id and q.created_by=d.owner_id
+   and q.client_id=d.client_id and q.account_id=d.account_id and q.deal_id=d.deal_id
  join sales_quote_reviews sqr on sqr.quote_id=q.id and sqr.brief_id=b.id
- join deals deal on deal.id=d.deal_id and deal.quote_id=q.id and deal.owner=d.owner_id and deal.account_id=d.account_id
+ join deals deal on deal.id=d.deal_id and deal.quote_id=coalesce(b.issued_quote_id,d.quote_id) and deal.owner=d.owner_id and deal.account_id=d.account_id
    and deal.renewal_engagement_id=d.engagement_id
  join command_receipts c on c.id=d.receipt_id and c.actor_id=d.owner_id and c.scope='sales.renewal.draft'
    and c.idempotency_key=r.id::text and c.result->>'id'=d.id::text
@@ -827,7 +819,7 @@ const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagemen
    and c.result->>'quoteId'=d.quote_id::text and c.result->>'dealId'=d.deal_id::text
  where d.owner_id=$1 and r.state='saved' and r.client_digest=$2 and r.consent_digest=$3`;
 
-async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow) {
+async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow, current = false) {
   if (
     !permitted(a.auth, "account", row.account_id, row.owner_id) ||
     !permitted(a.auth, "client", row.client_id, row.owner_id) ||
@@ -847,7 +839,15 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow) {
     [row.quote_id],
     db,
   );
-  const proposal = row.proposal;
+  // Receipts replay the confirmed browser input. The owner list follows the current issue.
+  const proposal = current
+    ? {
+        ...row.proposal,
+        lines: row.current_pricing,
+        total: Number(row.quote_total),
+        ...plannedBudgetVariance(Number(row.quote_total), row.proposal.planned_budget),
+      }
+    : row.proposal;
   const exceptions = pricingExceptions(proposal.lines, proposal.currency);
   return {
     renewal_draft_id: row.id,
@@ -928,7 +928,7 @@ async function savedDraft(
   value: string,
 ): Promise<SavedRenewal | null> {
   const row = await queryOne<SavedRenewalRow>(
-    savedSelect + " and " + clause + " limit 1",
+    savedSelect(false) + " and " + clause + " limit 1",
     [a.c.owner, a.c.client, a.binding, value],
     db,
   );
@@ -1292,7 +1292,7 @@ export async function listRenewalDrafts(owner: string, company?: string) {
   return transaction(async (db) => {
     const a = await renewalAccess(owner, db);
     const rows = await query<SavedRenewalRow>(
-      savedSelect +
+      savedSelect(true) +
         " and ($4::text is null or strpos(lower(d.proposal->>'company'),lower($4))>0)" +
         " order by d.created_at desc,d.id limit 5",
       [owner, a.c.client, a.binding, company?.trim() || null],
@@ -1300,7 +1300,7 @@ export async function listRenewalDrafts(owner: string, company?: string) {
     );
     const items = [];
     for (const row of rows) {
-      const summary = await savedSummary(db, a, row);
+      const summary = await savedSummary(db, a, row, true);
       if (summary)
         items.push({
           ...summary,
