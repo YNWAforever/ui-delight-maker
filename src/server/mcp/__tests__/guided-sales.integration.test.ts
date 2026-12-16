@@ -6,6 +6,7 @@ import {
 } from "@/server/commands/guided-quote-decision.server";
 import { getBriefing } from "@/server/native-ops/briefing.server";
 import { assignApproval } from "@/server/repositories/approvals";
+import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.server";
 import { createInbound } from "@/server/commands/sales-brief.server";
 import { availableMcpTools, executeMcpTool } from "@/lib/mcp/tools.server";
 import {
@@ -373,6 +374,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
     return { soloId, solo, brief, q, approval, digest: review.digest };
   }
   async function cleanupPilot(f: Awaited<ReturnType<typeof pilotPendingQuote>>) {
+    await db().query("delete from guided_quotation_pdfs where owner_id=$1", [f.soloId]);
     await db().query("delete from activity_logs where object_type='approval' and object_id=$1", [
       f.approval.id,
     ]);
@@ -1049,6 +1051,167 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await cleanupPilot(f);
     }
   }, 30000);
+  it("guided quotation PDF is created only by the owner browser confirmation and stays unissued", async () => {
+    useNativeOAuth();
+    vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "true");
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "true");
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_PDFS", "true");
+    vi.stubEnv("CLIENTOPS_OFFICIAL_QUOTATIONS", "true");
+    vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "true");
+    vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+    const { createHash } = await import("node:crypto");
+    const client = createHash("sha256").update("grok-uat").digest("hex");
+    const f = await pilotPendingQuote();
+    try {
+      for (const [key, value] of Object.entries({
+        CLIENTOPS_LEAD_DRAFTS: "true",
+        CLIENTOPS_LEAD_DRAFT_OWNER: f.soloId,
+        CLIENTOPS_LEAD_DRAFT_CLIENT: client,
+        CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+        NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+        CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+      }))
+        vi.stubEnv(key, value);
+      await decideGuidedQuote({
+        approvalId: f.approval.id,
+        actor: managerId,
+        decision: "approve",
+        notes: "Approved for the UAT PDF rehearsal.",
+        expectedVersion: f.approval.row_version,
+        expectedDigest: f.digest,
+      });
+      const approved = await getBriefing(f.solo, { page: 1 });
+      const approvedItem = approved.items.find((item) => item.decision === "approved");
+      expect(approvedItem).toMatchObject({
+        reason: "Approved internally",
+        conversion_url:
+          "https://clientops-uat-20260930.vercel.app/api/guided-quotation-conversion?id=" + f.q.id,
+      });
+      expect(approvedItem?.pdf_url).toBeUndefined();
+      await expect(guidedQuotationPdf(otherId, f.q.id)).rejects.toThrow();
+      const ready = await guidedQuotationPdf(f.soloId, f.q.id);
+      expect(ready).toMatchObject({
+        status: "ready",
+        number: f.q.number,
+        digest: f.digest,
+        document: {
+          number: f.q.number,
+          company: "Fictional Pilot Studio",
+          title: "Launch",
+          unit: "fimmick",
+          currency: "HKD",
+          total: 900,
+          validity: "Valid until 1 October 2099",
+          payment: "30 days",
+        },
+      });
+      expect(JSON.stringify(ready.document)).not.toMatch(
+        /Fictional UAT rehearsal package|internally|notes/i,
+      );
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from guided_quotation_pdfs where owner_id=$1",
+            [f.soloId],
+          )
+        ).rows[0].count,
+      ).toBe(0);
+      const expires = Date.now() + 3600000;
+      await expect(
+        guidedQuotationPdf(f.soloId, f.q.id, { digest: "0".repeat(64), expires }),
+      ).rejects.toThrow();
+      await expect(
+        guidedQuotationPdf(f.soloId, f.q.id, { digest: f.digest, expires: Date.now() - 1 }),
+      ).rejects.toThrow();
+      const saved = await guidedQuotationPdf(f.soloId, f.q.id, { digest: f.digest, expires });
+      expect(saved).toMatchObject({
+        status: "converted",
+        number: f.q.number,
+        officialStatus: "approved",
+        issued: false,
+      });
+      expect(saved.receipt).toBeTruthy();
+      expect(saved.pdf).toBeUndefined();
+      const replay = await guidedQuotationPdf(f.soloId, f.q.id, { digest: f.digest, expires });
+      expect(replay.receipt).toBe(saved.receipt);
+      expect(replay.number).toBe(saved.number);
+      const download = await guidedQuotationPdf(f.soloId, f.q.id, undefined, true);
+      expect(download.pdf).toBeInstanceOf(Buffer);
+      const { PDFDocument } = await import("pdf-lib");
+      const parsedPdf = await PDFDocument.load(download.pdf!);
+      expect(parsedPdf.getPageCount()).toBe(1);
+      const secondDownload = await guidedQuotationPdf(f.soloId, f.q.id, undefined, true);
+      expect(download.pdf).toEqual(secondDownload.pdf);
+      const state = (
+        await db().query("select status,approved_by,issued_version_id from quotes where id=$1", [
+          f.q.id,
+        ])
+      ).rows[0];
+      expect(state).toEqual({
+        status: "approved",
+        approved_by: managerId,
+        issued_version_id: null,
+      });
+      expect(
+        (
+          await db().query("select count(*)::int count from quote_versions where quote_id=$1", [
+            f.q.id,
+          ])
+        ).rows[0].count,
+      ).toBe(0);
+      expect(
+        (await db().query("select count(*)::int count from leads where assigned_to=$1", [f.soloId]))
+          .rows[0].count,
+      ).toBe(1);
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from guided_quotation_pdfs where owner_id=$1",
+            [f.soloId],
+          )
+        ).rows[0].count,
+      ).toBe(1);
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from command_receipts where actor_id=$1 and scope='sales.guided_quotation.pdf'",
+            [f.soloId],
+          )
+        ).rows[0].count,
+      ).toBe(1);
+      const pdfBrief = await getBriefing(f.solo, { page: 1 });
+      const pdfItem = pdfBrief.items.find((item) => item.decision === "approved");
+      expect(pdfItem).toMatchObject({
+        reason: "Official quotation PDF ready",
+        pdf_receipt: saved.receipt,
+        conversion_receipt: saved.receipt,
+        pdf_url: "https://clientops-uat-20260930.vercel.app/api/guided-quotation-pdf?id=" + f.q.id,
+      });
+      expect(pdfItem?.conversion_url).toBeUndefined();
+      await db().query(
+        "update guided_quotation_pdfs set snapshot=jsonb_set(snapshot,'{total}',to_jsonb(1)) where quote_id=$1",
+        [f.q.id],
+      );
+      await expect(guidedQuotationPdf(f.soloId, f.q.id, undefined, true)).rejects.toThrow();
+      await db().query(
+        "update guided_quotation_pdfs set snapshot=jsonb_set(snapshot,'{total}',to_jsonb(900)) where quote_id=$1",
+        [f.q.id],
+      );
+      expect((await guidedQuotationPdf(f.soloId, f.q.id, undefined, true)).pdf).toBeTruthy();
+    } finally {
+      vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "false");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "false");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", "");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_PDFS", "false");
+      vi.stubEnv("CLIENTOPS_OFFICIAL_QUOTATIONS", "false");
+      vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "false");
+      vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "false");
+      await cleanupPilot(f);
+    }
+  }, 45000);
   it("persists currency on a guided edit and freezes the reviewed customer", async () => {
     const p = await proposal();
     const q = await saveSalesQuote(sales, p);

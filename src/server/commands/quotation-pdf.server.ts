@@ -10,6 +10,7 @@ export type OfficialDocument = {
   currency: string;
   total: number;
   validDays: number;
+  validity?: string;
   payment: string;
   rights: string;
   exclusions: string;
@@ -138,7 +139,7 @@ export async function renderOfficialPdf(d: OfficialDocument) {
     ["Payment terms", d.payment],
     ["Usage rights", d.rights],
     ["Exclusions", d.exclusions],
-    ["Validity", d.validDays + " days from authorized issuance"],
+    ["Validity", d.validity ?? d.validDays + " days from authorized issuance"],
   ]) {
     room(42);
     text(label, 42, y, 10, bold, accent);

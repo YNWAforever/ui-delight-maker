@@ -32,6 +32,10 @@ export type Signal = {
   owner: string;
   action_url?: string;
   manager_url?: string;
+  conversion_url?: string;
+  pdf_url?: string;
+  pdf_receipt?: string;
+  conversion_receipt?: string;
   decision_receipt?: string;
   reviewer_notes?: string;
   decision?: "approved" | "rejected";
