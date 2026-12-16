@@ -1,4 +1,4 @@
-import type { Queryable } from "@/server/db/neon.server";
+import { queryOne, type Queryable } from "@/server/db/neon.server";
 import {
   getGuidedApprovalReceiptForApproval,
   getGuidedApprovalReviewForQuote,
@@ -28,6 +28,16 @@ export type VerifiedGuidedApprovalEvidence = {
   reviewer_name: string;
 };
 
+/** Existing readers must keep working before migration 059 is applied. */
+export async function guidedApprovalReviewsAvailable(db: Queryable): Promise<boolean> {
+  const row = await queryOne<{ present: boolean }>(
+    "select to_regclass('public.guided_quote_approval_reviews') is not null as present",
+    [],
+    db,
+  );
+  return !!row?.present;
+}
+
 export function guidedApprovalSubmissionUrl(reviewId: string): string {
   return (leadConfig()?.origin ?? readersOrigin) + "/api/guided-quote-submission?id=" + reviewId;
 }
@@ -55,7 +65,10 @@ export async function verifiedGuidedApprovalEvidence(
   db: Queryable,
   owner: string,
   approvalId: string,
+  tablePresent?: boolean,
 ): Promise<VerifiedGuidedApprovalEvidence | null> {
+  if (tablePresent === false) return null;
+  if (tablePresent === undefined && !(await guidedApprovalReviewsAvailable(db))) return null;
   const receipt = await getGuidedApprovalReceiptForApproval(db, approvalId);
   if (!receipt || receipt.ownerId !== owner || receipt.approvalId !== approvalId) return null;
   return {
@@ -74,9 +87,12 @@ export async function guidedApprovalReviewsForQuotes(
   db: Queryable,
   owner: string,
   quoteIds: readonly string[],
+  tablePresent?: boolean,
 ): Promise<Map<string, GuidedApprovalReviewView>> {
   const reviews = new Map<string, GuidedApprovalReviewView>();
   if (!quoteIds.length || !guidedApprovalEnabledFor(owner)) return reviews;
+  if (tablePresent === false) return reviews;
+  if (tablePresent === undefined && !(await guidedApprovalReviewsAvailable(db))) return reviews;
   const rows = await db.query<{ quote_id: string }>(
     `select distinct quote_id from guided_quote_approval_reviews
       where owner_id=$1 and quote_id=any($2::uuid[])
@@ -109,6 +125,7 @@ export async function attachGuidedApprovalDecisionEvidence(
     if (row.decision_receipt) decisionReceipts.add(row.decision_receipt);
   }
   if (!families.size || !decisionReceipts.size) return rows;
+  if (!(await guidedApprovalReviewsAvailable(db))) return rows;
   const confirmed = await db.query<{ decision_receipt: string; approval_id: string }>(
     `select d.id decision_receipt,r.approval_id
        from guided_quote_approval_reviews r
@@ -139,6 +156,92 @@ export async function attachGuidedApprovalDecisionEvidence(
   });
 }
 
+/**
+ * Merge the exact replacement quote's prepared review or verified decision evidence onto the
+ * existing revision signal so the family keeps one signal across revision stages.
+ */
+export async function attachGuidedRevisionEvidence(
+  db: Queryable,
+  owner: string,
+  rows: Signal[],
+): Promise<Signal[]> {
+  const config = leadConfig();
+  if (config?.owner !== owner) return rows;
+  const revisionRows = rows.filter(
+    (row) => row.key.startsWith("quote:") && row.key.endsWith(":revision"),
+  );
+  if (!revisionRows.length) return rows;
+  const briefIds = [
+    ...new Set(revisionRows.map((row) => row.key.slice("quote:".length, -":revision".length))),
+  ];
+  const latest = await db.query<{ brief_id: string; quote_id: string; status: string }>(
+    `select distinct on (sales_brief_id) sales_brief_id brief_id,id quote_id,status
+       from quotes
+      where created_by=$1 and sales_brief_id=any($2::uuid[])
+      order by sales_brief_id,created_at desc,id desc`,
+    [owner, briefIds],
+  );
+  const quoteByBrief = new Map(latest.rows.map((row) => [row.brief_id, row] as const));
+  const tablePresent = await guidedApprovalReviewsAvailable(db);
+  const approvalEnabled = guidedApprovalEnabledFor(owner);
+  const draftQuoteIds = latest.rows
+    .filter((row) => row.status === "draft" || row.status === "revised")
+    .map((row) => row.quote_id);
+  const pendingReviews =
+    approvalEnabled && tablePresent && draftQuoteIds.length
+      ? await guidedApprovalReviewsForQuotes(db, owner, draftQuoteIds, true)
+      : new Map<string, GuidedApprovalReviewView>();
+  const enriched: Signal[] = [];
+  for (const row of rows) {
+    if (!row.key.startsWith("quote:") || !row.key.endsWith(":revision")) {
+      enriched.push(row);
+      continue;
+    }
+    const family = row.key.slice("quote:".length, -":revision".length),
+      quote = quoteByBrief.get(family);
+    if (!quote) {
+      enriched.push(row);
+      continue;
+    }
+    if (quote.status === "draft" || quote.status === "revised") {
+      if (!approvalEnabled || !tablePresent) {
+        enriched.push(row);
+        continue;
+      }
+      const fields = pendingApprovalReviewFields(pendingReviews.get(quote.quote_id));
+      const prepared = !!fields.approval_review_url;
+      enriched.push({
+        ...row,
+        ...fields,
+        next: prepared
+          ? "Open the exact approval_review_url as Review and submit for approval after checking the total, validity, reviewer and any pricing exception reason. Only the signed-in salesperson can submit it in their browser."
+          : "Ask Sasha to prepare the approval review, then open the exact returned approval_review_url as Review and submit for approval. Only the signed-in salesperson can submit it in their browser.",
+      });
+      continue;
+    }
+    if (quote.status === "rejected" && tablePresent) {
+      const view = await getGuidedApprovalReviewForQuote(db, owner, quote.quote_id);
+      if (view?.state === "confirmed" && view.receipt) {
+        enriched.push({
+          ...row,
+          approval_id: view.receipt.approvalId,
+          approval_request_receipt: view.receipt.receiptId,
+          reviewer_name: view.receipt.reviewerName,
+          ...(view.current.decisionReceiptId
+            ? { decision_receipt: view.current.decisionReceiptId }
+            : {}),
+          ...(view.current.reviewerNotes !== undefined
+            ? { reviewer_notes: view.current.reviewerNotes }
+            : {}),
+        });
+        continue;
+      }
+    }
+    enriched.push(row);
+  }
+  return enriched;
+}
+
 export function preparedGuidedApprovalResult(result: GuidedApprovalReviewResult) {
   if (result.state === "blocked") {
     return {
@@ -152,20 +255,36 @@ export function preparedGuidedApprovalResult(result: GuidedApprovalReviewResult)
   if (view.state === "confirmed" && view.receipt) {
     const current = view.current,
       { receipt } = view;
+    const quote = current.quoteStatus.toLowerCase(),
+      issued = current.issued === true || quote === "sent" || quote === "viewed";
     const status =
-      current.approvalStatus === "approved" || current.approvalStatus === "rejected"
-        ? current.approvalStatus
-        : current.approvalStatus === "pending"
-          ? "pending_approval"
-          : "confirmed";
+      quote === "expired"
+        ? "expired"
+        : quote === "accepted"
+          ? "accepted"
+          : issued
+            ? "issued"
+            : current.approvalStatus === "approved" || current.approvalStatus === "rejected"
+              ? current.approvalStatus
+              : current.approvalStatus === "pending"
+                ? "pending_approval"
+                : "confirmed";
     return {
       status,
       saved: false,
       review_state: "confirmed" as const,
       approval_status: current.approvalStatus,
+      quote_status: current.quoteStatus,
       approval_id: receipt.approvalId,
       approval_request_receipt: receipt.receiptId,
       reviewer_name: receipt.reviewerName,
+      ...(current.issued
+        ? {
+            issued: true,
+            current_issued: current.currentIssued ?? false,
+            send_recorded: !!current.sendRecorded,
+          }
+        : {}),
       ...(current.approvalStatus === "pending" && current.managerUrl
         ? { manager_url: current.managerUrl }
         : {}),
@@ -173,13 +292,23 @@ export function preparedGuidedApprovalResult(result: GuidedApprovalReviewResult)
       ...(current.reviewerNotes !== undefined ? { reviewer_notes: current.reviewerNotes } : {}),
       approval_summary: view.summary,
       message:
-        status === "approved"
-          ? "This guided approval review was already confirmed and the assigned manager approved the quotation internally. Check the briefing for the decision receipt and PDF next step. Issuance and sending remain separate."
-          : status === "rejected"
-            ? "This guided approval review was already confirmed and the assigned manager requested changes. Check the briefing for the shared reviewer notes and revision action."
-            : status === "pending_approval"
-              ? "This guided approval review was already confirmed. The approval request is pending with the assigned manager; check the briefing for approval_request_receipt and the Manager review link."
-              : "This guided approval review was already confirmed. Check the briefing for its current status.",
+        status === "expired"
+          ? "This quotation has expired. The immutable submission receipt is preserved, but the quotation is no longer current."
+          : status === "accepted"
+            ? "The quotation was accepted. The immutable submission receipt is preserved; check the briefing for the current fulfillment status."
+            : status === "issued"
+              ? current.currentIssued === false
+                ? "This submission was issued as an earlier version. The immutable receipt is unchanged; check the current quotation."
+                : current.sendRecorded
+                  ? "Issued · Send recorded by Sales. ClientOps has not verified delivery."
+                  : "Issued · Sending unconfirmed. Issuance does not record a manual send or verified client delivery."
+              : status === "approved"
+                ? "This guided approval review was already confirmed and the assigned manager approved the quotation internally. Check the briefing for the decision receipt and PDF next step. Issuance and sending remain separate."
+                : status === "rejected"
+                  ? "This guided approval review was already confirmed and the assigned manager requested changes. Check the briefing for the shared reviewer notes and revision action."
+                  : status === "pending_approval"
+                    ? "This guided approval review was already confirmed. The approval request is pending with the assigned manager; check the briefing for approval_request_receipt and the Manager review link."
+                    : "The submission receipt is preserved, but the approval request is not current. Check the briefing for the quotation's current status.",
     };
   }
   if (view.state !== "pending") {

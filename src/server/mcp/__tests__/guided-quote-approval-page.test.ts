@@ -366,9 +366,15 @@ it("verifies the bound proof, redirects on confirmation and preserves the same r
 it("shows pending, approved and changes-requested current states without changing the receipt", async () => {
   const states = [
     ["pending_approval", "pending", "Pending manager approval"],
-    ["approved", "approved", "Approved"],
+    ["approved", "approved", "Approved internally"],
     ["rejected", "rejected", "Changes requested"],
-    ["issued", "approved", "Approved · quotation issued"],
+    ["draft", "approved", "Approval recorded · Current quotation changed"],
+    ["pending_approval", "none", "Approval not current"],
+    ["approved", "none", "Approval not current · Quotation approved"],
+    ["sent", "approved", "Issued · Sending unconfirmed"],
+    ["viewed", "approved", "Issued · Sending unconfirmed"],
+    ["expired", "approved", "Quotation expired"],
+    ["accepted", "approved", "Accepted"],
   ] as const;
   for (const [quoteStatus, approvalStatus, label] of states) {
     f.read.mockResolvedValueOnce({
@@ -382,6 +388,62 @@ it("shows pending, approved and changes-requested current states without changin
     expect(html).not.toContain("Internal pricing reason");
     expect(html).not.toContain("<form");
     expect(f.confirm).not.toHaveBeenCalled();
+  }
+});
+
+it("uses verified issuance and send evidence with conservative labels", async () => {
+  const states: Array<[GuidedApprovalReviewView["current"], string, string[]]> = [
+    [
+      {
+        quoteStatus: "sent",
+        approvalStatus: "approved",
+        issued: true,
+        currentIssued: true,
+        sendRecorded: false,
+      },
+      "Issued · Sending unconfirmed",
+      ["sent to the client", "delivered"],
+    ],
+    [
+      {
+        quoteStatus: "sent",
+        approvalStatus: "approved",
+        issued: true,
+        currentIssued: true,
+        sendRecorded: true,
+      },
+      "Issued · Send recorded by Sales",
+      ["delivered"],
+    ],
+    [
+      {
+        quoteStatus: "sent",
+        approvalStatus: "approved",
+        issued: true,
+        currentIssued: false,
+        sendRecorded: false,
+      },
+      "Earlier issued version · Current quotation needs review",
+      ["delivered"],
+    ],
+    [
+      { quoteStatus: "expired", approvalStatus: "approved", issued: false },
+      "Quotation expired",
+      ["Approved ·", "delivered"],
+    ],
+    [
+      { quoteStatus: "pending_approval", approvalStatus: "none" },
+      "Approval not current",
+      ["Pending manager approval"],
+    ],
+  ];
+  for (const [current, label, forbidden] of states) {
+    f.read.mockResolvedValueOnce({ ...confirmed, current });
+    const html = await (await guidedQuoteApprovalPage(new Request(route))).text();
+    expect(html).toContain(`<dt>Status</dt><dd>${label}</dd>`);
+    expect(html).toContain(receipt.receiptId);
+    expect(html).not.toContain("pending_approval");
+    for (const text of forbidden) expect(html).not.toContain(text);
   }
 });
 

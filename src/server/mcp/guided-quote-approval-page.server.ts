@@ -104,18 +104,30 @@ ${details([["Review link ID", view.reviewId]])}
 }
 
 function currentStatus(current: GuidedApprovalReviewView["current"]) {
-  if (current.approvalStatus === "rejected") return "Changes requested";
+  const quote = current.quoteStatus.toLowerCase();
+  if (quote === "expired") return "Quotation expired";
+  if (quote === "rejected" || current.approvalStatus === "rejected") return "Changes requested";
+  if (quote === "accepted") return "Accepted";
+  if (current.issued) {
+    if (current.currentIssued === false)
+      return "Earlier issued version · Current quotation needs review";
+    if (current.sendRecorded) return "Issued · Send recorded by Sales";
+    return "Issued · Sending unconfirmed";
+  }
+  if (quote === "sent" || quote === "viewed") return "Issued · Sending unconfirmed";
+  if (quote === "pending_approval") {
+    if (current.approvalStatus === "pending") return "Pending manager approval";
+    return current.approvalStatus === "approved"
+      ? "Manager approved · Quotation status pending"
+      : "Approval not current";
+  }
   if (current.approvalStatus === "pending") return "Pending manager approval";
   if (current.approvalStatus === "approved") {
-    const quote = current.quoteStatus.toLowerCase();
-    if (quote === "issued" || quote === "sent") return `Approved · quotation ${quote}`;
-    return "Approved";
+    return quote === "approved"
+      ? "Approved internally"
+      : "Approval recorded · Current quotation changed";
   }
-  const quote = current.quoteStatus.toLowerCase();
-  if (quote === "pending_approval") return "Pending manager approval";
-  if (quote === "rejected") return "Changes requested";
-  if (quote === "approved") return "Approved";
-  if (quote === "issued" || quote === "sent") return "Quotation issued";
+  if (quote === "approved") return "Approval not current · Quotation approved";
   const label = current.quoteStatus.replaceAll("_", " ").replaceAll("-", " ").trim();
   return label ? label.charAt(0).toUpperCase() + label.slice(1) : "Status unavailable";
 }

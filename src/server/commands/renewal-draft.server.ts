@@ -36,8 +36,10 @@ import { renewalProgress } from "./renewal-progress.server";
 import { renewalFollowthroughEnabled } from "./guided-quote-subject.server";
 import {
   guidedApprovalEnabledFor,
+  guidedApprovalReviewsAvailable,
   guidedApprovalReviewsForQuotes,
 } from "@/server/native-ops/guided-approval-signals.server";
+import { approvalViewAllowed } from "./guided-quote-approval.server";
 
 import { renewalDraftEnabled, renewalExceptionsEnabled } from "./renewal-pricing.server";
 export { renewalDraftEnabled, renewalExceptionsEnabled };
@@ -846,12 +848,17 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow, curr
   }
   if ((await salesDigest(db, row.quote_id)) !== row.review_digest) return null;
   const reviewer = await eligibleReviewer(db, row.owner_id, row.quote_id);
-  const approval = await queryOne<{ id: string; status: string }>(
-    `select id,status from human_approvals where approval_type='quote_send'
+  const approval = await queryOne<{
+    id: string;
+    status: string;
+    assigned_to: string | null;
+  }>(
+    `select id,status,assigned_to from human_approvals where approval_type='quote_send'
        and context_data->>'quote_id'=$1 order by created_at desc,id desc limit 1`,
     [row.quote_id],
     db,
   );
+  const approvalVisible = !!approval && approvalViewAllowed(a.auth, approval);
   // Receipts replay the confirmed browser input. The owner list follows the current issue.
   const proposal = current
     ? {
@@ -928,8 +935,11 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow, curr
       business_unit: proposal.business_unit,
       reviewer: reviewer?.name ?? null,
       reviewer_id: reviewer?.id ?? null,
-      approval_status: approval?.status ?? "not_requested",
-      approval_id: approval?.id ?? null,
+      ...(approvalVisible && approval
+        ? { approval_status: approval.status, approval_id: approval.id }
+        : approval
+          ? { approval_status: "unavailable" }
+          : { approval_status: "not_requested", approval_id: null }),
       quote_url: a.c.origin + "/quotes/" + row.quote_id,
     },
     client_url: a.c.origin + "/clients/" + row.client_id,
@@ -1316,12 +1326,14 @@ export async function listRenewalDrafts(owner: string, company?: string) {
       db,
     );
     const followthrough = renewalFollowthroughEnabled();
+    const approvalTable = await guidedApprovalReviewsAvailable(db);
     const reviews =
-      followthrough && guidedApprovalEnabledFor(owner)
+      followthrough && approvalTable && guidedApprovalEnabledFor(owner)
         ? await guidedApprovalReviewsForQuotes(
             db,
             owner,
             rows.map((row) => row.quote_id),
+            true,
           )
         : null;
     const items = [];
@@ -1337,6 +1349,7 @@ export async function listRenewalDrafts(owner: string, company?: string) {
                   a.auth,
                   row.quote_id,
                   reviews ? (reviews.get(row.quote_id) ?? null) : undefined,
+                  approvalTable,
                 ),
               }
             : {}),

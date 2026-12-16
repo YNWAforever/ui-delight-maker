@@ -11,16 +11,17 @@ import {
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
 import { draftAccess } from "./lead-draft.server";
-import { GUIDED_DECISION_SCOPE, guidedManagerReviewUrl } from "./guided-quote-decision.server";
+import {
+  GUIDED_DECISION_SCOPE,
+  guidedManagerReviewUrl,
+  guidedQuoteDecisionEnabled,
+} from "./guided-quote-decision.server";
 import { guidedQuoteSubject } from "./guided-quote-subject.server";
+import { visibleGuidedIssue } from "./guided-quotation-issue.server";
+import { followthroughStatus } from "./guided-quotation-followthrough.server";
 import { requestQuoteApprovalInTransaction } from "./quote-lifecycle.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
-import {
-  activePilotReviewer,
-  eligibleReviewer,
-  quoteReviewerPilotEnabled,
-  salesDigest,
-} from "./sales-guard.server";
+import { activePilotReviewer, eligibleReviewer, salesDigest } from "./sales-guard.server";
 
 export const GUIDED_APPROVAL_REQUEST_SCOPE = "quote.guided_approval_request";
 
@@ -92,6 +93,9 @@ export type GuidedApprovalReviewView = {
     managerUrl?: string;
     decisionReceiptId?: string;
     reviewerNotes?: string;
+    issued?: boolean;
+    currentIssued?: boolean;
+    sendRecorded?: boolean;
   };
 };
 
@@ -250,10 +254,15 @@ const reviewerUnavailable = () =>
   );
 
 export function guidedApprovalSubmissionEnabled(): boolean {
+  const reviewer = process.env.CLIENTOPS_GUIDED_QUOTE_REVIEWER?.trim();
+  const signer = process.env.CLIENTOPS_GUIDED_QUOTE_SIGNER?.trim();
   return (
-    quoteReviewerPilotEnabled() &&
+    guidedQuoteDecisionEnabled() &&
     !!leadConfig() &&
-    process.env.CLIENTOPS_GUIDED_APPROVAL_SUBMISSION === "true"
+    process.env.CLIENTOPS_GUIDED_APPROVAL_SUBMISSION === "true" &&
+    !!reviewer &&
+    !!signer &&
+    /^[a-f0-9]{64}$/.test(signer)
   );
 }
 
@@ -361,7 +370,10 @@ function briefReadAllowed(auth: RequestAuthorization, owner: string, briefId: st
   });
 }
 
-function approvalViewAllowed(auth: RequestAuthorization, approval: ApprovalRow): boolean {
+export function approvalViewAllowed(
+  auth: RequestAuthorization,
+  approval: { id: string; assigned_to: string | null },
+): boolean {
   return capabilityAllowed(auth, "approvals.view", {
     resourceType: "human_approval",
     resourceId: approval.id,
@@ -449,8 +461,9 @@ async function lockOwnershipRows(db: Queryable, quote: QuoteRow): Promise<void> 
     engagement_id: string;
     client_id: string;
     account_id: string;
+    deal_id: string | null;
   }>(
-    `select id,engagement_id,client_id,account_id
+    `select id,engagement_id,client_id,account_id,deal_id
        from sales_renewal_drafts
       where quote_id=$1 or brief_id=$2
       order by id limit 1
@@ -462,6 +475,8 @@ async function lockOwnershipRows(db: Queryable, quote: QuoteRow): Promise<void> 
   await db.query("select id from engagements where id=$1 for share", [renewal.engagement_id]);
   await db.query("select id from accounts where id=$1 for share", [renewal.account_id]);
   await db.query("select id from clients where id=$1 for share", [renewal.client_id]);
+  if (renewal.deal_id)
+    await db.query("select id from deals where id=$1 for share", [renewal.deal_id]);
 }
 
 async function guidedApprovalReviewer(db: Queryable, owner: string, quoteId: string) {
@@ -791,6 +806,34 @@ async function evaluateReadyEvidence(
       ok: false,
       ...blocked("not_ready", "The quotation is not a current draft ready for approval."),
     };
+  if (quote.client_id) {
+    const opportunity = await queryOne<{ ready: boolean }>(
+      `select (
+          deal.owner=$2 and deal.account_id=d.account_id and deal.status='open'
+          and deal.stage='proposal' and deal.renewal_engagement_id=d.engagement_id
+          and deal.currency=q.currency and d.proposal->>'currency'=q.currency
+          and deal.quote_id=coalesce(b.issued_quote_id,d.quote_id)
+          and exists(
+            select 1 from quotes linked
+            where linked.id=deal.quote_id and linked.created_by=$2
+              and linked.sales_brief_id=q.sales_brief_id
+              and linked.currency=q.currency and linked.total_value=deal.value
+          )
+          and d.owner_id=$2 and d.client_id=q.client_id
+          and (q.deal_id is null or q.deal_id=d.deal_id)
+          and (q.account_id is null or q.account_id=d.account_id)
+        ) ready
+        from sales_renewal_drafts d
+        join sales_briefs b on b.id=d.brief_id
+        join deals deal on deal.id=d.deal_id
+        join quotes q on q.id=$3 and q.sales_brief_id=d.brief_id and q.created_by=$2
+        where d.brief_id=$1 and d.owner_id=$2 and d.client_id=q.client_id
+        order by d.id limit 1`,
+      [quote.sales_brief_id, owner, quote.id],
+      db,
+    );
+    if (opportunity && !opportunity.ready) return { ok: false, ...quoteChanged() };
+  }
   return {
     ok: true,
     digest,
@@ -970,13 +1013,29 @@ async function currentApprovalState(
   quoteStatus: string,
   auth: RequestAuthorization,
 ): Promise<GuidedApprovalReviewView["current"]> {
+  let issued = false,
+    currentIssued: boolean | undefined,
+    sendRecorded = false;
+  if (["sent", "viewed", "accepted", "expired"].includes(quoteStatus.toLowerCase())) {
+    const evidence = await visibleGuidedIssue(db, review.owner_id, review.quote_id);
+    if (evidence?.status === "issued") {
+      issued = true;
+      currentIssued = evidence.current;
+      if (evidence.current) {
+        const followed = await followthroughStatus(db, review.owner_id, review.quote_id);
+        sendRecorded = !!followed?.send;
+      }
+    }
+  }
+  const issuance = issued ? { issued: true, currentIssued: !!currentIssued, sendRecorded } : {};
   const approval = review.approval_id
     ? await approvalById(db, review.approval_id)
     : await latestApprovalForQuote(db, review.quote_id);
-  if (!approval) return { quoteStatus, approvalStatus: "none" };
-  if (!approvalViewAllowed(auth, approval)) return { quoteStatus, approvalStatus: "none" };
+  if (!approval) return { quoteStatus, approvalStatus: "none", ...issuance };
+  if (!approvalViewAllowed(auth, approval))
+    return { quoteStatus, approvalStatus: "none", ...issuance };
   const status = mappedApprovalStatus(approval.status);
-  if (status === "none") return { quoteStatus, approvalStatus: "none" };
+  if (status === "none") return { quoteStatus, approvalStatus: "none", ...issuance };
   let decisionReceiptId: string | undefined;
   if (approval.status === "approved" || approval.status === "rejected") {
     const decision = await queryOne<{ id: string }>(
@@ -1005,6 +1064,7 @@ async function currentApprovalState(
     quoteStatus,
     approvalStatus: status,
     approvalId: approval.id,
+    ...issuance,
     ...(managerUrl ? { managerUrl } : {}),
     ...(decisionReceiptId ? { decisionReceiptId } : {}),
     ...(approval.reviewer_notes !== null ? { reviewerNotes: approval.reviewer_notes } : {}),

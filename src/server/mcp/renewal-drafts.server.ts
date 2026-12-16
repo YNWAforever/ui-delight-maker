@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { renewalDraftInput } from "@/lib/renewal-draft";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
+import { guidedApprovalSubmissionEnabled } from "@/server/commands/guided-quote-approval.server";
 import {
   listRenewalDrafts,
   prepareRenewalDraft,
@@ -11,6 +12,10 @@ import { leadReader } from "./lead-draft-access.server";
 
 const prepare = "prepare_renewal_draft";
 const list = "list_my_renewal_drafts";
+const listDescription =
+  "Read up to five saved renewal drafts owned by the signed-in salesperson, optionally filtered by company. Each item verifies its receipt, opportunity, sales brief and quotation, and reports read-only progress from draft through manager approval, official PDF, issuance, manual send, follow-up and client outcome. After verified Accounting acceptance it reports the new job status and won opportunity. Report the current stage, next owner/action and any proposed pricing_exceptions_count and net total. Keep exact reasons private to the owner and assigned manager. Never put internal reasons in client copy. A separate assigned manager decides approval and a separate active Accounting user verifies client acceptance. Never infer delivery, acceptance or Accounting sign-off.";
+const listApprovalDescription =
+  " For an eligible saved draft, progress includes approval_review_url after an explicit prepare_quotation_draft call with only approval_quote_number. Show the exact approval_review_url as Review and submit for approval, repeat the exact total, validity, reviewer and any pricing exception reason from approval_summary, and explain that only the signed-in salesperson can submit it in their browser. After submission, recheck and require pending status with the matching approval_request_receipt and manager_url before saying it was submitted. Never predict success after a timeout, open the link, submit it, decide approval or describe approval as issuance or sending. After a decision, Changes requested carries the shared reviewer_notes, decision_receipt and revise action.";
 
 export const isRenewalDraftTool = (name: unknown) => name === prepare || name === list;
 
@@ -33,6 +38,7 @@ async function result(work: () => Promise<unknown>) {
 export function registerRenewalDraftTools(server: McpServer, ctx: McpToolContext) {
   if (!leadReader(ctx) || !renewalDraftEnabled()) return;
   const owner = ctx.authorization.actor.profileId;
+  const approvalEnabled = guidedApprovalSubmissionEnabled();
   server.registerTool(
     prepare,
     {
@@ -52,8 +58,7 @@ export function registerRenewalDraftTools(server: McpServer, ctx: McpToolContext
     list,
     {
       title: "Track my saved renewal drafts, opportunities and quotation drafts",
-      description:
-        "Read up to five saved renewal drafts owned by the signed-in salesperson, optionally filtered by company. Each item verifies its receipt, opportunity, sales brief and quotation, and reports read-only progress from draft through manager approval, official PDF, issuance, manual send, follow-up and client outcome. After verified Accounting acceptance it reports the new job status and won opportunity. Report the current stage, next owner/action and any proposed pricing_exceptions_count and net total. For an eligible saved draft, progress includes approval_review_url after an explicit prepare_quotation_draft call with only approval_quote_number. Show the exact approval_review_url as Review and submit for approval, repeat the exact total, validity, reviewer and any pricing exception reason from approval_summary, and explain that only the signed-in salesperson can submit it in their browser. After submission, recheck and require pending status with the matching approval_request_receipt and manager_url before saying it was submitted. Never predict success after a timeout, open the link, submit it, decide approval or describe approval as issuance or sending. After a decision, Changes requested carries the shared reviewer_notes, decision_receipt and revise action. Keep exact reasons private to the owner and assigned manager. Never put internal reasons in client copy. A separate assigned manager decides approval and a separate active Accounting user verifies client acceptance. Never infer delivery, acceptance or Accounting sign-off.",
+      description: listDescription + (approvalEnabled ? listApprovalDescription : ""),
       inputSchema: z.strictObject({
         company: z.string().trim().min(1).max(255).optional(),
       }),

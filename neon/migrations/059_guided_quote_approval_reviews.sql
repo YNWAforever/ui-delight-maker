@@ -55,3 +55,20 @@ $$;
 create trigger guided_quote_approval_reviews_integrity
 before update or delete on guided_quote_approval_reviews
 for each row execute function guard_guided_quote_approval_reviews_integrity();
+
+create or replace function guard_guided_approval_receipt_integrity()
+returns trigger language plpgsql as $$
+begin
+  if old.scope = 'quote.guided_approval_request' and old.result is not null then
+    raise exception 'Completed guided approval receipt is immutable' using errcode = '23514';
+  end if;
+  if tg_op = 'DELETE' then
+    return old;
+  end if;
+  return new;
+end;
+$$;
+
+create trigger command_receipts_guided_approval_immutable
+before update or delete on command_receipts
+for each row execute function guard_guided_approval_receipt_integrity();

@@ -467,6 +467,7 @@ export const CLIENTOPS_SCHEMA_CONTRACT = {
     agent_policy_versions_immutable: ["DELETE", "UPDATE"],
     human_approvals_transition_guard: ["UPDATE"],
     guided_quote_approval_reviews_integrity: ["DELETE", "UPDATE"],
+    command_receipts_guided_approval_immutable: ["DELETE", "UPDATE"],
     quote_commercial_integrity_guard: ["UPDATE"],
     quote_line_item_integrity_guard: ["INSERT", "UPDATE", "DELETE"],
     quote_version_integrity_guard: ["UPDATE", "DELETE"],

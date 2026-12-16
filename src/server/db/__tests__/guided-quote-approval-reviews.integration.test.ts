@@ -427,4 +427,49 @@ describe("guided quote approval reviews on isolated PostgreSQL", () => {
       );
     });
   });
+
+  it.runIf(hasDatabase)(
+    "protects completed guided approval receipts while allowing first completion and unrelated receipts",
+    async () => {
+      await withRollback(async (client) => {
+        const fixture = await seedFixture(client);
+        const receiptId = randomUUID(),
+          unrelatedId = randomUUID();
+        await client.query(
+          `insert into command_receipts(id,scope,actor_id,idempotency_key,request_hash)
+           values($1,'quote.guided_approval_request',$2,$3,$4)`,
+          [receiptId, fixture.ownerId, "guided-approval-receipt-test", digestA],
+        );
+        await client.query(
+          "update command_receipts set result='{\"ok\":true}'::jsonb where id=$1",
+          [receiptId],
+        );
+        await expectDatabaseFailure(
+          client,
+          { code: "23514", message: /completed guided approval receipt is immutable/i },
+          () =>
+            client.query(
+              "update command_receipts set result='{\"changed\":true}'::jsonb where id=$1",
+              [receiptId],
+            ),
+        );
+        await expectDatabaseFailure(
+          client,
+          { code: "23514", message: /completed guided approval receipt is immutable/i },
+          () => client.query("delete from command_receipts where id=$1", [receiptId]),
+        );
+
+        await client.query(
+          `insert into command_receipts(id,scope,actor_id,idempotency_key,request_hash,result)
+           values($1,'other.receipt.scope',$2,$3,$4,'{"ok":true}'::jsonb)`,
+          [unrelatedId, fixture.ownerId, "unrelated-receipt-test", digestB],
+        );
+        await client.query(
+          "update command_receipts set result='{\"changed\":true}'::jsonb where id=$1",
+          [unrelatedId],
+        );
+        await client.query("delete from command_receipts where id=$1", [unrelatedId]);
+      });
+    },
+  );
 });
