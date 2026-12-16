@@ -180,7 +180,9 @@ describe("requesting approval on a quote", () => {
   beforeEach(async () => {
     if (!hasDatabase) return;
     await db().query("delete from notifications");
-    await db().query("delete from human_approvals");
+    await db().query("delete from human_approvals where context_data->>'quote_id' = $1", [
+      QUOTE_ID,
+    ]);
     await db().query("delete from quotes where id = $1", [QUOTE_ID]);
     await db().query(
       `insert into leads (id, company_name, status, source)

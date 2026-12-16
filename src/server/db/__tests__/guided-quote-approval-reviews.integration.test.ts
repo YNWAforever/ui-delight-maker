@@ -297,7 +297,8 @@ describe("guided quote approval reviews on isolated PostgreSQL", () => {
       }>(
         `select owner_id,approval_id,receipt_id
          from guided_quote_approval_reviews
-         where state='confirmed'`,
+         where state='confirmed' and id = any($1::uuid[])`,
+        [[firstReviewId, secondReviewId]],
       );
       expect(confirmed.rows).toHaveLength(2);
       expect(new Set(confirmed.rows.map((row) => row.approval_id)).size).toBe(2);
