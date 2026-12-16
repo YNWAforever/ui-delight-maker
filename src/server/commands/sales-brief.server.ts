@@ -185,12 +185,13 @@ export async function getSalesWorkspace(ctx: RequestAuthorization, target: Targe
 export async function qualifyConsultation(
   ctx: RequestAuthorization,
   raw: z.infer<typeof intakeInput>,
+  connection?: Queryable,
 ) {
   requirePilot();
   const input = intakeInput.parse(raw);
   const actor = ctx.actor.profileId;
   requireResolvedCapability(ctx, "leads.create", {});
-  return transaction(async (db) => {
+  const qualify = async (db: Queryable) => {
     await lockContactHolds(db);
     const s = await readSession(ctx, input.sessionId, db, true);
     for (const [resourceType, resourceId] of [
@@ -230,7 +231,7 @@ export async function qualifyConsultation(
     });
     await db.query("select pg_advisory_xact_lock(hashtext($1))", [actor + ":sales-intake"]);
     const matches = await query<{ id: string; contact_email: string | null }>(
-      `select id,contact_email from leads where assigned_to=$1 and (lower(trim(company_name))=lower($2) or lower(contact_email)=lower($3)) order by id for update`,
+      `select id,contact_email from leads where assigned_to=$1 and (lower(trim(company_name))=lower($2) or lower(trim(contact_email))=lower(trim($3))) order by id for update`,
       [actor, data.company_name, person.email],
       db,
     );
@@ -258,7 +259,8 @@ export async function qualifyConsultation(
       input.memberId,
     ]);
     return { id };
-  });
+  };
+  return connection ? qualify(connection) : transaction(qualify);
 }
 export async function createInbound(
   ctx: RequestAuthorization,
