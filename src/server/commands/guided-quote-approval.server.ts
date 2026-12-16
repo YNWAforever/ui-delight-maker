@@ -1280,6 +1280,20 @@ export async function prepareGuidedApprovalReview(
   }
 }
 
+/** Read-only readiness check for Sasha guidance; never creates or changes a review. */
+export async function guidedApprovalReviewReady(
+  db: Queryable,
+  owner: string,
+  quoteId: string,
+): Promise<boolean> {
+  if (!guidedApprovalSubmissionEnabled()) return false;
+  const quote = await loadQuote(db, quoteId, false);
+  if (!quote || quote.created_by !== owner || !quote.sales_brief_id) return false;
+  const brief = await loadBrief(db, quote.sales_brief_id, false);
+  if (!brief || brief.created_by !== owner) return false;
+  return (await evaluateReadyEvidence(db, owner, quote, brief)).ok;
+}
+
 export async function readGuidedApprovalReview(
   owner: string,
   reviewId: string,

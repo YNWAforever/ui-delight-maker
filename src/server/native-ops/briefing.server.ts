@@ -24,10 +24,10 @@ const readers = {
   leads,
   renewals,
 };
-const quoteReferenceStages = ["routing", "review", "revision", "decision"] as const;
+const quoteReferenceStages = ["routing", "review", "revision", "decision", "handoff"] as const;
 function matchesBriefingReference(owner: string, key: string, reference: string) {
   if (refFor(owner, key) === reference) return true;
-  const match = /^quote:(.+):(routing|review|revision|decision)$/.exec(key);
+  const match = /^quote:(.+):(routing|review|revision|decision|handoff)$/.exec(key);
   if (!match) return false;
   return quoteReferenceStages.some(
     (stage) => refFor(owner, "quote:" + match[1] + ":" + stage) === reference,

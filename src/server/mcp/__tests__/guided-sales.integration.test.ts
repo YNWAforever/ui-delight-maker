@@ -4,7 +4,7 @@ import {
   decideGuidedQuote,
   guidedQuoteReview,
 } from "@/server/commands/guided-quote-decision.server";
-import { getBriefing } from "@/server/native-ops/briefing.server";
+import { getBriefing, resolveBriefingSubject } from "@/server/native-ops/briefing.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { assignApproval } from "@/server/repositories/approvals";
 import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.server";
@@ -8052,6 +8052,40 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(beforePrepare.items[0].approval_review_url).toBeUndefined();
       expect(beforePrepare.items[0].next).toMatch(/prepare/i);
 
+      await db().query(
+        "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+        [replacement.quoteId],
+      );
+      try {
+        const noReviewer = await briefingAt(revisionReference);
+        expect(noReviewer.items).toHaveLength(1);
+        expect(noReviewer.items[0].approval_review_url).toBeUndefined();
+        expect(noReviewer.items[0].next).not.toMatch(/prepare/i);
+        expect(noReviewer.items[0].next).toMatch(/Review the saved changes/);
+      } finally {
+        await db().query(
+          "update sales_quote_reviewer_assignments set revoked_at=null where quote_id=$1",
+          [replacement.quoteId],
+        );
+      }
+      const replacementDigest = await salesDigest(db(), replacement.quoteId);
+      await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
+        replacement.quoteId,
+        "0".repeat(64),
+      ]);
+      try {
+        const unready = await briefingAt(revisionReference);
+        expect(unready.items).toHaveLength(1);
+        expect(unready.items[0].approval_review_url).toBeUndefined();
+        expect(unready.items[0].next).not.toMatch(/prepare/i);
+        expect(unready.items[0].next).toMatch(/Review the saved changes/);
+      } finally {
+        await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
+          replacement.quoteId,
+          replacementDigest,
+        ]);
+      }
+
       const preparedReview = reviewResult(
           await prepareGuidedApprovalReview(ownerId, replacement.quoteId),
         ),
@@ -8078,8 +8112,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         approval_request_receipt: receipt.receiptId,
         reviewer_name: managerId,
       });
-      const replacementDigest = await salesDigest(db(), replacement.quoteId),
-        approvalRow = (
+      const approvalRow = (
           await db().query("select row_version from human_approvals where id=$1", [
             receipt.approvalId,
           ])
@@ -8114,6 +8147,51 @@ describe.runIf(hasDatabase)("guided sales", () => {
         reason: "Changes requested",
         decision_receipt: rejected.receiptId,
       });
+      await db().query(
+        `insert into permission_overrides(
+           profile_id,capability,effect,resource_type,resource_id,reason,granted_by
+         ) values($1,'approvals.view','deny','human_approval',$2,'Hide rejected revision feedback',$3)`,
+        [ownerId, receipt.approvalId, actorId],
+      );
+      try {
+        const restrictedOwner = {
+          ...owner,
+          overrides: [
+            {
+              profileId: ownerId,
+              capability: "approvals.view" as const,
+              resourceType: "human_approval",
+              resourceId: receipt.approvalId,
+              effect: "deny" as const,
+              departmentId: null,
+              teamId: null,
+              revokedAt: null,
+              expiresAt: null,
+            },
+          ],
+        };
+        const hiddenRejected = await rpc(restrictedOwner, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: revisionReference,
+        });
+        expect(hiddenRejected.partial).toBe(false);
+        expect(hiddenRejected.items).toHaveLength(1);
+        expect(hiddenRejected.items[0]).toMatchObject({
+          reason: "Changes requested",
+          revision_url: origin + "/api/guided-quotation-revision?id=" + originalId,
+        });
+        expect(hiddenRejected.items[0]).not.toHaveProperty("reviewer_notes");
+        expect(hiddenRejected.items[0]).not.toHaveProperty("approval_id");
+        expect(hiddenRejected.items[0]).not.toHaveProperty("approval_request_receipt");
+        expect(hiddenRejected.items[0]).not.toHaveProperty("decision_receipt");
+        expect(JSON.stringify(hiddenRejected)).not.toContain(notes);
+        expect(JSON.stringify(hiddenRejected)).not.toContain(rejected.receiptId);
+      } finally {
+        await db().query(
+          "delete from permission_overrides where profile_id=$1 and reason='Hide rejected revision feedback'",
+          [ownerId],
+        );
+      }
       const rejectedState = await rev.revisionState(ownerId, originalId);
       if (rejectedState.seed) {
         const successorPreview = await rev.previewGuidedRevision(
@@ -9756,6 +9834,34 @@ describe.runIf(hasDatabase)("guided sales", () => {
           approval_request_receipt: receipt.receiptId,
         });
         expect(expiredReplay.message).toMatch(/expired/i);
+        await db().query("update quotes set status='accepted' where id=$1", [f.q.id]);
+        const decisionReference = approved.items[0].reference as string;
+        const handoff = await rpc(sales, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: decisionReference,
+        });
+        expect(handoff.partial).toBe(false);
+        expect(handoff.items).toHaveLength(1);
+        expect(handoff.items[0]).toMatchObject({
+          kind: "handoff",
+          reason: "Version review needed",
+          reference: refFor(salesId, "quote:" + family + ":handoff"),
+        });
+        expect(
+          await transaction((tx) =>
+            resolveBriefingSubject(
+              sales,
+              tx,
+              {
+                now: new Date().toISOString(),
+                date: "2026-12-17",
+                zone: "Asia/Singapore",
+                since: "2026-12-16",
+              },
+              decisionReference,
+            ),
+          ),
+        ).toMatchObject({ lead_id: f.leadId });
 
         const rejectedFixture = await approvalFixture(),
           rejectedFamily = familyOf(rejectedFixture),

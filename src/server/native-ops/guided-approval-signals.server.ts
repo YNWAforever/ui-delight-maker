@@ -2,6 +2,7 @@ import { queryOne, type Queryable } from "@/server/db/neon.server";
 import {
   getGuidedApprovalReceiptForApproval,
   getGuidedApprovalReviewForQuote,
+  guidedApprovalReviewReady,
   guidedApprovalSubmissionEnabled,
   type GuidedApprovalReviewResult,
   type GuidedApprovalReviewView,
@@ -210,6 +211,10 @@ export async function attachGuidedRevisionEvidence(
       }
       const fields = pendingApprovalReviewFields(pendingReviews.get(quote.quote_id));
       const prepared = !!fields.approval_review_url;
+      if (!prepared && !(await guidedApprovalReviewReady(db, owner, quote.quote_id))) {
+        enriched.push(row);
+        continue;
+      }
       enriched.push({
         ...row,
         ...fields,

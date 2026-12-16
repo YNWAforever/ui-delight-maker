@@ -493,7 +493,7 @@ export const guidedRevisions: Reader = async (ctx, _day, db) => {
       families.set(quote.brief_id, quote);
   const signals: Signal[] = [];
   for (const [briefId, quote] of families) {
-    const state = await optionalRevisionState(db, ctx.actor.profileId, quote.id);
+    const state = await optionalRevisionState(db, ctx.actor.profileId, quote.id, ctx);
     if (!state) continue;
     if (
       state.status !== "editable_new" &&
@@ -593,8 +593,8 @@ export const guidedRevisions: Reader = async (ctx, _day, db) => {
             revision_delta: revisionDelta,
           }
         : {}),
-      ...(state.status === "rejected"
-        ? { reviewer_notes: state.assignedReviewer?.notes ?? "" }
+      ...(state.status === "rejected" && state.assignedReviewer?.notes != null
+        ? { reviewer_notes: state.assignedReviewer.notes }
         : {}),
     });
   }
