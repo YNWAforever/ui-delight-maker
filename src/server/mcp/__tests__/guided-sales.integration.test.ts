@@ -563,6 +563,129 @@ describe.runIf(hasDatabase)("guided sales", () => {
     await expect(getSalesReview(issuer, q.id)).rejects.toThrow();
     expect((await getSalesReview(manager, q.id))?.reviewer?.id).toBe(managerId);
   });
+
+  it("assigns one exact UAT quotation to a manager without changing the reporting line", async () => {
+    useNativeOAuth();
+    const soloId = "solo-" + randomUUID(),
+      solo = context(soloId, "sales"),
+      quoteIds: string[] = [];
+    await db().query(
+      "insert into profiles(id,email,name,role,status)values($1,$2,$1,'sales','active')",
+      [soloId, soloId + "@example.invalid"],
+    );
+    try {
+      const lead = (
+        await db().query(
+          "insert into leads(company_name,assigned_to,source,status)values('Similar Studio',$1,'email','new') returning id",
+          [soloId],
+        )
+      ).rows[0].id as string;
+      const brief = await saveBrief(solo, {
+        leadId: lead,
+        version: 0,
+        scope,
+        receiptId: randomUUID(),
+      });
+      const templateId = (
+        await db().query(
+          "select id from quote_templates where active and business_unit='fimmick' limit 1",
+        )
+      ).rows[0].id as string;
+      const q = await saveSalesQuote(solo, {
+        briefId: brief.id,
+        version: 1,
+        templateId,
+        prices: [{ rateId: null, unitPrice: 1100, discount: 10, reason: "Pilot package" }],
+        paymentTerms: "30 days",
+        validUntil: "2099-10-01",
+        overBudget: false,
+        receiptId: randomUUID(),
+      });
+      quoteIds.push(q.id);
+      const { missingReviewerSql } = await import("../../native-ops/checks.server");
+      const { eligibleReviewer } = await import("../../commands/sales-guard.server");
+      const missing = async () =>
+        (await db().query(missingReviewerSql(), [soloId])).rows.map((row) => row.id);
+      expect((await getSalesReview(solo, q.id))?.reviewer).toBeNull();
+      expect(await missing()).toContain(q.id);
+      await db().query(
+        "insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason)values($1,$2,$3,'Private UAT quotation approval pilot')",
+        [q.id, soloId, managerId],
+      );
+      vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "false");
+      expect((await getSalesReview(solo, q.id))?.reviewer).toBeNull();
+      expect(await missing()).toContain(q.id);
+      vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "true");
+      const review = await getSalesReview(solo, q.id);
+      expect(review?.reviewer).toEqual({ id: managerId, name: managerId });
+      expect(await eligibleReviewer(db(), soloId, randomUUID())).toBeNull();
+      expect(await missing()).not.toContain(q.id);
+      await expect(
+        requestQuoteApprovalCommand(solo, { id: q.id, assignedTo: managerId }),
+      ).rejects.toThrow();
+      await expect(
+        requestQuoteApprovalCommand(solo, {
+          id: q.id,
+          assignedTo: salesId,
+          expectedDigest: review!.digest,
+        }),
+      ).rejects.toThrow();
+      await db().query(
+        "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+        [q.id],
+      );
+      await expect(
+        requestQuoteApprovalCommand(solo, {
+          id: q.id,
+          assignedTo: managerId,
+          expectedDigest: review!.digest,
+        }),
+      ).rejects.toThrow();
+      await db().query(
+        "update sales_quote_reviewer_assignments set revoked_at=null where quote_id=$1",
+        [q.id],
+      );
+      const confirmation = { id: q.id, assignedTo: managerId, expectedDigest: review!.digest };
+      const approval = await requestQuoteApprovalCommand(solo, confirmation);
+      expect(approval).toMatchObject({
+        assigned_to: managerId,
+        requested_by: soloId,
+        status: "pending",
+      });
+      expect(await requestQuoteApprovalCommand(solo, confirmation)).toMatchObject({
+        id: approval.id,
+        status: "pending",
+      });
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from human_approvals where approval_type='quote_send' and context_data->>'quote_id'=$1",
+            [q.id],
+          )
+        ).rows[0].count,
+      ).toBe(1);
+      expect(
+        (await db().query("select status from quotes where id=$1", [q.id])).rows[0].status,
+      ).toBe("pending_approval");
+      expect((await getSalesReview(solo, q.id))?.status).toBe("pending_approval");
+      expect(
+        (await db().query("select manager_profile_id from profiles where id=$1", [soloId])).rows[0]
+          .manager_profile_id,
+      ).toBeNull();
+    } finally {
+      vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "false");
+      await db().query("delete from sales_quote_reviewer_assignments where owner_id=$1", [soloId]);
+      await db().query(
+        "delete from human_approvals where context_data->>'quote_id'=any($1::text[])",
+        [quoteIds],
+      );
+      await db().query(
+        "delete from sales_quote_reviews where quote_id in (select id from quotes where created_by=$1)",
+        [soloId],
+      );
+      await db().query("delete from quotes where created_by=$1", [soloId]);
+    }
+  });
   it("persists currency on a guided edit and freezes the reviewed customer", async () => {
     const p = await proposal();
     const q = await saveSalesQuote(sales, p);
@@ -3057,6 +3180,27 @@ describe.runIf(hasDatabase)("guided sales", () => {
         const requested = await submit(revise);
         expect(requested.status).toBe("pending_manager");
         expect(requested.receipt).toBe(saved.receipt);
+        const privateBriefing = () => rpc(person, "get_daily_sales_briefing");
+        expect((await privateBriefing()).items).toEqual([]);
+        vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+        const waiting = await privateBriefing();
+        expect(waiting.partial).toBe(false);
+        expect(waiting.items).toMatchObject([
+          {
+            group: "waiting_on_others",
+            owner: "Manager",
+            reason: "Pending manager decision",
+            action_url: expect.stringContaining("/api/quotation-review?id=" + revise),
+          },
+        ]);
+        expect(JSON.stringify(waiting)).not.toMatch(/6000|Unlisted pilot price/);
+        consent.mockResolvedValueOnce("1".repeat(64));
+        expect((await privateBriefing()).items).toEqual([]);
+        vi.stubEnv("CLIENTOPS_QUOTATION_PILOT_BRIEF", randomUUID());
+        expect((await privateBriefing()).items).toMatchObject([
+          { group: "my_actions", reason: "Reviewer needs attention" },
+        ]);
+        vi.stubEnv("CLIENTOPS_QUOTATION_PILOT_BRIEF", pilotBrief);
         const original = await q.managerQuotation(reviewer, saved.quotationId!);
         const rejection = await q.managerQuotation(reviewer, saved.quotationId!, {
           digest: original.digest,
@@ -3065,6 +3209,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
         });
         expect(rejection.status).toBe("rejected");
         expect(rejection.decisionReceipt).toBeTruthy();
+        const changes = await privateBriefing();
+        expect(changes.items).toMatchObject([{ group: "my_actions", reason: "Changes requested" }]);
+        expect(JSON.stringify(changes)).not.toContain("Revise scope");
         expect((await rpc(person, statusTool, {})).items[0].notes).toBe("Revise scope");
         const target = await start();
         const preview = await q.reviewQuotation(actor, target);
@@ -3775,6 +3922,15 @@ describe.runIf(hasDatabase)("guided sales", () => {
           vi.stubEnv("CLIENTOPS_CONSULTATION_QUOTES", "true");
           const pricing = await import("@/server/commands/consultation-quote.server");
           const scope_receipt = firstScope.receipt;
+          vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+          const followUp = async () => {
+            const result = await rpc(auth, "get_daily_sales_briefing", { view: "deals" });
+            expect(result.partial).toBe(false);
+            return result.items;
+          };
+          expect(await followUp()).toMatchObject([
+            { reason: "Campaign scope incomplete", next: expect.stringContaining("KPI") },
+          ]);
           const quoteArgs = {
             scope_receipt,
             template: "Fimmick",
@@ -3808,6 +3964,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
             status: "rates_need_review",
           });
           const invitationRate = randomUUID();
+          expect(await followUp()).toMatchObject([{ reason: "Scope ready for quotation" }]);
           await sql(
             "insert into pricing_templates(id,service,currency,unit_price) values($1,'WhatsApp invitation','HKD',3200)",
             [invitationRate],
@@ -3838,6 +3995,38 @@ describe.runIf(hasDatabase)("guided sales", () => {
             expect(await pricing.reviewConsultationPricing(actor, fresh, "save")).toEqual(
               savedQuote,
             );
+            const blocked = await followUp();
+            expect(blocked).toMatchObject([
+              {
+                reason: "No eligible manager assigned",
+                group: "my_actions",
+                action_url: expect.stringContaining("/quotes/"),
+              },
+            ]);
+            const link = blocked[0].action_url;
+            const id = link.split("/").pop();
+            const otherBriefing = await rpc(context(otherId, "sales"), "get_daily_sales_briefing", {
+              reference: blocked[0].reference,
+            });
+            expect(otherBriefing.items).toEqual([]);
+            await sql("update profiles set manager_profile_id=$2 where id=$1", [actor, managerId]);
+            expect(await followUp()).toMatchObject([
+              { reason: "Draft ready for manager review", action_url: link },
+            ]);
+            await sql("update sales_briefs set version=version+1 where lead_id=$1", [linked[0].id]);
+            expect(await followUp()).toMatchObject([{ reason: "Draft needs review" }]);
+            await sql("update sales_briefs set version=version-1 where lead_id=$1", [linked[0].id]);
+            const current = await getSalesReview(auth, id);
+            const confirmation = { id, assignedTo: managerId, expectedDigest: current!.digest };
+            const submitted = await requestQuoteApprovalCommand(auth, confirmation);
+            try {
+              expect((await requestQuoteApprovalCommand(auth, confirmation)).id).toBe(submitted.id);
+              expect(await followUp()).toMatchObject([
+                { reason: "Pending review", group: "waiting_on_others", action_url: link },
+              ]);
+            } finally {
+              await sql("delete from human_approvals where id=$1", [submitted.id]);
+            }
             expect(
               (await sql("select id from quotes where lead_id=$1", [linked[0].id])).rowCount,
             ).toBe(1);

@@ -142,6 +142,11 @@ function BriefingBody({ actorId, canClient360, canCallback }: Props) {
                       <span className="text-xs text-muted-foreground">
                         Next owner · {row.owner}
                       </span>
+                      {row.action_url && (
+                        <Button asChild variant="link" size="sm" className="h-7 px-2 text-xs">
+                          <a href={row.action_url}>Open record</a>
+                        </Button>
+                      )}
                       {canCallback && row.kind === "consultation" && (
                         <CallbackPreview actorId={actorId} briefingReference={row.reference} />
                       )}

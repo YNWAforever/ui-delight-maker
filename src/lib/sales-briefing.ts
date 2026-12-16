@@ -1,5 +1,9 @@
 import { z } from "zod";
 export const briefingInput = z.strictObject({
+  view: z
+    .literal("deals")
+    .optional()
+    .describe("Only campaign scopes, quotations, their reviews and handoffs."),
   page: z.int().min(1).max(10000).default(1),
   reference: z
     .string()
@@ -26,6 +30,7 @@ export type Signal = {
   reason: string;
   next: string;
   owner: string;
+  action_url?: string;
   reply_run_id?: string;
   /** Internal only. Public briefings expose the ability to recheck, never the underlying subject ID. */
   subject?: import("./client-360").Subject;

@@ -122,7 +122,7 @@ export async function clientFacts(
   const missing =
     can(ctx, "approvals.view") &&
     current.some((q) => q.guided && (q.status === "draft" || q.status === "revised"))
-      ? new Set((await query<{ id: string }>(missingReviewerSql, [actor], db)).map((q) => q.id))
+      ? new Set((await query<{ id: string }>(missingReviewerSql(), [actor], db)).map((q) => q.id))
       : new Set<string>();
   let routing = false;
   for (const q of current) {

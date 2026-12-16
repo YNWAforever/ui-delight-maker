@@ -4,27 +4,46 @@ import type { Quote, HumanApproval } from "@/lib/types";
 import { OperationError } from "@/lib/operations/errors";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import type { Queryable } from "@/server/db/neon.server";
+import { nativeCutover } from "@/lib/native-cutover";
 export type GuidedQuote = Quote & { sales_brief_id?: string | null };
 export function pilotError(message: string): never {
   throw new OperationError("INVALID_STATE", message);
 }
+// UAT exact-quote reviewer exception. Never changes the salesperson's reporting line
+// or grants the reviewer access to other CRM records.
+export function quoteReviewerPilotEnabled() {
+  return nativeCutover() && process.env.CLIENTOPS_QUOTATION_QUOTE_PILOT === "true";
+}
 export async function eligibleReviewer(db: Queryable, owner: string, quoteId: string) {
+  const manager = (
+    await db.query<{ id: string; name: string }>(
+      `select m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
+ where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
+ and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$2))`,
+      [owner, quoteId],
+    )
+  ).rows[0];
+  if (manager || !quoteReviewerPilotEnabled()) return manager ?? null;
   return (
     (
       await db.query<{ id: string; name: string }>(
-        `select m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
- where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
- and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$2))`,
-        [owner, quoteId],
+        `select m.id,m.name from sales_quote_reviewer_assignments a
+ join profiles m on m.id=a.reviewer_id and m.status='active' and m.role='manager'
+ join profiles p on p.id=a.owner_id and p.status='active' and p.role='sales'
+ where a.quote_id=$2 and a.owner_id=$1 and a.revoked_at is null and m.id<>p.id
+ and current_database()='clientops_uat'
+ and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$3))`,
+        [owner, quoteId, quoteId],
       )
     ).rows[0] ?? null
   );
 }
+export const salesDigestSql = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.lead_id,q.client_id,q.contact_id,q.account_id,q.deal_id,q.parent_quote_id,q.business_unit,q.quote_template_id,q.valid_until,q.currency,q.line_items,q.total_value,q.payment_terms,q.document_sections,q.assumptions,q.cover_text,q.terms_and_conditions,r.pricing,r.brief_version,r.replaces_id,r.over_budget,v.scope)::text,'UTF8')),'hex')`;
 // Only the commercial projection enters the digest. Mutable status fields must not invalidate a decision.
 export async function salesDigest(db: Queryable, id: string) {
   const record = (
     await db.query<{ digest: string }>(
-      `select encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.lead_id,q.client_id,q.contact_id,q.account_id,q.deal_id,q.parent_quote_id,q.business_unit,q.quote_template_id,q.valid_until,q.currency,q.line_items,q.total_value,q.payment_terms,q.document_sections,q.assumptions,q.cover_text,q.terms_and_conditions,r.pricing,r.brief_version,r.replaces_id,r.over_budget,v.scope)::text,'UTF8')),'hex') digest
+      `select ${salesDigestSql} digest
  from quotes q join sales_quote_reviews r on r.quote_id=q.id and r.brief_id=q.sales_brief_id
  join sales_brief_versions v on v.brief_id=r.brief_id and v.version=r.brief_version where q.id=$1`,
       [id],

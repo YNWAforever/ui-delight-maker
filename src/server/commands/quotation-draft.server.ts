@@ -60,7 +60,15 @@ function key(a: Access, id: string, brief: string) {
 }
 // The pilot assignment grants access to a private review, never its underlying CRM records.
 async function reviewer(db: Queryable, a: Access, brief: string, approvalId?: string) {
-  const owner = a.c.owner;
+  return privateReviewer(db, a.c.owner, brief, approvalId, true);
+}
+export async function privateReviewer(
+  db: Queryable,
+  owner: string,
+  brief: string,
+  approvalId?: string,
+  lock = false,
+) {
   const configured = process.env.CLIENTOPS_QUOTATION_REVIEWER;
   const pilot = process.env.CLIENTOPS_QUOTATION_PILOT_BRIEF;
   const assigned = (
@@ -73,7 +81,7 @@ async function reviewer(db: Queryable, a: Access, brief: string, approvalId?: st
   const id = assigned || (pilot === brief ? configured : null);
   if (!id || id === owner) return null;
   const m = await queryOne<Profile>(
-    "select * from profiles where id=$1 and role='manager' and status='active' for share",
+    `select * from profiles where id=$1 and role='manager' and status='active' ${lock ? "for share" : ""}`,
     [id],
     db,
   );
@@ -262,7 +270,7 @@ type Draft = {
   decision_receipt: string | null;
   notes: string | null;
 };
-const saved = `select q.*,encode(sha256(convert_to(q.offer::text,'UTF8')),'hex') as digest
+export const saved = `select q.*,encode(sha256(convert_to(q.offer::text,'UTF8')),'hex') as digest
  from sales_quotation_drafts q join sales_quotation_reviews r on r.id=q.review_id and r.owner_id=q.owner_id and r.brief_id=q.brief_id
  join command_receipts c on c.id=q.receipt_id and c.actor_id=q.owner_id and c.scope='sales.quotation.draft'
  and c.idempotency_key=r.id::text and c.result->>'id'=q.id::text and c.result->>'digest'=encode(sha256(convert_to(q.offer::text,'UTF8')),'hex')

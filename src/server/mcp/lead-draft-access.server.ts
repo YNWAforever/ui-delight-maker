@@ -82,7 +82,7 @@ export function leadReader(ctx: McpToolContext) {
 // every review transaction, including requests made from the browser.
 // Dynamic registration refreshes can change oauthClient.updatedAt. Bind to
 // the registration, its security settings, the grant version and the resource.
-export async function leadConsent(owner: string, db: Queryable) {
+export async function leadConsent(owner: string, db: Queryable, lock = true) {
   const c = leadConfig();
   if (!c || owner !== c.owner) return denied();
   const row = await queryOne<{ binding: string }>(
@@ -93,7 +93,7 @@ export async function leadConsent(owner: string, db: Queryable) {
  where g."userId"=$1::uuid and encode(sha256(convert_to(g."clientId",'UTF8')),'hex')=$2
  and g.resources=jsonb_build_array($3::text) and a.disabled is not true and a."skipConsent" is not true and r.disabled is not true
  and current_database()='clientops_uat' and current_setting('neon.branch_id',true)=$4 and current_setting('neon.endpoint_id',true)=$5
- for share of g,a,r`,
+ ${lock ? "for share of g,a,r" : ""}`,
     [owner, c.client, c.resource, c.branch, c.endpoint],
     db,
   );
