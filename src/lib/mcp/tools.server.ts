@@ -98,7 +98,9 @@ export type McpTool = {
   /** Token scope required to run this tool; defaults to `read` when unspecified. */
   requiredScope?: McpTokenScope;
   /** AI Ops is enabled for verified OAuth reads only. */
-  oauthReadOnly?: "campaign" | "handoff" | "briefing" | "client360" | "callback";
+  oauthReadOnly?: "campaign" | "handoff" | "briefing" | "client360" | "callback" | "renewal";
+  /** Optional per-connection gate used for both tools/list and tools/call. */
+  visibleForContext?: (context: McpToolContext) => boolean;
   handler: (context: McpToolContext, args: Record<string, unknown>) => Promise<unknown>;
 };
 
@@ -159,18 +161,17 @@ export function availableMcpTools(): readonly McpTool[] {
  * Keep legacy entries compatible. Offer native previews only to an authorized OAuth reader.
  * Governed proposals still require a personal write credential.
  */
-export function mcpToolsForContext(
-  context: Pick<McpToolContext, "credential" | "scopes" | "authorization">,
-): readonly McpTool[] {
+export function mcpToolsForContext(context: McpToolContext): readonly McpTool[] {
   const canProposeDispatch =
     context.credential.kind === "personal" && context.scopes.includes("write");
-  return availableMcpTools().filter((tool) =>
-    tool.oauthReadOnly
+  return availableMcpTools().filter((tool) => {
+    const eligible = tool.oauthReadOnly
       ? context.credential.kind === "oauth" &&
         context.scopes.includes("read") &&
         canUseWorkforce(context.authorization, tool.oauthReadOnly)
-      : tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || canProposeDispatch,
-  );
+      : tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || canProposeDispatch;
+    return eligible && (!tool.visibleForContext || tool.visibleForContext(context));
+  });
 }
 
 /** JSON Schema for tools/list, generated from the same zod schema the handler parses. */

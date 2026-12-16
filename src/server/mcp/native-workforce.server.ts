@@ -27,6 +27,8 @@ import { query } from "@/server/db/neon.server";
 import { withWorkSnapshot, workChoices } from "@/server/native-ops/workforce.server";
 import { campaignPlan } from "@/server/native-ops/campaign.server";
 import { handoffPlan } from "@/server/native-ops/handoff.server";
+import { renewalPlanInput } from "@/lib/renewal-planning";
+import { planRenewal, renewalPlannerEnabled } from "@/server/native-ops/renewal-planning.server";
 
 const term = z.string().trim().min(1).max(160);
 const page = z.int().min(1).max(10000).default(1);
@@ -354,6 +356,22 @@ const callback: McpTool = {
     return previewCallback(ctx.authorization, args);
   },
 };
+const renewal: McpTool = {
+  oauthReadOnly: "renewal",
+  visibleForContext: (ctx) => renewalPlannerEnabled() && leadReader(ctx),
+  definition: {
+    name: "plan_renewal",
+    title: "Renewal Planner · prepare a read-only renewal preview",
+    description:
+      "Read-only ClientOps renewal planning. Omit engagement_id to list active or paused engagements you own. Select one returned engagement_id. Optional goal is renew, expand, reduce or re_engage. Optional rate_lines select rate_id values from the returned available_rates with positive integer quantities. Optional baseline_quote_id resolves one accepted baseline choice and planned_budget is a salesperson-supplied planning input only. Returns dated recorded facts, aggregate related campaign observations, separately labelled possible plays, unknowns, current active rate choices and a server-calculated non-binding estimate. Incomplete campaign reports have null counts and must remain unknown. No saved brief, opportunity, quote, task, notification, approval or forecast. Never infer renewal intent, causality or discounts. Never treat historical custom pricing as current. " +
+      instructions,
+  },
+  inputSchema: renewalPlanInput,
+  async handler(ctx, args) {
+    requireOAuth(ctx, renewalPlannerEnabled() && leadReader(ctx));
+    return planRenewal(ctx.authorization, args);
+  },
+};
 export function availableWorkforceTools(): readonly McpTool[] {
   if (!enabled()) return [];
   return [
@@ -361,5 +379,6 @@ export function availableWorkforceTools(): readonly McpTool[] {
     ...(salesEnabled() ? [handoff, clientView] : []),
     briefing,
     ...(callbackPreviewEnabled() ? [callback] : []),
+    ...(renewalPlannerEnabled() ? [renewal] : []),
   ];
 }

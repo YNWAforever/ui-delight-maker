@@ -37,12 +37,13 @@ async function rpc(
   tool?: string,
   args: Record<string, unknown> = {},
   kind: "oauth" | "personal" = "oauth",
+  clientId = "grok-uat",
 ) {
   const method = tool ? "tools/call" : "tools/list";
   const token = {
     credential:
       kind === "oauth"
-        ? { kind: "oauth" as const, clientId: "grok-uat" }
+        ? { kind: "oauth" as const, clientId }
         : { kind: "personal" as const, tokenId: "personal-test" },
     profileId: auth.actor.profileId,
     tokenName: "test",
@@ -5848,4 +5849,520 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.unstubAllEnvs();
     }
   }, 90000);
+
+  it("builds a read-only renewal preview from owned evidence and selected active rates", async () => {
+    useNativeOAuth();
+    vi.stubEnv("CLIENTOPS_SALES_PILOT", "true");
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("CLIENTOPS_RENEWAL_PLANNER", "true");
+    const renewal = await import("@/server/native-ops/renewal-planning.server");
+    const accountId = randomUUID(),
+      clientId = randomUUID(),
+      productId = randomUUID(),
+      engagementId = randomUUID(),
+      campaignId = randomUUID(),
+      campaignSessionId = randomUUID(),
+      rateId = randomUUID(),
+      firstMember = randomUUID(),
+      secondMember = randomUUID();
+    try {
+      await db().query(
+        "insert into accounts(id,name,account_owner) values($1,'Renewal UAT account',$2)",
+        [accountId, salesId],
+      );
+      await db().query(
+        "insert into clients(id,company_name,account_id,account_owner) values($1,'Renewal UAT client',$2,$3)",
+        [clientId, accountId, salesId],
+      );
+      await db().query(
+        "insert into products(id,name,billing_type) values($1,'UAT retainer','retainer')",
+        [productId],
+      );
+      await db().query(
+        `insert into engagements(id,client_id,product_id,owner,value,billing_period,start_date,renewal_date,status,health_score,renewal_risk,last_touch_at)
+         values($1,$2,$3,$4,5000,'monthly','2026-01-01','2027-01-10','active',55,'medium','2026-10-01')`,
+        [engagementId, clientId, productId, salesId],
+      );
+      await db().query(
+        "insert into pricing_templates(id,service,currency,unit_price,active) values($1,'UAT renewal workshop','HKD',2500,true)",
+        [rateId],
+      );
+      await db().query(
+        "insert into campaigns(id,name,type,status,owner) values($1,'UAT campaign','webinar','completed',$2)",
+        [campaignId, salesId],
+      );
+      await db().query(
+        "insert into campaign_sessions(id,campaign_id,title,timezone,starts_at,ends_at,finalized_at) values($1,$2,'UAT session','Asia/Singapore',now()-interval '2 days',now()-interval '2 days'+interval '1 hour',now())",
+        [campaignSessionId, campaignId],
+      );
+      await db().query(
+        "insert into campaign_members(id,campaign_id,account_id) values($1,$2,$3),($4,$2,$3)",
+        [firstMember, campaignId, accountId, secondMember],
+      );
+      await db().query(
+        `insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)
+         values($1,$2,$3,'registered','attended',true),($1,$2,$4,'registered','attended',false)`,
+        [campaignSessionId, campaignId, firstMember, secondMember],
+      );
+      const now = new Date("2026-12-15T04:00:00Z");
+      const choices = await renewal.planRenewal(sales, {}, now);
+      expect(JSON.stringify(choices)).toContain(clientId);
+      expect(
+        JSON.stringify(await renewal.planRenewal(context(otherId, "sales"), {}, now)),
+      ).not.toContain(clientId);
+      const before = (
+        await db().query(
+          `select (select count(*)::int from quotes) quotes,(select count(*)::int from tasks) tasks,
+         (select count(*)::int from notifications) notifications,(select count(*)::int from command_receipts) receipts`,
+        )
+      ).rows[0];
+      const preview = (await renewal.planRenewal(
+        sales,
+        {
+          engagement_id: engagementId,
+          goal: "expand",
+          rate_lines: [{ rate_id: rateId, quantity: 2 }],
+          planned_budget: 6000,
+        },
+        now,
+      )) as Record<string, unknown> & { possible_plays: Array<{ id: string }> };
+      expect(preview).toMatchObject({
+        status: "preview",
+        read_only: true,
+        saved: false,
+        counts_as_forecast: false,
+        local_date: "2026-12-15",
+        engagement: {
+          engagement_id: engagementId,
+          renewal_window: "30",
+          recorded_renewal_risk: "medium",
+          stale_touch: true,
+        },
+        baseline: { status: "unavailable" },
+        delivery_evidence: {
+          status: "recorded",
+          campaigns: [
+            {
+              campaign_id: campaignId,
+              sessions: 1,
+              counts: {
+                registered: 2,
+                confirmed_attended: 2,
+                explicit_consultation_interest: 1,
+              },
+              evidence_status: "recorded",
+            },
+          ],
+        },
+        estimate: {
+          read_only: true,
+          estimate_only: true,
+          state: "available",
+          currency: "HKD",
+          total: 5000,
+          planned_budget: 6000,
+          budget_variance: 1000,
+          budget_over: false,
+        },
+      });
+      expect(preview.possible_plays.map((play: { id: string }) => play.id)).toEqual([
+        "expand_after_interest",
+        "right_size",
+        "re_engage",
+      ]);
+      expect(JSON.stringify(preview)).not.toContain("firstMember");
+      expect(JSON.stringify(preview)).not.toMatch(/raw_email|raw_phone|notes/);
+      const after = (
+        await db().query(
+          `select (select count(*)::int from quotes) quotes,(select count(*)::int from tasks) tasks,
+         (select count(*)::int from notifications) notifications,(select count(*)::int from command_receipts) receipts`,
+        )
+      ).rows[0];
+      expect(after).toEqual(before);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 30000);
+
+  it("resolves an owned accepted baseline and keeps incomplete renewal evidence unknown", async () => {
+    useNativeOAuth();
+    vi.stubEnv("CLIENTOPS_SALES_PILOT", "true");
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("CLIENTOPS_RENEWAL_PLANNER", "true");
+    const { createHash } = await import("node:crypto");
+    const readerClient = createHash("sha256").update("grok-uat").digest("hex");
+    for (const [key, value] of Object.entries({
+      CLIENTOPS_LEAD_DRAFTS: "true",
+      CLIENTOPS_LEAD_DRAFT_OWNER: salesId,
+      CLIENTOPS_LEAD_DRAFT_CLIENT: readerClient,
+      CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+      NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+      CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+    }))
+      vi.stubEnv(key, value);
+    const renewal = await import("@/server/native-ops/renewal-planning.server");
+    const suffix = randomUUID().slice(0, 8);
+    const accountId = randomUUID(),
+      clientId = randomUUID(),
+      otherClientId = randomUUID(),
+      productId = randomUUID(),
+      engagementId = randomUUID(),
+      rateId = randomUUID(),
+      baselineQuoteId = randomUUID(),
+      otherClientQuoteId = randomUUID(),
+      secondQuoteId = randomUUID(),
+      jobId = randomUUID(),
+      campaignId = randomUUID(),
+      sessionId = randomUUID(),
+      firstMember = randomUUID(),
+      secondMember = randomUUID();
+    const service = "UAT renewal strategy " + suffix;
+    const jobNumber = "J5A-" + suffix;
+    const pricing = [
+      {
+        service,
+        quantity: 2,
+        rateId,
+        standard: 2500,
+        gross: 2500,
+        discount: 0,
+        exception: false,
+      },
+    ];
+    const createAcceptedQuote = async (
+      id: string,
+      forClientId: string,
+      number: string,
+      quotePricing: unknown,
+      total: number,
+    ) => {
+      const briefId = randomUUID(),
+        versionId = randomUUID();
+      await db().query(
+        "insert into sales_briefs(id,client_id,created_by,version) values($1,$2,$3,1)",
+        [briefId, forClientId, salesId],
+      );
+      await db().query(
+        "insert into sales_brief_versions(brief_id,version,scope,created_by) values($1,1,'{}'::jsonb,$2)",
+        [briefId, salesId],
+      );
+      await db().query(
+        `insert into quotes(id,number,sales_brief_id,client_id,account_id,status,total_value,currency,created_by,accepted_at)
+         values($1,$2,$3,$4,$5,'accepted',$6,'HKD',$7,now())`,
+        [id, number, briefId, forClientId, accountId, total, salesId],
+      );
+      await db().query(
+        `insert into quote_versions(id,quote_id,version_number,reason,snapshot,created_by)
+         values($1,$2,1,'accepted','{}'::jsonb,$3)`,
+        [versionId, id, salesId],
+      );
+      await db().query("update quotes set accepted_version_id=$1 where id=$2", [versionId, id]);
+      await db().query(
+        `insert into sales_quote_reviews(quote_id,brief_id,brief_version,over_budget,pricing)
+         values($1,$2,1,false,$3::jsonb)`,
+        [id, briefId, JSON.stringify(quotePricing)],
+      );
+      return versionId;
+    };
+    try {
+      await db().query(
+        "insert into accounts(id,name,account_owner) values($1,'Renewal Baseline UAT account',$2)",
+        [accountId, salesId],
+      );
+      await db().query(
+        "insert into clients(id,company_name,account_id,account_owner) values($1,'Renewal Baseline UAT client',$2,$3),($4,'Renewal other client',$2,$3)",
+        [clientId, accountId, salesId, otherClientId],
+      );
+      await db().query(
+        "insert into products(id,name,billing_type) values($1,'UAT renewal strategy retainer','retainer')",
+        [productId],
+      );
+      await db().query(
+        `insert into engagements(id,client_id,product_id,owner,value,billing_period,start_date,renewal_date,status,health_score,renewal_risk,last_touch_at)
+         values($1,$2,$3,$4,5000,'monthly','2026-01-01','2027-01-10','active',55,'medium','2026-10-01')`,
+        [engagementId, clientId, productId, salesId],
+      );
+      await db().query(
+        "insert into pricing_templates(id,service,currency,unit_price,active) values($1,$2,'HKD',2500,true)",
+        [rateId, service],
+      );
+      const baselineVersionId = await createAcceptedQuote(
+        baselineQuoteId,
+        clientId,
+        "Q5A-A-" + suffix,
+        pricing,
+        5000,
+      );
+      await db().query(
+        `insert into job_sheets(id,number,quote_id,accepted_quote_version_id,sales_owner,account_id,client_id)
+         values($1,$2,$3,$4,$5,$6,$7)`,
+        [jobId, jobNumber, baselineQuoteId, baselineVersionId, salesId, accountId, clientId],
+      );
+      await db().query(
+        "insert into campaigns(id,name,type,status,owner) values($1,$2,'webinar','completed',$3)",
+        [campaignId, "Renewal evidence UAT " + suffix, salesId],
+      );
+      await db().query(
+        `insert into campaign_sessions(id,campaign_id,title,timezone,starts_at,ends_at,finalized_at)
+         values($1,$2,'Renewal evidence session','Asia/Hong_Kong','2026-12-01T02:00:00Z','2026-12-01T03:00:00Z',null)`,
+        [sessionId, campaignId],
+      );
+      await db().query(
+        "insert into campaign_members(id,campaign_id,account_id) values($1,$2,$3),($4,$2,$3)",
+        [firstMember, campaignId, accountId, secondMember],
+      );
+      await db().query(
+        `insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation)
+         values($1,$2,$3,'registered','attended',true),($1,$2,$4,'registered','unknown',false)`,
+        [sessionId, campaignId, firstMember, secondMember],
+      );
+
+      const names = async (
+        auth = sales,
+        kind: "oauth" | "personal" = "oauth",
+        clientId = "grok-uat",
+      ) =>
+        (await rpc(auth, undefined, undefined, kind, clientId)).map(
+          (tool: { name: string }) => tool.name,
+        );
+      expect(await names()).toContain("plan_renewal");
+      expect(await names(sales, "oauth", "other-mcp-client")).not.toContain("plan_renewal");
+      expect(await names(sales, "personal")).not.toContain("plan_renewal");
+      expect(await names(context(otherId, "sales"))).not.toContain("plan_renewal");
+
+      const now = new Date("2026-12-15T04:00:00Z");
+      const partial = (await renewal.planRenewal(
+        sales,
+        {
+          engagement_id: engagementId,
+          goal: "expand",
+          rate_lines: [{ rate_id: rateId, quantity: 2 }],
+          planned_budget: 6000,
+        },
+        now,
+      )) as Record<string, unknown> & {
+        available_rates: Array<Record<string, unknown>>;
+        possible_plays: Array<{ id: string }>;
+        delivery_evidence: {
+          status: string;
+          campaigns: Array<Record<string, unknown>>;
+          totals: { counts: Record<string, unknown> };
+        };
+      };
+      expect(partial.delivery_evidence).toMatchObject({
+        status: "partial",
+        campaigns: [
+          {
+            campaign_id: campaignId,
+            evidence_status: "partial",
+            counts: {
+              registered: null,
+              confirmed_attended: null,
+              confirmed_no_show: null,
+              explicit_consultation_interest: null,
+              unresolved_participants: null,
+            },
+          },
+        ],
+        totals: {
+          counts: {
+            registered: null,
+            confirmed_attended: null,
+            confirmed_no_show: null,
+            explicit_consultation_interest: null,
+          },
+        },
+      });
+      expect(partial.available_rates).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            rate_id: rateId,
+            service,
+            unit_price: 2500,
+            currency: "HKD",
+          }),
+        ]),
+      );
+      expect(partial).toMatchObject({
+        read_only: true,
+        saved: false,
+        estimate: {
+          state: "available",
+          total: 5000,
+          planned_budget: 6000,
+          budget_variance: 1000,
+        },
+      });
+      expect(partial.possible_plays.map((play) => play.id)).not.toContain("expand_after_interest");
+
+      await db().query("update campaign_sessions set finalized_at=now() where id=$1", [sessionId]);
+      const recorded = (await renewal.planRenewal(
+        sales,
+        {
+          engagement_id: engagementId,
+          goal: "expand",
+          rate_lines: [{ rate_id: rateId, quantity: 2 }],
+        },
+        now,
+      )) as {
+        delivery_evidence: {
+          status: string;
+          campaigns: Array<{ counts: Record<string, number> }>;
+          totals: { counts: Record<string, number> };
+        };
+        possible_plays: Array<{ id: string }>;
+      };
+      expect(recorded.delivery_evidence).toMatchObject({
+        status: "recorded",
+        campaigns: [
+          {
+            counts: {
+              registered: 2,
+              confirmed_attended: 1,
+              confirmed_no_show: 1,
+              explicit_consultation_interest: 1,
+              unresolved_participants: 0,
+            },
+          },
+        ],
+        totals: {
+          counts: {
+            registered: 2,
+            confirmed_attended: 1,
+            confirmed_no_show: 1,
+            explicit_consultation_interest: 1,
+          },
+        },
+      });
+      expect(recorded.possible_plays.map((play) => play.id)).toContain("expand_after_interest");
+
+      const automatic = (await renewal.planRenewal(
+        sales,
+        { engagement_id: engagementId, goal: "renew" },
+        now,
+      )) as Record<string, unknown>;
+      expect(automatic).toMatchObject({
+        baseline: {
+          status: "verified",
+          quote_id: baselineQuoteId,
+          job_reference: jobNumber,
+          total: 5000,
+          currency: "HKD",
+        },
+        estimate: {
+          state: "available",
+          total: 5000,
+          baseline_total: 5000,
+          change: 0,
+          percent_change: 0,
+        },
+      });
+
+      await createAcceptedQuote(
+        otherClientQuoteId,
+        otherClientId,
+        "Q5A-OTHER-" + suffix,
+        pricing,
+        5000,
+      );
+      const stillOwnClient = (await renewal.planRenewal(
+        sales,
+        { engagement_id: engagementId, goal: "renew" },
+        now,
+      )) as { baseline: Record<string, unknown> };
+      expect(stillOwnClient.baseline).toMatchObject({
+        status: "verified",
+        quote_id: baselineQuoteId,
+      });
+      const crossClient = (await renewal.planRenewal(
+        sales,
+        {
+          engagement_id: engagementId,
+          baseline_quote_id: otherClientQuoteId,
+          goal: "renew",
+        },
+        now,
+      )) as { baseline: Record<string, unknown> };
+      expect(crossClient.baseline).toMatchObject({ status: "unavailable" });
+
+      await createAcceptedQuote(secondQuoteId, clientId, "Q5A-B-" + suffix, pricing, 5000);
+      const ambiguous = (await renewal.planRenewal(
+        sales,
+        { engagement_id: engagementId, goal: "renew" },
+        now,
+      )) as { baseline: { status: string; choices: unknown[] } };
+      expect(ambiguous.baseline.status).toBe("ambiguous");
+      expect(ambiguous.baseline.choices).toHaveLength(2);
+
+      const explicit = (await renewal.planRenewal(
+        sales,
+        {
+          engagement_id: engagementId,
+          baseline_quote_id: baselineQuoteId,
+          goal: "renew",
+        },
+        now,
+      )) as { baseline: Record<string, unknown>; estimate: Record<string, unknown> };
+      expect(explicit.baseline).toMatchObject({
+        status: "verified",
+        quote_id: baselineQuoteId,
+      });
+      expect(explicit.estimate).toMatchObject({
+        state: "available",
+        total: 5000,
+      });
+
+      await db().query("update pricing_templates set unit_price=3000 where id=$1", [rateId]);
+      const repriced = (await renewal.planRenewal(
+        sales,
+        {
+          engagement_id: engagementId,
+          baseline_quote_id: baselineQuoteId,
+          goal: "renew",
+          planned_budget: 6500,
+        },
+        now,
+      )) as { estimate: Record<string, unknown> };
+      expect(repriced.estimate).toMatchObject({
+        state: "available",
+        total: 6000,
+        baseline_total: 5000,
+        change: 1000,
+        percent_change: 20,
+        planned_budget: 6500,
+        budget_variance: 500,
+      });
+
+      await db().query("update sales_quote_reviews set pricing=$2::jsonb where quote_id=$1", [
+        baselineQuoteId,
+        JSON.stringify([{ ...pricing[0], discount: 10, exception: true }]),
+      ]);
+      const historicalDiscount = (await renewal.planRenewal(
+        sales,
+        {
+          engagement_id: engagementId,
+          baseline_quote_id: baselineQuoteId,
+          goal: "renew",
+        },
+        now,
+      )) as { estimate: Record<string, unknown> };
+      expect(historicalDiscount.estimate).toMatchObject({
+        state: "unavailable",
+        total: null,
+        blockers: ["needs_rate_selection:" + service],
+      });
+
+      await db().query("update engagements set status='paused' where id=$1", [engagementId]);
+      const paused = (await renewal.planRenewal(sales, { engagement_id: engagementId }, now)) as {
+        engagement: Record<string, unknown>;
+        renewal_planning: Record<string, unknown>;
+      };
+      expect(paused.engagement.renewal_window_label).toContain("Paused engagement");
+      expect(paused.renewal_planning.pacing).toBe("needs_confirmation");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 45000);
 });
