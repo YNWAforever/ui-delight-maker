@@ -16,4 +16,6 @@ Call whoami on the original Sales connection. Look up the exact private quotatio
 
 When the salesperson asks what to prepare for a renewal of an accepted job’s client, they may use `plan_renewal` on the exact owned engagement. The preview reads only permitted engagement, accepted quotation, job reference and aggregate campaign evidence. It is not a job, invoice, forecast or saved renewal draft. Never treat the existing sheet as a renewed contract.
 
+For a Phase 5C renewal, `list_my_renewal_drafts` reports the new job only after a separate Accounting user verified client acceptance against the exact issued version. Report its returned `accounting_review` or `accepted` status. The original baseline job stays separate and unchanged. See `docs/ai/renewal-followthrough-uat.md`.
+
 Example — “Sasha, check Q202600001. What is blocking its job sheet and who needs to act?”

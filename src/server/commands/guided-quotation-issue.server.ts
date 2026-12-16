@@ -15,6 +15,7 @@ import { renderOfficialPdf, type OfficialDocument } from "./quotation-pdf.server
 import { issuedEvidence } from "./guided-issuance-status.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied } from "./sales-brief.server";
+import { guidedQuoteSubject } from "./guided-quote-subject.server";
 
 const scope = "sales.guided_quotation.issue";
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -43,7 +44,8 @@ async function recordedIssue(
 ) {
   const row = await queryOne<{
     profile: Profile;
-    lead_id: string;
+    lead_id: string | null;
+    client_id: string | null;
     brief_id: string;
     number: string;
     version_id: string;
@@ -51,7 +53,7 @@ async function recordedIssue(
     approval_id: string;
     reviewer: string;
     receipt_id: string | null;
-    document: OfficialDocument;
+    document: OfficialDocument | null;
     decision_receipt: string;
     pdf_receipt: string;
     created_at: string;
@@ -60,13 +62,13 @@ async function recordedIssue(
     current_version: boolean;
     bytes?: Buffer;
   }>(
-    `select to_jsonb(u) as profile,q.number,q.lead_id,b.id brief_id,q.valid_until::text valid_until,
+    `select to_jsonb(u) as profile,q.number,q.lead_id,q.client_id,b.id brief_id,q.valid_until::text valid_until,
       ver.id version_id,ver.version_number,ver.created_at,e.*,a.id approval_id,a.assigned_to reviewer,
       coalesce(b.issued_quote_id=q.id and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
-        and q.status in ('sent','viewed') and e.document->>'company'=l.company_name,false) current_version
+        and q.status in ('sent','viewed'),false) current_version
     from quotes q join profiles u on u.id=q.created_by and u.role='sales' and u.status='active'
-    join sales_briefs b on b.id=q.sales_brief_id and b.lead_id=q.lead_id and b.created_by=u.id
-    join leads l on l.id=q.lead_id and l.assigned_to=u.id
+    join sales_briefs b on b.id=q.sales_brief_id and b.lead_id is not distinct from q.lead_id
+      and b.client_id is not distinct from q.client_id and b.created_by=u.id
     join quote_versions ver on ver.id=q.issued_version_id and ver.quote_id=q.id and ver.reason='issued'
     join human_approvals a on a.context_data->>'quote_id'=q.id::text and a.assigned_to=q.approved_by
       and a.approval_type='quote_send' and a.status='approved' and a.requested_by=u.id
@@ -79,6 +81,14 @@ async function recordedIssue(
   );
   if (!row) return denied();
   const auth = await loadAuthorizationForProfile(row.profile, db);
+  const subject = await guidedQuoteSubject(db, auth, {
+    id,
+    created_by: owner,
+    lead_id: row.lead_id,
+    client_id: row.client_id,
+  });
+  if (!subject) return denied();
+  row.current_version = row.current_version && row.document?.company === subject.name;
   requireResolvedCapability(auth, "quotes.view", {
     resourceType: "quote",
     resourceId: id,
@@ -89,17 +99,12 @@ async function recordedIssue(
     resourceId: row.brief_id,
     ownerProfileId: owner,
   });
-  requireResolvedCapability(auth, "leads.view", {
-    resourceType: "lead",
-    resourceId: row.lead_id,
-    ownerProfileId: owner,
-  });
   requireResolvedCapability(auth, "approvals.view", {
     resourceType: "human_approval",
     resourceId: row.approval_id,
     ownerProfileId: row.reviewer,
   });
-  if (!row.receipt_id)
+  if (!row.receipt_id || !row.document)
     return { status: "reconcile" as const, number: row.number, version: row.version_number };
   return {
     status: "issued" as const,
@@ -153,8 +158,11 @@ export async function readGuidedIssue(
      from guided_quotation_issue_grants g
      join quotes q on q.id=g.quote_id and q.created_by=g.owner_id
      join profiles u on u.id=g.owner_id and u.role='sales' and u.status='active'
-     join sales_briefs b on b.id=q.sales_brief_id and b.created_by=g.owner_id and b.lead_id=q.lead_id
-     join leads l on l.id=b.lead_id and l.assigned_to=u.id
+     join sales_briefs b on b.id=q.sales_brief_id and b.created_by=g.owner_id
+       and b.lead_id is not distinct from q.lead_id and b.client_id is not distinct from q.client_id
+     left join leads l on l.id=q.lead_id and q.client_id is null
+     left join clients c on c.id=q.client_id and q.lead_id is null
+     left join accounts ca on ca.id=c.account_id and ca.account_owner=u.id
      join quote_templates t on t.id=q.quote_template_id and t.active and t.business_unit=q.business_unit
      join sales_quote_reviews r on r.quote_id=q.id and r.brief_id=b.id
      join sales_brief_versions s on s.brief_id=b.id and s.version=r.brief_version
@@ -167,7 +175,10 @@ export async function readGuidedIssue(
      where g.owner_id=$1 and g.quote_id=$2 and g.decision_receipt=$3 and g.pdf_receipt=$4
        and current_database()='clientops_uat'
        and g.revoked_at is null and q.issued_version_id is null
-     ${lock ? "for update of b,g for share of u,l,t,r,s,p,a" : ""}`,
+       and ((q.lead_id is not null and q.client_id is null and l.assigned_to=u.id)
+         or (q.lead_id is null and q.client_id is not null and c.account_owner=u.id
+           and q.account_id=c.account_id and ca.account_owner=u.id))
+     ${lock ? "for update of b,g for share of u,t,r,s,p,a" : ""}`,
     [owner, id, source.decisionReceipt, stored.receipt, source.approvalId],
     db,
   );

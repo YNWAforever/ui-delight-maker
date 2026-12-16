@@ -14,6 +14,7 @@ import { createTask } from "@/server/repositories/tasks";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied } from "./sales-brief.server";
 import { z } from "zod";
+import { guidedQuoteSubject } from "./guided-quote-subject.server";
 
 export const SEND_SCOPE = "sales.guided_quotation.send";
 export const OUTCOME_SCOPE = "sales.guided_quotation.outcome";
@@ -164,6 +165,15 @@ async function issuedFor(db: Queryable, owner: string, id: string, lock: boolean
     );
     if (!client) return denied();
   }
+  if (
+    !(await guidedQuoteSubject(db, auth, {
+      id,
+      created_by: owner,
+      lead_id: links.lead_id,
+      client_id: links.client_id,
+    }))
+  )
+    return denied();
   return { issue, links, today, auth };
 }
 
@@ -246,6 +256,15 @@ export async function followthroughStatus(db: Queryable, owner: string, id: stri
     followup,
     sendUrl: `https://clientops-uat-20260930.vercel.app${sendPath(id)}`,
     outcomeUrl: `https://clientops-uat-20260930.vercel.app${outcomePath(id)}`,
+    ...(stage === "acceptance_pending"
+      ? {
+          accountingUrl:
+            "https://clientops-uat-20260930.vercel.app/api/renewal-acceptance?id=" +
+            id +
+            "&version=" +
+            value.issue.versionId,
+        }
+      : {}),
   };
 }
 

@@ -401,9 +401,19 @@ export async function acceptQuoteInTransaction(
   db: Queryable,
   context: RequestAuthorization,
   input: AcceptQuoteInput,
-  verification?: "accounting_review",
+  verification?: "accounting_review" | "renewal_acceptance",
 ): Promise<AcceptQuoteResult> {
   const quote = await lockQuoteAndAuthorize(db, context, input.id, ["job_sheets.accept"]);
+  const renewal = await queryOne<{ id: string }>(
+    "select id from sales_renewal_drafts where quote_id=$1",
+    [quote.id],
+    db,
+  );
+  if (renewal && verification !== "renewal_acceptance")
+    throw new OperationError(
+      "INVALID_STATE",
+      "A client renewal needs independent Accounting verification before a job can be created.",
+    );
   // Converted pilot quotes require the version-bound Accounting review.
   // The browser cannot set this internal argument on the legacy command.
   if (

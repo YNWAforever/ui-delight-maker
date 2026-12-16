@@ -266,6 +266,7 @@ const handoff: McpTool = {
           ? {
               send_url: plan.send_url,
               outcome_url: plan.outcome_url,
+              accounting_url: plan.accounting_url,
               send_receipt: plan.send_receipt,
               follow_up_task: plan.follow_up_task,
               follow_up_due: plan.follow_up_due,

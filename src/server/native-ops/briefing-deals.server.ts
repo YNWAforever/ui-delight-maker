@@ -354,6 +354,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
           follow_up_due: followed?.followup?.due_date,
           client_outcome: followed?.latest?.kind,
           client_outcome_receipt: followed?.latest?.receipt_id,
+          accounting_url: followed?.accountingUrl,
         };
         if (!followed || followed.stage === "send_required") {
           signals.push({
@@ -396,6 +397,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
             reason: "Client indicated acceptance · Accounting verification required",
             next: "Share the authorized Accounting review with the person who verifies signed evidence.",
             outcome_url: followed.outcomeUrl,
+            accounting_url: followed.accountingUrl,
           });
         } else if (followed.stage === "declined") {
           continue;

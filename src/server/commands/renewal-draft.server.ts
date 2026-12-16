@@ -34,6 +34,8 @@ import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied, saveBrief } from "./sales-brief.server";
 import { eligibleReviewer, quoteReviewerPilotEnabled, salesDigest } from "./sales-guard.server";
 import { saveSalesQuote, salesCatalog } from "./sales-quote.server";
+import { renewalProgress } from "./renewal-progress.server";
+import { renewalFollowthroughEnabled } from "./guided-quote-subject.server";
 
 const renewalScope = "sales.renewal.draft";
 type SavedQuote = Awaited<ReturnType<typeof saveSalesQuote>>;
@@ -1182,7 +1184,13 @@ export async function listRenewalDrafts(owner: string, company?: string) {
     const items = [];
     for (const row of rows) {
       const summary = await savedSummary(db, a, row);
-      if (summary) items.push(summary);
+      if (summary)
+        items.push({
+          ...summary,
+          ...(renewalFollowthroughEnabled()
+            ? { progress: await renewalProgress(db, a.auth, row.quote_id) }
+            : {}),
+        });
     }
     return { items };
   });
