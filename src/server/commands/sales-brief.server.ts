@@ -77,9 +77,13 @@ export async function resolveSubject(
   if (edit) requireResolvedCapability(ctx, lead ? "leads.update" : "accounts.update", target);
   return { ...subject, leadId: lead ?? null, clientId: client ?? null };
 }
-export async function saveBrief(ctx: RequestAuthorization, raw: z.infer<typeof briefInput>) {
+export async function saveBrief(
+  ctx: RequestAuthorization,
+  raw: z.infer<typeof briefInput>,
+  connection?: Queryable,
+) {
   const input = briefInput.parse(raw);
-  return transaction(async (db) => {
+  const save = async (db: Queryable) => {
     const subject = await resolveSubject(
       ctx,
       { leadId: input.leadId, clientId: input.clientId, briefId: input.briefId },
@@ -123,7 +127,8 @@ export async function saveBrief(ctx: RequestAuthorization, raw: z.infer<typeof b
     );
     await completeCommandReceipt(db, ticket.id, result);
     return result;
-  });
+  };
+  return connection ? save(connection) : transaction(save);
 }
 export async function consultationCandidates(ctx: RequestAuthorization, id: string) {
   if (!salesEnabled()) return [];
