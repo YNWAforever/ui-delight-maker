@@ -26,6 +26,7 @@ import { QuoteCreateSchema } from "@/lib/operations/input-schemas";
 import type { Quote, JobSheet, JobSheetPortion } from "@/lib/types";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import { getJobSheet } from "@/server/repositories/job-sheets";
+import { issueStageSql } from "./guided-issuance-status.server";
 export async function salesCatalog(ctx: RequestAuthorization, db?: Queryable) {
   requirePilot();
   requireResolvedCapability(ctx, "quotes.view", {});
@@ -216,8 +217,9 @@ export async function getSalesReview(ctx: RequestAuthorization, quoteId: string)
       accepted_quote_id: string | null;
       brief_id: string;
       digest: string;
+      issue_stage: string | null;
     }>(
-      `select q.created_by as owner,v.scope,r.pricing,r.brief_version,b.version,r.over_budget,b.issued_quote_id,b.accepted_quote_id,r.brief_id,r.digest from sales_quote_reviews r join quotes q on q.id=r.quote_id join sales_briefs b on b.id=r.brief_id join sales_brief_versions v on v.brief_id=b.id and v.version=r.brief_version where q.id=$1`,
+      `select q.created_by as owner,v.scope,r.pricing,r.brief_version,b.version,r.over_budget,b.issued_quote_id,b.accepted_quote_id,r.brief_id,r.digest,${issueStageSql()} issue_stage from sales_quote_reviews r join quotes q on q.id=r.quote_id join sales_briefs b on b.id=r.brief_id join sales_brief_versions v on v.brief_id=b.id and v.version=r.brief_version where q.id=$1`,
       [quoteId],
       db,
     );
@@ -251,7 +253,7 @@ export async function getSalesReview(ctx: RequestAuthorization, quoteId: string)
       ...row,
       reviewer,
       stale: row.version !== row.brief_version || row.digest !== (await salesDigest(db, quoteId)),
-      status: quote.status,
+      status: row.issue_stage ?? quote.status,
     };
   });
 }
@@ -296,7 +298,7 @@ export async function salesOverview(
   const workspace = await getSalesWorkspace(ctx, target);
   const rows = workspace.brief
     ? await query<SalesRow>(
-        `select q.id,q.number,q.status,q.currency,q.total_value,q.created_by,q.issued_version_id,q.accepted_version_id,r.brief_id,r.brief_version,b.issued_quote_id,b.accepted_quote_id,a.id approval_id,a.reviewer_notes,a.assigned_to reviewer,a.status review_status
+        `select q.id,q.number,coalesce(${issueStageSql()},q.status) as status,q.currency,q.total_value,q.created_by,q.issued_version_id,q.accepted_version_id,r.brief_id,r.brief_version,b.issued_quote_id,b.accepted_quote_id,a.id approval_id,a.reviewer_notes,a.assigned_to reviewer,a.status review_status
  from sales_quote_reviews r join sales_briefs b on b.id=r.brief_id join quotes q on q.id=r.quote_id
  left join lateral(select id,assigned_to,reviewer_notes,status from human_approvals where approval_type='quote_send' and context_data->>'quote_id'=q.id::text and requested_by=$2 order by created_at desc limit 1) a on true
  where r.brief_id=$1 and q.created_by=$2 order by q.created_at desc,q.id desc`,
@@ -354,7 +356,7 @@ export async function getSalesHandoff(ctx: RequestAuthorization, id: string) {
     currency: string;
     total_value: number;
   }>(
-    `select q.id,q.number,q.status,q.accepted_version_id,q.issued_version_id,q.sales_brief_id,q.currency,q.total_value,b.issued_quote_id,b.accepted_quote_id from quotes q join sales_briefs b on b.id=q.sales_brief_id where q.id=$1 and q.created_by=$2`,
+    `select q.id,q.number,coalesce(${issueStageSql()},q.status) as status,q.accepted_version_id,q.issued_version_id,q.sales_brief_id,q.currency,q.total_value,b.issued_quote_id,b.accepted_quote_id from quotes q join sales_briefs b on b.id=q.sales_brief_id where q.id=$1 and q.created_by=$2`,
     [id, ctx.actor.profileId],
   );
   if (!q) return denied();
@@ -376,12 +378,15 @@ export async function getSalesHandoff(ctx: RequestAuthorization, id: string) {
     >[];
   } | null = null;
   if (q.accepted_quote_id && q.accepted_quote_id !== id) blockers.push("Change order review");
+  else if (q.issued_version_id && q.issued_quote_id !== id) blockers.push("Superseded quote");
+  else if (q.status === "issued")
+    blockers.push("Sending unconfirmed", "Client acceptance evidence");
+  else if (q.status === "expired") blockers.push("Quotation expired");
+  else if (q.status === "reconcile") blockers.push("Verify the issuance receipt");
   else if (q.status !== "accepted")
     blockers.push(
       q.issued_version_id
-        ? q.issued_quote_id === id
-          ? "Client acceptance evidence"
-          : "Superseded quote"
+        ? "Client acceptance evidence"
         : q.status === "approved"
           ? "Authorized issuance"
           : "Manager approval",

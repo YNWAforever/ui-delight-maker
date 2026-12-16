@@ -12,6 +12,7 @@ export type Reader = (
   db: Queryable,
 ) => Promise<Signal[]>;
 const special: Record<string, Capability> = {
+  sales_brief: "quotes.view",
   account_contact: "contacts.view",
   campaign_member: "campaigns.view",
   campaign_session: "campaigns.view",

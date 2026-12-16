@@ -82,7 +82,7 @@ export async function guidedQuotePage(request: Request) {
    ["Decided", view.decidedAt ?? ""],
  ])}
  ${show(view)}
- <p>No client quotation was issued or sent. This page preserves the original recorded decision and receipt.</p>`,
+ <p>${view.issuedVersionId ? "A version was issued after this decision. Sending is tracked separately." : "No client quotation was issued or sent."} This page preserves the original recorded decision and receipt.</p>`,
       );
     }
     if (view.approvalStatus !== "pending" || !view.pendingReady) return denied();

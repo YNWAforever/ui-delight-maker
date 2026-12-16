@@ -5,6 +5,11 @@ import { client360Input } from "@/lib/client-360";
 import { client360 } from "@/server/native-ops/client-360.server";
 import { briefingInput } from "@/lib/sales-briefing";
 import { leadReader } from "./lead-draft-access.server";
+import {
+  guidedIssueEnabled,
+  visibleGuidedIssue,
+} from "@/server/commands/guided-quotation-issue.server";
+import { quotationCopy, receiptFields } from "@/server/native-ops/issued-quotation.server";
 import { getBriefing } from "@/server/native-ops/briefing.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Choice } from "@/lib/native-workforce";
@@ -32,6 +37,12 @@ const campaignInput = z.strictObject({
 });
 const handoffInput = z.strictObject({
   quote_number: term.optional().describe("Exact reference, for example Q202600001."),
+  include_copy: z
+    .boolean()
+    .optional()
+    .describe(
+      "With an exact quote_number only, request email and WhatsApp drafts for a verified current issued UAT quote.",
+    ),
   job_number: term.optional().describe("Exact job sheet number instead of a quote number."),
   quote_id: z.uuid().optional(),
   page,
@@ -180,7 +191,7 @@ const handoff: McpTool = {
     name: "check_job_sheet_status",
     title: "Job Sheet Assistant · check quote handoff",
     description:
-      "Read-only ClientOps AI Ops. Use one exact quote_number, quote_id or job_number. Omit all three to list your quote references. Returns current quote status, visible job sheet status, blockers and next action. Never approves, accepts or creates anything. " +
+      "Read-only ClientOps AI Ops. Use one exact quote_number, quote_id or job_number. Omit all three to list your quote references. Returns current quote status, visible job sheet status, blockers and next action. For issued email and WhatsApp drafts, use quote_number and include_copy=true only on explicit request. Copy the exact returned text. Issuance is separate from sending. Never approves, accepts or creates anything. " +
       instructions,
   },
   inputSchema: handoffInput,
@@ -188,7 +199,7 @@ const handoff: McpTool = {
     requireOAuth(ctx, salesEnabled());
     const input = handoffInput.parse(args);
     const refs = [input.quote_id, input.quote_number, input.job_number].filter(Boolean);
-    if (refs.length > 1) invalid();
+    if (refs.length > 1 || (input.include_copy && !input.quote_number)) invalid();
     const auth = ctx.authorization;
     return withWorkSnapshot(auth, "handoff", async (db) => {
       let matched = await workChoices(auth, "handoff", db);
@@ -236,6 +247,14 @@ const handoff: McpTool = {
       });
       if (!plan) return choices([], 1, "choose_quote");
       if (input.job_number && !plan.sheet) return choices([], 1, "choose_quote");
+      const issue =
+        plan.quoteStatus === "issued" &&
+        input.quote_number &&
+        guidedIssueEnabled() &&
+        leadReader(ctx)
+          ? await visibleGuidedIssue(db, auth.actor.profileId, matched[0].id)
+          : null;
+      const current = issue?.status === "issued" && issue.current ? issue : null;
       return {
         agent: "Job Sheet Assistant",
         read_only: true,
@@ -244,6 +263,8 @@ const handoff: McpTool = {
         quote_status: plan.quoteStatus,
         job_sheet: plan.sheet ? { number: plan.sheet, status: plan.sheetStatus } : null,
         status: plan.title,
+        ...(current ? receiptFields(current) : {}),
+        ...(current && input.include_copy ? quotationCopy(current, new Date()) : {}),
         checks: plan.checks,
         next_action: plan.next,
         guidance:
@@ -258,7 +279,7 @@ const briefing: McpTool = {
     name: "get_daily_sales_briefing",
     title: "Daily Sales Briefing · my priorities",
     description:
-      "Read-only personal briefing for today. No arguments for the five highest priorities. Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. For deal follow-up use view=deals, recheck the reference and show only the returned action_url for the salesperson to open. Submission requires browser confirmation. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. " +
+      "Read-only personal briefing for today. No arguments for the five highest priorities. Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. For deal follow-up use view=deals, recheck the reference and show the returned action_url. For issuance show issue_url as Review and issue quotation. Only the signed-in owner can confirm. Recheck for issue_receipt, issued_version and issued_pdf_url. Label seeded_approval as test data. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. " +
       instructions,
   },
   inputSchema: briefingInput,

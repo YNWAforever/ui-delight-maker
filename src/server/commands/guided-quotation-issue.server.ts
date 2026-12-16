@@ -1,0 +1,316 @@
+import { createHash } from "node:crypto";
+import { AdminError } from "@/lib/admin/errors";
+import { evaluateAuthorization } from "@/lib/admin/policy";
+import type { Profile } from "@/lib/types";
+import {
+  loadAuthorizationForProfile,
+  requireResolvedCapability,
+} from "@/server/auth/authorization.server";
+import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
+import { leadConfig, leadConsent } from "@/server/mcp/lead-draft-access.server";
+import { guidedQuoteDecisionEnabled } from "./guided-quote-decision.server";
+import { guidedQuotationPdfEnabled, verifiedGuidedPdf } from "./guided-quotation-pdf.server";
+import { freezeApprovedVersion } from "./quote-lifecycle.server";
+import { renderOfficialPdf, type OfficialDocument } from "./quotation-pdf.server";
+import { issuedEvidence } from "./guided-issuance-status.server";
+import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
+import { denied } from "./sales-brief.server";
+
+const scope = "sales.guided_quotation.issue";
+const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+export const guidedIssueEnabled = () =>
+  process.env.CLIENTOPS_GUIDED_QUOTE_ISSUANCE === "true" &&
+  guidedQuoteDecisionEnabled() &&
+  guidedQuotationPdfEnabled();
+export const issuePath = (id: string) => "/api/guided-quotation-issue?id=" + id;
+const downloadPath = (id: string) => "/api/guided-quotation-issued-pdf?id=" + id;
+
+type Grant = {
+  id: string;
+  seeded_approval: boolean;
+  predecessor: string | null;
+  valid: boolean;
+  active: boolean;
+};
+/** Historical downloads use the frozen file, while current permissions control access. */
+async function recordedIssue(
+  db: Queryable,
+  owner: string,
+  id: string,
+  origin: string,
+  download: boolean,
+) {
+  const row = await queryOne<{
+    profile: Profile;
+    lead_id: string;
+    brief_id: string;
+    number: string;
+    version_number: number;
+    approval_id: string;
+    reviewer: string;
+    receipt_id: string | null;
+    document: OfficialDocument;
+    decision_receipt: string;
+    pdf_receipt: string;
+    created_at: string;
+    valid_until: string;
+    seeded_approval: boolean;
+    current_version: boolean;
+    bytes?: Buffer;
+  }>(
+    `select to_jsonb(u) as profile,q.number,q.lead_id,b.id brief_id,q.valid_until::text valid_until,
+      ver.version_number,ver.created_at,e.*,a.id approval_id,a.assigned_to reviewer,
+      coalesce(b.issued_quote_id=q.id and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
+        and q.status in ('sent','viewed') and e.document->>'company'=l.company_name,false) current_version
+    from quotes q join profiles u on u.id=q.created_by and u.role='sales' and u.status='active'
+    join sales_briefs b on b.id=q.sales_brief_id and b.lead_id=q.lead_id and b.created_by=u.id
+    join leads l on l.id=q.lead_id and l.assigned_to=u.id
+    join quote_versions ver on ver.id=q.issued_version_id and ver.quote_id=q.id and ver.reason='issued'
+    join human_approvals a on a.context_data->>'quote_id'=q.id::text and a.assigned_to=q.approved_by
+      and a.approval_type='quote_send' and a.status='approved' and a.requested_by=u.id
+    left join lateral(select i.receipt_id,i.document,g.seeded_approval,g.decision_receipt,g.pdf_receipt
+       ${download ? ",i.pdf bytes" : ""} ${issuedEvidence}) e on true
+    where q.id=$1 and u.id=$2 and exists(select 1 from guided_quotation_issue_grants grant_row
+      where grant_row.quote_id=q.id and grant_row.owner_id=u.id)`,
+    [id, owner],
+    db,
+  );
+  if (!row) return denied();
+  const auth = await loadAuthorizationForProfile(row.profile, db);
+  requireResolvedCapability(auth, "quotes.view", {
+    resourceType: "quote",
+    resourceId: id,
+    ownerProfileId: owner,
+  });
+  requireResolvedCapability(auth, "quotes.view", {
+    resourceType: "sales_brief",
+    resourceId: row.brief_id,
+    ownerProfileId: owner,
+  });
+  requireResolvedCapability(auth, "leads.view", {
+    resourceType: "lead",
+    resourceId: row.lead_id,
+    ownerProfileId: owner,
+  });
+  requireResolvedCapability(auth, "approvals.view", {
+    resourceType: "human_approval",
+    resourceId: row.approval_id,
+    ownerProfileId: row.reviewer,
+  });
+  if (!row.receipt_id)
+    return { status: "reconcile" as const, number: row.number, version: row.version_number };
+  return {
+    status: "issued" as const,
+    number: row.number,
+    document: row.document,
+    decision: row.decision_receipt,
+    internal: row.pdf_receipt,
+    seeded: row.seeded_approval,
+    validUntil: row.valid_until,
+    version: row.version_number,
+    receipt: row.receipt_id,
+    at: new Date(row.created_at).toISOString(),
+    current: row.current_version,
+    reviewUrl: origin + issuePath(id),
+    url: origin + downloadPath(id),
+    pdf: row.bytes ? Buffer.from(row.bytes) : undefined,
+  };
+}
+
+/** The same checks back the read-only OAuth lookup and the browser submission. */
+export async function readGuidedIssue(
+  db: Queryable,
+  owner: string,
+  id: string,
+  lock = false,
+  download = false,
+) {
+  const config = leadConfig();
+  if (!guidedIssueEnabled() || config?.owner !== owner) return denied();
+  const consent = await leadConsent(owner, db, lock);
+  const state = await queryOne<{ issued_version_id: string | null }>(
+    `select issued_version_id from quotes where id=$1 and created_by=$2 ${lock ? "for update" : ""}`,
+    [id, owner],
+    db,
+  );
+  if (!state) return denied();
+  if (state.issued_version_id) return recordedIssue(db, owner, id, config.origin, download);
+  const { source, stored, document, validUntil } = await verifiedGuidedPdf(db, owner, id, false);
+  const { quote, auth } = source;
+  const grant = await queryOne<Grant>(
+    `select g.id,g.seeded_approval,old.number predecessor,
+       q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date as valid,
+       (g.revoked_at is null and g.granted_at<=clock_timestamp() and g.expires_at>clock_timestamp()
+         and b.version=r.brief_version and r.replaces_id is not distinct from b.issued_quote_id
+         and b.accepted_quote_id is null) as active
+     from guided_quotation_issue_grants g
+     join quotes q on q.id=g.quote_id and q.created_by=g.owner_id
+     join profiles u on u.id=g.owner_id and u.role='sales' and u.status='active'
+     join sales_briefs b on b.id=q.sales_brief_id and b.created_by=g.owner_id and b.lead_id=q.lead_id
+     join leads l on l.id=b.lead_id and l.assigned_to=u.id
+     join quote_templates t on t.id=q.quote_template_id and t.active and t.business_unit=q.business_unit
+     join sales_quote_reviews r on r.quote_id=q.id and r.brief_id=b.id
+     join sales_brief_versions s on s.brief_id=b.id and s.version=r.brief_version
+     join guided_quotation_pdfs p on p.quote_id=g.quote_id and p.decision_receipt=g.decision_receipt
+       and p.conversion_receipt=g.pdf_receipt and p.pdf_digest=encode(sha256(p.pdf),'hex')
+     join human_approvals a on a.id=$5 and a.assigned_to=q.approved_by and a.requested_by=g.owner_id
+       and a.status='approved' and a.context_data->>'quote_number'=q.number
+       and a.context_data->>'currency'=q.currency and (a.context_data->>'total_value')::numeric=q.total_value
+     left join quotes old on old.id=r.replaces_id
+     where g.owner_id=$1 and g.quote_id=$2 and g.decision_receipt=$3 and g.pdf_receipt=$4
+       and current_database()='clientops_uat'
+       and g.revoked_at is null and q.issued_version_id is null
+     ${lock ? "for update of b,g for share of u,l,t,r,s,p,a" : ""}`,
+    [owner, id, source.decisionReceipt, stored.receipt, source.approvalId],
+    db,
+  );
+  if (!grant) return denied();
+  const common = {
+    number: stored.number,
+    document,
+    validUntil,
+    seeded: grant.seeded_approval,
+    decision: source.decisionReceipt,
+    internal: stored.receipt,
+    reviewUrl: config.origin + issuePath(id),
+  };
+  const decision = evaluateAuthorization({
+    ...auth,
+    capability: "quotes.issue",
+    target: { resourceType: "quote", resourceId: id, ownerProfileId: owner },
+  });
+  if (
+    download ||
+    quote.status !== "approved" ||
+    !grant.active ||
+    !grant.valid ||
+    (!decision.allowed && decision.reason === "explicit_deny")
+  )
+    return denied();
+  const digest = sha256(
+    JSON.stringify([
+      owner,
+      id,
+      grant.id,
+      consent,
+      source.decisionReceipt,
+      stored.receipt,
+      stored.commercial_digest,
+      stored.pdf_digest,
+      source.approvedDigest,
+    ]),
+  );
+  return {
+    ...common,
+    status: "ready" as const,
+    digest,
+    grant: grant.id,
+    predecessor: grant.predecessor,
+    commercial: stored.commercial_digest,
+    quote,
+  };
+}
+
+export async function guidedQuotationIssue(
+  owner: string,
+  id: string,
+  confirm?: { digest: string; expires: number },
+  download = false,
+) {
+  return transaction(async (db) => {
+    if (!confirm) await db.query("set transaction isolation level repeatable read, read only");
+    const review = await readGuidedIssue(db, owner, id, !!confirm, download);
+    if (!confirm || review.status !== "ready") return review;
+    if (
+      confirm.digest !== review.digest ||
+      !Number.isSafeInteger(confirm.expires) ||
+      confirm.expires <= Date.now() ||
+      confirm.expires > Date.now() + 3600000
+    )
+      return denied();
+    const ticket = await claimCommandReceipt(db, {
+      scope,
+      actorId: owner,
+      idempotencyKey: id,
+      payload: { id, digest: review.digest },
+    });
+    // A committed receipt would already have resolved to its file under the quote lock.
+    if (ticket.kind !== "new") return denied();
+    // The approved business-unit template is in the snapshot. This renderer
+    // produces its own file and uses no separate pdf_templates record.
+    const { version } = await freezeApprovedVersion(
+      db,
+      review.quote,
+      owner,
+      null,
+      downloadPath(id),
+    );
+    const pdf = await renderOfficialPdf(review.document, {
+      version: version.version_number,
+      at: version.created_at,
+    });
+    const checksum = sha256(pdf);
+    // An override insert takes a foreign-key lock on this profile. Wait for any
+    // in-flight decision, then check the committed deny before publishing.
+    await db.query("select id from profiles where id=$1 for update", [owner]);
+    const deniedIssue = await queryOne(
+      `select id from permission_overrides where profile_id=$1 and effect='deny'
+       and capability='quotes.issue' and revoked_at is null
+       and (expires_at is null or expires_at>clock_timestamp())
+       and (resource_type is null or resource_type='quote')
+       and (resource_id is null or resource_id=$2) for share`,
+      [owner, id],
+      db,
+    );
+    if (deniedIssue) return denied();
+    const inserted = await queryOne(
+      `insert into guided_quotation_issues(quote_id,grant_id,version_id,receipt_id,pdf,pdf_digest,document)
+       select g.quote_id,g.id,$3,$4,$5,$6,$8::jsonb from guided_quotation_issue_grants g join quotes q on q.id=g.quote_id
+       where g.id=$1 and g.owner_id=$2 and g.revoked_at is null and g.expires_at>clock_timestamp()
+         and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
+         and clock_timestamp()<to_timestamp($7::double precision/1000)
+       returning receipt_id`,
+      [
+        review.grant,
+        owner,
+        version.id,
+        ticket.id,
+        pdf,
+        checksum,
+        confirm.expires,
+        JSON.stringify(review.document),
+      ],
+      db,
+    );
+    if (!inserted) return denied();
+    await completeCommandReceipt(db, ticket.id, {
+      quote: id,
+      grant: review.grant,
+      version: version.id,
+      approval: review.decision,
+      internal: review.internal,
+      commercial: review.commercial,
+      pdf: checksum,
+    });
+    await db.query(
+      `insert into activity_logs(actor_type,actor_id,action,object_type,object_id,diff_data)
+      values('user',$1,'quote.guided_issue','quote',$2,$3::jsonb)`,
+      [owner, id, JSON.stringify({ version: version.id, receipt: ticket.id })],
+    );
+    const issued = await readGuidedIssue(db, owner, id);
+    if (issued.status !== "issued") return denied();
+    return issued;
+  });
+}
+
+export type GuidedIssue = Awaited<ReturnType<typeof readGuidedIssue>>;
+
+export async function visibleGuidedIssue(db: Queryable, owner: string, id: string) {
+  try {
+    return await readGuidedIssue(db, owner, id);
+  } catch (error) {
+    if (error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code))
+      return null;
+    throw error;
+  }
+}

@@ -69,7 +69,7 @@ export async function workChoices(
     return rows.map((q) => ({
       id: q.id,
       name: q.number || "Quote " + q.id.slice(0, 8),
-      detail: q.status.replaceAll("_", " "),
+      detail: q.issue_stage ?? q.status.replaceAll("_", " "),
     }));
   }
   const rows = await query<{

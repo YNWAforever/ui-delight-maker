@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { scopeSchema, type Scope } from "@/lib/sales-scope";
 import { readQuoteBusinessUnit } from "@/lib/quote-business-units";
 import type { Profile, Quote } from "@/lib/types";
@@ -27,6 +28,7 @@ type Source = {
   scope: Scope;
   approvedDigest: string;
   decisionReceipt: string;
+  approvalId: string;
 };
 export type GuidedPdfResult = {
   status: "ready" | "converted";
@@ -46,6 +48,8 @@ type Stored = {
   issued: boolean;
   number: string;
   receipt: string;
+  pdf_digest: string;
+  commercial_digest: string;
   doc: OfficialDocument;
   bytes?: Buffer;
   company: string;
@@ -167,6 +171,16 @@ async function sourceFor(db: Queryable, owner: string, id: string, lock = true):
     decision.context_digest !== review.digest
   )
     return denied();
+  requireResolvedCapability(auth, "approvals.view", {
+    resourceType: "human_approval",
+    resourceId: decision.id,
+    ownerProfileId: decision.assigned_to,
+  });
+  requireResolvedCapability(auth, "quotes.view", {
+    resourceType: "sales_brief",
+    resourceId: quote.sales_brief_id,
+    ownerProfileId: owner,
+  });
   return {
     auth,
     quote: {
@@ -179,6 +193,7 @@ async function sourceFor(db: Queryable, owner: string, id: string, lock = true):
     scope: parsed.data,
     approvedDigest: review.digest,
     decisionReceipt: decision.receipt_id,
+    approvalId: decision.id,
   };
 }
 function documentFor(source: Source): OfficialDocument {
@@ -221,11 +236,12 @@ function documentFor(source: Source): OfficialDocument {
 async function storedRecord(db: Queryable, source: Source, includeBytes: boolean) {
   const q = source.quote;
   const record = await queryOne<Stored>(
-    `select g.quote_id,q.status official_status,q.issued_version_id is not null issued,q.number,l.company_name company,g.snapshot doc,g.conversion_receipt receipt${includeBytes ? ",g.pdf bytes" : ""},g.lead_id,g.owner_id
+    `select g.quote_id,q.status official_status,q.issued_version_id is not null issued,q.number,l.company_name company,g.snapshot doc,g.conversion_receipt receipt,g.pdf_digest,g.commercial_digest${includeBytes ? ",g.pdf bytes" : ""},g.lead_id,g.owner_id
      from guided_quotation_pdfs g join quotes q on q.id=g.quote_id and q.created_by=g.owner_id and q.approved_by=$2
      join leads l on l.id=g.lead_id and l.assigned_to=g.owner_id
      join command_receipts c on c.id=g.conversion_receipt and c.actor_id=g.owner_id and c.scope=$3 and c.idempotency_key=g.quote_id::text
        and c.result->>'quoteId'=g.quote_id::text and c.result->>'digest'=g.approved_digest and c.result->>'pdf'=g.pdf_digest
+       and c.result->>'decision'=g.decision_receipt::text
        and c.result->>'commercial'=g.commercial_digest and c.result->>'snapshot'=encode(sha256(convert_to(g.snapshot::text,'UTF8')),'hex')
      where g.quote_id=$1 and g.owner_id=$4 and g.approved_digest=$5 and g.decision_receipt=$6
        and g.commercial_digest=${commercial}`,
@@ -255,6 +271,37 @@ async function storedRecord(db: Queryable, source: Source, includeBytes: boolean
   )
     return denied();
   return record;
+}
+export async function verifiedGuidedPdf(db: Queryable, owner: string, id: string, lock: boolean) {
+  const source = await sourceFor(db, owner, id, lock);
+  const stored = await storedRecord(db, source, false);
+  if (!stored || !isDeepStrictEqual(documentFor(source), stored.doc)) return denied();
+  // Older internal PDFs predate the full issued terms. Project the commercial
+  // fields from the digest-verified approval for the browser and final file.
+  const items = source.scope.deliverables;
+  const describe = (kind: "included" | "excluded") =>
+    items
+      .filter((d) => d.kind === kind)
+      .map((d) => `${d.quantity} × ${d.service} · ${d.description}`)
+      .join("; ");
+  const rights = [
+    ...new Set(
+      items
+        .filter((d) => d.kind !== "excluded")
+        .map((d) => d.rights.trim())
+        .filter(Boolean),
+    ),
+  ];
+  const document: OfficialDocument = {
+    ...stored.doc,
+    rights: rights.join("; ") || "As stated in the approved scope.",
+    exclusions:
+      [source.scope.exclusions.trim(), describe("excluded")].filter(Boolean).join("; ") ||
+      "None specified.",
+    included: describe("included"),
+    terms: source.quote.terms_and_conditions?.trim() || "",
+  };
+  return { source, stored, document, validUntil: isoDate(source.quote.valid_until!) };
 }
 function result(source: Source, stored: Stored): GuidedPdfResult {
   return {

@@ -17,6 +17,12 @@ import {
   guidedQuoteDecisionEnabled,
 } from "@/server/commands/guided-quote-decision.server";
 import { guidedQuotationPdfEnabled } from "@/server/commands/guided-quotation-pdf.server";
+import {
+  guidedIssueEnabled,
+  visibleGuidedIssue,
+} from "@/server/commands/guided-quotation-issue.server";
+import { issuedLabel } from "@/server/commands/guided-issuance-status.server";
+import { receiptFields } from "./issued-quotation.server";
 import type { Signal } from "@/lib/sales-briefing";
 import { query, type Queryable } from "@/server/db/neon.server";
 import { can } from "./access.server";
@@ -237,10 +243,22 @@ function privateDraftPermissions(
 }
 
 export const guidedDecisions: Reader = async (ctx, _day, db) => {
-  if (!dealFollowUp() || !guidedQuoteDecisionEnabled() || !can(ctx, "quotes.view")) return [];
+  if (
+    !dealFollowUp() ||
+    !guidedQuoteDecisionEnabled() ||
+    !can(ctx, "quotes.view") ||
+    !can(ctx, "approvals.view")
+  )
+    return [];
   const owned = await ownedQuotes(ctx, undefined, db);
+  const issuance = guidedIssueEnabled() && leadConfig()?.owner === ctx.actor.profileId;
+  if (issuance) await leadConsent(ctx.actor.profileId, db, false);
   const candidates = owned.filter(
-    (q) => q.guided && (q.status === "approved" || q.status === "rejected") && !q.issued_version_id,
+    (q) =>
+      q.guided &&
+      !q.accepted_quote_id &&
+      (((q.status === "approved" || q.status === "rejected") && !q.issued_version_id) ||
+        (issuance && q.issue_stage && q.issued_quote_id === q.id)),
   );
   if (!candidates.length) return [];
   const pdfEnabled = guidedQuotationPdfEnabled();
@@ -248,21 +266,23 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
     id: string;
     brief_id: string;
     number: string | null;
-    status: "approved" | "rejected";
+    status: "approved" | "rejected" | "sent" | "viewed";
     reviewer_notes: string | null;
     decided_at: string;
     receipt_id: string;
     conversion_receipt: string | null;
+    approval_id: string;
   }>(
-    `select q.id,q.sales_brief_id brief_id,q.number,q.status,a.reviewer_notes,a.decided_at,r.id receipt_id
+    `select q.id,q.sales_brief_id brief_id,q.number,q.status,a.id approval_id,a.reviewer_notes,a.decided_at,r.id receipt_id
      ${pdfEnabled ? ",pdf.conversion_receipt" : ",null::uuid conversion_receipt"}
      from quotes q
-     join lateral(select id,assigned_to,reviewer_notes,decided_at from human_approvals
+     join lateral(select id,assigned_to,reviewer_notes,decided_at,status from human_approvals
        where approval_type='quote_send' and context_data->>'quote_id'=q.id::text
        and status in ('approved','rejected') order by decided_at desc,id desc limit 1) a on true
      join lateral(select id from command_receipts
        where scope=$2 and actor_id=a.assigned_to and idempotency_key=a.id::text
-       and result is not null and result->>'quoteId'=q.id::text and result->>'decision'=q.status
+       and result is not null and result->>'quoteId'=q.id::text and result->>'approvalId'=a.id::text and result->>'decision'=a.status
+       and a.status=case when q.status in ('sent','viewed') then 'approved' else q.status end
        order by created_at desc limit 1) r on true
      ${pdfEnabled ? "left join guided_quotation_pdfs pdf on pdf.quote_id=q.id" : ""}
      where q.id=any($1::uuid[]) and not exists(
@@ -271,10 +291,14 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
     [candidates.map((q) => q.id), GUIDED_DECISION_SCOPE],
     db,
   );
-  return rows.map<Signal>((row) => {
-    const pdfReady = row.status === "approved" && pdfEnabled && !!row.conversion_receipt;
-    const conversionReady = row.status === "approved" && pdfEnabled && !pdfReady;
-    return {
+  const signals: Signal[] = [];
+  for (const row of rows) {
+    if (
+      !visible(ctx, "human_approval", row.approval_id) ||
+      !visible(ctx, "sales_brief", row.brief_id)
+    )
+      continue;
+    const base = {
       key: "quote:" + row.brief_id + ":decision",
       kind: "quote",
       priority: 2,
@@ -286,6 +310,47 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
         row.number && /^Q[0-9]{5,16}(?:-[0-9a-z]{1,12})?$/i.test(row.number)
           ? row.number
           : displayRef(ctx, "Quote", row.id),
+    } as const;
+    if (issuance && row.conversion_receipt && row.status !== "rejected") {
+      const verified = await visibleGuidedIssue(db, ctx.actor.profileId, row.id);
+      if (verified?.status === "ready") {
+        signals.push({
+          ...base,
+          decision: "approved",
+          decision_receipt: verified.decision,
+          pdf_receipt: verified.internal,
+          conversion_receipt: verified.internal,
+          pdf_url: uat + "/api/guided-quotation-pdf?id=" + row.id,
+          reason: "Ready for issuance",
+          next: "Review and issue quotation in your signed-in Sales browser. Sending is separate.",
+          seeded_approval: verified.seeded,
+          issue_url: verified.reviewUrl,
+          action_url: verified.reviewUrl,
+        });
+      } else if (verified?.status === "issued" && verified.current) {
+        signals.push({
+          ...base,
+          decision: "approved",
+          ...receiptFields(verified),
+          created: verified.at,
+          reason: issuedLabel,
+          next: "Download the issued PDF. Ask for email and WhatsApp drafts to copy.",
+          action_url: verified.reviewUrl,
+        });
+      } else {
+        signals.push({
+          ...base,
+          reason: verified?.status === "issued" ? "Historical quotation" : "Issuance needs review",
+          next: "Check the current quotation, validity and issuer permission before proceeding.",
+        });
+      }
+      continue;
+    }
+    if (row.status === "sent" || row.status === "viewed") continue;
+    const pdfReady = row.status === "approved" && pdfEnabled && !!row.conversion_receipt;
+    const conversionReady = row.status === "approved" && pdfEnabled && !pdfReady;
+    signals.push({
+      ...base,
       reason:
         row.status === "rejected"
           ? "Changes requested"
@@ -314,6 +379,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
             conversion_receipt: row.conversion_receipt!,
           }
         : {}),
-    };
-  });
+    });
+  }
+  return signals;
 };

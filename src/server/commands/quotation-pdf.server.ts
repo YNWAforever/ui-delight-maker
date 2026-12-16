@@ -12,6 +12,8 @@ export type OfficialDocument = {
   validDays: number;
   validity?: string;
   payment: string;
+  terms?: string;
+  included?: string;
   rights: string;
   exclusions: string;
   lines: { service: string; description: string; qty: number; rate: number; total: number }[];
@@ -24,9 +26,27 @@ const ink = rgb(0.085, 0.15, 0.22),
 const money = (n: number) =>
   n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const plain = (s: string) => s.replace(/\s+/gu, " ").trim();
-export async function renderOfficialPdf(d: OfficialDocument) {
+export async function renderOfficialPdf(
+  d: OfficialDocument,
+  issued?: { version: number; at: string },
+) {
   const doc = await PDFDocument.create();
-  doc.setTitle("Quotation " + d.number + " - UAT unissued");
+  const stamp = issued
+    ? `UAT   /   ISSUED v${issued.version}   /   TEST ONLY`
+    : "UAT   /   UNISSUED";
+  const issueDate = issued
+    ? new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Singapore",
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+      }).format(new Date(issued.at))
+    : null;
+  doc.setTitle(
+    "Quotation " +
+      d.number +
+      (issued ? ` - UAT issued v${issued.version} - Test only` : " - UAT unissued"),
+  );
   doc.setAuthor(QUOTE_BUSINESS_UNIT_NAMES[d.unit]);
   const regular = await doc.embedFont(StandardFonts.Helvetica),
     bold = await doc.embedFont(StandardFonts.HelveticaBold);
@@ -77,8 +97,15 @@ export async function renderOfficialPdf(d: OfficialDocument) {
     right("QUOTATION", 553, 788, bold, 19);
     right(d.number, 553, 768, bold, 11, accent);
     line(748);
-    text("UAT   /   UNISSUED", 42, 727, 10, bold, accent);
-    right("For internal review only", 553, 727, regular, 10, muted);
+    text(stamp, 42, 727, 10, bold, accent);
+    right(
+      issueDate ? "Issued " + issueDate : "For internal review only",
+      553,
+      727,
+      regular,
+      10,
+      muted,
+    );
     y = 697;
   };
   const room = (height: number) => {
@@ -137,10 +164,13 @@ export async function renderOfficialPdf(d: OfficialDocument) {
   y -= 29;
   for (const [label, value] of [
     ["Payment terms", d.payment],
+    ["Included services", d.included ?? ""],
     ["Usage rights", d.rights],
     ["Exclusions", d.exclusions],
+    ["Terms and conditions", d.terms ?? ""],
     ["Validity", d.validity ?? d.validDays + " days from authorized issuance"],
   ]) {
+    if (!value) continue;
     room(42);
     text(label, 42, y, 10, bold, accent);
     y -= 15;
@@ -151,7 +181,7 @@ export async function renderOfficialPdf(d: OfficialDocument) {
   pages.forEach((p, i) => {
     page = p;
     line(51);
-    text("UAT   /   UNISSUED     " + d.number, 42, 32, 9, bold, muted);
+    text(stamp + "     " + d.number, 42, 32, 9, bold, muted);
     right(i + 1 + " / " + pages.length, 553, 32, regular, 9, muted);
   });
   return Buffer.from(await doc.save());
