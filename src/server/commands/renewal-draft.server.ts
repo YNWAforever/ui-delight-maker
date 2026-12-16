@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   addLocalDays,
+  hasRenewalPricingExceptions,
   plannedBudgetVariance,
   renewalDraftInput,
   renewalExpiryMillis,
@@ -42,6 +43,14 @@ type SavedQuote = Awaited<ReturnType<typeof saveSalesQuote>>;
 
 export function renewalDraftEnabled() {
   return renewalPlannerEnabled() && process.env.CLIENTOPS_RENEWAL_DRAFTS === "true";
+}
+
+export function renewalExceptionsEnabled() {
+  return (
+    renewalDraftEnabled() &&
+    renewalFollowthroughEnabled() &&
+    process.env.CLIENTOPS_RENEWAL_EXCEPTIONS === "true"
+  );
 }
 
 type Access = {
@@ -195,6 +204,21 @@ type Proposal = {
   source_hash: string;
 };
 
+export type RenewalPricingException = {
+  rate_id: string;
+  service: string;
+  description: string;
+  quantity: number;
+  mode: "custom_unit_price" | "discount";
+  currency: string;
+  standard_unit_price: number;
+  proposed_gross_unit_price: number;
+  discount_percent: number;
+  net_unit_price: number;
+  line_total: number;
+  reason: string;
+};
+
 type ProposalBaseline =
   | {
       status: "verified";
@@ -228,6 +252,8 @@ class ProposalBlocked extends Error {
       | "currency_mismatch"
       | "baseline_currency_mismatch"
       | "template_unavailable"
+      | "pricing_invalid"
+      | "exceptions_disabled"
       | "stale",
     message: string,
   ) {
@@ -401,6 +427,7 @@ async function buildProposal(
       rate_id: line.rate_id,
       quantity: line.quantity,
       description: line.description,
+      pricing: line.pricing,
     })) ??
     (input.goal === "renew"
       ? preview.estimate.state === "available"
@@ -408,6 +435,7 @@ async function buildProposal(
             rate_id: line.rate_id,
             quantity: line.quantity,
             description: baselineDescription(baseline, line.rate_id, line.service),
+            pricing: { mode: "standard" as const },
           }))
         : []
       : []);
@@ -505,13 +533,38 @@ async function buildProposal(
   });
   if (missingScope(scope).length)
     throw new ProposalBlocked("source_unavailable", "Complete the renewal brief fields.");
-  const prices: SalesDraft["prices"] = chosen.map((line, index) => ({
-    rateId: line.rate_id,
-    expectedRate: activeRates[index]!.unit_price,
-    unitPrice: activeRates[index]!.unit_price,
-    discount: 0,
-    reason: "",
-  }));
+  const prices: SalesDraft["prices"] = chosen.map((line, index) => {
+    const standard = Number(activeRates[index]!.unit_price);
+    if (line.pricing.mode === "custom_unit_price") {
+      if (Math.round(line.pricing.unit_price * 100) === Math.round(standard * 100))
+        throw new ProposalBlocked(
+          "pricing_invalid",
+          "A proposed fixed price must differ from the current standard rate.",
+        );
+      return {
+        rateId: line.rate_id,
+        expectedRate: standard,
+        unitPrice: line.pricing.unit_price,
+        discount: 0,
+        reason: line.pricing.reason,
+      };
+    }
+    if (line.pricing.mode === "discount")
+      return {
+        rateId: line.rate_id,
+        expectedRate: standard,
+        unitPrice: standard,
+        discount: line.pricing.discount,
+        reason: line.pricing.reason,
+      };
+    return {
+      rateId: line.rate_id,
+      expectedRate: standard,
+      unitPrice: standard,
+      discount: 0,
+      reason: "",
+    };
+  });
   let offer: ReturnType<typeof calculateSalesOffer>;
   try {
     offer = calculateSalesOffer(scope, prices, rates);
@@ -523,10 +576,23 @@ async function buildProposal(
   }
   if (offer.total <= 0)
     throw new ProposalBlocked("rate_unavailable", "The renewal total must be positive.");
+  const previewRateMatches = chosen.every((line, index) => {
+    const active = activeRates[index]!;
+    const planned = preview.available_rates.find((rate) => rate.rate_id === line.rate_id);
+    return (
+      planned?.currency === active.currency &&
+      planned.unit_price != null &&
+      Number.isFinite(planned.unit_price) &&
+      Math.round(planned.unit_price * 100) === Math.round(Number(active.unit_price) * 100)
+    );
+  });
+  const hasExceptions = offer.lines.some((line) => line.exception);
   if (
-    preview.estimate.total == null ||
-    Math.round(Number(preview.estimate.total) * 100) !== Math.round(offer.total * 100) ||
-    preview.estimate.currency !== currency
+    !previewRateMatches ||
+    preview.estimate.currency !== currency ||
+    (!hasExceptions &&
+      (preview.estimate.total == null ||
+        Math.round(Number(preview.estimate.total) * 100) !== Math.round(offer.total * 100)))
   )
     throw new ProposalBlocked(
       "stale",
@@ -637,7 +703,31 @@ async function buildProposal(
   return proposal;
 }
 
+function pricingExceptions(lines: Proposal["lines"], currency: string): RenewalPricingException[] {
+  return lines.flatMap((line) =>
+    line.exception && line.rateId && line.standard != null
+      ? [
+          {
+            rate_id: line.rateId,
+            service: line.service,
+            description: line.description,
+            quantity: line.quantity,
+            mode: line.discount > 0 ? ("discount" as const) : ("custom_unit_price" as const),
+            currency,
+            standard_unit_price: line.standard,
+            proposed_gross_unit_price: line.gross,
+            discount_percent: line.discount,
+            net_unit_price: line.net,
+            line_total: line.total,
+            reason: line.reason,
+          },
+        ]
+      : [],
+  );
+}
+
 function proposalSummary(proposal: Proposal) {
+  const exceptions = pricingExceptions(proposal.lines, proposal.currency);
   return {
     company: proposal.company,
     title: proposal.title,
@@ -656,6 +746,8 @@ function proposalSummary(proposal: Proposal) {
     business_unit: proposal.business_unit,
     currency: proposal.currency,
     lines: proposal.lines,
+    pricing_exceptions: exceptions,
+    pricing_exceptions_count: exceptions.length,
     total: proposal.total,
     planned_budget: proposal.planned_budget,
     budget_variance: proposal.budget_variance,
@@ -756,6 +848,7 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow) {
     db,
   );
   const proposal = row.proposal;
+  const exceptions = pricingExceptions(proposal.lines, proposal.currency);
   return {
     renewal_draft_id: row.id,
     engagement_id: row.engagement_id,
@@ -782,10 +875,20 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow) {
       description: line.description,
       quantity: line.quantity,
       unit_rate: line.gross,
+      standard: line.standard,
       discount: line.discount,
       net: line.net,
       total: line.total,
+      exception: line.exception,
+      pricing_mode: line.exception
+        ? line.discount > 0
+          ? ("discount" as const)
+          : ("custom_unit_price" as const)
+        : ("standard" as const),
+      reason: line.reason,
     })),
+    pricing_exceptions: exceptions,
+    pricing_exceptions_count: exceptions.length,
     baseline: proposal.baseline,
     opportunity: {
       deal_id: row.deal_id,
@@ -855,6 +958,13 @@ export async function prepareRenewalDraft(owner: string, raw: unknown) {
   const input = renewalDraftInput.parse(raw);
   return transaction(async (db) => {
     const a = await renewalAccess(owner, db);
+    if (hasRenewalPricingExceptions(input) && !renewalExceptionsEnabled())
+      return {
+        status: "blocked" as const,
+        saved: false,
+        reason: "exceptions_disabled" as const,
+        message: "Flexible renewal pricing is disabled on this UAT environment.",
+      };
     const existingDeal = await openOpportunity(db, input.engagement_id);
     if (existingDeal) {
       const existing = await savedDraft(db, a, "d.deal_id=$4", existingDeal.id);
@@ -981,14 +1091,21 @@ export async function reviewRenewalDraft(owner: string, id: string, action?: "sa
     } catch {
       return { status: "stale" as const, saved: false };
     }
+    let normalizedInput: RenewalDraftInput;
+    try {
+      normalizedInput = renewalDraftInput.parse(original.input);
+    } catch {
+      return { status: "stale" as const, saved: false };
+    }
+    if (hasRenewalPricingExceptions(normalizedInput) && !renewalExceptionsEnabled())
+      return {
+        status: "blocked" as const,
+        saved: false,
+        reason: "exceptions_disabled" as const,
+      };
     let rebuilt: Proposal;
     try {
-      rebuilt = await buildProposal(
-        db,
-        a.auth,
-        renewalDraftInput.parse(original.input),
-        new Date(original.prepared_at),
-      );
+      rebuilt = await buildProposal(db, a.auth, normalizedInput, new Date(original.prepared_at));
     } catch (error) {
       if (error instanceof ProposalBlocked) return { status: "stale" as const, saved: false };
       throw error;

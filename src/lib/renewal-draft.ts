@@ -23,13 +23,12 @@ const reviewText = (max: number) =>
 export const renewalGoal = z.enum(["renew", "expand", "reduce", "re_engage"]);
 export type RenewalGoal = z.infer<typeof renewalGoal>;
 
-const pricingReason = reviewText(500)
-  .refine((value) => value.length >= 3, {
-    message: "Explain the proposed price or discount in at least three characters",
+export const pricingReason = z
+  .string()
+  .refine((value) => !/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(value), {
+    message: "Keep the pricing reason on one line without control characters",
   })
-  .refine((value) => !/[\r\n]/.test(value), {
-    message: "Keep the pricing reason on one line",
-  });
+  .pipe(z.string().trim().min(3).max(500));
 const proposedUnitPrice = money.gt(0);
 const proposedDiscount = z.number().finite().gt(0).lt(100).multipleOf(0.01);
 

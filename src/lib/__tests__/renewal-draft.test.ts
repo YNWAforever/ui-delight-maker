@@ -157,6 +157,11 @@ describe("Phase 6A flexible renewal pricing choices", () => {
     { mode: "discount", discount: 10, reason: "x".repeat(501) },
     { mode: "discount", discount: 10, reason: "line one\nline two" },
     { mode: "custom_unit_price", unit_price: 24000, reason: "review \u202e backwards" },
+    { mode: "discount", discount: 10, reason: "Hidden\tcontrol" },
+    { mode: "discount", discount: 10, reason: "\nBudget" },
+    { mode: "discount", discount: 10, reason: "Invisible\u200fmark" },
+    { mode: "discount", discount: 10, reason: "Budget\u0085control" },
+    { mode: "custom_unit_price", unit_price: 24000, currency: "USD", reason: customReason },
     { mode: "other" },
   ])("rejects unsafe or ambiguous pricing %#", (pricing) => {
     expect(renewalDraftInput.safeParse({ ...base, lines: [{ ...line, pricing }] }).success).toBe(

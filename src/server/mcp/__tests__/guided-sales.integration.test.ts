@@ -6378,6 +6378,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       CLIENTOPS_RENEWAL_PLANNER: "true",
       CLIENTOPS_RENEWAL_DRAFTS: "true",
       CLIENTOPS_RENEWAL_FOLLOWTHROUGH: "true",
+      CLIENTOPS_RENEWAL_EXCEPTIONS: "true",
       CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
       CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
       CLIENTOPS_GUIDED_QUOTE_PDFS: "true",
@@ -7190,6 +7191,236 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ).toContainEqual(
         expect.objectContaining({ engagement_id: secondEngagement, budget_variance: -0.01 }),
       );
+      const customEngagement = randomUUID();
+      const discountEngagement = randomUUID();
+      for (const [id, date] of [
+        [customEngagement, "2027-01-12"],
+        [discountEngagement, "2027-01-13"],
+      ] as const)
+        await db().query(
+          `insert into engagements(id,client_id,product_id,owner,billing_period,start_date,renewal_date,status)
+           values($1,$2,$3,$4,'monthly','2026-01-03',$5,'active')`,
+          [id, clientId, productId, ownerId, date],
+        );
+      const customReason = "Competitive renewal budget for discussion";
+      const customInput = {
+        ...selected,
+        engagement_id: customEngagement,
+        title: title + " fixed price",
+        planned_budget: 30000,
+        lines: [
+          {
+            rate_id: rateId,
+            quantity: 1,
+            description: service,
+            pricing: { mode: "custom_unit_price", unit_price: 24000, reason: customReason },
+          },
+        ],
+      };
+      expect(
+        await rpc(owner, "prepare_renewal_draft", {
+          ...customInput,
+          lines: [
+            {
+              ...customInput.lines[0],
+              pricing: { ...customInput.lines[0].pricing, unit_price: 28000 },
+            },
+          ],
+        }),
+      ).toMatchObject({ status: "blocked", saved: false, reason: "pricing_invalid" });
+      const customProposal = await rpc(owner, "prepare_renewal_draft", customInput);
+      expect(customProposal).toMatchObject({
+        status: "awaiting_browser",
+        saved: false,
+        preview: {
+          currency: "HKD",
+          total: 24000,
+          planned_budget: 30000,
+          budget_variance: 6000,
+          over_budget: false,
+          pricing_exceptions_count: 1,
+          pricing_exceptions: [
+            {
+              rate_id: rateId,
+              mode: "custom_unit_price",
+              standard_unit_price: 28000,
+              proposed_gross_unit_price: 24000,
+              discount_percent: 0,
+              net_unit_price: 24000,
+              line_total: 24000,
+              reason: customReason,
+            },
+          ],
+        },
+        opportunity_preview: { value: 24000, stage: "proposal", probability: 0 },
+      });
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "false");
+      await expect(
+        renewal.reviewRenewalDraft(ownerId, customProposal.review_id, "save"),
+      ).resolves.toMatchObject({
+        status: "blocked",
+        saved: false,
+        reason: "exceptions_disabled",
+      });
+      expect(
+        (
+          await db().query(
+            `select
+        (select count(*)::int from sales_briefs b join sales_brief_versions v on v.brief_id=b.id where b.client_id=$1 and v.scope->>'title'=$2) briefs,
+        (select count(*)::int from deals where renewal_engagement_id=$3) opportunities,
+        (select count(*)::int from quotes where client_id=$1 and cover_text=$2) quotes`,
+            [clientId, customInput.title, customEngagement],
+          )
+        ).rows[0],
+      ).toEqual({ briefs: 0, opportunities: 0, quotes: 0 });
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "true");
+      await db().query("update pricing_templates set unit_price=29000 where id=$1", [rateId]);
+      await expect(renewal.reviewRenewalDraft(ownerId, customProposal.review_id)).resolves.toEqual({
+        status: "stale",
+        saved: false,
+      });
+      await db().query("update pricing_templates set unit_price=28000 where id=$1", [rateId]);
+      expect(
+        await renewal.reviewRenewalDraft(ownerId, customProposal.review_id, "save"),
+      ).toMatchObject({ status: "saved", saved: true, total: 24000 });
+      const customStored = (
+        await db().query(
+          `select q.total_value::numeric::text total,q.line_items->0->>'unit_price' unit,
+             r.pricing->0->>'exception' exception,r.pricing->0->>'reason' reason,
+             d.proposal->'lines'->0->>'reason' proposal_reason,deal.value::numeric::text deal_value
+           from sales_renewal_drafts d join quotes q on q.id=d.quote_id
+           join sales_quote_reviews r on r.quote_id=q.id join deals deal on deal.id=d.deal_id
+           where d.engagement_id=$1`,
+          [customEngagement],
+        )
+      ).rows[0];
+      expect(customStored).toEqual({
+        total: "24000.00",
+        unit: "24000",
+        exception: "true",
+        reason: customReason,
+        proposal_reason: customReason,
+        deal_value: "24000.00",
+      });
+      const discountReason = "Retention proposal for the renewal discussion";
+      const discountProposal = await rpc(owner, "prepare_renewal_draft", {
+        ...selected,
+        engagement_id: discountEngagement,
+        title: title + " discount",
+        planned_budget: 30000,
+        lines: [
+          {
+            rate_id: rateId,
+            quantity: 1,
+            description: service,
+            pricing: { mode: "discount", discount: 10, reason: discountReason },
+          },
+        ],
+      });
+      expect(discountProposal.preview).toMatchObject({
+        total: 25200,
+        budget_variance: 4800,
+        pricing_exceptions_count: 1,
+        pricing_exceptions: [
+          {
+            mode: "discount",
+            standard_unit_price: 28000,
+            proposed_gross_unit_price: 28000,
+            discount_percent: 10,
+            net_unit_price: 25200,
+            line_total: 25200,
+            reason: discountReason,
+          },
+        ],
+      });
+      await expect(
+        renewal.reviewRenewalDraft(ownerId, discountProposal.review_id, "save"),
+      ).resolves.toMatchObject({ status: "saved", saved: true, total: 25200 });
+      const flexibleList = await rpc(owner, "list_my_renewal_drafts", {
+        company: "Maple Quay",
+      });
+      expect(flexibleList.items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            engagement_id: customEngagement,
+            total: 24000,
+            pricing_exceptions_count: 1,
+            lines: [
+              expect.objectContaining({
+                standard: 28000,
+                unit_rate: 24000,
+                discount: 0,
+                pricing_mode: "custom_unit_price",
+                exception: true,
+                reason: customReason,
+              }),
+            ],
+          }),
+          expect.objectContaining({
+            engagement_id: discountEngagement,
+            total: 25200,
+            pricing_exceptions_count: 1,
+            lines: [
+              expect.objectContaining({
+                standard: 28000,
+                unit_rate: 28000,
+                discount: 10,
+                net: 25200,
+                pricing_mode: "discount",
+                exception: true,
+                reason: discountReason,
+              }),
+            ],
+          }),
+        ]),
+      );
+      const disabledEngagement = randomUUID();
+      await db().query(
+        `insert into engagements(id,client_id,product_id,owner,billing_period,start_date,renewal_date,status)
+         values($1,$2,$3,$4,'monthly','2026-01-04','2027-01-14','active')`,
+        [disabledEngagement, clientId, productId, ownerId],
+      );
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "false");
+      expect(
+        await rpc(owner, "prepare_renewal_draft", {
+          ...selected,
+          engagement_id: disabledEngagement,
+          title: title + " disabled fixed price",
+          lines: [
+            {
+              rate_id: rateId,
+              quantity: 1,
+              description: service,
+              pricing: { mode: "custom_unit_price", unit_price: 23000, reason: customReason },
+            },
+          ],
+        }),
+      ).toMatchObject({ status: "blocked", saved: false, reason: "exceptions_disabled" });
+      await expect(
+        renewal.reviewRenewalDraft(ownerId, customProposal.review_id, "save"),
+      ).resolves.toMatchObject({ status: "saved", saved: true, receipt: expect.any(String) });
+      const whileDisabled = await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" });
+      expect(whileDisabled.items).toContainEqual(
+        expect.objectContaining({
+          engagement_id: customEngagement,
+          total: 24000,
+          pricing_exceptions_count: 1,
+        }),
+      );
+      expect(whileDisabled.items).not.toContainEqual(
+        expect.objectContaining({ engagement_id: disabledEngagement }),
+      );
+      const standardReview = await rpc(owner, "prepare_renewal_draft", {
+        ...selected,
+        engagement_id: disabledEngagement,
+        title: title + " standard only",
+      });
+      expect(standardReview).toMatchObject({
+        status: "awaiting_browser",
+        preview: { pricing_exceptions_count: 0 },
+      });
+      await renewal.reviewRenewalDraft(ownerId, standardReview.review_id, "cancel");
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "true");
       await db().query(
         `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
          values ($1,'accounts.view','deny','client',$2,'Restrict renewal evidence',$3)`,
@@ -7215,5 +7446,5 @@ describe.runIf(hasDatabase)("guided sales", () => {
       consent.mockRestore();
       vi.unstubAllEnvs();
     }
-  }, 45000);
+  }, 90000);
 });
