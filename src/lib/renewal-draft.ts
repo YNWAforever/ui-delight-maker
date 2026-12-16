@@ -23,10 +23,47 @@ const reviewText = (max: number) =>
 export const renewalGoal = z.enum(["renew", "expand", "reduce", "re_engage"]);
 export type RenewalGoal = z.infer<typeof renewalGoal>;
 
+const pricingReason = z
+  .string()
+  .refine((value) => !/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(value), {
+    message: "Keep the pricing reason on one line without control characters",
+  })
+  .pipe(z.string().trim().min(3).max(500))
+  .refine(
+    (value) =>
+      [
+        ...value
+          .normalize("NFC")
+          .replace(/[\p{Default_Ignorable_Code_Point}\p{M}]/gu, "")
+          .trim(),
+      ].length >= 3,
+    {
+      message: "Provide at least three visible characters for the manager",
+    },
+  );
+const proposedUnitPrice = money.gt(0);
+const proposedDiscount = z.number().finite().gt(0).lt(100).multipleOf(0.01);
+
+export const renewalLinePricing = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.literal("standard") }),
+  z.strictObject({
+    mode: z.literal("custom_unit_price"),
+    unit_price: proposedUnitPrice,
+    reason: pricingReason,
+  }),
+  z.strictObject({
+    mode: z.literal("discount"),
+    discount: proposedDiscount,
+    reason: pricingReason,
+  }),
+]);
+export type RenewalLinePricing = z.output<typeof renewalLinePricing>;
+
 export const renewalDraftLine = z.strictObject({
   rate_id: z.uuid(),
   quantity: z.int().positive().max(10000),
   description: reviewText(500),
+  pricing: renewalLinePricing.default({ mode: "standard" }),
 });
 
 export const renewalDraftInput = z
@@ -68,7 +105,11 @@ export const renewalDraftInput = z
     }
   });
 
-export type RenewalDraftInput = z.infer<typeof renewalDraftInput>;
+export type RenewalDraftInput = z.output<typeof renewalDraftInput>;
+
+export function hasRenewalPricingExceptions(input: Pick<RenewalDraftInput, "lines">): boolean {
+  return !!input.lines?.some((line) => line.pricing.mode !== "standard");
+}
 
 export function renewalGoalLabel(goal: RenewalGoal) {
   return (

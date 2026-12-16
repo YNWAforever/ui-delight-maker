@@ -60,10 +60,12 @@ async function recordedIssue(
     valid_until: string;
     seeded_approval: boolean;
     current_version: boolean;
+    renewal: boolean;
     bytes?: Buffer;
   }>(
     `select to_jsonb(u) as profile,q.number,q.lead_id,q.client_id,b.id brief_id,q.valid_until::text valid_until,
       ver.id version_id,ver.version_number,ver.created_at,e.*,a.id approval_id,a.assigned_to reviewer,
+      exists(select 1 from sales_renewal_drafts d where d.brief_id=b.id) renewal,
       coalesce(b.issued_quote_id=q.id and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
         and q.status in ('sent','viewed'),false) current_version
     from quotes q join profiles u on u.id=q.created_by and u.role='sales' and u.status='active'
@@ -109,6 +111,7 @@ async function recordedIssue(
   return {
     status: "issued" as const,
     quoteId: id,
+    renewal: row.renewal,
     versionId: row.version_id,
     reviewDigest: sha256(JSON.stringify([consent, row.version_id, row.receipt_id, row.document])),
     briefId: row.brief_id,

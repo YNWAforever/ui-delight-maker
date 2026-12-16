@@ -25,3 +25,14 @@ Accounting job-sheet sign-off remains separate. No invoice, Xero record or payme
 Apply additive migrations 057 and 058 to `clientops_uat` only through its migration ledger after their respective releases are green. Set `CLIENTOPS_RENEWAL_FOLLOWTHROUGH=true` alongside the existing approved renewal, guided decision, PDF, issuance, follow-through and revision flags on the isolated UAT project. Keep `CLIENTOPS_OPS_SIMULATE=true`, `CLIENTOPS_OPS_EXPLAIN=false`, paid calls off, seed-on-deploy off and production unchanged.
 
 Reassignment does not transfer a renewal. Current ownership and role checks can refuse an action after reassignment while preserving evidence. Disable `CLIENTOPS_RENEWAL_FOLLOWTHROUGH` to withdraw client-renewal follow-through reads and actions while retaining saved drafts, receipts, versions, jobs and history.
+
+## Phase 6A flexible proposals
+
+On the isolated UAT project, enable `CLIENTOPS_RENEWAL_EXCEPTIONS=true` alongside the existing native cutover, planner, draft and follow-through controls. Use migrations 056–058 and the original read-scoped Sales OAuth connection. Keep `CLIENTOPS_OPS_SIMULATE=true`, `CLIENTOPS_OPS_EXPLAIN=false` and `CLIENTOPS_SEED_ON_DEPLOY=0`.
+
+1. Check the engagement and current rates with `plan_renewal`. Ask Sales to confirm each proposed price or discount and its exact internal reason. `prepare_renewal_draft` accepts explicit `lines[].pricing` with `mode` set to `standard`, `custom_unit_price` with `unit_price` and `reason`, or `discount` with `discount` and `reason`. The planning budget uses the selected currency. Ask Sales to resolve currency mismatches.
+2. Compare `preview.pricing_exceptions_count` and `preview.pricing_exceptions[]` with the current standard, proposed gross, discount, net, quantity, line total and reason. Compare the net total to `opportunity_preview.value` and check the budget variance. An active rate change requires a fresh review.
+3. Have the owning salesperson confirm in the browser. Verify `list_my_renewal_drafts` against the receipt, saved `lines`, `pricing_exceptions`, proposed opportunity at probability zero and draft quotation. Only the assigned manager can decide. Official and issued documents show net prices. Client copy excludes internal comparisons, percentages, reasons and manager notes.
+4. For a revision, review the new scope, current rates and reasons before saving. The opportunity switches when the replacement is issued. Accounting checks the exact current issued version and net line items before confirming acceptance.
+
+Disable `CLIENTOPS_RENEWAL_EXCEPTIONS` to block new and pending exceptions and changes to exception terms. Standard proposals remain available. Confirmed offers retain their evidence and can proceed through manager decision, issuance, manual delivery and Accounting verification. Reopen the original receipt to check the initial confirmation.

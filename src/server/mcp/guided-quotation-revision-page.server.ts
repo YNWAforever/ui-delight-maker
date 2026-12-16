@@ -67,7 +67,8 @@ async function readFormDraft(form: URLSearchParams): Promise<RevisionDraft> {
       const discountRaw = text(`d_${index}_discount`).trim();
       prices.push({
         rateId: rateRaw || null,
-        expectedRate: null,
+        expectedRate:
+          text(`d_${index}_expected_rate`) === "" ? null : Number(text(`d_${index}_expected_rate`)),
         unitPrice: unitRaw === "" ? null : Number(unitRaw),
         discount: discountRaw === "" ? 0 : Number(discountRaw),
         reason,
@@ -109,8 +110,10 @@ function proofInputs(
   reviewId: string,
   expires: number,
   binding: string,
+  draft?: RevisionDraft,
 ) {
-  return `<input type="hidden" name="csrf" value="${proof(reviewId, expires, binding, action)}">
+  const signedAction = action === "save" ? JSON.stringify([action, draft]) : action;
+  return `<input type="hidden" name="csrf" value="${proof(reviewId, expires, binding, signedAction)}">
     <input type="hidden" name="review_id" value="${reviewId}">
     <input type="hidden" name="expires" value="${expires}">
     <input type="hidden" name="binding" value="${binding}">`;
@@ -226,6 +229,7 @@ function renderForm(
           `<option value="${rate.id}"${price?.rateId === rate.id ? " selected" : ""}>${esc(rate.service)} · ${rate.unit_price == null ? "Custom" : esc(money(Number(rate.unit_price), rate.currency))}</option>`,
       )
       .join("")}</select></label>
+    <input type="hidden" name="d_${index}_expected_rate" value="${price?.expectedRate ?? ""}">
     <label>Unit price when custom or overriding a rate<input type="number" name="d_${index}_unit_price" min="0" step="0.01" value="${price?.unitPrice == null ? "" : esc(String(price.unitPrice))}"></label>
     <label>Discount percent<input type="number" name="d_${index}_discount" min="0" max="100" step="0.01" value="${esc(String(price?.discount ?? 0))}"></label>
     <label>Reason for custom rate, discount or override<input type="text" name="d_${index}_reason" value="${esc(price?.reason ?? "")}"></label>
@@ -249,7 +253,7 @@ function renderForm(
   return `<style>.revise input[type=text],.revise input[type=number],.revise input[type=date]{width:100%;font:inherit;padding:9px;border:1px solid #b7c6c6;border-radius:8px;margin:6px 0 12px}.revise fieldset{border:1px solid #d8e1e1;border-radius:10px;margin:16px 0;padding:14px}.revise legend{font-weight:650;padding:0 6px}.revise label{font-size:.92rem}</style>
   <form method="post" class="revise">
     ${mode === "save" ? '<input type="hidden" name="action" value="save">' : ""}
-    ${proofInputs(proof, mode === "save" ? "save" : "review", reviewId, expires, state.binding)}
+    ${proofInputs(proof, mode, reviewId, expires, state.binding, draft)}
     <label>Active quotation template<select name="template_id">${templates.map((template) => `<option value="${template.id}"${template.id === draft.templateId ? " selected" : ""}>${esc(template.name)}</option>`).join("")}</select></label>
     <label>Title<input type="text" name="title" value="${esc(draft.scope.title)}"></label>
     <label>Objective<input type="text" name="objective" value="${esc(draft.scope.objective)}"></label>
@@ -276,6 +280,7 @@ function workspace(
   options: {
     draft?: RevisionDraft;
     delta?: unknown;
+    pricing?: Awaited<ReturnType<typeof previewGuidedRevision>>["preview"]["pricing"];
     preview?: boolean;
     reviewId?: string;
     expires?: number;
@@ -342,9 +347,23 @@ function workspace(
   const note = state.originalOutcome
     ? `<p><strong>Latest client response:</strong> ${esc(state.originalOutcome.kind.replaceAll("_", " "))} · receipt ${esc(state.originalOutcome.receiptId)}${state.originalOutcome.summary ? ` · ${esc(state.originalOutcome.summary)}` : ""}</p>`
     : "";
+  const comparison = (options.pricing ?? [])
+    .map((line) => {
+      const fee = (n: number) => esc(money(n, original.currency));
+      const standard =
+        line.standard == null ? "Unlisted" : "Current standard " + fee(line.standard);
+      const proposal =
+        line.discount > 0
+          ? `Proposed discount ${line.discount}%`
+          : `Proposed unit ${fee(line.gross)}`;
+      return `<section class="message"><strong>${esc(line.service)}</strong>
+    <div>${standard} · ${proposal}</div><div>Net unit ${fee(line.net)} · ${line.quantity} units · Total ${fee(line.total)}</div>
+    ${line.exception ? `<p>Pricing reason: ${esc(line.reason)}</p>` : ""}</section>`;
+    })
+    .join("");
   const preview =
     options.preview && options.delta
-      ? `<h2>Proposed changes</h2>${deltaView(original.currency, options.delta)}<p>Estimated server calculation. Save records this replacement draft only.</p>`
+      ? `<h2>Proposed changes</h2>${deltaView(original.currency, options.delta)}${comparison}<p>Estimated server calculation. Save records this replacement draft only.</p>`
       : "";
   const form = renderForm(
     state,
@@ -401,10 +420,10 @@ export async function guidedRevisionPage(request: Request) {
       return receiptRedirect(request);
     }
     if (action !== "review" && action !== "save") throw new Error("action");
-    verify(action, values);
+    const draft = await readFormDraft(form);
+    verify(action, values, draft);
     const state = await revisionState(owner, id);
     if (!revisionAvailable(state)) return denied();
-    const draft = await readFormDraft(form);
     if (action === "save") {
       // The command claims the idempotency key before checking the state digest,
       // so a second click returns the original committed receipt.
@@ -426,8 +445,9 @@ export async function guidedRevisionPage(request: Request) {
     const preview = await previewGuidedRevision(owner, id, draft);
     if (!revisionAvailable(preview) || !("preview" in preview)) return denied();
     return workspace(state, catalog, route, {
-      draft,
+      draft: preview.preview.draft,
       delta: preview.preview.delta,
+      pricing: preview.preview.pricing,
       preview: true,
       reviewId,
       expires,

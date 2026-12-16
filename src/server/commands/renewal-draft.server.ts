@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   addLocalDays,
+  hasRenewalPricingExceptions,
   plannedBudgetVariance,
   renewalDraftInput,
   renewalExpiryMillis,
@@ -25,10 +26,7 @@ import {
 import { queryOne, query, transaction, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent } from "@/server/mcp/lead-draft-access.server";
 import { permitted } from "@/server/native-ops/access.server";
-import {
-  buildRenewalPlan,
-  renewalPlannerEnabled,
-} from "@/server/native-ops/renewal-planning.server";
+import { buildRenewalPlan } from "@/server/native-ops/renewal-planning.server";
 import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied, saveBrief } from "./sales-brief.server";
@@ -37,12 +35,11 @@ import { saveSalesQuote, salesCatalog } from "./sales-quote.server";
 import { renewalProgress } from "./renewal-progress.server";
 import { renewalFollowthroughEnabled } from "./guided-quote-subject.server";
 
+import { renewalDraftEnabled, renewalExceptionsEnabled } from "./renewal-pricing.server";
+export { renewalDraftEnabled, renewalExceptionsEnabled };
+
 const renewalScope = "sales.renewal.draft";
 type SavedQuote = Awaited<ReturnType<typeof saveSalesQuote>>;
-
-export function renewalDraftEnabled() {
-  return renewalPlannerEnabled() && process.env.CLIENTOPS_RENEWAL_DRAFTS === "true";
-}
 
 type Access = {
   c: NonNullable<ReturnType<typeof leadConfig>>;
@@ -195,6 +192,21 @@ type Proposal = {
   source_hash: string;
 };
 
+export type RenewalPricingException = {
+  rate_id: string;
+  service: string;
+  description: string;
+  quantity: number;
+  mode: "custom_unit_price" | "discount";
+  currency: string;
+  standard_unit_price: number;
+  proposed_gross_unit_price: number;
+  discount_percent: number;
+  net_unit_price: number;
+  line_total: number;
+  reason: string;
+};
+
 type ProposalBaseline =
   | {
       status: "verified";
@@ -228,6 +240,8 @@ class ProposalBlocked extends Error {
       | "currency_mismatch"
       | "baseline_currency_mismatch"
       | "template_unavailable"
+      | "pricing_invalid"
+      | "exceptions_disabled"
       | "stale",
     message: string,
   ) {
@@ -401,6 +415,7 @@ async function buildProposal(
       rate_id: line.rate_id,
       quantity: line.quantity,
       description: line.description,
+      pricing: line.pricing,
     })) ??
     (input.goal === "renew"
       ? preview.estimate.state === "available"
@@ -408,6 +423,7 @@ async function buildProposal(
             rate_id: line.rate_id,
             quantity: line.quantity,
             description: baselineDescription(baseline, line.rate_id, line.service),
+            pricing: { mode: "standard" as const },
           }))
         : []
       : []);
@@ -505,13 +521,38 @@ async function buildProposal(
   });
   if (missingScope(scope).length)
     throw new ProposalBlocked("source_unavailable", "Complete the renewal brief fields.");
-  const prices: SalesDraft["prices"] = chosen.map((line, index) => ({
-    rateId: line.rate_id,
-    expectedRate: activeRates[index]!.unit_price,
-    unitPrice: activeRates[index]!.unit_price,
-    discount: 0,
-    reason: "",
-  }));
+  const prices: SalesDraft["prices"] = chosen.map((line, index) => {
+    const standard = Number(activeRates[index]!.unit_price);
+    if (line.pricing.mode === "custom_unit_price") {
+      if (Math.round(line.pricing.unit_price * 100) === Math.round(standard * 100))
+        throw new ProposalBlocked(
+          "pricing_invalid",
+          "A proposed fixed price must differ from the current standard rate.",
+        );
+      return {
+        rateId: line.rate_id,
+        expectedRate: standard,
+        unitPrice: line.pricing.unit_price,
+        discount: 0,
+        reason: line.pricing.reason,
+      };
+    }
+    if (line.pricing.mode === "discount")
+      return {
+        rateId: line.rate_id,
+        expectedRate: standard,
+        unitPrice: standard,
+        discount: line.pricing.discount,
+        reason: line.pricing.reason,
+      };
+    return {
+      rateId: line.rate_id,
+      expectedRate: standard,
+      unitPrice: standard,
+      discount: 0,
+      reason: "",
+    };
+  });
   let offer: ReturnType<typeof calculateSalesOffer>;
   try {
     offer = calculateSalesOffer(scope, prices, rates);
@@ -523,10 +564,23 @@ async function buildProposal(
   }
   if (offer.total <= 0)
     throw new ProposalBlocked("rate_unavailable", "The renewal total must be positive.");
+  const previewRateMatches = chosen.every((line, index) => {
+    const active = activeRates[index]!;
+    const planned = preview.available_rates.find((rate) => rate.rate_id === line.rate_id);
+    return (
+      planned?.currency === active.currency &&
+      planned.unit_price != null &&
+      Number.isFinite(planned.unit_price) &&
+      Math.round(planned.unit_price * 100) === Math.round(Number(active.unit_price) * 100)
+    );
+  });
+  const hasExceptions = offer.lines.some((line) => line.exception);
   if (
-    preview.estimate.total == null ||
-    Math.round(Number(preview.estimate.total) * 100) !== Math.round(offer.total * 100) ||
-    preview.estimate.currency !== currency
+    !previewRateMatches ||
+    preview.estimate.currency !== currency ||
+    (!hasExceptions &&
+      (preview.estimate.total == null ||
+        Math.round(Number(preview.estimate.total) * 100) !== Math.round(offer.total * 100)))
   )
     throw new ProposalBlocked(
       "stale",
@@ -637,7 +691,31 @@ async function buildProposal(
   return proposal;
 }
 
+function pricingExceptions(lines: Proposal["lines"], currency: string): RenewalPricingException[] {
+  return lines.flatMap((line) =>
+    line.exception && line.rateId && line.standard != null
+      ? [
+          {
+            rate_id: line.rateId,
+            service: line.service,
+            description: line.description,
+            quantity: line.quantity,
+            mode: line.discount > 0 ? ("discount" as const) : ("custom_unit_price" as const),
+            currency,
+            standard_unit_price: line.standard,
+            proposed_gross_unit_price: line.gross,
+            discount_percent: line.discount,
+            net_unit_price: line.net,
+            line_total: line.total,
+            reason: line.reason,
+          },
+        ]
+      : [],
+  );
+}
+
 function proposalSummary(proposal: Proposal) {
+  const exceptions = pricingExceptions(proposal.lines, proposal.currency);
   return {
     company: proposal.company,
     title: proposal.title,
@@ -656,6 +734,8 @@ function proposalSummary(proposal: Proposal) {
     business_unit: proposal.business_unit,
     currency: proposal.currency,
     lines: proposal.lines,
+    pricing_exceptions: exceptions,
+    pricing_exceptions_count: exceptions.length,
     total: proposal.total,
     planned_budget: proposal.planned_budget,
     budget_variance: proposal.budget_variance,
@@ -707,10 +787,17 @@ type SavedRenewalRow = {
   deal_probability: number;
   deal_expected_close_date: string | null;
   review_digest: string;
+  current_pricing: Proposal["lines"];
+  current_title: string;
+  current_issued_quote_id: string | null;
+  current_unit: string;
 };
 
-const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagement_id,d.client_id,d.account_id,d.baseline_quote_id,
- d.source_job_id,d.brief_id,d.quote_id,d.deal_id,d.proposal,d.created_at::text,
+const savedSelect = (
+  current: boolean,
+) => `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagement_id,d.client_id,d.account_id,d.baseline_quote_id,
+ d.source_job_id,d.brief_id,q.id quote_id,d.deal_id,d.proposal,d.created_at::text,
+ sqr.pricing current_pricing,q.cover_text current_title,b.issued_quote_id current_issued_quote_id,q.business_unit current_unit,
  encode(sha256(convert_to(d.proposal::text,'UTF8')),'hex') proposal_digest,
  cl.company_name,p.name product_name,q.number quote_number,q.status quote_status,q.total_value::text quote_total,
  q.currency quote_currency,q.valid_until::text quote_valid_until,deal.name deal_name,deal.stage deal_stage,
@@ -723,11 +810,17 @@ const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagemen
  join accounts a on a.id=d.account_id and a.account_owner=d.owner_id
  join engagements e on e.id=d.engagement_id and e.client_id=d.client_id and e.owner=d.owner_id
  join products p on p.id=e.product_id
- join quotes q on q.id=d.quote_id and q.sales_brief_id=d.brief_id and q.created_by=d.owner_id
-   and q.client_id=d.client_id and q.account_id=d.account_id and q.deal_id=d.deal_id
  join sales_briefs b on b.id=d.brief_id and b.client_id=d.client_id and b.created_by=d.owner_id
+ join quotes q on q.id=${
+   current
+     ? `coalesce(b.accepted_quote_id,(
+     select latest.id from quotes latest where latest.sales_brief_id=d.brief_id
+     order by latest.created_at desc,latest.id desc limit 1))`
+     : "d.quote_id"
+ } and q.sales_brief_id=d.brief_id and q.created_by=d.owner_id
+   and q.client_id=d.client_id and q.account_id=d.account_id and q.deal_id=d.deal_id
  join sales_quote_reviews sqr on sqr.quote_id=q.id and sqr.brief_id=b.id
- join deals deal on deal.id=d.deal_id and deal.quote_id=q.id and deal.owner=d.owner_id and deal.account_id=d.account_id
+ join deals deal on deal.id=d.deal_id and deal.quote_id=coalesce(b.issued_quote_id,d.quote_id) and deal.owner=d.owner_id and deal.account_id=d.account_id
    and deal.renewal_engagement_id=d.engagement_id
  join command_receipts c on c.id=d.receipt_id and c.actor_id=d.owner_id and c.scope='sales.renewal.draft'
    and c.idempotency_key=r.id::text and c.result->>'id'=d.id::text
@@ -735,7 +828,7 @@ const savedSelect = `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagemen
    and c.result->>'quoteId'=d.quote_id::text and c.result->>'dealId'=d.deal_id::text
  where d.owner_id=$1 and r.state='saved' and r.client_digest=$2 and r.consent_digest=$3`;
 
-async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow) {
+async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow, current = false) {
   if (
     !permitted(a.auth, "account", row.account_id, row.owner_id) ||
     !permitted(a.auth, "client", row.client_id, row.owner_id) ||
@@ -755,9 +848,22 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow) {
     [row.quote_id],
     db,
   );
-  const proposal = row.proposal;
+  // Receipts replay the confirmed browser input. The owner list follows the current issue.
+  const proposal = current
+    ? {
+        ...row.proposal,
+        lines: row.current_pricing,
+        title: row.current_title,
+        business_unit: row.current_unit,
+        valid_until: row.quote_valid_until ?? row.proposal.valid_until,
+        total: Number(row.quote_total),
+        ...plannedBudgetVariance(Number(row.quote_total), row.proposal.planned_budget),
+      }
+    : row.proposal;
+  const exceptions = pricingExceptions(proposal.lines, proposal.currency);
   return {
     renewal_draft_id: row.id,
+    current_issued_quote_id: row.current_issued_quote_id,
     engagement_id: row.engagement_id,
     client_id: row.client_id,
     account_id: row.account_id,
@@ -782,10 +888,20 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow) {
       description: line.description,
       quantity: line.quantity,
       unit_rate: line.gross,
+      standard: line.standard,
       discount: line.discount,
       net: line.net,
       total: line.total,
+      exception: line.exception,
+      pricing_mode: line.exception
+        ? line.discount > 0
+          ? ("discount" as const)
+          : ("custom_unit_price" as const)
+        : ("standard" as const),
+      reason: line.reason,
     })),
+    pricing_exceptions: exceptions,
+    pricing_exceptions_count: exceptions.length,
     baseline: proposal.baseline,
     opportunity: {
       deal_id: row.deal_id,
@@ -825,7 +941,7 @@ async function savedDraft(
   value: string,
 ): Promise<SavedRenewal | null> {
   const row = await queryOne<SavedRenewalRow>(
-    savedSelect + " and " + clause + " limit 1",
+    savedSelect(false) + " and " + clause + " limit 1",
     [a.c.owner, a.c.client, a.binding, value],
     db,
   );
@@ -855,6 +971,13 @@ export async function prepareRenewalDraft(owner: string, raw: unknown) {
   const input = renewalDraftInput.parse(raw);
   return transaction(async (db) => {
     const a = await renewalAccess(owner, db);
+    if (hasRenewalPricingExceptions(input) && !renewalExceptionsEnabled())
+      return {
+        status: "blocked" as const,
+        saved: false,
+        reason: "exceptions_disabled" as const,
+        message: "Flexible renewal pricing is disabled on this UAT environment.",
+      };
     const existingDeal = await openOpportunity(db, input.engagement_id);
     if (existingDeal) {
       const existing = await savedDraft(db, a, "d.deal_id=$4", existingDeal.id);
@@ -981,14 +1104,21 @@ export async function reviewRenewalDraft(owner: string, id: string, action?: "sa
     } catch {
       return { status: "stale" as const, saved: false };
     }
+    let normalizedInput: RenewalDraftInput;
+    try {
+      normalizedInput = renewalDraftInput.parse(original.input);
+    } catch {
+      return { status: "stale" as const, saved: false };
+    }
+    if (hasRenewalPricingExceptions(normalizedInput) && !renewalExceptionsEnabled())
+      return {
+        status: "blocked" as const,
+        saved: false,
+        reason: "exceptions_disabled" as const,
+      };
     let rebuilt: Proposal;
     try {
-      rebuilt = await buildProposal(
-        db,
-        a.auth,
-        renewalDraftInput.parse(original.input),
-        new Date(original.prepared_at),
-      );
+      rebuilt = await buildProposal(db, a.auth, normalizedInput, new Date(original.prepared_at));
     } catch (error) {
       if (error instanceof ProposalBlocked) return { status: "stale" as const, saved: false };
       throw error;
@@ -1175,7 +1305,7 @@ export async function listRenewalDrafts(owner: string, company?: string) {
   return transaction(async (db) => {
     const a = await renewalAccess(owner, db);
     const rows = await query<SavedRenewalRow>(
-      savedSelect +
+      savedSelect(true) +
         " and ($4::text is null or strpos(lower(d.proposal->>'company'),lower($4))>0)" +
         " order by d.created_at desc,d.id limit 5",
       [owner, a.c.client, a.binding, company?.trim() || null],
@@ -1183,7 +1313,7 @@ export async function listRenewalDrafts(owner: string, company?: string) {
     );
     const items = [];
     for (const row of rows) {
-      const summary = await savedSummary(db, a, row);
+      const summary = await savedSummary(db, a, row, true);
       if (summary)
         items.push({
           ...summary,

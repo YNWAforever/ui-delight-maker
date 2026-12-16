@@ -25,6 +25,7 @@ import { requestQuoteApprovalInTransaction } from "./quote-lifecycle.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { eligibleReviewer, salesDigest } from "./sales-guard.server";
 import { denied, saveBrief } from "./sales-brief.server";
+import { checkRenewalEdit } from "./renewal-pricing.server";
 import { salesCatalog, saveSalesQuote } from "./sales-quote.server";
 
 export const REVISION_SAVE_SCOPE = "sales.guided_quotation.revision.save";
@@ -471,8 +472,10 @@ async function candidateState(
     ...revisionBasisIssues(original.scope, scope),
   ];
   if (scopeErrors.length) throw new OperationError("INVALID_INPUT", scopeErrors[0]);
-  const linkedName = await queryOne<{ name: string }>(
-    `select coalesce(l.company_name,c.company_name) name from sales_briefs b left join leads l on l.id=b.lead_id left join clients c on c.id=b.client_id where b.id=$1`,
+  const linkedName = await queryOne<{ name: string; scope: unknown }>(
+    `select coalesce(l.company_name,c.company_name) name,v.scope from sales_briefs b
+     join sales_brief_versions v on v.brief_id=b.id and v.version=b.version
+     left join leads l on l.id=b.lead_id left join clients c on c.id=b.client_id where b.id=$1`,
     [state.briefId],
     db,
   );
@@ -482,6 +485,15 @@ async function candidateState(
       "Customer name changed. Use the new customer workflow before pricing.",
     );
 
+  const activeScope = storedScope(linkedName.scope);
+  if (
+    !activeScope ||
+    (scopeChanged(current.scope, activeScope) && scopeChanged(activeScope, scope))
+  )
+    throw new OperationError(
+      "CONFLICT",
+      "The brief changed separately. Reconcile the current scope before revising the quotation.",
+    );
   const auth = await salesContext(db, owner);
   for (const capability of [
     "quotes.view",
@@ -504,7 +516,7 @@ async function candidateState(
   let offer: ReturnType<typeof calculateSalesOffer>;
   try {
     candidate.prices = candidate.prices.map((price) => {
-      if (!price.rateId) return price;
+      if (!price.rateId || (lock && price.expectedRate != null)) return price;
       const selected = rates.find((rate) => rate.id === price.rateId);
       return {
         ...price,
@@ -518,6 +530,9 @@ async function candidateState(
       error instanceof Error ? error.message : "Review the catalogue rate.",
     );
   }
+  const previousId = state.replacement?.quoteId ?? original.quoteId;
+  if (typeof previousId !== "string") return denied();
+  await checkRenewalEdit(db, state.briefId, owner, previousId, offer);
   if (offer.aboveBudget && !candidate.overBudget)
     throw new OperationError("INVALID_INPUT", "Acknowledge the budget overrun before saving.");
   const today = new Intl.DateTimeFormat("en-CA", {
@@ -643,6 +658,7 @@ export async function saveGuidedRevision(
         receiptId: randomUUID(),
       },
       db,
+      { scope: value.scope, offer: value.offer },
     );
     const mode = value.state.status === "editable_draft" ? "updated" : "created";
     const result: SavedResult = {

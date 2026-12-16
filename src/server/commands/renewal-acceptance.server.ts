@@ -66,11 +66,15 @@ type RenewalContext = {
   total_value: string;
   version_number: number;
   valid: boolean;
-  proposal: { company?: string; lines?: Array<Record<string, unknown>> };
+  lines: { service: string; description: string; qty: number; unit_price: number }[];
   deal_ok: boolean;
   outcome_id: string | null;
   outcome_kind: string | null;
 };
+
+const renewalOwnerSql = `select d.id,d.owner_id from sales_renewal_drafts d
+  join quotes q on q.sales_brief_id=d.brief_id and q.client_id=d.client_id and q.created_by=d.owner_id
+  where q.id=$1`;
 
 async function renewalContext(
   db: Queryable,
@@ -81,15 +85,17 @@ async function renewalContext(
 ): Promise<RenewalContext | null> {
   return queryOne<RenewalContext>(
     `select d.id draft_id,d.engagement_id,d.baseline_quote_id,d.owner_id,d.client_id,
-       d.account_id,d.deal_id,d.quote_id,v.id version_id,q.number,q.currency,q.total_value::text,
+       d.account_id,d.deal_id,q.id quote_id,v.id version_id,q.number,q.currency,q.total_value::text,
        v.version_number,coalesce(q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date,false) valid,
-       d.proposal,
+       v.snapshot->'line_items' as lines,
        (rd.status='open' and rd.stage='proposal' and rd.account_id=d.account_id
-         and rd.owner=d.owner_id and rd.quote_id=d.quote_id
+         and rd.owner=d.owner_id and rd.quote_id=q.id
          and rd.value=q.total_value and rd.currency=q.currency) deal_ok,
        outcome.id outcome_id,outcome.kind outcome_kind
      from sales_renewal_drafts d
-     join quotes q on q.id=d.quote_id and q.created_by=d.owner_id and q.client_id=d.client_id
+     join engagements eng on eng.id=d.engagement_id and eng.client_id=d.client_id and eng.owner=d.owner_id
+     join sales_briefs b on b.id=d.brief_id and b.client_id=d.client_id and b.created_by=d.owner_id
+     join quotes q on q.id=b.issued_quote_id and q.sales_brief_id=b.id and q.created_by=d.owner_id and q.client_id=d.client_id
        and q.account_id=d.account_id and q.deal_id=d.deal_id and q.status in ('sent','viewed')
      join quote_versions v on v.id=q.issued_version_id and v.quote_id=q.id and v.reason='issued'
        and v.id=$3 and v.created_by=d.owner_id
@@ -99,15 +105,15 @@ async function renewalContext(
      join accounts raccount on raccount.id=d.account_id and raccount.account_owner=d.owner_id
      left join lateral(
        select o.id,o.kind from guided_quotation_sends s
-       join guided_quotation_outcomes o on o.send_id=s.id and o.quote_id=d.quote_id
+       join guided_quotation_outcomes o on o.send_id=s.id and o.quote_id=q.id
          and o.brief_id=d.brief_id and o.version_id=v.id and o.owner_id=d.owner_id
          and o.superseded_at is null
-       where s.version_id=v.id and s.quote_id=d.quote_id and s.brief_id=d.brief_id
+       where s.version_id=v.id and s.quote_id=q.id and s.brief_id=d.brief_id
          and s.owner_id=d.owner_id and s.superseded_at is null
        order by o.created_at desc,o.id desc limit 1
      ) outcome on true
-     where d.owner_id=$1 and d.quote_id=$2 and exists(select 1 ${issuedEvidence})
-     ${lock ? "for update of d,rd,q" : ""}`,
+     where d.owner_id=$1 and q.id=$2 and exists(select 1 ${issuedEvidence})
+     ${lock ? "for update of d,rd,q,b for share of eng,raccount,rclient" : ""}`,
     [owner, quoteId, issuedVersionId],
     db,
   );
@@ -134,11 +140,7 @@ export async function renewalAcceptanceReview(
       existingReceipt: existing.receipt_id,
       jobNumber: existing.number,
     };
-  const saved = await queryOne<{ owner_id: string }>(
-    "select owner_id from sales_renewal_drafts where quote_id=$1",
-    [quoteId],
-    db,
-  );
+  const saved = await queryOne<{ owner_id: string }>(renewalOwnerSql, [quoteId], db);
   if (!saved) return null;
   const row = await renewalContext(db, saved.owner_id, quoteId, issuedVersionId, false);
   if (!row) return null;
@@ -155,11 +157,11 @@ export async function renewalAcceptanceReview(
       quoteId,
     };
   if (!row.deal_ok) return { status: "stale", quoteId };
-  const lines = (Array.isArray(row.proposal.lines) ? row.proposal.lines : []).map((line) => ({
-    service: String(line.service ?? ""),
-    description: String(line.description ?? ""),
-    quantity: Number(line.quantity ?? 0),
-    unitPrice: Number(line.net ?? line.gross ?? 0),
+  const lines = row.lines.map((line) => ({
+    service: line.service,
+    description: line.description,
+    quantity: Number(line.qty),
+    unitPrice: Number(line.unit_price),
   }));
   return {
     status: "ready",
@@ -216,15 +218,11 @@ export async function acceptVerifiedRenewal(
   const evidence = renewalEvidenceInput.parse(input.evidence);
   return transaction(async (db) => {
     const before = await queryOne<{ owner_id: string }>(
-      "select owner_id from sales_renewal_drafts where quote_id=$1",
+      renewalOwnerSql + " for update of d",
       [input.quoteId],
       db,
     );
     if (!before) return denied();
-    // Serialize verification of one renewal without exposing its Sales identity.
-    await db.query("select id from sales_renewal_drafts where quote_id=$1 for update", [
-      input.quoteId,
-    ]);
     const existing = await queryOne<{
       receipt_id: string;
       quote_id: string;

@@ -237,7 +237,24 @@ beforeEach(() => {
   });
   mocks.preview.mockImplementation(async (_owner: string, _id: string, draft: unknown) => ({
     ...state,
-    preview: { draft, delta, changed: true, pricing: [] },
+    preview: {
+      draft,
+      delta,
+      changed: true,
+      pricing: [
+        {
+          service: "Support",
+          quantity: 3,
+          standard: 100.05,
+          gross: 100.05,
+          discount: 10,
+          net: 90.05,
+          total: 270.15,
+          exception: true,
+          reason: "Retention <private>",
+        },
+      ],
+    },
   }));
 });
 afterEach(() => vi.resetAllMocks());
@@ -271,6 +288,9 @@ it("reviews a signed proposal without saving, then saves the confirmed values on
   expect(previewHtml).toContain("HKD 2,500.00");
   expect(previewHtml).toContain("Proposed replacement");
   expect(previewHtml).toContain("Save replacement draft");
+  expect(previewHtml).toContain("HKD 90.05");
+  expect(previewHtml).toContain("HKD 270.15");
+  expect(previewHtml).toContain("Retention &lt;private&gt;");
   expect(mocks.preview).toHaveBeenCalledWith(
     "owner",
     id,
@@ -279,6 +299,14 @@ it("reviews a signed proposal without saving, then saves the confirmed values on
   expect(mocks.save).not.toHaveBeenCalled();
   const saveProof = hidden(previewHtml);
   expect(saveProof.csrf).not.toBe(base.csrf);
+  const changedReason = await post({
+    ...saveProof,
+    ...fields(),
+    action: "save",
+    d_0_reason: "Changed after review",
+  });
+  expect(changedReason.status).toBe(403);
+  expect(mocks.save).not.toHaveBeenCalled();
   const saved = await post({ ...saveProof, ...fields(), action: "save" });
   expect(saved.status).toBe(303);
   expect(saved.headers.get("location")).toBe(url);

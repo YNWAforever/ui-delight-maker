@@ -26,6 +26,9 @@ import { QuoteCreateSchema } from "@/lib/operations/input-schemas";
 import type { Quote, JobSheet, JobSheetPortion } from "@/lib/types";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import { getJobSheet } from "@/server/repositories/job-sheets";
+import { isDeepStrictEqual } from "node:util";
+import { storedScope } from "@/lib/guided-quotation-revision";
+import { checkRenewalEdit } from "./renewal-pricing.server";
 import { issueStageSql } from "./guided-issuance-status.server";
 export async function salesCatalog(ctx: RequestAuthorization, db?: Queryable) {
   requirePilot();
@@ -47,6 +50,7 @@ export async function saveSalesQuote(
   ctx: RequestAuthorization,
   raw: SalesDraft,
   connection?: Queryable,
+  reviewedRevision?: { scope: Scope; offer: ReturnType<typeof calculateSalesOffer> },
 ) {
   const input = draftInput.parse(raw);
   const actor = ctx.actor.profileId;
@@ -111,8 +115,27 @@ export async function saveSalesQuote(
     if ((scope as Scope & { customer_name: string }).customer_name !== subject.name)
       pilotError("Customer name changed. Save a new brief before pricing.");
     if (missingScope(scope).length) pilotError("Complete the brief first");
+    if (previous && subject.clientId) {
+      const rateIds = input.prices.flatMap((price) => (price.rateId ? [price.rateId] : []));
+      await db.query(
+        "select id from pricing_templates where id=any($1::uuid[]) order by id for share",
+        [rateIds],
+      );
+    }
     const { rates } = await salesCatalog(ctx, db);
     const offer = calculateSalesOffer(scope, input.prices, rates);
+    const renewal =
+      previous && subject.clientId
+        ? await checkRenewalEdit(db, input.briefId, actor, previous.id, offer)
+        : null;
+    if (renewal && family.issued_quote_id && !reviewedRevision)
+      pilotError("Use the signed revision review to replace an issued renewal.");
+    if (
+      reviewedRevision &&
+      (!isDeepStrictEqual(storedScope(scope), reviewedRevision.scope) ||
+        !isDeepStrictEqual(offer, reviewedRevision.offer))
+    )
+      pilotError("The brief or pricing changed. Review the replacement again.");
     if (offer.aboveBudget && !input.overBudget)
       pilotError("Acknowledge the budget overrun before saving");
     const template = await getBusinessUnitQuoteTemplate(input.templateId, db);
@@ -150,6 +173,7 @@ export async function saveSalesQuote(
       quote = await updateQuote(
         previous.id,
         {
+          ...(renewal ? { account_id: renewal.account_id, deal_id: renewal.deal_id } : {}),
           quote_template_id: template.id,
           business_unit: template.business_unit,
           currency: fields.currency,
@@ -164,7 +188,14 @@ export async function saveSalesQuote(
         db,
       );
     } else {
-      quote = await createQuote({ ...fields, created_by: actor }, db);
+      quote = await createQuote(
+        {
+          ...fields,
+          created_by: actor,
+          ...(renewal ? { account_id: renewal.account_id, deal_id: renewal.deal_id } : {}),
+        },
+        db,
+      );
       if (previous) {
         await updateQuote(quote.id, { parent_quote_id: previous.id }, db);
         await updateQuoteLifecycle(quote.id, { status: "revised" }, db);
@@ -197,6 +228,15 @@ export async function saveSalesQuote(
         offer.aboveBudget,
       ],
     );
+    if (renewal && edit && previous && !family.issued_quote_id && !previous.parent_quote_id) {
+      const updated = await queryOne<{ id: string }>(
+        `update deals set value=$1,updated_at=clock_timestamp() where id=$2 and quote_id=$3
+         and owner=$4 and status='open' and stage='proposal' and value=$5 and currency=$6 returning id`,
+        [offer.total, renewal.deal_id, previous.id, actor, previous.total_value, scope.currency],
+        db,
+      );
+      if (!updated) pilotError("The renewal opportunity changed. Review it before editing.");
+    }
     const digest = await salesDigest(db, quote.id);
     await db.query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
       quote.id,

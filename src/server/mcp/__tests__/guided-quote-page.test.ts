@@ -241,3 +241,53 @@ it("refuses Sales, wrong identities, revoked sessions, stale forms and a disable
   vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "false");
   expect((await guidedQuotePage(new Request(route))).status).toBe(403);
 });
+
+it("compares fixed prices and discounts for the assigned manager alone", async () => {
+  const standard = {
+    ...pending.pricing[0],
+    standard: 28000,
+    gross: 28000,
+    net: 28000,
+    total: 28000,
+    exception: false,
+    reason: "",
+  };
+  const pricing = [
+    standard,
+    {
+      ...standard,
+      gross: 24000,
+      net: 24000,
+      total: 24000,
+      exception: true,
+      reason: "Budget <review>",
+    },
+    {
+      ...standard,
+      discount: 10,
+      net: 25200,
+      total: 25200,
+      exception: true,
+      reason: "Retention & support",
+    },
+  ];
+  f.view.mockResolvedValue({ ...pending, pricing, total: 77200 });
+  const html = await (await guidedQuotePage(new Request(route))).text();
+  expect(html).toContain("Proposed fees");
+  expect(html).toContain("Standard rate 28,000.00");
+  expect(html).toContain("24,000.00 · proposed fixed unit price");
+  expect(html).toContain("10% discount");
+  expect(html).toContain("Net unit 25,200.00");
+  expect(html).toContain("HKD 77,200.00");
+  expect(html.match(/Manager review required/g)).toHaveLength(2);
+  expect(html).toContain("Shared pricing reason: Budget &lt;review&gt;");
+  expect(html).toContain("Retention &amp; support");
+  f.view.mockResolvedValueOnce({
+    ...pending,
+    pricing,
+    reviewer: { ...pending.reviewer, id: "other" },
+  });
+  const denied = await guidedQuotePage(new Request(route));
+  expect(denied.status).toBe(403);
+  expect(await denied.text()).not.toContain("Retention");
+});
