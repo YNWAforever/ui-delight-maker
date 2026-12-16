@@ -166,6 +166,19 @@ export async function registerIssue(db: Queryable, q: GuidedQuote) {
   );
   if (receipt.rows.length !== 1) pilotError("A matching independent review is required");
   // Keep the live opportunity on the prior issue until this transaction commits.
+  if (q.client_id) {
+    const ownership = await queryOne<{ active: boolean }>(
+      `select (e.owner=d.owner_id and e.client_id=d.client_id and d.owner_id=$2 and d.client_id=$3
+        and a.account_owner=d.owner_id and c.account_owner=d.owner_id and c.account_id=d.account_id) active
+       from sales_renewal_drafts d join engagements e on e.id=d.engagement_id
+       join accounts a on a.id=d.account_id join clients c on c.id=d.client_id
+       where d.brief_id=$1 for share of e,a,c`,
+      [q.sales_brief_id, q.created_by, q.client_id],
+      db,
+    );
+    if (ownership && !ownership.active)
+      pilotError("The renewal owner changed. Review the engagement before issuance.");
+  }
   if (q.client_id && q.parent_quote_id) {
     const renewal = await queryOne<{ deal_id: string; quote_id: string }>(
       "select deal_id,quote_id from sales_renewal_drafts where brief_id=$1",

@@ -280,6 +280,7 @@ function workspace(
   options: {
     draft?: RevisionDraft;
     delta?: unknown;
+    pricing?: Awaited<ReturnType<typeof previewGuidedRevision>>["preview"]["pricing"];
     preview?: boolean;
     reviewId?: string;
     expires?: number;
@@ -346,9 +347,23 @@ function workspace(
   const note = state.originalOutcome
     ? `<p><strong>Latest client response:</strong> ${esc(state.originalOutcome.kind.replaceAll("_", " "))} · receipt ${esc(state.originalOutcome.receiptId)}${state.originalOutcome.summary ? ` · ${esc(state.originalOutcome.summary)}` : ""}</p>`
     : "";
+  const comparison = (options.pricing ?? [])
+    .map((line) => {
+      const fee = (n: number) => esc(money(n, original.currency));
+      const standard =
+        line.standard == null ? "Unlisted" : "Current standard " + fee(line.standard);
+      const proposal =
+        line.discount > 0
+          ? `Proposed discount ${line.discount}%`
+          : `Proposed unit ${fee(line.gross)}`;
+      return `<section class="message"><strong>${esc(line.service)}</strong>
+    <div>${standard} · ${proposal}</div><div>Net unit ${fee(line.net)} · ${line.quantity} units · Total ${fee(line.total)}</div>
+    ${line.exception ? `<p>Pricing reason: ${esc(line.reason)}</p>` : ""}</section>`;
+    })
+    .join("");
   const preview =
     options.preview && options.delta
-      ? `<h2>Proposed changes</h2>${deltaView(original.currency, options.delta)}<p>Estimated server calculation. Save records this replacement draft only.</p>`
+      ? `<h2>Proposed changes</h2>${deltaView(original.currency, options.delta)}${comparison}<p>Estimated server calculation. Save records this replacement draft only.</p>`
       : "";
   const form = renderForm(
     state,
@@ -432,6 +447,7 @@ export async function guidedRevisionPage(request: Request) {
     return workspace(state, catalog, route, {
       draft: preview.preview.draft,
       delta: preview.preview.delta,
+      pricing: preview.preview.pricing,
       preview: true,
       reviewId,
       expires,

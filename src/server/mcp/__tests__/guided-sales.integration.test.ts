@@ -7604,6 +7604,19 @@ describe.runIf(hasDatabase)("guided sales", () => {
         );
         const ready = await guidedQuotationIssue(ownerId, id);
         if (ready.status !== "ready") throw Error("Missing issue review");
+        if (id === originalId) {
+          await db().query("update engagements set owner=$2 where id=$1", [
+            input.engagement_id,
+            otherId,
+          ]);
+          await expect
+            .soft(guidedQuotationIssue(ownerId, id, { digest: ready.digest, expires }))
+            .rejects.toThrow();
+          await db().query("update engagements set owner=$2 where id=$1", [
+            input.engagement_id,
+            ownerId,
+          ]);
+        }
         const issued = await guidedQuotationIssue(ownerId, id, { digest: ready.digest, expires });
         if (issued.status !== "issued") throw Error("Missing issued renewal");
         const download = await guidedQuotationIssue(ownerId, id, undefined, true);
@@ -7613,6 +7626,16 @@ describe.runIf(hasDatabase)("guided sales", () => {
         const copy = quotationCopy(issued, new Date());
         const formatted = total.toLocaleString("en-US", { minimumFractionDigits: 2 });
         expect(copy.email).toContain(formatted);
+        const followUp = followUpCopy(issued);
+        for (const text of [
+          copy.email,
+          copy.whatsapp,
+          followUp.follow_up_email,
+          followUp.follow_up_whatsapp,
+        ]) {
+          expect.soft(text).toContain("HKD 90.05");
+          expect.soft(text).toContain("HKD 270.15");
+        }
         const internal =
           /INTERNAL-RENEWAL|Manager review required|28,000|28000|10%|Internal manager decision|pricing exception/i;
         expect(
@@ -7688,6 +7711,11 @@ describe.runIf(hasDatabase)("guided sales", () => {
       };
       await expect(saveSalesQuote(owner, initialEdit)).rejects.toThrow(/disabled/);
       const first = await issueAndRecord(originalId, 24000, fixedReason, "changes_requested");
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "true");
+      await expect(
+        saveSalesQuote(owner, { ...initialEdit, receiptId: randomUUID() }),
+      ).rejects.toThrow(/signed revision/i);
+      vi.stubEnv("CLIENTOPS_RENEWAL_EXCEPTIONS", "false");
       const rev = await import("@/server/commands/guided-quotation-revision.server");
       const state = await rev.revisionState(ownerId, originalId);
       if (!state.seed) throw Error("Missing replacement form");
@@ -7720,14 +7748,70 @@ describe.runIf(hasDatabase)("guided sales", () => {
           }),
         ).rejects.toThrow();
       }
+      const standardReset = await rev.previewGuidedRevision(ownerId, originalId, {
+        ...replacement,
+        prices: [{ ...replacement.prices[0], unitPrice: 28000 }, ...replacement.prices.slice(1)],
+      });
+      expect.soft(standardReset.preview.pricing[0]).toMatchObject({ exception: false, reason: "" });
       const reviewed = await rev.previewGuidedRevision(ownerId, originalId, replacement);
       await db().query("update pricing_templates set unit_price=29000 where id=$1", [rateId]);
       await expect(
         rev.saveGuidedRevision(ownerId, originalId, reviewed.preview.draft, review),
       ).rejects.toThrow(/standard rate changed/);
       await db().query("update pricing_templates set unit_price=28000 where id=$1", [rateId]);
-      const revised = await rev.saveGuidedRevision(ownerId, originalId, replacement, review);
+      const independentlyEdited = structuredClone(state.seed.scope);
+      independentlyEdited.deliverables[0].quantity = 2;
+      await saveBrief(owner, {
+        briefId: initialEdit.briefId,
+        version: 1,
+        scope: independentlyEdited,
+        receiptId: randomUUID(),
+      });
+      const refreshed = await rev.revisionState(ownerId, originalId);
+      await expect
+        .soft(rev.previewGuidedRevision(ownerId, originalId, replacement))
+        .rejects.toThrow(/brief changed/i);
+      await saveBrief(owner, {
+        briefId: initialEdit.briefId,
+        version: refreshed.currentBriefVersion,
+        scope: state.seed.scope,
+        receiptId: randomUUID(),
+      });
+      const fresh = await rev.revisionState(ownerId, originalId);
+      const revised = await rev.saveGuidedRevision(
+        ownerId,
+        originalId,
+        {
+          ...replacement,
+          scope: { ...replacement.scope, title: "Revised CRM renewal" },
+          validUntil: "2027-01-20",
+        },
+        { ...review, expectedState: fresh.binding },
+      );
       expect(revised.total).toBe(23300.65);
+      expect.soft((await renewal.listRenewalDrafts(ownerId)).items[0]).toMatchObject({
+        title: "Revised CRM renewal",
+        valid_until: "2027-01-20",
+        quotation: { quote_id: revised.quoteId },
+        progress: { stage: "draft" },
+        current_issued_quote_id: originalId,
+      });
+      // A pre-6A replacement lacks direct links. Only the verified brief and parent may restore them.
+      await db().query("update quotes set account_id=null,deal_id=null where id=$1", [
+        revised.quoteId,
+      ]);
+      await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
+        revised.quoteId,
+        await salesDigest(db(), revised.quoteId),
+      ]);
+      const legacy = await rev.revisionState(ownerId, originalId);
+      if (!legacy.seed) throw Error("Missing prior replacement");
+      await expect(
+        rev.saveGuidedRevision(ownerId, originalId, legacy.seed, {
+          expectedState: legacy.binding,
+          idempotencyKey: randomUUID(),
+        }),
+      ).resolves.toMatchObject({ quoteId: revised.quoteId });
       expect(await guidedQuotationIssue(ownerId, originalId)).toMatchObject({
         current: true,
         versionId: first.versionId,
@@ -7757,6 +7841,26 @@ describe.runIf(hasDatabase)("guided sales", () => {
           acceptanceEvidence: { reference: "Bypass" },
         }),
       ).rejects.toThrow(/Accounting verification/);
+      await db().query("update engagements set owner=$2 where id=$1", [
+        input.engagement_id,
+        otherId,
+      ]);
+      expect
+        .soft(await getRenewalAcceptanceReview(accounting, revised.quoteId, second.versionId))
+        .not.toMatchObject({ status: "ready" });
+      await expect
+        .soft(
+          acceptVerifiedRenewal(accounting, {
+            quoteId: revised.quoteId,
+            issuedVersionId: second.versionId,
+            evidence: { kind: "signed_document", reference: "Reassigned engagement" },
+          }),
+        )
+        .rejects.toThrow();
+      await db().query("update engagements set owner=$2 where id=$1", [
+        input.engagement_id,
+        ownerId,
+      ]);
       const accepted = await acceptVerifiedRenewal(accounting, {
         quoteId: revised.quoteId,
         issuedVersionId: second.versionId,
@@ -7780,6 +7884,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ]);
       expect((await renewal.listRenewalDrafts(ownerId)).items[0]).toMatchObject({
         receipt: saved.receipt,
+        title: "Revised CRM renewal",
+        valid_until: "2027-01-20",
         progress: { stage: "acceptance_verified" },
         quotation: { quote_id: revised.quoteId, total: 23300.65 },
       });

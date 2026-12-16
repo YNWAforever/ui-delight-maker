@@ -41,7 +41,13 @@ export async function checkRenewalEdit(
     `select d.account_id,d.deal_id,d.owner_id,r.pricing,
       (e.owner=d.owner_id and e.client_id=d.client_id and a.account_owner=d.owner_id
        and c.account_owner=d.owner_id and c.account_id=d.account_id and q.client_id=d.client_id
-       and q.account_id=d.account_id and q.deal_id=d.deal_id and q.created_by=d.owner_id
+       and q.created_by=d.owner_id and (
+         (q.account_id=d.account_id and q.deal_id=d.deal_id) or
+         (q.account_id is null and q.deal_id is null and q.status in ('draft','revised','rejected')
+           and exists(select 1 from quotes parent where parent.id=q.parent_quote_id
+             and parent.sales_brief_id=d.brief_id and parent.created_by=d.owner_id and parent.client_id=d.client_id)
+           and exists(select 1 from quotes root where root.id=d.quote_id and root.sales_brief_id=d.brief_id
+             and root.account_id=d.account_id and root.deal_id=d.deal_id and root.created_by=d.owner_id)))
        and rd.renewal_engagement_id=d.engagement_id and rd.stage='proposal' and rd.status='open'
        and rd.owner=d.owner_id and rd.account_id=d.account_id) active
      from sales_renewal_drafts d join engagements e on e.id=d.engagement_id
@@ -60,7 +66,10 @@ export async function checkRenewalEdit(
     if (!line.rateId || line.standard == null || seen.has(line.rateId))
       pilotError("Select a distinct current catalogue rate for every renewal line.");
     seen.add(line.rateId);
-    if (!line.exception) continue;
+    if (!line.exception) {
+      line.reason = "";
+      continue;
+    }
     if (
       !renewalExceptionsEnabled() &&
       !renewal.pricing.some((saved) => isDeepStrictEqual(saved, line))

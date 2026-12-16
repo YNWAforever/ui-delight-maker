@@ -26,6 +26,8 @@ import { QuoteCreateSchema } from "@/lib/operations/input-schemas";
 import type { Quote, JobSheet, JobSheetPortion } from "@/lib/types";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import { getJobSheet } from "@/server/repositories/job-sheets";
+import { isDeepStrictEqual } from "node:util";
+import { storedScope } from "@/lib/guided-quotation-revision";
 import { checkRenewalEdit } from "./renewal-pricing.server";
 import { issueStageSql } from "./guided-issuance-status.server";
 export async function salesCatalog(ctx: RequestAuthorization, db?: Queryable) {
@@ -48,6 +50,7 @@ export async function saveSalesQuote(
   ctx: RequestAuthorization,
   raw: SalesDraft,
   connection?: Queryable,
+  reviewedRevision?: { scope: Scope; offer: ReturnType<typeof calculateSalesOffer> },
 ) {
   const input = draftInput.parse(raw);
   const actor = ctx.actor.profileId;
@@ -125,6 +128,14 @@ export async function saveSalesQuote(
       previous && subject.clientId
         ? await checkRenewalEdit(db, input.briefId, actor, previous.id, offer)
         : null;
+    if (renewal && family.issued_quote_id && !reviewedRevision)
+      pilotError("Use the signed revision review to replace an issued renewal.");
+    if (
+      reviewedRevision &&
+      (!isDeepStrictEqual(storedScope(scope), reviewedRevision.scope) ||
+        !isDeepStrictEqual(offer, reviewedRevision.offer))
+    )
+      pilotError("The brief or pricing changed. Review the replacement again.");
     if (offer.aboveBudget && !input.overBudget)
       pilotError("Acknowledge the budget overrun before saving");
     const template = await getBusinessUnitQuoteTemplate(input.templateId, db);
@@ -162,6 +173,7 @@ export async function saveSalesQuote(
       quote = await updateQuote(
         previous.id,
         {
+          ...(renewal ? { account_id: renewal.account_id, deal_id: renewal.deal_id } : {}),
           quote_template_id: template.id,
           business_unit: template.business_unit,
           currency: fields.currency,

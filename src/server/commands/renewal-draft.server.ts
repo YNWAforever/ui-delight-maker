@@ -788,13 +788,16 @@ type SavedRenewalRow = {
   deal_expected_close_date: string | null;
   review_digest: string;
   current_pricing: Proposal["lines"];
+  current_title: string;
+  current_issued_quote_id: string | null;
+  current_unit: string;
 };
 
 const savedSelect = (
   current: boolean,
 ) => `select d.id,d.owner_id,d.review_id,d.receipt_id,d.engagement_id,d.client_id,d.account_id,d.baseline_quote_id,
  d.source_job_id,d.brief_id,q.id quote_id,d.deal_id,d.proposal,d.created_at::text,
- sqr.pricing current_pricing,
+ sqr.pricing current_pricing,q.cover_text current_title,b.issued_quote_id current_issued_quote_id,q.business_unit current_unit,
  encode(sha256(convert_to(d.proposal::text,'UTF8')),'hex') proposal_digest,
  cl.company_name,p.name product_name,q.number quote_number,q.status quote_status,q.total_value::text quote_total,
  q.currency quote_currency,q.valid_until::text quote_valid_until,deal.name deal_name,deal.stage deal_stage,
@@ -808,7 +811,13 @@ const savedSelect = (
  join engagements e on e.id=d.engagement_id and e.client_id=d.client_id and e.owner=d.owner_id
  join products p on p.id=e.product_id
  join sales_briefs b on b.id=d.brief_id and b.client_id=d.client_id and b.created_by=d.owner_id
- join quotes q on q.id=${current ? "coalesce(b.issued_quote_id,d.quote_id)" : "d.quote_id"} and q.sales_brief_id=d.brief_id and q.created_by=d.owner_id
+ join quotes q on q.id=${
+   current
+     ? `coalesce(b.accepted_quote_id,(
+     select latest.id from quotes latest where latest.sales_brief_id=d.brief_id
+     order by latest.created_at desc,latest.id desc limit 1))`
+     : "d.quote_id"
+ } and q.sales_brief_id=d.brief_id and q.created_by=d.owner_id
    and q.client_id=d.client_id and q.account_id=d.account_id and q.deal_id=d.deal_id
  join sales_quote_reviews sqr on sqr.quote_id=q.id and sqr.brief_id=b.id
  join deals deal on deal.id=d.deal_id and deal.quote_id=coalesce(b.issued_quote_id,d.quote_id) and deal.owner=d.owner_id and deal.account_id=d.account_id
@@ -844,6 +853,9 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow, curr
     ? {
         ...row.proposal,
         lines: row.current_pricing,
+        title: row.current_title,
+        business_unit: row.current_unit,
+        valid_until: row.quote_valid_until ?? row.proposal.valid_until,
         total: Number(row.quote_total),
         ...plannedBudgetVariance(Number(row.quote_total), row.proposal.planned_budget),
       }
@@ -851,6 +863,7 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow, curr
   const exceptions = pricingExceptions(proposal.lines, proposal.currency);
   return {
     renewal_draft_id: row.id,
+    current_issued_quote_id: row.current_issued_quote_id,
     engagement_id: row.engagement_id,
     client_id: row.client_id,
     account_id: row.account_id,

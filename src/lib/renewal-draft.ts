@@ -28,7 +28,19 @@ const pricingReason = z
   .refine((value) => !/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(value), {
     message: "Keep the pricing reason on one line without control characters",
   })
-  .pipe(z.string().trim().min(3).max(500));
+  .pipe(z.string().trim().min(3).max(500))
+  .refine(
+    (value) =>
+      [
+        ...value
+          .normalize("NFC")
+          .replace(/[\p{Default_Ignorable_Code_Point}\p{M}]/gu, "")
+          .trim(),
+      ].length >= 3,
+    {
+      message: "Provide at least three visible characters for the manager",
+    },
+  );
 const proposedUnitPrice = money.gt(0);
 const proposedDiscount = z.number().finite().gt(0).lt(100).multipleOf(0.01);
 

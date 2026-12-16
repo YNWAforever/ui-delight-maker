@@ -93,6 +93,7 @@ async function renewalContext(
          and rd.value=q.total_value and rd.currency=q.currency) deal_ok,
        outcome.id outcome_id,outcome.kind outcome_kind
      from sales_renewal_drafts d
+     join engagements eng on eng.id=d.engagement_id and eng.client_id=d.client_id and eng.owner=d.owner_id
      join sales_briefs b on b.id=d.brief_id and b.client_id=d.client_id and b.created_by=d.owner_id
      join quotes q on q.id=b.issued_quote_id and q.sales_brief_id=b.id and q.created_by=d.owner_id and q.client_id=d.client_id
        and q.account_id=d.account_id and q.deal_id=d.deal_id and q.status in ('sent','viewed')
@@ -112,7 +113,7 @@ async function renewalContext(
        order by o.created_at desc,o.id desc limit 1
      ) outcome on true
      where d.owner_id=$1 and q.id=$2 and exists(select 1 ${issuedEvidence})
-     ${lock ? "for update of d,rd,q" : ""}`,
+     ${lock ? "for update of d,rd,q,b for share of eng,raccount,rclient" : ""}`,
     [owner, quoteId, issuedVersionId],
     db,
   );
