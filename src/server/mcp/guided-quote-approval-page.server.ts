@@ -1,0 +1,207 @@
+import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { receiptRedirect } from "./sales-review-request.server";
+import { guidedQuoteApprovalRequest } from "./guided-quote-approval-request.server";
+import {
+  confirmGuidedApprovalReview,
+  readGuidedApprovalReview,
+  type GuidedApprovalReviewResult,
+  type GuidedApprovalReviewView,
+  type GuidedApprovalSummary,
+} from "@/server/commands/guided-quote-approval.server";
+
+const page = (status: number, title: string, body: string) =>
+  reviewPage(status, title, body, "Guided approval request");
+
+const denied = () =>
+  page(
+    403,
+    "Guided approval request unavailable",
+    "<p>Use the signed-in UAT Sales browser that owns this approval request. Ask Sasha to prepare a fresh review if this link no longer works.</p>",
+  );
+
+const money = (value: number) =>
+  value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const amount = (currency: string, value: number) => `${esc(currency)} ${money(value)}`;
+
+const dateTime = (value: string) => {
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) return value;
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Singapore",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(parsed);
+};
+
+const details = (rows: Array<[string, string]>) =>
+  "<dl>" +
+  rows.map(([key, value]) => "<dt>" + esc(key) + "</dt><dd>" + esc(value) + "</dd>").join("") +
+  "</dl>";
+
+function pricingLine(line: GuidedApprovalSummary["pricing"][number], currency: string) {
+  const priceKind =
+    line.discount > 0
+      ? `${line.discount}% discount`
+      : line.exception
+        ? "proposed fixed unit price"
+        : "standard price";
+  const standard =
+    line.standard === null
+      ? "Unlisted price"
+      : `Standard rate ${amount(currency, line.standard)}`;
+  return `<section class="message"><strong>${esc(line.service)}</strong>
+<p>${esc(line.description)}</p>
+<div>${line.quantity} × ${amount(currency, line.gross)} · ${esc(priceKind)}</div>
+<div>Net unit ${amount(currency, line.net)} · Line total <strong>${amount(currency, line.total)}</strong></div>
+<p>${esc(standard)}${line.exception ? " · Manager approval required" : ""}</p>
+${line.reason ? `<p>Internal pricing reason: ${esc(line.reason)}</p>` : ""}</section>`;
+}
+
+function summaryHtml(view: GuidedApprovalReviewView) {
+  const s = view.summary;
+  const budget = s.budget === null ? "Not specified" : amount(s.currency, s.budget);
+  const variance =
+    s.budgetVariance === null
+      ? "Not specified"
+      : s.budgetVariance < 0
+        ? `Over by ${amount(s.currency, Math.abs(s.budgetVariance))}`
+        : `Remaining ${amount(s.currency, s.budgetVariance)}`;
+  return `<h2>${esc(s.company)}</h2>
+<p><strong>${esc(s.quoteNumber)}</strong> · brief v${s.briefVersion} · ${esc(s.businessUnit)}</p>
+<p>${esc(s.briefTitle)}</p>
+<p><strong>Internal UAT approval request.</strong> Submitting sends this exact quotation to the assigned manager for approval. Submission does not issue or send the quotation.</p>
+${details([
+  ["Quote reference", `${s.quoteNumber} · ${s.quoteId}`],
+  ["Brief version", String(s.briefVersion)],
+  ["Assigned reviewer", `${s.reviewer.name} · ${s.reviewer.id}`],
+  ["Quotation valid until", s.validUntil ?? "See quotation"],
+  ["Review expires", `${dateTime(view.expiresAt)} Singapore time (${view.expiresAt})`],
+])}
+<h2>Scope</h2>
+${details([
+  ["Objective", s.scope.objective],
+  ["Audience", s.scope.audience],
+  ["Timeline", s.scope.timeline],
+  ["KPI", s.scope.kpi],
+  ["Dependencies", s.scope.dependencies || "None specified"],
+  ["Exclusions", s.scope.exclusions || "None specified"],
+])}
+<h2>Proposed fees · ${esc(s.currency)}</h2>
+${s.pricing.map((line) => pricingLine(line, s.currency)).join("")}
+<h2>Total · ${amount(s.currency, s.total)}</h2>
+${details([
+  ["Proposed total", amount(s.currency, s.total)],
+  ["Planning budget", budget],
+  ["Budget variance", variance],
+])}`;
+}
+
+function approvalState(current: GuidedApprovalReviewView["current"]) {
+  if (current.approvalStatus === "approved") return "Approved";
+  if (current.approvalStatus === "rejected") return "Changes requested";
+  if (current.approvalStatus === "pending") return "Pending manager approval";
+  return "Not yet requested";
+}
+
+function receiptHtml(view: GuidedApprovalReviewView) {
+  const r = view.receipt!;
+  return `<h2>Sent for the assigned manager's approval</h2>
+<p><strong>This immutable receipt records the exact quotation submitted for manager approval.</strong> Later decisions or quotation changes do not alter it. Submission does not issue or send the quotation.</p>
+${details([
+  ["Submission receipt", r.receiptId],
+  ["Approval request", r.approvalId],
+  ["Review", r.reviewId],
+  ["Submitted by", r.ownerId],
+  ["Company", view.summary.company],
+  ["Quote reference", `${r.quoteNumber} · ${r.quoteId}`],
+  ["Reviewer", `${r.reviewerName} · ${r.reviewerId}`],
+  ["Submitted", `${dateTime(r.confirmedAt)} Singapore time (${r.confirmedAt})`],
+  ["Submitted total", amount(r.currency, r.total)],
+  ["Brief version", String(r.briefVersion)],
+  ["Snapshot digest", r.digest],
+  ["Quotation state", view.current.quoteStatus],
+  ["Manager approval", approvalState(view.current)],
+])}`;
+}
+
+function historyPage(view: GuidedApprovalReviewView) {
+  if (view.state === "expired")
+    return page(
+      410,
+      "Approval request expired",
+      "<p>This approval request expired before submission. Nothing was submitted, and no approval was created. Ask Sasha to prepare a fresh review.</p>",
+    );
+  if (view.state === "cancelled")
+    return page(
+      410,
+      "Approval request cancelled",
+      "<p>This approval request was cancelled. Nothing was submitted, and no approval was created. Ask Sasha to prepare a fresh review.</p>",
+    );
+  return page(
+    410,
+    "Approval request superseded",
+    "<p>This approval request was superseded by a newer review. Nothing was submitted, and no approval was created. Use the newer review if it is still valid.</p>",
+  );
+}
+
+function blockedPage(result: Extract<GuidedApprovalReviewResult, { state: "blocked" }>) {
+  if (result.reason === "flag_disabled") return denied();
+  if (result.reason === "review_expired" || result.reason === "review_unavailable")
+    return page(
+      410,
+      "Approval request no longer available",
+      "<p>This approval request expired, was cancelled, or was superseded. Nothing was submitted. Ask Sasha to prepare a fresh review if needed.</p>",
+    );
+  const message =
+    result.reason === "quote_changed"
+      ? "The quotation, pricing, brief or ownership changed after this review was prepared. Nothing was submitted. Ask Sasha to prepare a fresh review."
+      : result.reason === "reviewer_unavailable"
+        ? "The assigned reviewer is no longer available. Nothing was submitted. Ask Sasha to prepare a fresh review."
+        : result.reason === "existing_approval"
+          ? "An approval request already exists for this quotation. Nothing was submitted by this review. Check the existing approval or ask Sasha for guidance."
+          : "This approval request conflicts with the current quotation or approval state. Nothing was submitted. Ask Sasha to prepare a fresh review.";
+  return page(409, "Approval request out of date", `<p>${esc(message)}</p>`);
+}
+
+export async function guidedQuoteApprovalPage(request: Request) {
+  try {
+    const { id, actor, enabled, form, proof, verify } = await guidedQuoteApprovalRequest(request);
+    const view = await readGuidedApprovalReview(actor, id);
+    if (!view || view.reviewId !== id || (view.state === "confirmed" && !view.receipt))
+      return denied();
+
+    if (request.method === "POST") {
+      if (!enabled || !form) return denied();
+      const csrf = proof(view.digest, view.reviewerId);
+      verify(csrf);
+      const result = await confirmGuidedApprovalReview(actor, id);
+      if (result.state === "blocked") return blockedPage(result);
+      if (result.review.state === "confirmed" && result.review.receipt)
+        return receiptRedirect(request);
+      if (result.review.state === "expired" || result.review.state === "cancelled")
+        return historyPage(result.review);
+      if (result.review.state === "superseded") return historyPage(result.review);
+      return blockedPage({ state: "blocked", reason: "conflict", message: "" });
+    }
+
+    if (view.state === "confirmed")
+      return page(200, "Sent for the assigned manager's approval", receiptHtml(view));
+    if (view.state === "expired" || view.state === "cancelled" || view.state === "superseded")
+      return historyPage(view);
+    if (!enabled || view.state !== "pending") return denied();
+    const csrf = proof(view.digest, view.reviewerId);
+    return page(
+      200,
+      "Review and submit for approval",
+      `${summaryHtml(view)}
+<form method="post"><button type="submit" name="action" value="submit">Submit for approval</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
+    );
+  } catch {
+    return denied();
+  }
+}
