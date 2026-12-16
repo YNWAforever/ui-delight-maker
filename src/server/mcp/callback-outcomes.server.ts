@@ -9,6 +9,14 @@ import {
 } from "@/server/commands/callback-outcomes.server";
 import { leadReader } from "./lead-draft-access.server";
 import {
+  consultationQuotesEnabled,
+  consultationQuoteReadiness,
+  consultationQuoteInput,
+  consultationRevisionInput,
+  prepareConsultationPricing,
+  verifyConsultationPricing,
+} from "@/server/commands/consultation-quote.server";
+import {
   consultationScopesEnabled,
   consultationScopeInput,
   prepareConsultationScope,
@@ -27,7 +35,15 @@ const conversion = "prepare_consultation_conversion";
 const verifiedConversion = "get_consultation_conversion_receipt";
 const scope = "prepare_consultation_scope";
 const verifiedScope = "get_consultation_scope_receipt";
+const readiness = "get_consultation_quote_readiness";
+const reviseScope = "prepare_consultation_scope_revision";
+const prepareQuote = "prepare_consultation_quote";
+const pricingReceipt = "get_consultation_pricing_receipt";
 export const isOutcomeTool = (name: unknown) =>
+  name === readiness ||
+  name === reviseScope ||
+  name === prepareQuote ||
+  name === pricingReceipt ||
   name === list ||
   name === prepare ||
   name === conversion ||
@@ -54,6 +70,51 @@ async function result(work: () => Promise<unknown>) {
 export function registerOutcomes(server: McpServer, context: McpToolContext) {
   if (!outcomesEnabled() || !leadReader(context)) return;
   const owner = context.authorization.actor.profileId;
+  if (consultationQuotesEnabled() && conversionEnabled()) {
+    server.registerTool(
+      readiness,
+      {
+        title: "Check whether a confirmed consultation scope is ready for quoting",
+        description:
+          "Use the exact original saved scope receipt. Return the current scope version and pricing blockers. Do not invent scope details or prices.",
+        inputSchema: z.strictObject({ scope_receipt: z.uuid() }),
+        annotations: { readOnlyHint: true, openWorldHint: false },
+      },
+      ({ scope_receipt }) => result(() => consultationQuoteReadiness(owner, scope_receipt)),
+    );
+    server.registerTool(
+      reviseScope,
+      {
+        title: "Prepare a browser review of a consultation scope revision",
+        description:
+          "Use only confirmed audience, timeline, KPI, budget and billable items. Share the exact signed-in review URL. Only Sales may save it in the browser.",
+        inputSchema: consultationRevisionInput,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      },
+      (input) => result(() => prepareConsultationPricing(owner, { kind: "revision", input })),
+    );
+    server.registerTool(
+      prepareQuote,
+      {
+        title: "Prepare one unissued consultation quotation",
+        description:
+          "Use the original scope receipt and confirmed template, validity and terms. Exact catalogue rates take precedence. Only pass salesperson-authorized custom amounts and reasons. Report blockers or the returned signed-in review URL. Never save, request approval, issue, or send.",
+        inputSchema: consultationQuoteInput,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      },
+      (input) => result(() => prepareConsultationPricing(owner, { kind: "quote", input })),
+    );
+    server.registerTool(
+      pricingReceipt,
+      {
+        title: "Verify a saved scope revision or quote receipt",
+        description: "Look up the exact browser receipt and report verified status. Read-only.",
+        inputSchema: z.strictObject({ receipt: z.uuid() }),
+        annotations: { readOnlyHint: true, openWorldHint: false },
+      },
+      ({ receipt }) => result(() => verifyConsultationPricing(owner, receipt)),
+    );
+  }
   if (consultationScopesEnabled() && conversionEnabled()) {
     server.registerTool(
       scope,
