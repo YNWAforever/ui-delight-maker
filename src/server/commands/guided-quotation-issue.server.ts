@@ -53,7 +53,7 @@ async function recordedIssue(
     approval_id: string;
     reviewer: string;
     receipt_id: string | null;
-    document: OfficialDocument;
+    document: OfficialDocument | null;
     decision_receipt: string;
     pdf_receipt: string;
     created_at: string;
@@ -88,7 +88,7 @@ async function recordedIssue(
     client_id: row.client_id,
   });
   if (!subject) return denied();
-  row.current_version = row.current_version && row.document.company === subject.name;
+  row.current_version = row.current_version && row.document?.company === subject.name;
   requireResolvedCapability(auth, "quotes.view", {
     resourceType: "quote",
     resourceId: id,
@@ -104,7 +104,7 @@ async function recordedIssue(
     resourceId: row.approval_id,
     ownerProfileId: row.reviewer,
   });
-  if (!row.receipt_id)
+  if (!row.receipt_id || !row.document)
     return { status: "reconcile" as const, number: row.number, version: row.version_number };
   return {
     status: "issued" as const,
