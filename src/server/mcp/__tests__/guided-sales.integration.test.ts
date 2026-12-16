@@ -7040,6 +7040,33 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ).rejects.toThrow();
       const { getRenewalAcceptanceReview, acceptVerifiedRenewal } =
         await import("@/server/commands/renewal-acceptance.server");
+      await expect(
+        acceptVerifiedRenewal(context(ownerId, "sales"), {
+          quoteId: saved.quotation.quote_id,
+          issuedVersionId: issuedRenewal.versionId,
+          evidence: { kind: "signed_document", reference: "Sales must not self-verify" },
+        }),
+      ).rejects.toThrow();
+      await db().query("update deals set value=27000 where id=$1", [saved.opportunity.deal_id]);
+      await expect(
+        getRenewalAcceptanceReview(accounting, saved.quotation.quote_id, issuedRenewal.versionId),
+      ).resolves.toMatchObject({ status: "stale" });
+      await expect(
+        acceptVerifiedRenewal(accounting, {
+          quoteId: saved.quotation.quote_id,
+          issuedVersionId: issuedRenewal.versionId,
+          evidence: { kind: "signed_document", reference: "Changed opportunity" },
+        }),
+      ).rejects.toThrow();
+      expect(
+        (
+          await db().query(
+            "select count(*)::int n from guided_quotation_acceptances where quote_id=$1",
+            [saved.quotation.quote_id],
+          )
+        ).rows[0].n,
+      ).toBe(0);
+      await db().query("update deals set value=28000 where id=$1", [saved.opportunity.deal_id]);
       expect(
         await getRenewalAcceptanceReview(
           accounting,
