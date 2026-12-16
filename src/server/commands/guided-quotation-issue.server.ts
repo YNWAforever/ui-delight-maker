@@ -38,6 +38,7 @@ async function recordedIssue(
   owner: string,
   id: string,
   origin: string,
+  consent: string,
   download: boolean,
 ) {
   const row = await queryOne<{
@@ -45,6 +46,7 @@ async function recordedIssue(
     lead_id: string;
     brief_id: string;
     number: string;
+    version_id: string;
     version_number: number;
     approval_id: string;
     reviewer: string;
@@ -59,7 +61,7 @@ async function recordedIssue(
     bytes?: Buffer;
   }>(
     `select to_jsonb(u) as profile,q.number,q.lead_id,b.id brief_id,q.valid_until::text valid_until,
-      ver.version_number,ver.created_at,e.*,a.id approval_id,a.assigned_to reviewer,
+      ver.id version_id,ver.version_number,ver.created_at,e.*,a.id approval_id,a.assigned_to reviewer,
       coalesce(b.issued_quote_id=q.id and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
         and q.status in ('sent','viewed') and e.document->>'company'=l.company_name,false) current_version
     from quotes q join profiles u on u.id=q.created_by and u.role='sales' and u.status='active'
@@ -101,6 +103,10 @@ async function recordedIssue(
     return { status: "reconcile" as const, number: row.number, version: row.version_number };
   return {
     status: "issued" as const,
+    quoteId: id,
+    versionId: row.version_id,
+    reviewDigest: sha256(JSON.stringify([consent, row.version_id, row.receipt_id, row.document])),
+    briefId: row.brief_id,
     number: row.number,
     document: row.document,
     decision: row.decision_receipt,
@@ -134,7 +140,8 @@ export async function readGuidedIssue(
     db,
   );
   if (!state) return denied();
-  if (state.issued_version_id) return recordedIssue(db, owner, id, config.origin, download);
+  if (state.issued_version_id)
+    return recordedIssue(db, owner, id, config.origin, consent, download);
   const { source, stored, document, validUntil } = await verifiedGuidedPdf(db, owner, id, false);
   const { quote, auth } = source;
   const grant = await queryOne<Grant>(

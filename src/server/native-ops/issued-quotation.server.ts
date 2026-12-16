@@ -38,3 +38,12 @@ export function quotationCopy(issue: Issued, now: Date) {
     assumption: `If you send on ${today} Singapore time, follow up in two weekdays or by expiry, whichever comes first.`,
   };
 }
+
+export function followUpCopy(issue: Issued) {
+  const reference = `${issue.number} (version ${issue.version})`;
+  return {
+    follow_up_email_subject: `UAT test · Follow-up on quotation ${reference}`,
+    follow_up_email: `UAT test\n\nHello,\n\nI’m following up on quotation ${reference}. I wanted to check whether you had any questions about the proposed scope, timing or terms.\n\nThank you.`,
+    follow_up_whatsapp: `UAT test · Hi, I’m following up on quotation ${reference}. Do you have any questions about the scope or timing?`,
+  };
+}

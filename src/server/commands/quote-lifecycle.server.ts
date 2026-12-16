@@ -14,7 +14,7 @@ import { createQuoteVersion } from "@/server/repositories/quote-versions";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { OperationError } from "@/lib/operations/errors";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
-import { transaction, type Queryable } from "@/server/db/neon.server";
+import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import {
   createApproval,
   decideApprovalInTransaction,
@@ -546,6 +546,26 @@ export async function acceptQuoteInTransaction(
       },
       db,
     );
+    const followupSchema = await queryOne<{ available: boolean }>(
+      "select to_regclass('public.guided_quotation_followups') is not null as available",
+      [],
+      db,
+    );
+    if (followupSchema?.available) {
+      await db.query(
+        `update tasks set status='done' where id in (
+           select task_id from guided_quotation_followups
+           where quote_id=$1 and state='active'
+         ) and status<>'done'`,
+        [quote.id],
+      );
+      await db.query(
+        `update guided_quotation_followups
+         set state='completed',closed_at=clock_timestamp()
+         where quote_id=$1 and state='active'`,
+        [quote.id],
+      );
+    }
     result = { quote: updated, jobSheet };
   }
   if (claim?.kind === "new") await completeCommandReceipt(db, claim.id, result);

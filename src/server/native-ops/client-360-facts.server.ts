@@ -10,6 +10,7 @@ import { can } from "./access.server";
 import { visible } from "./briefing-access.server";
 import { handoffPlan, type ownedQuotes } from "./handoff.server";
 import { issuedLabel } from "@/server/commands/guided-issuance-status.server";
+import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
 import { missingReviewerSql } from "./checks.server";
 import {
   belongs,
@@ -130,14 +131,29 @@ export async function clientFacts(
     const number = ref(q.number, idLabel("Quote", q.id));
     const blocked = missing.has(q.id);
     routing ||= blocked;
+    const followed = q.issue_stage === "issued" ? await followthroughStatus(db, actor, q.id) : null;
+    const quoteStage =
+      followed?.stage === "send_required"
+        ? issuedLabel
+        : followed?.stage === "awaiting_response"
+          ? "Sent recorded by Sales · awaiting client response"
+          : followed?.stage === "follow_up_due"
+            ? "Quotation follow-up due"
+            : followed?.stage === "changes_requested"
+              ? "Client requested changes"
+              : followed?.stage === "acceptance_pending"
+                ? "Client indicated acceptance · Accounting verification required"
+                : followed?.stage === "declined"
+                  ? "Client declined"
+                  : followed?.stage === "wrong_contact"
+                    ? "Contact needs review"
+                    : followed?.stage === "reconcile"
+                      ? "Quotation send needs reconciliation"
+                      : q.issue_stage === "issued"
+                        ? issuedLabel
+                        : words(q.issue_stage ?? q.status);
     result.quotes.push(
-      facts(
-        number,
-        q.updated_at,
-        q.issue_stage === "issued"
-          ? issuedLabel
-          : words(q.issue_stage ?? q.status) + (blocked ? " · No eligible manager assigned" : ""),
-      ),
+      facts(number, q.updated_at, quoteStage + (blocked ? " · No eligible manager assigned" : "")),
     );
     if (q.status !== "accepted" || !delivery || !can(ctx, "job_sheets.view")) continue;
     try {

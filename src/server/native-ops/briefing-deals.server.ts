@@ -21,6 +21,7 @@ import {
   guidedIssueEnabled,
   visibleGuidedIssue,
 } from "@/server/commands/guided-quotation-issue.server";
+import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
 import { issuedLabel } from "@/server/commands/guided-issuance-status.server";
 import { receiptFields } from "./issued-quotation.server";
 import type { Signal } from "@/lib/sales-briefing";
@@ -328,15 +329,77 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
           action_url: verified.reviewUrl,
         });
       } else if (verified?.status === "issued" && verified.current) {
-        signals.push({
+        const followed = await followthroughStatus(db, ctx.actor.profileId, row.id);
+        const issued = {
           ...base,
-          decision: "approved",
+          decision: "approved" as const,
           ...receiptFields(verified),
           created: verified.at,
-          reason: issuedLabel,
-          next: "Download the issued PDF. Ask for email and WhatsApp drafts to copy.",
-          action_url: verified.reviewUrl,
-        });
+          send_receipt: followed?.send?.receipt_id,
+          follow_up_task: followed?.followup?.task_id,
+          follow_up_due: followed?.followup?.due_date,
+          client_outcome: followed?.latest?.kind,
+          client_outcome_receipt: followed?.latest?.receipt_id,
+        };
+        if (!followed || followed.stage === "send_required") {
+          signals.push({
+            ...issued,
+            reason: issuedLabel,
+            next: "Download the issued PDF and copy the email or WhatsApp text. Record the manual send after it is sent.",
+            send_url: followed?.sendUrl,
+            action_url: followed?.sendUrl ?? verified.reviewUrl,
+          });
+        } else if (followed.stage === "awaiting_response") {
+          signals.push({
+            ...issued,
+            group: "waiting_on_others",
+            owner: "Client",
+            reason: "Sent recorded by Sales · awaiting client response",
+            next: `Follow up on ${followed.followup?.due_date ?? "the agreed date"}.`,
+            outcome_url: followed.outcomeUrl,
+          });
+        } else if (followed.stage === "follow_up_due") {
+          signals.push({
+            ...issued,
+            due: followed.followup?.due_date ?? null,
+            reason: "Quotation follow-up due",
+            next: "Record the client outcome from the follow-up conversation.",
+            outcome_url: followed.outcomeUrl,
+            action_url: followed.outcomeUrl,
+          });
+        } else if (followed.stage === "changes_requested") {
+          signals.push({
+            ...issued,
+            reason: "Client requested changes",
+            next: "Review the client's factual note and prepare a replacement through the existing revision flow.",
+            action_url: quoteLink(row.id),
+          });
+        } else if (followed.stage === "acceptance_pending") {
+          signals.push({
+            ...issued,
+            group: "waiting_on_others",
+            owner: "Accounting",
+            reason: "Client indicated acceptance · Accounting verification required",
+            next: "Share the authorized Accounting review with the person who verifies signed evidence.",
+            outcome_url: followed.outcomeUrl,
+          });
+        } else if (followed.stage === "declined") {
+          continue;
+        } else if (followed.stage === "wrong_contact") {
+          signals.push({
+            ...issued,
+            reason: "Contact needs review",
+            next: "Check the recipient and evidence. A fresh outcome review can restart follow-up after correction.",
+            outcome_url: followed.outcomeUrl,
+            action_url: followed.outcomeUrl,
+          });
+        } else {
+          signals.push({
+            ...issued,
+            reason: "Quotation send needs reconciliation",
+            next: "Check the recorded send, task and receipt with the quotation owner.",
+          });
+        }
       } else {
         signals.push({
           ...base,

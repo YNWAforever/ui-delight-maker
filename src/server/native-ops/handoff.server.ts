@@ -14,6 +14,8 @@ import { denied } from "@/server/commands/sales-brief.server";
 import { eligibleReviewer } from "@/server/commands/sales-guard.server";
 import { permitted, canPreview } from "./access.server";
 import { issueStageSql, issuedLabel } from "@/server/commands/guided-issuance-status.server";
+import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
+import { visibleGuidedIssue } from "@/server/commands/guided-quotation-issue.server";
 
 type Candidate = {
   issue_stage: "issued" | "expired" | "reconcile" | null;
@@ -220,7 +222,12 @@ export async function handoffPlan(
     ownerProfileId: ctx.actor.profileId,
   });
   const checks: Check[] = [];
-  const result = (title: string, next: string, sheet?: Sheet): HandoffPlan => ({
+  const result = (
+    title: string,
+    next: string,
+    sheet?: Sheet,
+    extra: Partial<HandoffPlan> = {},
+  ): HandoffPlan => ({
     kind: "handoff",
     quoteStatus: q.issue_stage ?? q.status,
     sheetStatus: sheet?.status ?? null,
@@ -230,6 +237,7 @@ export async function handoffPlan(
     checks,
     href: sheet ? "/job-sheets/" + sheet.id : "/quotes/" + q.id,
     sheet: sheet?.number ?? null,
+    ...extra,
   });
   if (q.accepted_quote_id && q.accepted_quote_id !== q.id)
     return result(
@@ -296,8 +304,71 @@ export async function handoffPlan(
   });
   if (!evidence?.issued)
     return result("Version review needed", "Ask the quote owner to reconcile the issued document.");
-  if (q.issue_stage === "issued")
-    return result(issuedLabel, "Open the issued PDF. The team handles sending separately.");
+  if (q.issue_stage === "issued") {
+    const followed = await followthroughStatus(db, ctx.actor.profileId, q.id);
+    const verifiedIssue =
+      followed?.quote ?? (await visibleGuidedIssue(db, ctx.actor.profileId, q.id));
+    const extra = {
+      send_url: followed?.sendUrl,
+      outcome_url: followed?.outcomeUrl,
+      send_receipt: followed?.send?.receipt_id,
+      follow_up_task: followed?.followup?.task_id,
+      follow_up_due: followed?.followup?.due_date,
+      client_outcome: followed?.latest?.kind,
+      client_outcome_receipt: followed?.latest?.receipt_id,
+      issued_pdf_url: verifiedIssue?.status === "issued" ? verifiedIssue.url : undefined,
+    };
+    if (!followed || followed.stage === "send_required")
+      return result(
+        issuedLabel,
+        "Download the issued PDF and copy the email or WhatsApp text. Record the manual send after it is sent.",
+        undefined,
+        extra,
+      );
+    if (followed.stage === "awaiting_response")
+      return result(
+        "Sent recorded by Sales · awaiting client response",
+        `Follow up on ${followed.followup?.due_date ?? "the agreed date"}.`,
+        undefined,
+        extra,
+      );
+    if (followed.stage === "follow_up_due")
+      return result("Quotation follow-up due", "Record the client outcome.", undefined, extra);
+    if (followed.stage === "changes_requested")
+      return result(
+        "Client requested changes",
+        "Prepare a replacement through the existing revision flow.",
+        undefined,
+        extra,
+      );
+    if (followed.stage === "acceptance_pending")
+      return result(
+        "Client indicated acceptance · Accounting verification required",
+        "An authorized Accounting user must verify the client evidence.",
+        undefined,
+        extra,
+      );
+    if (followed.stage === "declined")
+      return result(
+        "Client declined",
+        "No further follow-up is suggested for this issued version.",
+        undefined,
+        extra,
+      );
+    if (followed.stage === "wrong_contact")
+      return result(
+        "Contact needs review",
+        "Check the recipient and evidence before restarting follow-up.",
+        undefined,
+        extra,
+      );
+    return result(
+      "Quotation send needs reconciliation",
+      "Check the recorded send, task and receipt with the quotation owner.",
+      undefined,
+      extra,
+    );
+  }
   if (q.issue_stage === "expired") return result("Quote expired", "Ask Sales for a fresh review.");
   if (q.issue_stage === "reconcile")
     return result("Version review needed", "Verify the issue receipt with the quote owner.");

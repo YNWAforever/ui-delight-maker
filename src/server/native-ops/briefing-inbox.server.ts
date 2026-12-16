@@ -64,7 +64,9 @@ export async function visibleTasks(
  and (t.client_id is null or (cl.account_owner=$1 and (cl.account_id is null or cla.account_owner=$1)))
  and (t.account_id is null or a.account_owner=$1) and (t.contact_id is null or ca.account_owner=$1)
  and (t.deal_id is null or coalesce(da.account_owner,d.owner)=$1) and (t.project_id is null or coalesce(pa.account_owner,p.owner)=$1)
- and (x.member_id is null or (c.owner=$1 and m.follow_up_owner=$1)) order by t.due_date nulls last,t.created_at,t.id`,
+ and (x.member_id is null or (c.owner=$1 and m.follow_up_owner=$1))
+ and not exists(select 1 from guided_quotation_followups gf where gf.task_id=t.id)
+ order by t.due_date nulls last,t.created_at,t.id`,
     [ctx.actor.profileId, through],
     db,
   );

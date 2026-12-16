@@ -9,7 +9,11 @@ import {
   guidedIssueEnabled,
   visibleGuidedIssue,
 } from "@/server/commands/guided-quotation-issue.server";
-import { quotationCopy, receiptFields } from "@/server/native-ops/issued-quotation.server";
+import {
+  followUpCopy,
+  quotationCopy,
+  receiptFields,
+} from "@/server/native-ops/issued-quotation.server";
 import { getBriefing } from "@/server/native-ops/briefing.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Choice } from "@/lib/native-workforce";
@@ -191,7 +195,7 @@ const handoff: McpTool = {
     name: "check_job_sheet_status",
     title: "Job Sheet Assistant · check quote handoff",
     description:
-      "Read-only ClientOps AI Ops. Use one exact quote_number, quote_id or job_number. Omit all three to list your quote references. Returns current quote status, visible job sheet status, blockers and next action. For issued email and WhatsApp drafts, use quote_number and include_copy=true only on explicit request. Copy the exact returned text. Issuance is separate from sending. Never approves, accepts or creates anything. " +
+      "Read-only ClientOps AI Ops. Use one exact quote_number, quote_id or job_number. Omit all three to list your quote references. Returns current quote status, manual send and follow-up evidence, the signed browser send and outcome URLs, visible job sheet status, blockers and next action. For issued or follow-up copy, use quote_number and include_copy=true only on explicit request. Copy the exact returned text. Sent recorded by Sales is not delivery. Client acceptance still requires Accounting. Never approves, accepts or creates anything. " +
       instructions,
   },
   inputSchema: handoffInput,
@@ -255,6 +259,19 @@ const handoff: McpTool = {
           ? await visibleGuidedIssue(db, auth.actor.profileId, matched[0].id)
           : null;
       const current = issue?.status === "issued" && issue.current ? issue : null;
+      const followthrough =
+        leadReader(ctx) && plan.send_url
+          ? {
+              send_url: plan.send_url,
+              outcome_url: plan.outcome_url,
+              send_receipt: plan.send_receipt,
+              follow_up_task: plan.follow_up_task,
+              follow_up_due: plan.follow_up_due,
+              client_outcome: plan.client_outcome,
+              client_outcome_receipt: plan.client_outcome_receipt,
+              issued_pdf_url: plan.issued_pdf_url,
+            }
+          : {};
       return {
         agent: "Job Sheet Assistant",
         read_only: true,
@@ -265,6 +282,8 @@ const handoff: McpTool = {
         status: plan.title,
         ...(current ? receiptFields(current) : {}),
         ...(current && input.include_copy ? quotationCopy(current, new Date()) : {}),
+        ...(current && input.include_copy && plan.follow_up_due ? followUpCopy(current) : {}),
+        ...followthrough,
         checks: plan.checks,
         next_action: plan.next,
         guidance:
