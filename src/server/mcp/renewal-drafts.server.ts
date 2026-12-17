@@ -17,7 +17,8 @@ const listDescription =
 const listApprovalDescription =
   " For an eligible saved draft, progress includes approval_review_url after an explicit prepare_quotation_draft call with only approval_quote_number. Show the exact approval_review_url as Review and submit for approval, repeat the exact total, validity, reviewer and any pricing exception reason from approval_summary, and explain that only the signed-in salesperson can submit it in their browser. " +
   "After a browser submission or a claimed manager decision, use get_quotation_approval_status with the exact owned quotation number. " +
-  "Report submission only for pending_manager with matching persisted approval_id and approval_request_receipt, the assigned reviewer_name, and the returned manager_url. " +
+  "Report Pending manager approval only for pending_manager with matching persisted approval_id and approval_request_receipt, the assigned reviewer_name, and the returned manager_url. " +
+  "For later verified stages (approved_internally, changes_requested, issued, accepted), report the original approval_request_receipt when returned and report the current lifecycle separately. " +
   "For a verified manager decision, report its separate decision_receipt and share saved reviewer_notes privately for changes_requested. " +
   "An error or timeout leaves the outcome unverified. Recheck the exact quotation before reporting a save outcome. " +
   "Use renewal progress for the PDF or revise action. Keep approval separate from issuance and sending. Never open the links, submit or decide approval.";

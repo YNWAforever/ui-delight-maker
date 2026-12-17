@@ -17,7 +17,8 @@ export function registerQuotationApprovalStatus(server: McpServer, ctx: McpToolC
       description:
         "Use the read-only get_quotation_approval_status lookup with the exact quotation number after a browser submission or a claimed manager decision. " +
         "Use the deals briefing or list_my_renewal_drafts for discovery. " +
-        "Before reporting submission, require pending_manager with matching approval_id and approval_request_receipt, the assigned UAT manager in reviewer_name, and the returned manager_url. " +
+        "Report Pending manager approval only for pending_manager with matching persisted approval_id and approval_request_receipt, the assigned reviewer_name, and the returned manager_url. " +
+        "For later verified stages (approved_internally, changes_requested, issued, accepted), report the original approval_request_receipt when returned and report the current lifecycle separately. " +
         "For a verified manager decision, report the separate decision_receipt. " +
         "Report approved_internally as internal approval, with issuance and sending tracked separately. " +
         "For changes_requested, share the saved reviewer_notes privately with the owner and look up the revise action in the deals briefing. " +

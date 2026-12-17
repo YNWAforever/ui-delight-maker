@@ -10924,34 +10924,63 @@ describe.runIf(hasDatabase)("guided sales", () => {
 
         expect
           .soft(description)
-          .toMatch(/get_quotation_approval_status[^.]*exact quotation number/i);
+          .toMatch(/get_quotation_approval_status[^.]*exact (?:owned )?quotation number/i);
         expect.soft(description).toMatch(/after (?:a |the )?browser submission/i);
-        expect
-          .soft(description)
-          .toMatch(
-            /pending_manager[^.]*matching[^.]*approval_id[^.]*approval_request_receipt[^.]*reviewer_name[^.]*manager_url/i,
-          );
-        expect.soft(description).toMatch(/separate decision_receipt/i);
         expect.soft(description).toMatch(/approved_internally[^.]*issuance/i);
         expect.soft(description).toMatch(/changes_requested[^.]*reviewer_notes/i);
-        expect.soft(description).toMatch(/timeout[^.]*unverified/i);
         expect.soft(description).toMatch(/withhold[^.]*save failed/i);
-        for (const toolName of ["prepare_quotation_draft", "list_my_renewal_drafts"]) {
+
+        for (const toolName of [
+          "get_daily_sales_briefing",
+          "prepare_quotation_draft",
+          "list_my_renewal_drafts",
+          "get_quotation_approval_status",
+        ]) {
           const guidance = tools.find((tool) => tool.name === toolName)?.description ?? "";
+          if (toolName !== "get_quotation_approval_status") {
+            expect
+              .soft(guidance, toolName)
+              .toMatch(
+                /after a browser submission or a claimed manager decision[^.]*get_quotation_approval_status[^.]*exact owned quotation number/i,
+              );
+          }
           expect
             .soft(guidance, toolName)
             .toMatch(
-              /after a browser submission or a claimed manager decision[^.]*get_quotation_approval_status[^.]*exact owned quotation number/i,
+              /report pending manager approval only for pending_manager[^.]*matching persisted[^.]*approval_id[^.]*approval_request_receipt[^.]*reviewer_name[^.]*manager_url/i,
             );
           expect
             .soft(guidance, toolName)
             .toMatch(
-              /pending_manager[^.]*matching persisted[^.]*approval_id[^.]*approval_request_receipt[^.]*reviewer_name[^.]*manager_url/i,
+              /later verified stages[^.]*approved_internally[^.]*changes_requested[^.]*\bissued\b[^.]*\baccepted\b[^.]*report the original approval_request_receipt when returned[^.]*report the current lifecycle separately/i,
             );
           expect.soft(guidance, toolName).toMatch(/separate decision_receipt/i);
           expect.soft(guidance, toolName).toMatch(/timeout[^.]*unverified/i);
           expect.soft(guidance, toolName).not.toMatch(/after submission, recheck/i);
+          expect
+            .soft(guidance, toolName)
+            .not.toMatch(
+              /(?:report submission only for|before reporting submission, require) pending_manager/i,
+            );
         }
+
+        const otherOAuthTools: { name: string; description: string }[] = await rpc(
+          sales,
+          undefined,
+          undefined,
+          "oauth",
+          "other-client",
+        );
+        const otherBriefing = otherOAuthTools.find(
+          (tool) => tool.name === "get_daily_sales_briefing",
+        );
+        expect(otherBriefing?.description).toContain("Read-only personal briefing");
+        expect(otherBriefing!.description).not.toMatch(
+          /get_quotation_approval_status|approval_quote_number|approval_review_url|approval_request_receipt|pending_manager/i,
+        );
+        expect(otherOAuthTools.map((tool) => tool.name)).not.toContain(
+          "get_quotation_approval_status",
+        );
       });
 
       it("guided approval tool guidance follows the submission flag", async () => {
