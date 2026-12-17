@@ -10,6 +10,7 @@ export type Reader = (
   ctx: RequestAuthorization,
   day: BriefingDay,
   db: Queryable,
+  snapshot?: ReturnType<typeof import("./briefing-deals.server").briefingQuotes>,
 ) => Promise<Signal[]>;
 const special: Record<string, Capability> = {
   sales_brief: "quotes.view",

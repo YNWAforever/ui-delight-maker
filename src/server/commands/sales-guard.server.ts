@@ -37,32 +37,44 @@ export async function pilotAssignment(db: Queryable, owner: string, quoteId: str
 }
 type Reviewer = { id: string; name: string };
 
+const pilotSql = `select a.quote_id,m.id,m.name from sales_quote_reviewer_assignments a
+ join profiles m on m.id=a.reviewer_id and m.status='active' and m.role='manager'
+ join profiles p on p.id=a.owner_id and p.status='active' and p.role='sales'
+ where a.quote_id=any($2::uuid[]) and a.owner_id=$1 and a.revoked_at is null and m.id<>p.id
+ and current_database()='clientops_uat'
+ and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=a.quote_id::text))`;
+const managerSql = `select candidate.quote_id,m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
+ cross join unnest($2::uuid[]) candidate(quote_id)
+ where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
+ and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=candidate.quote_id::text))`;
+
+export async function reviewerCandidates(db: Queryable, owner: string, ids: readonly string[]) {
+  const managers = new Map<string, Reviewer>();
+  const pilots = new Map<string, Reviewer>();
+  if (ids.length) {
+    const { rows } = await db.query<Reviewer & { quote_id: string; pilot: boolean }>(
+      `select true pilot, a.* from (${pilotSql}) a where $3
+       union all select false pilot, m.* from (${managerSql}) m`,
+      [owner, ids, quoteReviewerPilotEnabled()],
+    );
+    for (const { quote_id, id, name, pilot } of rows)
+      (pilot ? pilots : managers).set(quote_id, { id, name });
+  }
+  return { managers, pilots };
+}
+
 export async function activePilotReviewers(
   db: Queryable,
   owner: string,
   quoteIds: readonly string[],
 ) {
   if (!quoteReviewerPilotEnabled()) return new Map<string, Reviewer>();
-  const { rows } = await db.query<Reviewer & { quote_id: string }>(
-    `select a.quote_id,m.id,m.name from sales_quote_reviewer_assignments a
- join profiles m on m.id=a.reviewer_id and m.status='active' and m.role='manager'
- join profiles p on p.id=a.owner_id and p.status='active' and p.role='sales'
- where a.quote_id=any($2::uuid[]) and a.owner_id=$1 and a.revoked_at is null and m.id<>p.id
- and current_database()='clientops_uat'
- and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=a.quote_id::text))`,
-    [owner, quoteIds],
-  );
+  const { rows } = await db.query<Reviewer & { quote_id: string }>(pilotSql, [owner, quoteIds]);
   return new Map(rows.map(({ quote_id, id, name }) => [quote_id, { id, name }]));
 }
 
 export async function reportingManagers(db: Queryable, owner: string, quoteIds: readonly string[]) {
-  const { rows } = await db.query<Reviewer & { quote_id: string }>(
-    `select candidate.quote_id,m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
- cross join unnest($2::uuid[]) candidate(quote_id)
- where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
- and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=candidate.quote_id::text))`,
-    [owner, quoteIds],
-  );
+  const { rows } = await db.query<Reviewer & { quote_id: string }>(managerSql, [owner, quoteIds]);
   return new Map(rows.map(({ quote_id, id, name }) => [quote_id, { id, name }]));
 }
 

@@ -1,6 +1,11 @@
-import { GUIDED_DECISION_SCOPE, guidedManagerReviewUrl } from "./guided-quote-decision.server";
+import {
+  GUIDED_DECISION_SCOPE,
+  guidedManagerReviewUrl,
+  guidedManagerLinkReady,
+} from "./guided-quote-decision.server";
 import {
   approvalViewAllowed,
+  quoteRequestAllowed,
   getGuidedApprovalReviewForQuote,
   type GuidedApprovalReviewView,
   type GuidedApprovalSummary,
@@ -132,7 +137,12 @@ export async function renewalProgress(
   prefetchedReview?: GuidedApprovalReviewView | null,
   approvalTable?: boolean,
   prefetchedApproval?: VerifiedGuidedApprovalEvidence | null,
-  listed?: { quote: ProgressRow; approval: RenewalApproval["approval"] },
+  listed?: {
+    quote: ProgressRow;
+    approval: RenewalApproval["approval"];
+    canRequest: boolean;
+    managerReady: boolean;
+  },
 ): Promise<RenewalProgress> {
   if (!renewalFollowthroughEnabled()) return denied();
   const owner = auth.actor.profileId;
@@ -162,7 +172,8 @@ export async function renewalProgress(
   const approvalTableAvailable = approvalTable ?? (await guidedApprovalReviewsAvailable(db));
   if (quote.status === "draft" || quote.status === "revised") {
     const approvalEnabled = guidedApprovalEnabledFor(owner);
-    const approvalReady = approvalEnabled && approvalTableAvailable;
+    const canRequest = listed?.canRequest ?? quoteRequestAllowed(auth, owner, quote);
+    const approvalReady = approvalEnabled && approvalTableAvailable && canRequest;
     const review =
       approvalReady && prefetchedReview === undefined
         ? await getGuidedApprovalReviewForQuote(db, owner, quote.id)
@@ -174,11 +185,13 @@ export async function renewalProgress(
       stage: "draft",
       label: "Draft saved",
       next_owner: "Sales",
-      next_action: approvalReady
-        ? prepared
-          ? "Open the exact approval_review_url as Review and submit for approval after checking the total, validity, reviewer and any pricing exception reason. Only the signed-in salesperson can submit it in their browser."
-          : "Ask Sasha to prepare the approval review, then open the exact returned approval_review_url as Review and submit for approval. Only the signed-in salesperson can submit it in their browser."
-        : "Review the saved renewal quotation and request approval in your signed-in Sales browser.",
+      next_action: !canRequest
+        ? "Review the saved quotation and check your access with an administrator."
+        : approvalReady
+          ? prepared
+            ? "Open the exact approval_review_url as Review and submit for approval after checking the total, validity, reviewer and any pricing exception reason. Only the signed-in salesperson can submit it in their browser."
+            : "Ask Sasha to prepare the approval review, then open the exact returned approval_review_url as Review and submit for approval. Only the signed-in salesperson can submit it in their browser."
+          : "Review the saved renewal quotation and request approval in your signed-in Sales browser.",
       ...fields,
     };
   }
@@ -220,13 +233,24 @@ export async function renewalProgress(
           : null
       : null;
   if (quote.status === "pending_approval") {
+    const ready =
+      approvalVisible &&
+      approval?.status === "pending" &&
+      (listed
+        ? listed.managerReady
+        : (await guidedManagerLinkReady(db, owner, quote.id, approval.id)).ready);
     return {
       ...base,
-      stage: "awaiting_manager",
-      label: "Awaiting assigned manager",
-      next_owner: "Assigned manager",
-      next_action: "The assigned manager must sign in separately and review the quotation.",
-      ...(approvalVisible && approval ? { manager_url: guidedManagerReviewUrl(approval.id) } : {}),
+      stage: approvalVisible && approval?.status !== "pending" ? "reconcile" : "awaiting_manager",
+      label:
+        approvalVisible && approval?.status !== "pending"
+          ? "Approval needs reconciliation"
+          : "Awaiting assigned manager",
+      next_owner: ready ? "Assigned manager" : "Sales",
+      next_action: ready
+        ? "The assigned manager must sign in separately and review the quotation."
+        : "Check the approval status and reviewer assignment with an administrator.",
+      ...(ready && approval ? { manager_url: guidedManagerReviewUrl(approval.id) } : {}),
       ...(approvalEvidence ?? {}),
     };
   }

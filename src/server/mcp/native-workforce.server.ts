@@ -352,17 +352,18 @@ function briefingTool(context?: McpToolContext): McpTool {
       const approvals = briefingApprovalLoader();
       return getBriefing(ctx.authorization, args, {
         commercial: commercialWithGuidedApproval(approvals),
-        guidedDecisions: async (auth, day, db) =>
+        guidedDecisions: async (auth, day, db, snapshot) =>
           attachGuidedApprovalDecisionEvidence(
             db,
             auth.actor.profileId,
-            await guidedDecisions(auth, day, db),
+            await guidedDecisions(auth, day, db, snapshot),
+            approvals,
           ),
-        guidedRevisions: async (auth, day, db) =>
+        guidedRevisions: async (auth, day, db, snapshot) =>
           attachGuidedRevisionEvidence(
             db,
             auth.actor.profileId,
-            await guidedRevisions(auth, day, db),
+            await guidedRevisions(auth, day, db, snapshot),
             approvals,
           ),
       });

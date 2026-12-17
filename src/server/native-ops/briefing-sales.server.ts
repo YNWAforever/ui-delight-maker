@@ -1,4 +1,4 @@
-import { dealFollowUp, quoteLink, readyDrafts } from "./briefing-deals.server";
+import { briefingQuotes, dealFollowUp, quoteLink, readyDrafts } from "./briefing-deals.server";
 import { SLA_HOURS } from "@/lib/approval-sla";
 import { AdminError } from "@/lib/admin/errors";
 import { localDay, type Signal } from "@/lib/sales-briefing";
@@ -9,10 +9,7 @@ import {
   guidedManagerReviewUrl,
   guidedQuoteDecisionEnabled,
 } from "@/server/commands/guided-quote-decision.server";
-import {
-  optionalRevisionState,
-  revisionEnabled,
-} from "@/server/commands/guided-quotation-revision.server";
+import { revisionEnabled } from "@/server/commands/guided-quotation-revision.server";
 import { missingReviewerSql } from "./checks.server";
 import { can, permitted } from "./access.server";
 import {
@@ -22,7 +19,7 @@ import {
   pendingApprovalReviewFields,
   approvalEvidenceById,
 } from "./guided-approval-signals.server";
-import { handoffPlan, ownedQuotes } from "./handoff.server";
+import { handoffPlan } from "./handoff.server";
 import { renewalFindings } from "./renewal.server";
 import {
   subjectFor,
@@ -96,10 +93,10 @@ async function commercialReader(
   day: Parameters<Reader>[1],
   db: Parameters<Reader>[2],
   loadApprovals?: ReturnType<typeof briefingApprovalLoader>,
+  snapshot = briefingQuotes(ctx, db),
 ): Promise<Signal[]> {
   const id = ctx.actor.profileId;
-  const candidates =
-    salesEnabled() && can(ctx, "quotes.view") ? await ownedQuotes(ctx, undefined, db) : [];
+  const candidates = salesEnabled() && can(ctx, "quotes.view") ? await snapshot.owned() : [];
   const allowedLinks = await eligibleLeadIds(
     ctx,
     db,
@@ -107,6 +104,8 @@ async function commercialReader(
   );
   const quotes = candidates.filter((q) => !q.lead_id || allowedLinks.has(q.lead_id));
   const quoteMap = new Map(quotes.map((q) => [q.id, q]));
+  const revisions =
+    revisionEnabled() && quotes.some((q) => q.issued_quote_id) ? await snapshot.revisions() : null;
   const approvalTable = loadApprovals ? await guidedApprovalReviewsAvailable(db) : false;
   const approvalEnabled = loadApprovals && approvalTable && guidedApprovalEnabledFor(id);
   const approvals = can(ctx, "approvals.view")
@@ -130,6 +129,39 @@ async function commercialReader(
         db,
       )
     : [];
+  const noManager = new Set(
+    can(ctx, "approvals.view") &&
+      quotes.some((q) => q.guided && (q.status === "draft" || q.status === "revised"))
+      ? (await query<{ id: string }>(missingReviewerSql(), [id], db)).map((q) => q.id)
+      : [],
+  );
+  const ready =
+    dealFollowUp() && can(ctx, "approvals.view")
+      ? await readyDrafts(ctx, quotes, db)
+      : new Map<string, boolean>();
+  const approvalReviews = approvalEnabled
+    ? await loadApprovals(
+        db,
+        [
+          ...new Set(
+            quotes
+              .filter(
+                (q) =>
+                  q.guided &&
+                  (["approved", "rejected", "pending_approval"].includes(q.status) ||
+                    ((q.status === "draft" || q.status === "revised") &&
+                      !q.issued_version_id &&
+                      !q.accepted_quote_id &&
+                      !noManager.has(q.id) &&
+                      ready.get(q.id) === true)),
+              )
+              .map((q) => q.id),
+          ),
+        ],
+        revisionEnabled() &&
+          quotes.some((q) => q.issued_quote_id && (q.status === "draft" || q.status === "revised")),
+      )
+    : null;
   const evidence = approvalTable
     ? await approvalEvidenceById(
         db,
@@ -137,6 +169,7 @@ async function commercialReader(
         approvals
           .filter((a) => a.kind === "quote_send" && a.quote && quoteMap.get(a.quote)?.guided)
           .map((a) => a.id),
+        approvalReviews?.reviews,
       )
     : null;
   const managerLinks = guidedQuoteDecisionEnabled()
@@ -144,7 +177,11 @@ async function commercialReader(
         db,
         id,
         approvals.flatMap((a) =>
-          a.quote && quoteMap.has(a.quote) ? [{ quote: a.quote, id: a.id }] : [],
+          a.quote &&
+          quoteMap.has(a.quote) &&
+          approvalReviews?.reviews.get(a.quote)?.receipt?.approvalId !== a.id
+            ? [{ quote: a.quote, id: a.id }]
+            : [],
         ),
       )
     : null;
@@ -175,10 +212,13 @@ async function commercialReader(
     if (family && families.has(family)) continue;
     if (family) families.add(family);
     const verifiedEvidence = evidence?.get(a.id);
-    const pilotReview = managerLinks?.get(a.id);
+    const verified = q ? approvalReviews?.reviews.get(q.id) : undefined;
+    const pilotReview =
+      verified?.receipt?.approvalId === a.id
+        ? { pilot: true, ready: !!verified.current.managerUrl }
+        : managerLinks?.get(a.id);
     if (pilotReview?.pilot) {
-      const revision =
-        q?.issued_quote_id && revisionEnabled() ? await optionalRevisionState(db, id, q.id) : null;
+      const revision = q?.brief_id ? revisions?.get(q.brief_id) : null;
       if (revision?.status === "change_order_required") continue;
       const rawDelta = revision?.savedReceipt?.result.delta as
         | {
@@ -266,38 +306,6 @@ async function commercialReader(
       ...(verifiedEvidence ?? {}),
     });
   }
-  const noManager = new Set(
-    can(ctx, "approvals.view") &&
-      quotes.some((q) => q.guided && (q.status === "draft" || q.status === "revised"))
-      ? (await query<{ id: string }>(missingReviewerSql(), [id], db)).map((q) => q.id)
-      : [],
-  );
-  const ready =
-    dealFollowUp() && can(ctx, "approvals.view")
-      ? await readyDrafts(ctx, quotes, db)
-      : new Map<string, boolean>();
-  const approvalReviews = approvalEnabled
-    ? await loadApprovals(
-        db,
-        [
-          ...new Set(
-            quotes
-              .filter(
-                (q) =>
-                  q.guided &&
-                  (q.status === "draft" || q.status === "revised") &&
-                  !q.issued_version_id &&
-                  !q.accepted_quote_id &&
-                  !noManager.has(q.id) &&
-                  ready.get(q.id) === true,
-              )
-              .map((q) => q.id),
-          ),
-        ],
-        revisionEnabled() &&
-          quotes.some((q) => q.issued_quote_id && (q.status === "draft" || q.status === "revised")),
-      )
-    : null;
   for (const q of quotes) {
     const family = q.brief_id ?? q.id;
     if (families.has(family) || q.status === "expired" || q.status === "rejected") continue;
@@ -316,7 +324,7 @@ async function commercialReader(
       if (q.issued_version_id || q.accepted_quote_id || (!noManager.has(q.id) && !ready.has(q.id)))
         continue;
       if (q.issued_quote_id && revisionEnabled() && dealFollowUp() && can(ctx, "approvals.view")) {
-        const revision = await optionalRevisionState(db, id, q.id);
+        const revision = revisions?.get(family);
         if (
           revision?.status === "editable_draft" &&
           (revision.replacement as { quoteId?: string } | null)?.quoteId === q.id
@@ -325,6 +333,7 @@ async function commercialReader(
           continue;
         }
       }
+      if (approvalReviews?.deniedRequests.has(q.id)) continue;
       const scopeChanged = !ready.get(q.id);
       const pendingFields =
         approvalEnabled && !noManager.has(q.id) && !scopeChanged
@@ -379,8 +388,9 @@ async function commercialReader(
   return results;
 }
 
-export const commercial: Reader = (ctx, day, db) => commercialReader(ctx, day, db);
+export const commercial: Reader = (ctx, day, db, snapshot) =>
+  commercialReader(ctx, day, db, undefined, snapshot);
 export const commercialWithGuidedApproval =
   (load: ReturnType<typeof briefingApprovalLoader>): Reader =>
-  (ctx, day, db) =>
-    commercialReader(ctx, day, db, load);
+  (ctx, day, db, snapshot) =>
+    commercialReader(ctx, day, db, load, snapshot);

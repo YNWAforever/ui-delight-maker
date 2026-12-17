@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { AdminError } from "@/lib/admin/errors";
 import { OperationError } from "@/lib/operations/errors";
 import { scopeSchema, type Scope } from "@/lib/sales-scope";
-import type { Profile } from "@/lib/types";
+import { localDay } from "@/lib/sales-briefing";
+import type { Profile, QuoteStatus } from "@/lib/types";
 import {
-  loadAuthorizationForProfile,
+  loadProfileAuthorizations,
   requireResolvedCapability,
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
@@ -15,6 +16,10 @@ import {
   GUIDED_DECISION_SCOPE,
   guidedManagerReviewUrl,
   guidedQuoteDecisionEnabled,
+  guidedReviewers,
+  guidedManagerLinks,
+  managerReadiness,
+  reviewerCanAccessDecision,
 } from "./guided-quote-decision.server";
 import { guidedQuoteSubject, guidedQuoteSubjects } from "./guided-quote-subject.server";
 import { issuedEvidence } from "./guided-issuance-status.server";
@@ -22,7 +27,7 @@ import { guidedIssueEnabled, visibleGuidedIssue } from "./guided-quotation-issue
 import { followthroughEnabled, followthroughStatus } from "./guided-quotation-followthrough.server";
 import { requestQuoteApprovalInTransaction } from "./quote-lifecycle.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
-import { activePilotReviewers, reportingManagers, salesDigestSql } from "./sales-guard.server";
+import { salesDigestSql } from "./sales-guard.server";
 
 export const GUIDED_APPROVAL_REQUEST_SCOPE = "quote.guided_approval_request";
 
@@ -286,7 +291,7 @@ function iso(value: Date | string): string {
   return new Date(parsed).toISOString();
 }
 
-async function readOnlyAccess(owner: string, db: Queryable): Promise<Access | null> {
+async function readOnlyAccess(owner: string, db: Queryable, reviewerIds: readonly string[] = []) {
   const c = leadConfig();
   if (!c || c.owner !== owner) return null;
   let binding: string | null;
@@ -297,20 +302,16 @@ async function readOnlyAccess(owner: string, db: Queryable): Promise<Access | nu
     throw error;
   }
   if (!binding) return null;
-  const profile = await queryOne<Profile>(
-    "select * from profiles where id=$1 and role='sales' and status='active'",
-    [owner],
-    db,
-  );
-  if (!profile) return null;
-  const auth = await loadAuthorizationForProfile(profile, db);
+  const authorizations = await loadProfileAuthorizations(db, [owner, ...reviewerIds]);
+  const auth = authorizations.get(owner);
+  if (!auth || auth.actor.role !== "sales" || auth.actor.status !== "active") return null;
   try {
     leadPermission(auth);
   } catch (error) {
     if (isDenied(error)) return null;
     throw error;
   }
-  return { c, binding, auth };
+  return { c, binding, auth, authorizations };
 }
 
 async function writeAccess(owner: string, db: Queryable): Promise<Access | null> {
@@ -351,7 +352,7 @@ function quoteReadAllowed(
   );
 }
 
-function quoteRequestAllowed(
+export function quoteRequestAllowed(
   auth: RequestAuthorization,
   owner: string,
   quote: Pick<QuoteRow, "id">,
@@ -475,20 +476,8 @@ async function lockOwnershipRows(db: Queryable, quote: QuoteRow): Promise<void> 
     await db.query("select id from deals where id=$1 for share", [renewal.deal_id]);
 }
 
-async function approvalReviewers(db: Queryable, owner: string, ids: readonly string[]) {
-  const configured = process.env.CLIENTOPS_GUIDED_QUOTE_REVIEWER;
-  const pilots = await activePilotReviewers(db, owner, ids);
-  const managers = await reportingManagers(db, owner, ids);
-  const guided = new Map<string, Evidence["reviewer"]>();
-  const eligible = new Map([...pilots, ...managers]);
-  for (const [id, pilot] of pilots) {
-    if (pilot.id === configured && eligible.get(id)?.id === pilot.id) guided.set(id, pilot);
-  }
-  return { guided, eligible };
-}
-
 async function guidedApprovalReviewer(db: Queryable, owner: string, quoteId: string) {
-  return (await approvalReviewers(db, owner, [quoteId])).guided.get(quoteId) ?? null;
+  return (await guidedReviewers(db, owner, [quoteId])).guided.get(quoteId) ?? null;
 }
 
 async function currentQuoteSubject(
@@ -509,11 +498,27 @@ type ApprovalSnapshot = SnapshotRow &
     current_digest: string | null;
     existing_approval: string | null;
     opportunity_changed: boolean;
+    has_review?: boolean;
+    exact_review?: ReviewRow | null;
   };
 
-async function approvalSnapshots(db: Queryable, owner: string, ids: readonly string[]) {
+async function approvalSnapshots(
+  db: Queryable,
+  owner: string,
+  selector: readonly string[] | string,
+) {
+  const exact = typeof selector === "string";
+  const exactColumns = exact
+    ? `exists(select 1 from guided_quote_approval_reviews r where r.owner_id=$2 and r.quote_id=q.id) has_review,
+    (select to_jsonb(chosen) from (
+      select ${REVIEW_COLUMNS} from guided_quote_approval_reviews r
+      where r.owner_id=$2 and r.quote_id=q.id
+        and (r.state='confirmed' or (r.state='pending' and r.expires_at>clock_timestamp()))
+      order by (r.state='confirmed') desc,r.created_at desc,r.id desc limit 1
+    ) chosen) exact_review,`
+    : "";
   const { rows } = await db.query<ApprovalSnapshot>(
-    `select ${QUOTE_COLUMNS},q.status quote_status,q.number quote_number,
+    `select ${QUOTE_COLUMNS},${exactColumns} q.status quote_status,q.number quote_number,
        case when v.brief_id is not null then ${salesDigestSql} end current_digest,
        (select id from human_approvals where approval_type='quote_send' and context_data->>'quote_id'=q.id::text
           order by created_at desc,id desc limit 1) existing_approval,
@@ -552,8 +557,8 @@ async function approvalSnapshots(db: Queryable, owner: string, ids: readonly str
      left join leads l on l.id=q.lead_id and q.client_id is null
      left join clients c on c.id=q.client_id and q.lead_id is null
      left join quote_templates t on t.id=q.quote_template_id
-     where q.id=any($1::uuid[]) and q.created_by=$2`,
-    [ids, owner],
+     where q.created_by=$2 and ${exact ? "q.number=$1 limit 2" : "q.id=any($1::uuid[])"}`,
+    [selector, owner],
   );
   return rows;
 }
@@ -858,6 +863,7 @@ type ReceiptLinkRow = {
   approval_id: string;
   approval_type: string;
   approval_status: string;
+  superseded_by: string | null;
   approval_requested_by: string | null;
   approval_assigned_to: string | null;
   approval_context: unknown;
@@ -939,7 +945,7 @@ async function receiptLinks(db: Queryable, owner: string, reviewIds: readonly st
        r.snapshot_digest review_digest,r.confirmed_at review_confirmed_at,
        c.id receipt_id,c.scope receipt_scope,c.actor_id receipt_actor_id,
        c.idempotency_key receipt_key,c.result receipt_result,
-       a.id approval_id,a.approval_type,a.status approval_status,
+       a.id approval_id,a.approval_type,a.status approval_status,a.superseded_by,
        a.requested_by approval_requested_by,a.assigned_to approval_assigned_to,
        a.context_data approval_context,
        q.id quote_id,q.status quote_status,q.created_by quote_owner,a.reviewer_notes,
@@ -1042,7 +1048,7 @@ async function batchIssueStates(
   auth: RequestAuthorization,
   quotes: ApprovalSnapshot[],
 ) {
-  const states = new Map<string, IssueState>();
+  const states = new Map<string, IssueState & { version: number }>();
   if (!guidedIssueEnabled()) return states;
   const ids = quotes
     .filter(
@@ -1056,9 +1062,10 @@ async function batchIssueStates(
     approval_id: string;
     reviewer: string;
     current_version: boolean;
+    version: number;
     sent: boolean;
   }>(
-    `select q.id,e.approval_id,e.reviewer,
+    `select q.id,e.approval_id,e.reviewer,e.version,
        coalesce(b.issued_quote_id=q.id and q.status in ('sent','viewed')
          and q.valid_until >= (clock_timestamp() at time zone 'Asia/Singapore')::date
          and e.company_current,false) current_version,
@@ -1066,7 +1073,7 @@ async function batchIssueStates(
          and s.superseded_at is null) sent
      from quotes q join sales_briefs b on b.id=q.sales_brief_id and b.created_by=q.created_by
        and b.lead_id is not distinct from q.lead_id and b.client_id is not distinct from q.client_id
-     join lateral (select a.id approval_id,a.assigned_to reviewer,
+     join lateral (select a.id approval_id,a.assigned_to reviewer,v.version_number version,
        i.document->>'company'=coalesce(l.company_name,cl.company_name) company_current
        ${issuedEvidence}) e on true
      where q.id=any($1::uuid[]) and q.created_by=$2`,
@@ -1085,7 +1092,12 @@ async function batchIssueStates(
           ownerProfileId: owner,
         }),
       );
-    states.set(row.id, { issued: true, currentIssued: row.current_version, sendRecorded });
+    states.set(row.id, {
+      version: row.version,
+      issued: true,
+      currentIssued: row.current_version,
+      sendRecorded,
+    });
   }
   return states;
 }
@@ -1118,9 +1130,15 @@ async function currentApprovalState(
       }
     }
   }
-  const issuance =
-    loaded?.issuance ??
-    (issued ? { issued: true, currentIssued: !!currentIssued, sendRecorded } : {});
+  const issuance = loaded?.issuance
+    ? {
+        issued: true,
+        currentIssued: loaded.issuance.currentIssued,
+        sendRecorded: loaded.issuance.sendRecorded,
+      }
+    : issued
+      ? { issued: true, currentIssued: !!currentIssued, sendRecorded }
+      : {};
   const approval = loaded
     ? loaded.approval
     : review.approval_id
@@ -1699,46 +1717,101 @@ export async function guidedApprovalBatch(
   return loadApprovalBatch(db, quoteIds, includeReadiness);
 }
 
+function pendingManagerReady(
+  quote: ApprovalSnapshot,
+  link: ReceiptLinkRow,
+  receipt: GuidedApprovalReceipt,
+  authorized: boolean,
+) {
+  if (
+    !guidedQuoteDecisionEnabled() ||
+    quote.status !== "pending_approval" ||
+    quote.total_value === null ||
+    !quote.stored_digest ||
+    !quote.review_brief_version ||
+    !quote.current_brief_version ||
+    !Array.isArray(quote.pricing)
+  )
+    return false;
+  const scope = scopeSchema.safeParse(quote.scope);
+  if (!scope.success) return false;
+  return managerReadiness(
+    {
+      ...quote,
+      digest: quote.stored_digest,
+      total_value: quote.total_value,
+      current_brief_version: quote.current_brief_version,
+      brief_version: quote.review_brief_version,
+      customer_name: quote.scope_customer,
+      effective:
+        quote.existing_approval === link.approval_id &&
+        !link.superseded_by &&
+        !quote.accepted_quote_id &&
+        !quote.issued_version_id &&
+        !quote.accepted_version_id &&
+        !quote.approved_by &&
+        receipt.quoteNumber === quote.number &&
+        receipt.currency === quote.currency,
+      context_digest: receipt.digest,
+      context_total: String(receipt.total),
+      approval_status: link.approval_status,
+    },
+    scope.data.currency,
+    authorized,
+  ).pendingReady;
+}
+
 type ApprovalInputs = {
   approvals: Map<string, ListedApproval>;
   snapshots: ApprovalSnapshot[];
-  reviewers: Awaited<ReturnType<typeof approvalReviewers>>;
+  reviewers: Awaited<ReturnType<typeof guidedReviewers>>;
 };
 
 async function loadApprovalBatch(
   db: Queryable,
   quoteIds: readonly string[],
   includeReadiness: boolean,
-  inputs?: ApprovalInputs,
-  status?: Map<string, QuotationStatusEvidence>,
+  options: {
+    inputs?: ApprovalInputs;
+    status?: { quote: ApprovalSnapshot; evidence?: QuotationStatusEvidence };
+    history?: boolean;
+  } = {},
 ) {
+  const { inputs, status, history } = options;
   const reviews = new Map<string, GuidedApprovalReviewView>();
   const ready = new Set<string>();
-  const result = { reviews, ready };
+  const deniedRequests = new Set<string>();
+  const result = { reviews, ready, deniedRequests };
   const owner = leadConfig()?.owner;
   if (!quoteIds.length || !owner) return result;
 
-  const { rows } = await db.query<ReviewRow>(
-    `select distinct on (r.quote_id) ${REVIEW_COLUMNS}
+  const { rows } = status
+    ? { rows: status.quote.exact_review ? [status.quote.exact_review] : [] }
+    : await db.query<ReviewRow>(
+        `select distinct on (r.quote_id) ${REVIEW_COLUMNS}
        from guided_quote_approval_reviews r
       where r.owner_id=$1 and r.quote_id=any($2::uuid[])
         and ((r.state='confirmed' and ($3::uuid[] is null or r.approval_id=any($3))) or (r.state='pending' and r.expires_at>clock_timestamp()))
       order by r.quote_id,(r.state='confirmed') desc,r.created_at desc,r.id desc`,
-    [
-      owner,
-      quoteIds,
-      inputs
-        ? inputs.snapshots.flatMap((q) => (q.existing_approval ? [q.existing_approval] : []))
-        : null,
-    ],
-  );
+        [
+          owner,
+          quoteIds,
+          inputs
+            ? inputs.snapshots.flatMap((q) => (q.existing_approval ? [q.existing_approval] : []))
+            : null,
+        ],
+      );
   if (!rows.length && !includeReadiness && !status) return result;
-  const access = await readOnlyAccess(owner, db);
+  const access = await readOnlyAccess(
+    owner,
+    db,
+    rows.filter((r) => r.state === "confirmed").map((r) => r.reviewer_id),
+  );
   if (!access) return result;
   const { auth } = access;
   const byQuote = new Map(rows.map((review) => [review.quote_id, review]));
   const snapshots =
-    inputs?.snapshots ??
+    (status ? [status.quote] : inputs?.snapshots) ??
     (await approvalSnapshots(
       db,
       owner,
@@ -1748,7 +1821,7 @@ async function loadApprovalBatch(
   if (!visible.length) return result;
   const reviewers =
     inputs?.reviewers ??
-    (await approvalReviewers(
+    (await guidedReviewers(
       db,
       owner,
       visible.map((q) => q.id),
@@ -1763,13 +1836,17 @@ async function loadApprovalBatch(
     ]),
   );
 
-  const issues = status ? undefined : await batchIssueStates(db, auth, visible);
+  const issues = await batchIssueStates(db, auth, visible);
   for (const quote of visible) {
     const review = byQuote.get(quote.id);
     const reviewer = reviewers.guided.get(quote.id) ?? null;
+    const issue = issues.get(quote.id);
     const statusEvidence = {
-      expired: quote.status === "expired" || (!!quote.valid_until && !quote.valid_today),
-      currentDigest: quote.current_digest,
+      issue: issue ? { current: !!issue.currentIssued, version: issue.version } : null,
+      expired:
+        quote.status === "expired" ||
+        (!!quote.valid_until &&
+          (!quote.valid_today || quote.valid_until < localDay(new Date(), "Asia/Singapore"))),
     };
     if (status && quote.existing_approval && quote.existing_approval !== review?.approval_id) {
       const approval = await approvalById(db, quote.existing_approval);
@@ -1785,14 +1862,14 @@ async function loadApprovalBatch(
         continue;
       const confirmation = verifyReceiptLink(review, link);
       if (!confirmation) continue;
-      if (
-        status &&
-        (!reviewer ||
-          reviewer.id !== review.reviewer_id ||
-          !(await reviewerCanAccessDecision(db, reviewer.id, link.approval_id)))
-      )
-        continue;
-      status?.set(quote.id, statusEvidence);
+      const authorized =
+        reviewer?.id === review.reviewer_id &&
+        reviewerCanAccessDecision(access.authorizations.get(review.reviewer_id), link.approval_id);
+      if (status && !authorized) continue;
+      const includeReviewer = history
+        ? authorized && !link.superseded_by
+        : pendingManagerReady(quote, link, confirmation.receipt, authorized);
+      if (status) status.evidence = statusEvidence;
       inputs?.approvals.set(link.approval_id, {
         id: link.approval_id,
         status: link.approval_status,
@@ -1802,8 +1879,8 @@ async function loadApprovalBatch(
       });
       const view = await reviewView(db, review, auth, undefined, {
         confirmation,
-        issuance: issues?.get(quote.id),
-        reviewer,
+        issuance: issue,
+        reviewer: includeReviewer ? reviewer : null,
         decisionReceiptId: link.decision_id ?? undefined,
         approval: {
           id: link.approval_id,
@@ -1815,7 +1892,11 @@ async function loadApprovalBatch(
       if (view) reviews.set(quote.id, view);
       continue;
     }
-    status?.set(quote.id, statusEvidence);
+    if (status) status.evidence = statusEvidence;
+    if (!quoteRequestAllowed(auth, owner, quote)) {
+      deniedRequests.add(quote.id);
+      continue;
+    }
     // Reuse the same snapshot and digest even if an old preparation no longer
     // matches and the replacement needs a fresh preparation.
     const evidence = readyEvidence(quote, reviewer, review);
@@ -1838,6 +1919,8 @@ type ListedApproval = Pick<ApprovalRow, "id" | "status" | "assigned_to" | "revie
   decision_id: string | null;
 };
 export type RenewalApproval = {
+  managerReady: boolean;
+  canRequest: boolean;
   digest: string | null;
   reviewer: Evidence["reviewer"] | null;
   approval: ListedApproval | null;
@@ -1856,14 +1939,14 @@ export async function renewalApprovalBatch(
   const owner = auth.actor.profileId;
   if (!quoteIds.length || leadConfig()?.owner !== owner) return result;
   const snapshots = await approvalSnapshots(db, owner, quoteIds);
-  const reviewers = await approvalReviewers(
+  const reviewers = await guidedReviewers(
     db,
     owner,
     snapshots.map((q) => q.id),
   );
   const approvals = new Map<string, ListedApproval>();
   const batch = withReviews
-    ? await loadApprovalBatch(db, quoteIds, false, { snapshots, reviewers, approvals })
+    ? await loadApprovalBatch(db, quoteIds, false, { inputs: { snapshots, reviewers, approvals } })
     : null;
   // Legacy and unavailable confirmations still need a visibility-checked
   // approval status. Avoid rereading the ones verified through receiptLinks.
@@ -1882,10 +1965,25 @@ export async function renewalApprovalBatch(
     );
     for (const row of rows) approvals.set(row.id, row);
   }
+  const legacy = await guidedManagerLinks(
+    db,
+    owner,
+    snapshots.flatMap((q) =>
+      q.status === "pending_approval" && q.existing_approval && !batch?.reviews.get(q.id)?.receipt
+        ? [{ quote: q.id, id: q.existing_approval }]
+        : [],
+    ),
+  );
   for (const quote of snapshots) {
     const review = batch?.reviews.get(quote.id) ?? null;
     const approval = quote.existing_approval ? approvals.get(quote.existing_approval) : null;
     result.set(quote.id, {
+      canRequest: quoteRequestAllowed(auth, owner, quote) && !batch?.deniedRequests.has(quote.id),
+      managerReady:
+        !!approval &&
+        (review?.receipt
+          ? review.current.managerUrl === guidedManagerReviewUrl(approval.id)
+          : !!legacy.get(approval.id)?.ready),
       digest: quote.current_digest,
       reviewer: reviewers.eligible.get(quote.id) ?? null,
       approval: approval ?? null,
@@ -1895,33 +1993,30 @@ export async function renewalApprovalBatch(
   return result;
 }
 
-type QuotationStatusEvidence = { expired: boolean; currentDigest: string | null };
+type QuotationStatusEvidence = {
+  expired: boolean;
+  issue: { current: boolean; version: number } | null;
+};
 
-async function reviewerCanAccessDecision(db: Queryable, reviewerId: string, approvalId: string) {
-  const profile = await queryOne<Profile>("select * from profiles where id=$1", [reviewerId], db);
-  if (!profile) return false;
-  const auth = await loadAuthorizationForProfile(profile, db);
-  return (["quotes.view", "approvals.view", "quotes.approve", "approvals.decide"] as const).every(
-    (capability) =>
-      capabilityAllowed(auth, capability, {
-        resourceType: "human_approval",
-        resourceId: approvalId,
-        ownerProfileId: reviewerId,
-      }),
-  );
-}
-
-/** Use the same authorization snapshot for quotations with and without a guided review. */
+/** Select one owned number and its review in the same snapshot, including
+ * inactive history so stale preparations cannot appear as ordinary drafts. */
 export async function readGuidedApprovalStatusEvidence(
   db: Queryable,
   owner: string,
-  quoteId: string,
+  number: string,
 ) {
   if (leadConfig()?.owner !== owner) return null;
-  const status = new Map<string, QuotationStatusEvidence>();
-  const { reviews } = await loadApprovalBatch(db, [quoteId], false, undefined, status);
-  const evidence = status.get(quoteId);
-  return evidence ? { ...evidence, review: reviews.get(quoteId) ?? null } : null;
+  const matches = await approvalSnapshots(db, owner, number);
+  if (matches.length !== 1) return null;
+  const [quote] = matches;
+  const status: { quote: ApprovalSnapshot; evidence?: QuotationStatusEvidence } = { quote };
+  const { reviews } = await loadApprovalBatch(db, [quote.id], false, { status });
+  if (!status.evidence) return null;
+  return {
+    ...status.evidence,
+    quote: { status: quote.status as QuoteStatus, has_review: !!quote.has_review },
+    review: reviews.get(quote.id) ?? null,
+  };
 }
 
 export async function getGuidedApprovalReviewForQuote(
@@ -1930,5 +2025,9 @@ export async function getGuidedApprovalReviewForQuote(
   quoteId: string,
 ): Promise<GuidedApprovalReviewView | null> {
   if (leadConfig()?.owner !== owner) return null;
-  return (await guidedApprovalBatch(db, [quoteId])).reviews.get(quoteId) ?? null;
+  // Replay the confirmed review just as the owner history page does.
+  // Actionable readers use the current manager projection instead.
+  return (
+    (await loadApprovalBatch(db, [quoteId], false, { history: true })).reviews.get(quoteId) ?? null
+  );
 }

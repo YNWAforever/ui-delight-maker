@@ -92,7 +92,7 @@ it("returns a slow deals briefing with pending reviews within the registered all
   vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVISIONS", "true");
   vi.spyOn(lead, "leadConsent").mockResolvedValue("a".repeat(64));
   const manager = "local-manager";
-  const source = randomUUID();
+
   const quotes = Array.from({ length: 6 }, (_, index) => ({
     id: randomUUID(),
     number: "Q20260000" + index,
@@ -101,14 +101,15 @@ it("returns a slow deals briefing with pending reviews within the registered all
     lead_id: randomUUID(),
     client_id: null,
     guided: true,
-    status: index === 0 ? "revised" : "draft",
-    issued_quote_id: index === 0 ? source : null,
+    status: "revised",
+    issued_quote_id: randomUUID(),
+    issuedVersion: randomUUID(),
     updated_at: "2026-12-10T10:00:00Z",
     reviewId: randomUUID(),
     digest: String(index).repeat(64),
   }));
   const revised = quotes[0];
-  const issuedVersion = randomUUID();
+
   const scope = {
     title: "Renewal",
     objective: "Reach",
@@ -124,36 +125,53 @@ it("returns a slow deals briefing with pending reviews within the registered all
   function rows(sql: string, params: readonly unknown[]) {
     const requested = (ids: unknown) =>
       quotes.filter((q) => Array.isArray(ids) && ids.includes(q.id));
-    if (sql.includes("b.id brief_id,b.version current_brief_version"))
+    if (sql.includes("with revision_families"))
+      return quotes
+        .filter((q) => Array.isArray(params[1]) && params[1].includes(q.brief_id))
+        .map((q) => ({
+          family: {
+            brief_id: q.brief_id,
+            issued_quote_id: q.issued_quote_id,
+            current_brief_version: 1,
+            owner_id: owner,
+          },
+          source: {
+            ...q,
+            scope,
+            brief_version: 1,
+            pricing: [],
+            total_value: 10,
+            currency: "HKD",
+            id: q.issued_quote_id,
+            parent_quote_id: null,
+            issued_version_id: q.issuedVersion,
+            status: "sent",
+            number: "Q202500001",
+          },
+          latest: {
+            ...q,
+            scope,
+            brief_version: 1,
+            pricing: [],
+            total_value: 10,
+            currency: "HKD",
+            parent_quote_id: q.issued_quote_id,
+            issued_version_id: null,
+          },
+          outcome: null,
+          job: null,
+          assigned: null,
+          saved: {
+            id: randomUUID(),
+            created_at: q === revised ? "2026-12-08T10:00:00Z" : "2026-12-09T10:00:00Z",
+            result: {},
+          },
+          requested: null,
+        }));
+    if (sql.includes("to_jsonb(p) profile"))
       return [
-        {
-          brief_id: revised.brief_id,
-          issued_quote_id: source,
-          current_brief_version: 1,
-          owner_id: owner,
-        },
+        { profile: auth.session.profile, departments: [], teams: [], reports: [], overrides: [] },
       ];
-    if (
-      sql.includes("q.parent_quote_id,q.business_unit,q.quote_template_id") &&
-      sql.includes("r.pricing,r.digest,v.scope,q.created_at")
-    ) {
-      const original = params[0] === source;
-      return [
-        {
-          ...revised,
-          scope,
-          brief_version: 1,
-          pricing: [],
-          total_value: 10,
-          currency: "HKD",
-          id: original ? source : revised.id,
-          parent_quote_id: original ? null : source,
-          issued_version_id: original ? issuedVersion : null,
-          status: original ? "sent" : "revised",
-          number: original ? "Q202500001" : revised.number,
-        },
-      ];
-    }
     if (sql.includes("select timezone,now()"))
       return [{ timezone: "Asia/Singapore", at: "2026-12-17T10:00:00Z" }];
     if (sql.includes("as brief_id,q.number")) return quotes;
@@ -163,7 +181,7 @@ it("returns a slow deals briefing with pending reviews within the registered all
     if (sql.includes("current_date and r.digest"))
       return quotes.map((q) => ({ id: q.id, ready: true }));
     if (sql.includes("select distinct on (sales_brief_id)"))
-      return [{ brief_id: revised.brief_id, quote_id: revised.id, status: revised.status }];
+      return quotes.map((q) => ({ brief_id: q.brief_id, quote_id: q.id, status: q.status }));
     if (sql.includes("from guided_quote_approval_reviews r"))
       return requested(params[1]).map((q) => ({
         id: q.reviewId,
@@ -219,17 +237,27 @@ it("returns a slow deals briefing with pending reviews within the registered all
     if (sql.includes("select id,company_name from leads"))
       return quotes.map((q) => ({ id: q.lead_id, company_name: "Studio" }));
     if (sql.includes("select a.quote_id,m.id,m.name") || sql.includes("select candidate.quote_id"))
-      return requested(params[1]).map((q) => ({ quote_id: q.id, id: manager, name: "Manager" }));
+      return requested(params[1]).map((q) => ({
+        quote_id: q.id,
+        id: manager,
+        name: "Manager",
+        pilot: true,
+      }));
     return [];
   }
 
   // Charge every SQL round trip, including the approval and revision sources.
   const roundTrip = 450;
+  // Keep the dispatch near its deadline even as the real query count falls.
+  const otherWork = 9450;
   let calls = 0;
+  let familyLoads = 0;
   const checked: string[] = [];
   const adapter: neon.Queryable = {
     async query<T>(sql: string, params: readonly unknown[] = []) {
       calls++;
+      if (calls === 1) await new Promise<void>((resolve) => setTimeout(resolve, otherWork));
+      if (sql.includes("with revision_families")) familyLoads++;
       if (sql.includes("stored_digest") && Array.isArray(params[0])) checked.push(...params[0]);
       await new Promise<void>((resolve) => setTimeout(resolve, roundTrip));
       return { rows: rows(sql, params) as T[] };
@@ -240,6 +268,7 @@ it("returns a slow deals briefing with pending reviews within the registered all
     call("get_daily_sales_briefing"),
     vi.advanceTimersByTimeAsync(20_000),
   ]);
+  expect(familyLoads).toBe(1);
   expect(checked.sort()).toEqual(quotes.map((q) => q.id).sort());
   expect(briefing).toMatchObject({ read_only: true, partial: false, total: 6, next_page: 2 });
   expect(briefing.items).toHaveLength(5);
@@ -253,9 +282,9 @@ it("returns a slow deals briefing with pending reviews within the registered all
     expect(item.approval_review_url).toContain(quote!.reviewId);
     expect(item.approval_request_receipt).toBeUndefined();
   }
-  expect(calls * roundTrip).toBeLessThan(20_000);
+  expect(otherWork + calls * roundTrip).toBeLessThan(20_000);
   // Even one additional round trip per extra candidate would exhaust this budget.
-  expect((calls + quotes.length - 1) * roundTrip).toBeGreaterThan(20_000);
+  expect(otherWork + (calls + quotes.length - 1) * roundTrip).toBeGreaterThan(20_000);
   expect(timers.mock.calls.map(([, ms]) => ms)).toContain(20_000);
   timers.mockClear();
   await call("whoami");

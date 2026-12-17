@@ -1372,6 +1372,8 @@ export async function listRenewalDrafts(owner: string, company?: string) {
         progress: await renewalProgress(db, a.auth, quote.id, review, approvalTable, evidence, {
           quote,
           approval,
+          canRequest: listed.canRequest,
+          managerReady: listed.managerReady,
         }),
       });
     }

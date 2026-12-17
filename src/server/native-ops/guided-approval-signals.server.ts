@@ -76,9 +76,20 @@ export async function approvalEvidenceById(
   db: Queryable,
   owner: string,
   approvalIds: readonly string[],
+  checked?: ReadonlyMap<string, GuidedApprovalReviewView>,
 ) {
   const evidence = new Map<string, VerifiedGuidedApprovalEvidence>();
-  for (const receipt of await guidedApprovalReceipts(db, owner, approvalIds)) {
+  const missing = new Set(approvalIds);
+  for (const review of checked?.values() ?? []) {
+    const receipt = review.receipt;
+    if (!receipt || receipt.ownerId !== owner || !missing.delete(receipt.approvalId)) continue;
+    evidence.set(receipt.approvalId, {
+      approval_id: receipt.approvalId,
+      approval_request_receipt: receipt.receiptId,
+      reviewer_name: receipt.reviewerName,
+    });
+  }
+  for (const receipt of await guidedApprovalReceipts(db, owner, [...missing])) {
     evidence.set(receipt.approvalId, {
       approval_id: receipt.approvalId,
       approval_request_receipt: receipt.receiptId,
@@ -93,6 +104,7 @@ export async function approvalEvidenceById(
 export function briefingApprovalLoader() {
   let snapshot: Queryable | undefined;
   const checked = new Set<string>();
+  const deniedRequests = new Set<string>();
   const reviews = new Map<string, GuidedApprovalReviewView>();
   const ready = new Set<string>();
   return async (db: Queryable, ids: readonly string[], includeReadiness: boolean) => {
@@ -104,8 +116,9 @@ export function briefingApprovalLoader() {
       for (const id of missing) checked.add(id);
       for (const [id, review] of batch.reviews) reviews.set(id, review);
       for (const id of batch.ready) ready.add(id);
+      for (const id of batch.deniedRequests) deniedRequests.add(id);
     }
-    return { reviews, ready };
+    return { reviews, ready, deniedRequests };
   };
 }
 
@@ -130,6 +143,7 @@ export async function attachGuidedApprovalDecisionEvidence(
   db: Queryable,
   owner: string,
   rows: Signal[],
+  load?: ReturnType<typeof briefingApprovalLoader>,
 ): Promise<Signal[]> {
   const config = leadConfig();
   if (config?.owner !== owner) return rows;
@@ -156,9 +170,12 @@ export async function attachGuidedApprovalDecisionEvidence(
   const approvalByDecision = new Map(
     confirmed.rows.map((row) => [row.decision_receipt, row.approval_id] as const),
   );
-  const evidenceByApproval = await approvalEvidenceById(db, owner, [
-    ...approvalByDecision.values(),
-  ]);
+  const evidenceByApproval = await approvalEvidenceById(
+    db,
+    owner,
+    [...approvalByDecision.values()],
+    (await load?.(db, [], false))?.reviews,
+  );
   return rows.map((row) => {
     if (!row.decision || !row.key.startsWith("quote:") || !row.key.endsWith(":decision"))
       return row;

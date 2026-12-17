@@ -1,14 +1,11 @@
-import type { Quote, QuoteStatus } from "@/lib/types";
-import { query, transaction } from "@/server/db/neon.server";
+import type { QuoteStatus } from "@/lib/types";
+import { transaction } from "@/server/db/neon.server";
 import { pendingApprovalReviewFields } from "@/server/native-ops/guided-approval-signals.server";
 import {
   readGuidedApprovalStatusEvidence,
   type GuidedApprovalReviewView,
   type GuidedApprovalSummary,
 } from "./guided-quote-approval.server";
-import { guidedManagerLinkReady } from "./guided-quote-decision.server";
-import { visibleGuidedIssue, type GuidedIssue } from "./guided-quotation-issue.server";
-
 export type QuotationApprovalStatus = {
   read_only: true;
   quote_number: string;
@@ -36,8 +33,8 @@ export type QuotationApprovalStatus = {
   issued_version?: number;
 };
 
-type StatusQuote = Pick<Quote, "id" | "status" | "issued_version_id"> & { has_review: boolean };
-type VerifiedIssue = Extract<GuidedIssue, { status: "issued" }>;
+type StatusQuote = { status: QuoteStatus; has_review: boolean };
+type VerifiedIssue = { current: boolean; version: number };
 
 function mapStatus(
   base: QuotationApprovalStatus,
@@ -45,7 +42,6 @@ function mapStatus(
   review: GuidedApprovalReviewView | null,
   issue: VerifiedIssue | null,
   expired: boolean,
-  managerReady: boolean,
 ): QuotationApprovalStatus {
   const status = { ...base, quotation_status: quote.status };
   const current = review?.current;
@@ -80,7 +76,7 @@ function mapStatus(
     }
     case "pending_approval":
       if (confirmed && current?.approvalStatus === "pending") {
-        return managerReady && current.managerUrl
+        return current.managerUrl
           ? { ...status, ...confirmed, stage: "pending_manager", manager_url: current.managerUrl }
           : { ...status, ...confirmed };
       }
@@ -117,39 +113,8 @@ export async function getQuotationApprovalStatus(
   };
   return transaction(async (db) => {
     await db.query("set transaction isolation level repeatable read, read only");
-    const matches = await query<StatusQuote>(
-      `select q.id,q.status,q.issued_version_id,
-         exists(select 1 from guided_quote_approval_reviews r
-           where r.owner_id=$1 and r.quote_id=q.id) has_review
-         from quotes q where q.created_by=$1 and q.number=$2 limit 2`,
-      [owner, quoteNumber],
-      db,
-    );
-    if (matches.length !== 1) return base;
-    const [quote] = matches;
-    const evidence = await readGuidedApprovalStatusEvidence(db, owner, quote.id);
+    const evidence = await readGuidedApprovalStatusEvidence(db, owner, quoteNumber);
     if (!evidence) return base;
-
-    const { review, expired } = evidence;
-    const managerReady =
-      !expired &&
-      quote.status === "pending_approval" &&
-      review?.receipt &&
-      review.receipt.digest === evidence.currentDigest &&
-      review.current.managerUrl
-        ? (await guidedManagerLinkReady(db, owner, quote.id, review.receipt.approvalId)).ready
-        : false;
-    const issue =
-      quote.issued_version_id && ["sent", "viewed", "accepted", "expired"].includes(quote.status)
-        ? await visibleGuidedIssue(db, owner, quote.id)
-        : null;
-    return mapStatus(
-      base,
-      quote,
-      review,
-      issue?.status === "issued" ? issue : null,
-      expired,
-      managerReady,
-    );
+    return mapStatus(base, evidence.quote, evidence.review, evidence.issue, evidence.expired);
   });
 }

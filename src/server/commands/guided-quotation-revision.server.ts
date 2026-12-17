@@ -23,7 +23,7 @@ import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { getBusinessUnitQuoteTemplate } from "@/server/repositories/quote-templates";
 import { requestQuoteApprovalInTransaction } from "./quote-lifecycle.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
-import { eligibleReviewer, salesDigest } from "./sales-guard.server";
+import { eligibleReviewer, reviewerCandidates, salesDigest } from "./sales-guard.server";
 import { denied, saveBrief } from "./sales-brief.server";
 import { checkRenewalEdit } from "./renewal-pricing.server";
 import { salesCatalog, saveSalesQuote } from "./sales-quote.server";
@@ -210,6 +210,116 @@ async function reviewerFor(
   return reviewer ? { ...reviewer, notes: null } : null;
 }
 
+type RevisionInputs = {
+  family: FamilyRow;
+  source: QuoteRow | null;
+  latest: QuoteRow | null;
+  outcome: Outcome | null;
+  job: { id: string } | null;
+  saved: Awaited<ReturnType<typeof receiptResult>>;
+  requested: Awaited<ReturnType<typeof receiptResult>>;
+  reviewer: Awaited<ReturnType<typeof reviewerFor>>;
+};
+
+/** One projection per issued brief. Only the read-only briefing uses this path. */
+export async function briefingRevisionStates(
+  db: Queryable,
+  auth: RequestAuthorization,
+  briefIds: readonly string[],
+) {
+  const states = new Map<string, RevisionState>();
+  if (!revisionEnabled() || !briefIds.length) return states;
+  const owner = auth.actor.profileId;
+  const { rows } = await db.query<
+    Omit<RevisionInputs, "reviewer"> & {
+      assigned: {
+        id: string;
+        name: string;
+        notes: string | null;
+        approval_id: string;
+        assigned_to: string;
+      } | null;
+    }
+  >(
+    `with revision_families as (
+      select b.id brief_id,b.version current_brief_version,b.issued_quote_id,b.accepted_quote_id,
+        b.created_by owner_id,b.lead_id,b.client_id
+      from sales_briefs b where b.created_by=$1 and b.id=any($2::uuid[]) and b.issued_quote_id is not null
+    ), family_quotes as (
+      select q.sales_brief_id,${quoteColumns}
+      from revision_families f join quotes q on q.sales_brief_id=f.brief_id
+      join sales_quote_reviews r on r.quote_id=q.id and r.brief_id=f.brief_id
+      join sales_brief_versions v on v.brief_id=r.brief_id and v.version=r.brief_version
+    ), replacements as (
+      select distinct on (sales_brief_id) * from family_quotes
+      order by sales_brief_id,created_at desc,id desc
+    )
+    select to_jsonb(f) family,to_jsonb(original) source,to_jsonb(latest) latest,
+      to_jsonb(outcome) outcome,to_jsonb(job) job,to_jsonb(saved) saved,to_jsonb(requested) requested,
+      to_jsonb(assigned) assigned
+    from revision_families f
+    join family_quotes original on original.id=f.issued_quote_id and original.sales_brief_id=f.brief_id
+    join replacements latest on latest.sales_brief_id=f.brief_id
+    left join lateral (
+      select o.id,o.kind,o.summary,o.receipt_id,o.created_at
+      from guided_quotation_outcomes o join guided_quotation_sends s on s.id=o.send_id and s.superseded_at is null
+      where s.version_id=original.issued_version_id and o.superseded_at is null order by o.created_at desc,o.id desc limit 1
+    ) outcome on true
+    left join lateral (
+      select j.id from job_sheets j join quotes q on q.id=j.quote_id
+      where q.sales_brief_id=f.brief_id order by j.created_at,j.id limit 1
+    ) job on true
+    left join lateral (
+      select id,created_at,result from command_receipts where scope=$3 and actor_id=$1
+        and result->>'quoteId'=latest.id::text order by created_at desc,id desc limit 1
+    ) saved on true
+    left join lateral (
+      select id,created_at,result from command_receipts where scope=$4 and actor_id=$1
+        and result->>'quoteId'=latest.id::text order by created_at desc,id desc limit 1
+    ) requested on true
+    left join lateral (
+      select p.id,p.name,a.reviewer_notes notes,a.id approval_id,a.assigned_to
+      from human_approvals a join profiles p on p.id=a.assigned_to
+      where a.approval_type='quote_send' and a.context_data->>'quote_id'=original.id::text
+        and a.status in ('pending','escalated','approved','rejected') order by a.created_at desc,a.id desc limit 1
+    ) assigned on true`,
+    [owner, briefIds, REVISION_SAVE_SCOPE, REVISION_REQUEST_SCOPE],
+  );
+  const ids = rows.flatMap(({ source, latest }) =>
+    source && latest ? [source.id, latest.id] : [],
+  );
+  const reviewers = await reviewerCandidates(db, owner, ids);
+  for (const row of rows) {
+    const { source, latest, assigned, family } = row;
+    if (!source || !latest) continue;
+    const editable = ["draft", "revised", "rejected"].includes(latest.status);
+    const selected = editable ? latest.id : source.id;
+    const eligible = reviewers.managers.get(selected) ?? reviewers.pilots.get(selected);
+    const reviewer =
+      assigned &&
+      latest.id !== source.id &&
+      ["pending_approval", "approved"].includes(latest.status)
+        ? {
+            id: assigned.id,
+            name: assigned.name,
+            notes: approvalViewAllowed(auth, {
+              id: assigned.approval_id,
+              assigned_to: assigned.assigned_to,
+            })
+              ? assigned.notes
+              : null,
+          }
+        : eligible
+          ? { ...eligible, notes: null }
+          : null;
+    states.set(
+      family.brief_id,
+      await projectRevision(db, owner, family, row, auth, { ...row, reviewer }),
+    );
+  }
+  return states;
+}
+
 /** Read the exact family state. Locks only when the caller already holds a write transaction. */
 export async function loadRevisionState(
   db: Queryable,
@@ -219,17 +329,29 @@ export async function loadRevisionState(
   auth?: RequestAuthorization,
 ) {
   const family = await familyFor(db, owner, id, lock);
-  const { source, latest } = await familyQuotes(db, family);
+  return projectRevision(db, owner, family, await familyQuotes(db, family), auth);
+}
+
+async function projectRevision(
+  db: Queryable,
+  owner: string,
+  family: FamilyRow,
+  { source, latest }: Pick<RevisionInputs, "source" | "latest">,
+  auth?: RequestAuthorization,
+  loaded?: RevisionInputs,
+) {
   if (!source || !latest || source.id !== family.issued_quote_id || !source.issued_version_id)
     return emptyRevision(owner, family, "reconcile");
   const original = storedScope(source.scope);
   if (!original) return emptyRevision(owner, family, "reconcile");
-  const outcome = await latestOutcome(db, source);
-  const job = await queryOne<{ id: string }>(
-    `select id from job_sheets where quote_id in (select id from quotes where sales_brief_id=$1) order by created_at,id limit 1`,
-    [family.brief_id],
-    db,
-  );
+  const outcome = loaded ? loaded.outcome : await latestOutcome(db, source);
+  const job = loaded
+    ? loaded.job
+    : await queryOne<{ id: string }>(
+        `select id from job_sheets where quote_id in (select id from quotes where sales_brief_id=$1) order by created_at,id limit 1`,
+        [family.brief_id],
+        db,
+      );
   const baseKeys = originalKeys(original);
   const originalMeta = {
     quoteId: source.id,
@@ -297,7 +419,7 @@ export async function loadRevisionState(
     if (outcome?.kind === "changes_requested") {
       status = "editable_new";
       canSave = true;
-      reviewer = await reviewerFor(db, owner, source.id, status, auth);
+      reviewer = loaded ? loaded.reviewer : await reviewerFor(db, owner, source.id, status, auth);
       seed = {
         templateId: source.quote_template_id!,
         validUntil: source.valid_until ?? "",
@@ -324,8 +446,12 @@ export async function loadRevisionState(
     if (!existingScope || !latest.parent_quote_id) {
       status = "reconcile";
     } else {
-      savedReceipt = await receiptResult(db, REVISION_SAVE_SCOPE, owner, latest.id);
-      requestReceipt = await receiptResult(db, REVISION_REQUEST_SCOPE, owner, latest.id);
+      savedReceipt = loaded
+        ? loaded.saved
+        : await receiptResult(db, REVISION_SAVE_SCOPE, owner, latest.id);
+      requestReceipt = loaded
+        ? loaded.requested
+        : await receiptResult(db, REVISION_REQUEST_SCOPE, owner, latest.id);
       currentKeys = Array.isArray(savedReceipt?.result.deliverableKeys)
         ? (savedReceipt!.result.deliverableKeys as string[])
         : originalKeys(existingScope);
@@ -341,13 +467,15 @@ export async function loadRevisionState(
       } else if (latest.status === "pending_approval") status = "pending_review";
       else if (latest.status === "approved") status = "approved_unissued";
       else status = "reconcile";
-      reviewer = await reviewerFor(
-        db,
-        owner,
-        baseQuoteId,
-        status === "editable_draft" || status === "rejected" ? "draft" : status,
-        auth,
-      );
+      reviewer = loaded
+        ? loaded.reviewer
+        : await reviewerFor(
+            db,
+            owner,
+            baseQuoteId,
+            status === "editable_draft" || status === "rejected" ? "draft" : status,
+            auth,
+          );
       const pricedLines = Array.isArray(latest.pricing) ? latest.pricing : [];
       const currentDelta = savedReceipt?.result.delta as
         | ReturnType<typeof revisionDelta>

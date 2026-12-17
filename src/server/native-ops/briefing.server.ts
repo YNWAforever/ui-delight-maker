@@ -12,6 +12,7 @@ import {
   dealFollowUp,
   guidedDecisions,
   guidedRevisions,
+  briefingQuotes,
 } from "./briefing-deals.server";
 const readers = {
   tasks,
@@ -98,6 +99,7 @@ async function readCurrentSignals(
 ) {
   const unavailable: string[] = [];
   const candidates: Signal[] = [];
+  const snapshot = briefingQuotes(ctx, db);
   for (const key of Object.keys(readers) as (keyof typeof readers)[]) {
     if (
       view === "deals" &&
@@ -111,7 +113,7 @@ async function readCurrentSignals(
     // a rollback target only the latest reader, without a RELEASE round trip per source.
     await db.query("savepoint briefing_source");
     try {
-      const rows = await (overrides[key] ?? readers[key])(ctx, day, db);
+      const rows = await (overrides[key] ?? readers[key])(ctx, day, db, snapshot);
       for (const row of rows) {
         if (view === "deals" && row.kind === "review" && !row.action_url) continue;
         candidates.push(row);

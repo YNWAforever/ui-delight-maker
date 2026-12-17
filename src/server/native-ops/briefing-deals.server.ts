@@ -1,3 +1,4 @@
+import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { callbackNotHeld } from "@/server/commands/callback-holds.server";
 import { conversionEnabled } from "@/server/commands/consultation-conversion.server";
 import { outcomesEnabled } from "@/server/commands/callback-outcomes.server";
@@ -23,7 +24,7 @@ import {
 } from "@/server/commands/guided-quotation-issue.server";
 import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
 import {
-  optionalRevisionState,
+  briefingRevisionStates,
   revisionEnabled,
 } from "@/server/commands/guided-quotation-revision.server";
 import { issuedLabel } from "@/server/commands/guided-issuance-status.server";
@@ -247,7 +248,28 @@ function privateDraftPermissions(
   );
 }
 
-export const guidedDecisions: Reader = async (ctx, _day, db) => {
+/** Created inside readCurrentSignals, never shared between briefing requests. */
+export function briefingQuotes(ctx: RequestAuthorization, db: Queryable) {
+  let quotes: ReturnType<typeof ownedQuotes> | undefined;
+  let states: ReturnType<typeof briefingRevisionStates> | undefined;
+  const owned = () => (quotes ??= ownedQuotes(ctx, undefined, db));
+  const revisions = async () => {
+    const rows = await owned();
+    return (states ??= briefingRevisionStates(db, ctx, [
+      ...new Set(
+        rows.flatMap((q) => (q.guided && q.issued_quote_id && q.brief_id ? [q.brief_id] : [])),
+      ),
+    ]));
+  };
+  return { owned, revisions };
+}
+
+export const guidedDecisions: Reader = async (
+  ctx,
+  _day,
+  db,
+  snapshot = briefingQuotes(ctx, db),
+) => {
   if (
     !dealFollowUp() ||
     !guidedQuoteDecisionEnabled() ||
@@ -255,7 +277,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
     !can(ctx, "approvals.view")
   )
     return [];
-  const owned = await ownedQuotes(ctx, undefined, db);
+  const owned = await snapshot.owned();
   const issuance = guidedIssueEnabled() && leadConfig()?.owner === ctx.actor.profileId;
   if (issuance) await leadConsent(ctx.actor.profileId, db, false);
   const candidates = owned.filter(
@@ -303,11 +325,12 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
     db,
   );
   const signals: Signal[] = [];
+  const revisions =
+    revisionEnabled() && rows.some((row) => row.issued_quote_id)
+      ? await snapshot.revisions()
+      : null;
   for (const row of rows) {
-    const revision =
-      row.issued_quote_id && revisionEnabled()
-        ? await optionalRevisionState(db, ctx.actor.profileId, row.id)
-        : null;
+    const revision = revisions?.get(row.brief_id);
     if (
       revision &&
       ["editable_new", "editable_draft", "rejected", "change_order_required"].includes(
@@ -479,7 +502,12 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
   return signals;
 };
 
-export const guidedRevisions: Reader = async (ctx, _day, db) => {
+export const guidedRevisions: Reader = async (
+  ctx,
+  _day,
+  db,
+  snapshot = briefingQuotes(ctx, db),
+) => {
   if (
     !dealFollowUp() ||
     !revisionEnabled() ||
@@ -487,14 +515,14 @@ export const guidedRevisions: Reader = async (ctx, _day, db) => {
     !can(ctx, "approvals.view")
   )
     return [];
-  const owned = await ownedQuotes(ctx, undefined, db);
-  const families = new Map<string, (typeof owned)[number]>();
-  for (const quote of owned)
+  const signals: Signal[] = [];
+  const states = await snapshot.revisions();
+  const families = new Map<string, Awaited<ReturnType<typeof ownedQuotes>>[number]>();
+  for (const quote of await snapshot.owned())
     if (quote.guided && quote.issued_quote_id && quote.brief_id && !families.has(quote.brief_id))
       families.set(quote.brief_id, quote);
-  const signals: Signal[] = [];
   for (const [briefId, quote] of families) {
-    const state = await optionalRevisionState(db, ctx.actor.profileId, quote.id, ctx);
+    const state = states.get(briefId);
     if (!state) continue;
     if (
       state.status !== "editable_new" &&
