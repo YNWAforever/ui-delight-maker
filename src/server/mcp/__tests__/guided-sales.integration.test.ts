@@ -12023,6 +12023,56 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(await rpc(sales, name, { view: "actions" })).toEqual({ error: true });
       });
 
+      it.each([
+        { label: "both verification readers enabled", approval: true, renewal: true },
+        { label: "approval verification disabled", approval: false, renewal: true },
+        { label: "renewal verification disabled", approval: true, renewal: false },
+      ])(
+        "sales action centre publishes available verification guidance with $label",
+        async ({ approval, renewal }) => {
+          vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+          vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", String(approval));
+          vi.stubEnv("CLIENTOPS_RENEWAL_DRAFTS", String(renewal));
+          const tools: { name: string; description: string; inputSchema: unknown }[] =
+            await rpc(sales);
+          const briefing = tools.find((tool) => tool.name === "get_daily_sales_briefing")!;
+          expect(briefing.inputSchema).toMatchObject({
+            properties: { view: { enum: ["deals", "actions"] } },
+          });
+          expect(briefing.description).toContain("Use view=actions by default");
+          expect(briefing.description).toMatch(/view=deals[^.]*quotation preparation/i);
+
+          const lookup = tools.find((tool) => tool.name === "get_quotation_approval_status");
+          const renewals = tools.find((tool) => tool.name === "list_my_renewal_drafts");
+          if (approval) {
+            expect(lookup?.inputSchema).toMatchObject({ required: ["quote_number"] });
+            expect
+              .soft(briefing.description)
+              .toMatch(
+                /get_quotation_approval_status[^.]*exact owned quotation number[^.]*submission[^.]*manager decision/i,
+              );
+          } else {
+            expect(lookup).toBeUndefined();
+            expect.soft(briefing.description).not.toContain("get_quotation_approval_status");
+            expect.soft(briefing.description).not.toContain("approval_quote_number");
+          }
+          if (renewal) {
+            expect(renewals?.inputSchema).toMatchObject({
+              properties: { company: { type: "string" } },
+            });
+            expect
+              .soft(briefing.description)
+              .toMatch(/list_my_renewal_drafts[^.]*renewal[^.]*progress/i);
+          } else {
+            expect(renewals).toBeUndefined();
+            expect.soft(briefing.description).not.toContain("list_my_renewal_drafts");
+          }
+          expect
+            .soft(briefing.description)
+            .toMatch(/required verification tool[^.]*current tool list[^.]*outcome as unverified/i);
+        },
+      );
+
       it("sales action centre keeps detailed views separate", async () => {
         vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
         const name = "get_daily_sales_briefing";

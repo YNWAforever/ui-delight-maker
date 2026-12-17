@@ -34,7 +34,10 @@ import { withWorkSnapshot, workChoices } from "@/server/native-ops/workforce.ser
 import { campaignPlan } from "@/server/native-ops/campaign.server";
 import { handoffPlan } from "@/server/native-ops/handoff.server";
 import { renewalPlanInput } from "@/lib/renewal-planning";
-import { renewalExceptionsEnabled } from "@/server/commands/renewal-pricing.server";
+import {
+  renewalDraftEnabled,
+  renewalExceptionsEnabled,
+} from "@/server/commands/renewal-pricing.server";
 import { planRenewal, renewalPlannerEnabled } from "@/server/native-ops/renewal-planning.server";
 
 const term = z.string().trim().min(1).max(160);
@@ -335,8 +338,13 @@ const briefingActionsDescription =
   "If partial, name unavailable_sources and say the queue is incomplete even when empty. Stop any conclusion that depends on a missing source. " +
   "Use next_page for more and the returned reference alone with view=actions to recheck a single item. Replace the old item with the fresh result, or show the fresh notice when it is unavailable. " +
   "After any browser confirmation, make a fresh action read before reporting a change. A click or timeout leaves the outcome unverified until persisted evidence matches. " +
-  "Use view=deals for detailed quotation preparation, PDFs, issuance, send, outcome and revision. Use list_my_renewal_drafts for saved renewal and handoff progress. Use get_quotation_approval_status with the exact owned quotation number to verify a claimed submission or manager decision. Verify each saved outcome from its persisted stage and matching receipts. " +
+  "Use view=deals for detailed quotation preparation, PDFs, issuance, send, outcome and revision. " +
+  "Verify each saved outcome from its persisted stage and matching receipts. If a required verification tool is missing from the current tool list, report the outcome as unverified. " +
   "Use only returned urgency, dates, amounts and links. Keep results private. Never schedule reminders, open review links, submit, decide or send. ";
+const briefingActionRenewalDescription =
+  "Use list_my_renewal_drafts for saved renewal and handoff progress. ";
+const briefingActionApprovalDescription =
+  "Use get_quotation_approval_status with the exact owned quotation number to verify a claimed submission or manager decision. ";
 function briefingTool(context?: McpToolContext): McpTool {
   const showActions = !!context && salesActionCentreEnabled() && leadReader(context);
   const showApprovalGuidance = context && guidedApprovalSubmissionEnabled() && leadReader(context);
@@ -347,7 +355,11 @@ function briefingTool(context?: McpToolContext): McpTool {
       title: "Daily Sales Briefing · my priorities",
       description:
         briefingIntro +
-        (showActions ? briefingActionsDescription : legacyBriefingDefault) +
+        (showActions
+          ? briefingActionsDescription +
+            (renewalDraftEnabled() ? briefingActionRenewalDescription : "") +
+            (showApprovalGuidance ? briefingActionApprovalDescription : "")
+          : legacyBriefingDefault) +
         briefingDescription +
         (showApprovalGuidance ? briefingApprovalDescription : "") +
         instructions,
