@@ -189,6 +189,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.resetAllMocks();
 });
 
@@ -196,7 +197,7 @@ it("renders the private pending summary, pricing and internal reasons without co
   const response = await guidedQuoteApprovalPage(new Request(route));
   const html = await response.text();
   expect(response.status).toBe(200);
-  expect(response.headers.get("cache-control")).toContain("no-store");
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
   expect(response.headers.get("referrer-policy")).toBe("same-origin");
   expect(response.headers.get("x-frame-options")).toBe("DENY");
   expect(response.headers.get("content-security-policy")).toContain("default-src 'none'");
@@ -222,7 +223,9 @@ it("renders the private pending summary, pricing and internal reasons without co
   expect(html).not.toContain("Maple <script>");
   expect(html).not.toContain("Internal <reason>");
   expect(html).not.toContain("Proposed total");
-  expect(html).toContain("Technical audit details");
+  expect(html.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, "")).toContain(
+    `<dt>Review link ID</dt><dd>${id}</dd>`,
+  );
   expect(html).toContain("Review link ID");
   expect(html).toContain(id);
   expect(html).not.toContain("reviewer-id");
@@ -313,7 +316,7 @@ it("verifies the bound proof, redirects on confirmation and preserves the same r
   );
   expect(confirmedResponse.status).toBe(303);
   expect(confirmedResponse.headers.get("location")).toBe(route);
-  expect(confirmedResponse.headers.get("cache-control")).toContain("no-store");
+  expect(confirmedResponse.headers.get("cache-control")).toBe("private, no-store");
   expect(confirmedResponse.headers.get("referrer-policy")).toBe("same-origin");
   expect(f.confirm).toHaveBeenCalledTimes(1);
   expect(f.confirm).toHaveBeenCalledWith("sales", id);
@@ -329,7 +332,7 @@ it("verifies the bound proof, redirects on confirmation and preserves the same r
   const receiptResponse = await guidedQuoteApprovalPage(new Request(route));
   const html = await receiptResponse.text();
   expect(receiptResponse.status).toBe(200);
-  expect(receiptResponse.headers.get("cache-control")).toContain("no-store");
+  expect(receiptResponse.headers.get("cache-control")).toBe("private, no-store");
   expect(receiptResponse.headers.get("referrer-policy")).toBe("same-origin");
   expect(receiptResponse.headers.get("x-frame-options")).toBe("DENY");
   expect(html).toContain("<h1>Sent for the assigned manager's approval</h1>");
@@ -342,7 +345,9 @@ it("verifies the bound proof, redirects on confirmation and preserves the same r
   expect(html).toContain("Submission receipt ID");
   expect(html).toContain("Quote number");
   expect(html).toContain("Reviewer");
-  expect(html).toContain("Technical audit details");
+  expect(html.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, "")).toContain(
+    `<dt>Review link ID</dt><dd>${id}</dd>`,
+  );
   expect(html).toContain("Review link ID");
   expect(html).toContain("UAT &lt;Manager&gt; &amp; Co");
   expect(html).toContain(singaporeTime(receipt.confirmedAt));
@@ -645,4 +650,127 @@ it("blocks pending forms and writes when disabled but preserves confirmed receip
   expect(historyHtml).not.toContain("Internal pricing reason");
   expect(historyHtml).not.toContain("<form");
   expect(f.confirm).not.toHaveBeenCalled();
+});
+
+it("records exactly one pending GET event with the verified review and quote", async () => {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  const response = await guidedQuoteApprovalPage(new Request(route));
+  expect(response.status).toBe(200);
+  expect(await response.text()).not.toContain(receipt.receiptId);
+  expect(info.mock.calls).toEqual([
+    [
+      "[guided-approval]",
+      {
+        method: "GET",
+        httpStatus: 200,
+        outcome: "pending",
+        state: "pending",
+        reviewId: id,
+        quoteNumber: summary.quoteNumber,
+      },
+    ],
+  ]);
+});
+
+it("records matching persisted identifiers on the confirmation redirect and receipt GET", async () => {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  const redirect = await guidedQuoteApprovalPage(post());
+  expect(redirect.status).toBe(303);
+  expect(redirect.headers.get("location")).toBe(route);
+  expect(redirect.headers.get("cache-control")).toBe("private, no-store");
+
+  f.read.mockResolvedValueOnce(confirmed);
+  const response = await guidedQuoteApprovalPage(new Request(redirect.headers.get("location")!));
+  expect(response.status).toBe(200);
+  const html = await response.text();
+  expect(html).toContain(receipt.approvalId);
+  expect(html).toContain(receipt.receiptId);
+
+  const identifiers = {
+    outcome: "confirmed",
+    state: "confirmed",
+    reviewId: id,
+    quoteNumber: receipt.quoteNumber,
+    approvalId: receipt.approvalId,
+    receiptId: receipt.receiptId,
+  };
+  expect(info.mock.calls).toEqual([
+    ["[guided-approval]", { method: "POST", httpStatus: 303, ...identifiers }],
+    ["[guided-approval]", { method: "GET", httpStatus: 200, ...identifiers }],
+  ]);
+  const logged = JSON.stringify(info.mock.calls);
+  for (const sensitive of [
+    summary.company,
+    summary.pricing[0].reason,
+    receipt.reviewerName,
+    sessionId,
+    csrf,
+    digest,
+    String(receipt.total),
+  ]) {
+    expect(logged).not.toContain(sensitive);
+  }
+});
+
+it.each(["expired", "superseded", "cancelled"] as const)(
+  "records a %s GET without receipt evidence",
+  async (state) => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    f.read.mockResolvedValueOnce({ ...pending, state });
+    expect((await guidedQuoteApprovalPage(new Request(route))).status).toBe(410);
+    expect(info.mock.calls).toEqual([
+      [
+        "[guided-approval]",
+        { method: "GET", httpStatus: 410, outcome: state, state, reviewId: id },
+      ],
+    ]);
+  },
+);
+
+it("records stale confirmation as blocked even if the initial read was confirmed", async () => {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  f.read.mockResolvedValueOnce(confirmed);
+  f.confirm.mockResolvedValueOnce({
+    state: "blocked",
+    reason: "quote_changed",
+    message: "Private stale detail",
+  } satisfies GuidedApprovalReviewResult);
+  expect((await guidedQuoteApprovalPage(post())).status).toBe(409);
+  expect(info.mock.calls).toEqual([
+    [
+      "[guided-approval]",
+      { method: "POST", httpStatus: 409, outcome: "blocked", state: null, reviewId: id },
+    ],
+  ]);
+});
+
+it("records denied requests without identifiers or authentication material", async () => {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  f.session.mockResolvedValueOnce(null);
+  expect((await guidedQuoteApprovalPage(new Request(route))).status).toBe(403);
+  expect((await guidedQuoteApprovalPage(post({ csrf: "b".repeat(64) }))).status).toBe(403);
+  expect(info.mock.calls).toEqual([
+    ["[guided-approval]", { method: "GET", httpStatus: 403, outcome: "denied", state: null }],
+    ["[guided-approval]", { method: "POST", httpStatus: 403, outcome: "denied", state: null }],
+  ]);
+  expect(f.confirm).not.toHaveBeenCalled();
+});
+
+it("records backend failures without raw errors or confirmation claims", async () => {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  f.read.mockRejectedValueOnce(new Error("Private lookup failure"));
+  f.confirm.mockRejectedValueOnce(new Error("Private confirmation failure"));
+
+  expect((await guidedQuoteApprovalPage(new Request(route))).status).toBe(403);
+  expect((await guidedQuoteApprovalPage(post())).status).toBe(403);
+  expect(info.mock.calls).toEqual([
+    [
+      "[guided-approval]",
+      { method: "GET", httpStatus: 403, outcome: "internal_error", state: null },
+    ],
+    [
+      "[guided-approval]",
+      { method: "POST", httpStatus: 403, outcome: "internal_error", state: null },
+    ],
+  ]);
 });
