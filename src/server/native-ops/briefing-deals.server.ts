@@ -6,7 +6,12 @@ import { outcomesEnabled } from "@/server/commands/callback-outcomes.server";
 import { AdminError } from "@/lib/admin/errors";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import { missingScope, scopeSchema } from "@/lib/sales-scope";
-import { quotationEnabled, privateReviewer, saved } from "@/server/commands/quotation-draft.server";
+import {
+  quotationEnabled,
+  privateReviewer,
+  privateReviewers,
+  saved,
+} from "@/server/commands/quotation-draft.server";
 import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
 
 import { salesDigestSql } from "@/server/commands/sales-guard.server";
@@ -25,11 +30,15 @@ import {
 import {
   guidedIssueEnabled,
   visibleGuidedIssue,
+  visibleGuidedIssues,
 } from "@/server/commands/guided-quotation-issue.server";
 import { quoteRequestAllowed } from "@/server/commands/guided-quote-approval.server";
 import { renewalDraftEnabled } from "@/server/commands/renewal-pricing.server";
 import { renewalFollowthroughEnabled } from "@/server/commands/guided-quote-subject.server";
-import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
+import {
+  followthroughStatus,
+  followthroughStatuses,
+} from "@/server/commands/guided-quotation-followthrough.server";
 import {
   briefingRevisionStates,
   revisionEnabled,
@@ -42,7 +51,7 @@ import { can } from "./access.server";
 import { displayName } from "./client-360-access.server";
 import { type Reader, visible, eligibleLeadIds, stamp, displayRef } from "./briefing-access.server";
 import { quotationAction } from "./sales-action-catalog.server";
-import { ownedQuotes } from "./handoff.server";
+import { acceptedHandoffPlans, ownedQuotes } from "./handoff.server";
 const uat = "https://clientops-uat-20260930.vercel.app";
 export const dealFollowUp = () => salesEnabled() && process.env.CLIENTOPS_DEAL_FOLLOW_UP === "true";
 export const quoteLink = (id: string) => uat + "/quotes/" + id;
@@ -84,7 +93,7 @@ export async function readyDrafts(
   );
   return new Map(rows.map((row) => [row.id, row.ready]));
 }
-export const draftSignals: Reader = async (ctx, _day, db) => {
+export const draftSignals: Reader = async (ctx, _day, db, snapshot) => {
   if (!dealFollowUp() || !can(ctx, "quotes.view")) return [];
   const owner = ctx.actor.profileId;
   const config = leadConfig();
@@ -208,11 +217,20 @@ export const draftSignals: Reader = async (ctx, _day, db) => {
     [owner, config.client, binding, "sales.quotation.decision", savedLeadBindings(binding)],
     db,
   );
-  for (const row of privateDrafts) {
-    if (!privateDraftPermissions(ctx, row)) continue;
-    const pending = row.status === "pending_manager",
-      waiting =
-        pending && (await privateReviewer(db, owner, row.brief_id, row.id))?.id === row.reviewer_id;
+  const visibleDrafts = privateDrafts.filter((row) => privateDraftPermissions(ctx, row));
+  const reviewers = snapshot?.lifecycle
+    ? await snapshot.lifecycle.privateReviewers(
+        visibleDrafts.filter((row) => row.status === "pending_manager"),
+      )
+    : null;
+  for (const row of visibleDrafts) {
+    const pending = row.status === "pending_manager";
+    const reviewer = !pending
+      ? undefined
+      : reviewers
+        ? reviewers.get(row.id)
+        : (await privateReviewer(db, owner, row.brief_id, row.id))?.id;
+    const waiting = pending && reviewer === row.reviewer_id;
     items.push({
       key: "private-quote:" + row.brief_id,
       sales_action: quotationAction(
@@ -269,7 +287,7 @@ function privateDraftPermissions(
 }
 
 /** Created inside readCurrentSignals, never shared between briefing requests. */
-export function briefingQuotes(ctx: RequestAuthorization, db: Queryable) {
+export function briefingQuotes(ctx: RequestAuthorization, db: Queryable, batchLifecycle = false) {
   let quotes: ReturnType<typeof ownedQuotes> | undefined;
   let states: ReturnType<typeof briefingRevisionStates> | undefined;
   const owned = () => (quotes ??= ownedQuotes(ctx, undefined, db));
@@ -281,7 +299,32 @@ export function briefingQuotes(ctx: RequestAuthorization, db: Queryable) {
       ),
     ]));
   };
-  return { owned, revisions };
+  const owner = ctx.actor.profileId;
+  const lifecycle = batchLifecycle
+    ? {
+        privateReviewers: (drafts: Parameters<typeof privateReviewers>[2]) =>
+          privateReviewers(db, owner, drafts),
+        async issuance(
+          consent: string,
+          quotes: Parameters<typeof visibleGuidedIssues>[3],
+          now: string,
+        ) {
+          const { auth, issues } = await visibleGuidedIssues(db, owner, consent, quotes);
+          return {
+            issues,
+            followthrough: auth ? await followthroughStatuses(db, auth, issues, now) : null,
+          };
+        },
+        async accepted(quotes: Awaited<ReturnType<typeof ownedQuotes>>) {
+          const states =
+            revisionEnabled() && quotes.some((quote) => quote.guided && quote.issued_quote_id)
+              ? await revisions()
+              : null;
+          return acceptedHandoffPlans(db, ctx, quotes, states);
+        },
+      }
+    : null;
+  return { owned, revisions, lifecycle };
 }
 
 export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQuotes(ctx, db)) => {
@@ -294,7 +337,7 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
     return [];
   const owned = await snapshot.owned();
   const issuance = guidedIssueEnabled() && leadConfig()?.owner === ctx.actor.profileId;
-  if (issuance) await leadConsent(ctx.actor.profileId, db, false);
+  const consent = issuance ? await leadConsent(ctx.actor.profileId, db, false) : null;
   const candidates = owned.filter(
     (q) =>
       q.guided &&
@@ -373,20 +416,32 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
     revisionEnabled() && rows.some((row) => row.issued_quote_id)
       ? await snapshot.revisions()
       : null;
-  for (const row of rows) {
+  const actionable = rows.filter((row) => {
     const revision = revisions?.get(row.brief_id);
-    if (
-      revision &&
-      ["editable_new", "editable_draft", "rejected", "change_order_required"].includes(
-        revision.status,
-      )
-    )
-      continue;
-    if (
-      !visible(ctx, "human_approval", row.approval_id) ||
-      !visible(ctx, "sales_brief", row.brief_id)
-    )
-      continue;
+    return (
+      !(
+        revision &&
+        ["editable_new", "editable_draft", "rejected", "change_order_required"].includes(
+          revision.status,
+        )
+      ) &&
+      visible(ctx, "human_approval", row.approval_id) &&
+      visible(ctx, "sales_brief", row.brief_id)
+    );
+  });
+  const lifecycle =
+    consent !== null && snapshot.lifecycle
+      ? await snapshot.lifecycle.issuance(
+          consent,
+          actionable.flatMap((row) => {
+            const quote = byId.get(row.id);
+            return quote && row.conversion_receipt && row.status !== "rejected" ? [quote] : [];
+          }),
+          day.now,
+        )
+      : null;
+  for (const row of actionable) {
+    const revision = revisions?.get(row.brief_id);
     const action = (stage: NonNullable<Signal["sales_action"]>["stage"]) =>
       quotationAction(stage, row.brief_id, byId.get(row.id));
     const base = {
@@ -403,7 +458,9 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
           : displayRef(ctx, "Quote", row.id),
     } as const;
     if (issuance && row.conversion_receipt && row.status !== "rejected") {
-      const verified = await visibleGuidedIssue(db, ctx.actor.profileId, row.id);
+      const verified = lifecycle
+        ? lifecycle.issues.get(row.id)
+        : await visibleGuidedIssue(db, ctx.actor.profileId, row.id);
       if (verified?.status === "ready") {
         signals.push({
           ...base,
@@ -420,7 +477,9 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
           action_url: verified.reviewUrl,
         });
       } else if (verified?.status === "issued" && verified.current) {
-        const followed = await followthroughStatus(db, ctx.actor.profileId, row.id);
+        const followed = lifecycle
+          ? lifecycle.followthrough?.get(row.id)
+          : await followthroughStatus(db, ctx.actor.profileId, row.id);
         const issued = {
           ...base,
           decision: "approved" as const,

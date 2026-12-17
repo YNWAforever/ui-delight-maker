@@ -5,6 +5,7 @@ import type { Profile } from "@/lib/types";
 import { transaction, query, queryOne, type Queryable } from "@/server/db/neon.server";
 import {
   loadAuthorizationForProfile,
+  loadProfileAuthorizations,
   requireResolvedCapability,
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
@@ -69,17 +70,8 @@ export async function privateReviewer(
   approvalId?: string,
   lock = false,
 ) {
-  const configured = process.env.CLIENTOPS_QUOTATION_REVIEWER;
-  const pilot = process.env.CLIENTOPS_QUOTATION_PILOT_BRIEF;
-  const assigned = (
-    await queryOne<{ manager_profile_id: string | null }>(
-      "select manager_profile_id from profiles where id=$1",
-      [owner],
-      db,
-    )
-  )?.manager_profile_id;
-  const id = assigned || (pilot === brief ? configured : null);
-  if (!id || id === owner) return null;
+  const id = privateManagerId(owner, brief, await privateManagerAssignment(db, owner));
+  if (!id) return null;
   const m = await queryOne<Profile>(
     `select * from profiles where id=$1 and role='manager' and status='active' ${lock ? "for share" : ""}`,
     [id],
@@ -87,6 +79,26 @@ export async function privateReviewer(
   );
   if (!m) return null;
   const auth = await loadAuthorizationForProfile(m, db);
+  return canReviewPrivateQuotation(auth, id, approvalId) ? { id: m.id, name: m.name } : null;
+}
+
+async function privateManagerAssignment(db: Queryable, owner: string) {
+  return (
+    await queryOne<{ manager_profile_id: string | null }>(
+      "select manager_profile_id from profiles where id=$1",
+      [owner],
+      db,
+    )
+  )?.manager_profile_id;
+}
+
+function privateManagerId(owner: string, brief: string, assigned: string | null | undefined) {
+  const pilot = process.env.CLIENTOPS_QUOTATION_PILOT_BRIEF;
+  const id = assigned || (pilot === brief ? process.env.CLIENTOPS_QUOTATION_REVIEWER : null);
+  return id && id !== owner ? id : null;
+}
+
+function canReviewPrivateQuotation(auth: RequestAuthorization, id: string, approvalId?: string) {
   try {
     for (const cap of [
       "quotes.view",
@@ -100,10 +112,39 @@ export async function privateReviewer(
         ownerProfileId: id,
       });
   } catch {
-    return null;
+    return false;
   }
-  return { id: m.id, name: m.name };
+  return true;
 }
+
+export async function privateReviewers(
+  db: Queryable,
+  owner: string,
+  drafts: readonly { id: string; brief_id: string }[],
+) {
+  const reviewers = new Map<string, string>();
+  if (!drafts.length) return reviewers;
+  const assigned = await privateManagerAssignment(db, owner);
+  const candidates = drafts.flatMap((draft) => {
+    const id = privateManagerId(owner, draft.brief_id, assigned);
+    return id ? [{ approvalId: draft.id, id }] : [];
+  });
+  const authorizations = await loadProfileAuthorizations(
+    db,
+    candidates.map(({ id }) => id),
+  );
+  for (const { approvalId, id } of candidates) {
+    const auth = authorizations.get(id);
+    if (
+      auth?.actor.role === "manager" &&
+      auth.actor.status === "active" &&
+      canReviewPrivateQuotation(auth, id, approvalId)
+    )
+      reviewers.set(approvalId, id);
+  }
+  return reviewers;
+}
+
 async function price(db: Queryable, a: Access, p: Proposal) {
   const src = await quotationSource(db, a, p.campaign_receipt);
   const f = src.fields;

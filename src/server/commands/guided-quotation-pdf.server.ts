@@ -12,7 +12,7 @@ import {
   requireResolvedCapability,
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
-import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
+import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied } from "./sales-brief.server";
 import { officialEnabled } from "./quotation-draft.server";
@@ -298,32 +298,44 @@ function documentFor(source: Source): OfficialDocument {
     lines,
   };
 }
-async function storedRecord(db: Queryable, source: Source, includeBytes: boolean) {
-  const q = source.quote;
-  const record = await queryOne<Stored>(
+async function storedRecords(db: Queryable, sources: readonly Source[], includeBytes: boolean) {
+  if (!sources.length) return [];
+  return query<Stored>(
     `select g.quote_id,q.status official_status,q.issued_version_id is not null issued,q.number,g.snapshot doc,g.conversion_receipt receipt,g.pdf_digest,g.commercial_digest${includeBytes ? ",g.pdf bytes" : ""},g.lead_id,g.client_id,g.owner_id
-     from guided_quotation_pdfs g join quotes q on q.id=g.quote_id and q.created_by=g.owner_id and q.approved_by=$2
+     from unnest($1::uuid[], $2::text[], $4::text[], $5::text[], $6::uuid[]) requested(quote_id,approved_by,owner_id,digest,decision_receipt)
+     join guided_quotation_pdfs g on g.quote_id=requested.quote_id
+     join quotes q on q.id=g.quote_id and q.created_by=g.owner_id and q.approved_by=requested.approved_by
      join command_receipts c on c.id=g.conversion_receipt and c.actor_id=g.owner_id and c.scope=$3 and c.idempotency_key=g.quote_id::text
        and c.result->>'quoteId'=g.quote_id::text and c.result->>'digest'=g.approved_digest and c.result->>'pdf'=g.pdf_digest
        and c.result->>'decision'=g.decision_receipt::text
        and c.result->>'commercial'=g.commercial_digest and c.result->>'snapshot'=encode(sha256(convert_to(g.snapshot::text,'UTF8')),'hex')
-     where g.quote_id=$1 and g.owner_id=$4 and g.approved_digest=$5 and g.decision_receipt=$6
+     where g.owner_id=requested.owner_id and g.approved_digest=requested.digest and g.decision_receipt=requested.decision_receipt
        and g.commercial_digest=${commercial}`,
     [
-      q.id,
-      q.approved_by,
+      sources.map(({ quote }) => quote.id),
+      sources.map(({ quote }) => quote.approved_by),
       GUIDED_PDF_SCOPE,
-      q.created_by,
-      source.approvedDigest,
-      source.decisionReceipt,
+      sources.map(({ quote }) => quote.created_by),
+      sources.map(({ approvedDigest }) => approvedDigest),
+      sources.map(({ decisionReceipt }) => decisionReceipt),
     ],
     db,
   );
+}
+
+async function storedRecord(db: Queryable, source: Source, includeBytes: boolean) {
+  const q = source.quote;
+  const [record] = await storedRecords(db, [source], includeBytes);
   if (!record) {
     if (await queryOne("select 1 from guided_quotation_pdfs where quote_id=$1", [q.id], db))
       return denied();
     return null;
   }
+  return validateStoredRecord(source, record);
+}
+
+function validateStoredRecord(source: Source, record: Stored) {
+  const q = source.quote;
   const doc = record.doc;
   const subjectMatches =
     source.subject.kind === "lead"
@@ -343,7 +355,12 @@ async function storedRecord(db: Queryable, source: Source, includeBytes: boolean
 export async function verifiedGuidedPdf(db: Queryable, owner: string, id: string, lock: boolean) {
   const source = await sourceFor(db, owner, id, lock);
   const stored = await storedRecord(db, source, false);
-  if (!stored || !isDeepStrictEqual(documentFor(source), stored.doc)) return denied();
+  if (!stored) return denied();
+  return projectVerifiedPdf(source, stored);
+}
+
+function projectVerifiedPdf(source: Source, stored: Stored) {
+  if (!isDeepStrictEqual(documentFor(source), stored.doc)) return denied();
   // Older internal PDFs predate the full issued terms. Project the commercial
   // fields from the digest-verified approval for the browser and final file.
   const items = source.scope.deliverables;
@@ -371,6 +388,51 @@ export async function verifiedGuidedPdf(db: Queryable, owner: string, id: string
   };
   return { source, stored, document, validUntil: isoDate(source.quote.valid_until!) };
 }
+
+/** Match each stored PDF to the same verified source used by the browser. */
+export async function verifiedGuidedPdfs(
+  db: Queryable,
+  auth: RequestAuthorization,
+  ids: readonly string[],
+) {
+  const result = new Map<string, ReturnType<typeof projectVerifiedPdf>>();
+  if (!ids.length || !guidedQuotationPdfEnabled()) return result;
+  const owner = auth.actor.profileId;
+  const inputs = await pdfInputs(db, owner, ids);
+  const subjects = await guidedQuoteSubjects(
+    db,
+    auth,
+    inputs.map(({ quote }) => quote),
+  );
+  const sources: Source[] = [];
+  for (const input of inputs) {
+    try {
+      sources.push(verifiedSource(auth, input, subjects.get(input.quote.id)));
+    } catch (error) {
+      if (!isPdfDenied(error)) throw error;
+    }
+  }
+  const records = await storedRecords(db, sources, false);
+  const byQuote = new Map(records.map((record) => [record.quote_id, record]));
+  for (const source of sources) {
+    try {
+      const stored = byQuote.get(source.quote.id);
+      if (stored)
+        result.set(
+          source.quote.id,
+          projectVerifiedPdf(source, validateStoredRecord(source, stored)),
+        );
+    } catch (error) {
+      if (!isPdfDenied(error)) throw error;
+    }
+  }
+  return result;
+}
+
+function isPdfDenied(error: unknown) {
+  return error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code);
+}
+
 function result(source: Source, stored: Stored): GuidedPdfResult {
   return {
     status: "converted",

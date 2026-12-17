@@ -343,6 +343,18 @@ async function commercialReader(
       ...(verifiedEvidence ?? {}),
     });
   }
+  const acceptedPlans =
+    snapshot.lifecycle && can(ctx, "job_sheets.view")
+      ? await snapshot.lifecycle.accepted(
+          quotes.filter(
+            (quote) =>
+              quote.status === "accepted" &&
+              !families.has(quote.brief_id ?? quote.id) &&
+              (!quote.accepted_quote_id || quote.accepted_quote_id === quote.id) &&
+              (!quote.guided || !quote.issued_version_id || quote.issued_quote_id === quote.id),
+          ),
+        )
+      : null;
   for (const q of quotes) {
     const family = q.brief_id ?? q.id;
     if (families.has(family) || q.status === "expired" || q.status === "rejected") continue;
@@ -410,7 +422,8 @@ async function commercialReader(
       families.add(family);
     } else if (q.status === "accepted" && can(ctx, "job_sheets.view")) {
       try {
-        const plan = await handoffPlan(ctx, q.id, db);
+        const plan = acceptedPlans ? acceptedPlans.get(q.id) : await handoffPlan(ctx, q.id, db);
+        if (!plan) continue;
         if (
           ["Accounting accepted", "Job sheet cancelled", "Ready for Accounting review"].includes(
             plan.title,

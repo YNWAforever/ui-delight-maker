@@ -76,7 +76,7 @@ const name = "get_daily_sales_briefing";
 let sales: RequestAuthorization;
 let manager: string;
 
-async function actor(role: "sales" | "manager", reportsTo?: string) {
+async function actor(role: "sales" | "manager" | "accounting", reportsTo?: string) {
   const id = "task3-actions-" + role + "-" + randomUUID();
   const { rows } = await pool().query<Profile>(
     "insert into profiles(id,email,name,role,status,timezone,manager_profile_id) values($1,$2,$1,$3,'active','Asia/Singapore',$4) returning *",
@@ -429,6 +429,259 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       timers.mockRestore();
       vi.useRealTimers();
     }
+  }, 30000);
+
+  it.each(["ready", "issued", "follow-up", "accepted", "completed"] as const)(
+    "keeps SQL work flat for one versus three %s quotation families",
+    async (stage) => {
+      vi.stubEnv("CLIENTOPS_OFFICIAL_QUOTATIONS", "true");
+      vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "true");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_PDFS", "true");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_ISSUANCE", "true");
+      vi.stubEnv("CLIENTOPS_QUOTE_FOLLOWTHROUGH", "true");
+      const owner = sales.actor.profileId;
+      const accounting =
+        stage === "accepted" || stage === "completed" ? await actor("accounting") : null;
+      const { decideGuidedQuote } = await import("@/server/commands/guided-quote-decision.server");
+      const { guidedQuotationPdf } = await import("@/server/commands/guided-quotation-pdf.server");
+      const { guidedQuotationIssue } =
+        await import("@/server/commands/guided-quotation-issue.server");
+      const { recordManualSend } =
+        await import("@/server/commands/guided-quotation-followthrough.server");
+      const { acceptQuoteCommand } = await import("@/server/commands/quote-lifecycle.server");
+      const { localDay } = await import("@/lib/sales-briefing");
+      const today = localDay(new Date(), "Asia/Singapore");
+
+      async function fixture(index: number) {
+        const quote = await draft(stage + " budget " + index);
+        const pending = await prepare(quote.id);
+        const confirmed = review(await confirmGuidedApprovalReview(owner, pending.reviewId));
+        const approvalId = confirmed.receipt!.approvalId;
+        const {
+          rows: [approval],
+        } = await pool().query("select row_version from human_approvals where id=$1", [approvalId]);
+        const decision = await decideGuidedQuote({
+          actor: manager,
+          approvalId,
+          decision: "approve",
+          expectedVersion: approval.row_version,
+          expectedDigest: confirmed.digest,
+          notes: "Disposable test decision",
+        });
+        const expires = Date.now() + 3600000;
+        const pdf = await guidedQuotationPdf(owner, quote.id, {
+          digest: confirmed.digest,
+          expires,
+        });
+        await pool().query(
+          `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+             values($1,$2,$3,$4,$5,'Disposable Task 3 budget test')`,
+          [owner, quote.id, decision.receiptId, pdf.receipt, manager],
+        );
+        const ready = await guidedQuotationIssue(owner, quote.id);
+        if (ready.status !== "ready") throw Error("Expected issuance eligibility");
+        if (stage === "ready") return { quote, url: ready.reviewUrl };
+        const issued = await guidedQuotationIssue(owner, quote.id, {
+          digest: ready.digest,
+          expires,
+        });
+        if (issued.status !== "issued") throw Error("Expected verified issuance");
+        if (stage === "issued")
+          return { quote, url: origin + "/api/guided-quotation-send?id=" + quote.id };
+        if (stage === "follow-up") {
+          await recordManualSend(owner, quote.id, {
+            review: { digest: issued.reviewDigest, expires },
+            channel: "email",
+            reportedSentAt: new Date().toISOString(),
+            followUpDate: today,
+            expectedSendId: "none",
+            idempotencyKey: randomUUID(),
+          });
+          return { quote, url: origin + "/api/guided-quotation-outcome?id=" + quote.id };
+        }
+        vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "false");
+        const accepted = await acceptQuoteCommand(accounting!, {
+          id: quote.id,
+          issuedVersionId: issued.versionId,
+          acceptanceEvidence: { reference: "Disposable signed acceptance" },
+        });
+        vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+        if (stage === "completed") {
+          const sheets = await import("@/server/repositories/job-sheets");
+          const sheetId = accepted.jobSheet.id;
+          const accountingId = accounting!.actor.profileId;
+          await sheets.updateJobSheetHeader(
+            sheetId,
+            {
+              accountingOwner: accountingId,
+              poNumber: "Disposable PO",
+              noPoReason: null,
+              clientOrder: null,
+              billingInstructions: "Disposable billing schedule",
+            },
+            accountingId,
+          );
+          const { portions } = await sheets.getJobSheet(sheetId);
+          await sheets.replaceJobSheetPortions(
+            sheetId,
+            portions.map((part) => ({
+              ...part,
+              description: part.description ?? "",
+              target_invoice_date: today,
+            })),
+          );
+          await sheets.acceptJobSheet(sheetId, { accepted_by: accountingId });
+        }
+        return { quote };
+      }
+      const check = async ({ quote, url }: Awaited<ReturnType<typeof fixture>>) => {
+        const result = await getSalesActionCentre(sales, {
+          ...actions,
+          reference: quote.reference,
+        });
+        const legacy = await call({ view: "deals", reference: quote.reference });
+        expect(legacy.partial).toBe(false);
+        if (stage === "ready") expect(legacy.items[0].issue_url).toBe(url);
+        if (stage === "issued") expect(legacy.items[0].send_url).toBe(url);
+        if (stage === "follow-up") expect(legacy.items[0].outcome_url).toBe(url);
+        if (stage === "completed") {
+          expect(result.items).toEqual([]);
+        } else {
+          expect(result.items).toHaveLength(1);
+          expect(result.items[0].link?.url).toBe(url);
+          if (stage === "accepted") expect(result.items[0].reason).toBe("Complete the handoff");
+          if (stage === "follow-up") expect(result.items[0].urgency).toBe("due_now");
+        }
+      };
+      const first = await fixture(1);
+      const one = await measure(() => getSalesActionCentre(sales, actions));
+      const second = await fixture(2);
+      const third = await fixture(3);
+      const three = await measure(() => getSalesActionCentre(sales, actions));
+      expect.soft(three.queries, stage + " query count").toBe(one.queries);
+      expect([one.transactions, three.transactions]).toEqual([1, 1]);
+      await check(first);
+      await check(second);
+      await check(third);
+      expect((await call(actions)).items).toEqual(three.page.items);
+      if (stage === "ready" || stage === "issued" || stage === "follow-up") {
+        const capability = stage === "ready" ? "quotes.issue" : "quotes.update";
+        const {
+          rows: [override],
+        } = await pool().query(
+          `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+           values($1,$2,'deny','quote',$3,'Disposable issuance capability denial',$4) returning id`,
+          [owner, capability, first.quote.id, manager],
+        );
+        try {
+          const deniedPage = await getSalesActionCentre(sales, {
+            ...actions,
+            reference: first.quote.reference,
+          });
+          expect(deniedPage.partial).toBe(false);
+          expect(deniedPage.items[0]?.link).toBeUndefined();
+          await check(third);
+        } finally {
+          await pool().query("delete from permission_overrides where id=$1", [override.id]);
+        }
+        await check(first);
+      }
+    },
+    60000,
+  );
+
+  it("keeps private draft reviewer verification flat and scoped to each persisted draft", async () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_BRIEFS", "true");
+    vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "true");
+    const owner = sales.actor.profileId;
+    const leads = await import("@/server/commands/lead-draft.server");
+    const briefs = await import("@/server/commands/campaign-brief.server");
+    const quotes = await import("@/server/commands/quotation-draft.server");
+    const reviewId = (url: string) => new URL(url).searchParams.get("id")!;
+    async function privateQuote(index: number) {
+      const company = "Disposable private draft " + index;
+      const lead = await leads.prepareLeadDraft(owner, {
+        company,
+        source: "email",
+        enquiry: "Plan invitations",
+        next_step: "Confirm attendance",
+      });
+      const savedLead = await leads.reviewLeadDraft(owner, reviewId(lead.review_url), "save");
+      const brief = await briefs.prepareCampaignBrief(owner, {
+        lead_receipt: savedLead.receipt!,
+        title: "Webinar registration",
+        objective: "Increase registrations",
+        audience: "Opted-in prospects",
+        deliverables: "One invitation and a reminder",
+        timeline: "Two weeks",
+        kpis: "Registrations and attendance",
+        budget: "To confirm",
+        email_subject: "Join the webinar",
+        email_body: "Reserve a place at the link.",
+        whatsapp_message: "Register at the link. Reply STOP to opt out.",
+        reminders: "Remind registrants",
+        registration_plan: "Deduplicate registrations",
+        attendance_plan: "Reconcile attendees by registration",
+        open_questions: "Confirm date and target",
+      });
+      const savedBrief = await briefs.reviewCampaignBrief(
+        owner,
+        reviewId(brief.review_url),
+        "save",
+      );
+      const preview = await quotes.prepareQuotation(owner, {
+        campaign_receipt: savedBrief.receipt!,
+        business_unit: "fimmick",
+        currency: "HKD",
+        valid_days: 30,
+        payment_terms: "Confirm before issue",
+        exclusions: "No sending",
+        rights: "One webinar",
+        lines: [
+          {
+            service: "Email copy",
+            description: "One email invitation",
+            quantity: 1,
+            unit_price: 3000,
+            discount: 0,
+            reason: "Disposable private price",
+          },
+        ],
+      });
+      if (!preview.review_url) throw Error("Missing private quotation review");
+      const saved = await quotes.reviewQuotation(owner, reviewId(preview.review_url), "submit");
+      expect(saved.status).toBe("pending_manager");
+      return { company, id: saved.quotationId! };
+    }
+    const first = await privateQuote(1);
+    const one = await measure(() => getSalesActionCentre(sales, actions));
+    const second = await privateQuote(2);
+    const third = await privateQuote(3);
+    const many = await measure(() => getSalesActionCentre(sales, actions));
+    expect(many.queries).toBe(one.queries);
+    expect(many.transactions).toBe(1);
+    expect(many.page.items).toHaveLength(3);
+    expect(many.page.items.map((item) => item.title)).toEqual(
+      expect.arrayContaining([first.company, second.company, third.company]),
+    );
+    for (const item of many.page.items)
+      expect(item).toMatchObject({ owner: "Manager", reason: "Pending manager decision" });
+    expect((await call(actions)).items).toEqual(many.page.items);
+
+    await pool().query(
+      `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+         values($1,'approvals.decide','deny','private_quotation',$2,'Disposable scoped reviewer denial',$3)`,
+      [manager, second.id, owner],
+    );
+    const restricted = await getSalesActionCentre(sales, actions);
+    expect(restricted.items.find((item) => item.title === second.company)).toMatchObject({
+      owner: "You",
+      reason: "Reviewer needs attention",
+    });
+    expect(restricted.items.find((item) => item.title === third.company)).toMatchObject({
+      owner: "Manager",
+      reason: "Pending manager decision",
+    });
   }, 30000);
 
   it("marks a failed reader partial and preserves surviving items in the PostgreSQL snapshot", async () => {

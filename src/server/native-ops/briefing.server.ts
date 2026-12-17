@@ -178,6 +178,8 @@ export async function getSalesActionCentre(
       day,
       db,
       guidedBriefingReaders(),
+      undefined,
+      true,
     );
     const actions = catalogActionCandidates(ctx, day, candidates);
     const familyKeys = new Map<string, string>();
@@ -220,10 +222,11 @@ async function readCurrentSignals(
   db: Queryable,
   overrides: BriefingReaders = {},
   view?: "deals",
+  batchLifecycle = false,
 ) {
   const unavailable: string[] = [];
   const candidates: Signal[] = [];
-  const snapshot = briefingQuotes(ctx, db);
+  const snapshot = briefingQuotes(ctx, db, batchLifecycle);
   for (const key of Object.keys(readers) as (keyof typeof readers)[]) {
     if (
       view === "deals" &&

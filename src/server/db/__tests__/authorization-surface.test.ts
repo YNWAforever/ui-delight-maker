@@ -254,7 +254,8 @@ import { describe, expect, it } from "vitest";
 // The daily briefing entry checks agents.run before reading the actor snapshot.
 // Client 360 uses the same agents.run gate before checking individual records.
 // The callback preview requires agents.run before validating the current campaign and member.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 280;
+// The native Sales action centre adds one agents.run entry gate.
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 281;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {
