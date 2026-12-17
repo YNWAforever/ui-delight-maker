@@ -226,3 +226,38 @@ it("renders returned text literally without creating injected links or elements"
   expect(screen.queryByRole("link", { name: "Injected link" })).toBeNull();
   expect(screen.queryByRole("img")).toBeNull();
 });
+
+it("identifies an emptied later page and rereads the remaining queue through Previous", async () => {
+  const remaining = Array.from({ length: 5 }, (_, index) => action("Remaining " + (index + 1)));
+  api.salesActionCentre
+    .mockResolvedValueOnce(page(remaining, { total: 6, next_page: 2 }))
+    .mockResolvedValueOnce(page([action("Last action")], { total: 6, page: 2 }))
+    .mockResolvedValueOnce(page([], { total: 5, page: 2 }))
+    .mockResolvedValueOnce(page(remaining));
+
+  mount();
+  await screen.findByRole("heading", { name: "Remaining 1" });
+  fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+  await screen.findByRole("heading", { name: "Last action" });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+  expect(await screen.findByText("No sales actions on this page.")).toBeTruthy();
+  expect(screen.queryByText("No sales actions to show.")).toBeNull();
+  expect(screen.queryByText("Last action")).toBeNull();
+  expect(api.salesActionCentre).toHaveBeenLastCalledWith({ data: { view: "actions", page: 2 } });
+
+  fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+  await screen.findByRole("heading", { name: "Remaining 1" });
+  expect(titles("My next actions")).toEqual(remaining.map(({ title }) => title));
+  expect(api.salesActionCentre).toHaveBeenLastCalledWith({ data: { view: "actions", page: 1 } });
+  expect(api.salesActionCentre).toHaveBeenCalledTimes(4);
+});
+
+it("keeps a server notice in place of either empty message", async () => {
+  const notice = "This item is no longer available. Refresh your briefing.";
+  api.salesActionCentre.mockResolvedValue(page([], { notice }));
+  mount();
+  expect(await screen.findByText(notice)).toBeTruthy();
+  expect(screen.queryByText("No sales actions to show.")).toBeNull();
+  expect(screen.queryByText("No sales actions on this page.")).toBeNull();
+});

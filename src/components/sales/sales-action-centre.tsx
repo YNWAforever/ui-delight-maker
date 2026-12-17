@@ -179,9 +179,9 @@ export function SalesActionCentre({ actorId }: { actorId: string }) {
                 {data.notice}
               </p>
             )}
-            {!data.items.length && !data.partial && !data.notice && (
-              <p className="rounded-lg border border-border bg-card p-4 text-sm">
-                No sales actions to show.
+            {!data.items.length && !data.notice && (data.total > 0 || !data.partial) && (
+              <p role="status" className="rounded-lg border border-border bg-card p-4 text-sm">
+                {data.total === 0 ? "No sales actions to show." : "No sales actions on this page."}
               </p>
             )}
             <ActionSection
