@@ -3,7 +3,7 @@ import { previewCallback } from "@/server/native-ops/callback-preview.server";
 import { callbackPreviewEnabled } from "@/server/native-ops/callback-code.server";
 import { client360Input } from "@/lib/client-360";
 import { client360 } from "@/server/native-ops/client-360.server";
-import { briefingInput } from "@/lib/sales-briefing";
+import { briefingInput, salesEnabledBriefingInput } from "@/lib/sales-briefing";
 import { leadReader } from "./lead-draft-access.server";
 import {
   guidedIssueEnabled,
@@ -14,14 +14,12 @@ import {
   quotationCopy,
   receiptFields,
 } from "@/server/native-ops/issued-quotation.server";
-import { getBriefing } from "@/server/native-ops/briefing.server";
-import { commercialWithGuidedApproval } from "@/server/native-ops/briefing-sales.server";
-import { guidedDecisions, guidedRevisions } from "@/server/native-ops/briefing-deals.server";
 import {
-  attachGuidedApprovalDecisionEvidence,
-  attachGuidedRevisionEvidence,
-  briefingApprovalLoader,
-} from "@/server/native-ops/guided-approval-signals.server";
+  getBriefing,
+  getSalesActionCentre,
+  guidedBriefingReaders,
+  salesActionCentreEnabled,
+} from "@/server/native-ops/briefing.server";
 import { guidedApprovalSubmissionEnabled } from "@/server/commands/guided-quote-approval.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Choice } from "@/lib/native-workforce";
@@ -327,7 +325,10 @@ const briefingApprovalDescription =
   "For a verified manager decision, report its separate decision_receipt. For approved_internally, show Approved internally and the PDF next step. For changes_requested, share the saved reviewer_notes privately and show the returned revise action. " +
   "An error or timeout leaves the outcome unverified. Recheck the exact quotation before reporting a save outcome. " +
   "Never open review links, submit or decide approval. Keep approval separate from issuance and sending. ";
+const briefingActionsDescription =
+  "Use view=actions for general what next questions. Preserve the returned order within my_actions and waiting_on_others. Display why_now, owner, due date and amount only when returned. Present links with audience you as Sales action buttons. Show manager and Accounting links only as labelled handoffs for those recipients. Stop on partial warnings and identify unavailable_sources. Use specialized views for deeper work. ";
 function briefingTool(context?: McpToolContext): McpTool {
+  const showActions = !!context && salesActionCentreEnabled() && leadReader(context);
   const showApprovalGuidance = context && guidedApprovalSubmissionEnabled() && leadReader(context);
   return {
     oauthReadOnly: "briefing",
@@ -337,36 +338,24 @@ function briefingTool(context?: McpToolContext): McpTool {
       description:
         briefingDescription +
         (showApprovalGuidance ? briefingApprovalDescription : "") +
+        (showActions ? briefingActionsDescription : "") +
         instructions,
     },
-    inputSchema: briefingInput,
+    inputSchema: showActions ? salesEnabledBriefingInput : briefingInput,
     async handler(ctx, args) {
       requireOAuth(ctx, true);
-      const input = briefingInput.parse(args);
+      const input = (
+        salesActionCentreEnabled() && leadReader(ctx) ? salesEnabledBriefingInput : briefingInput
+      ).parse(args);
+      if (input.view === "actions")
+        return getSalesActionCentre(ctx.authorization, { ...input, view: "actions" });
       if (!leadReader(ctx))
         return getBriefing(ctx.authorization, args, {
           drafts: async () => [],
           guidedDecisions: async () => [],
         });
       if (input.view !== "deals") return getBriefing(ctx.authorization, args);
-      const approvals = briefingApprovalLoader();
-      return getBriefing(ctx.authorization, args, {
-        commercial: commercialWithGuidedApproval(approvals),
-        guidedDecisions: async (auth, day, db, snapshot) =>
-          attachGuidedApprovalDecisionEvidence(
-            db,
-            auth.actor.profileId,
-            await guidedDecisions(auth, day, db, snapshot),
-            approvals,
-          ),
-        guidedRevisions: async (auth, day, db, snapshot) =>
-          attachGuidedRevisionEvidence(
-            db,
-            auth.actor.profileId,
-            await guidedRevisions(auth, day, db, snapshot),
-            approvals,
-          ),
-      });
+      return getBriefing(ctx.authorization, args, guidedBriefingReaders());
     },
   };
 }

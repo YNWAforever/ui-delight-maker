@@ -1,5 +1,32 @@
 import { describe, expect, it } from "vitest";
 import { projectAndRankSalesActions, type ActionCandidate } from "../sales-actions";
+import { salesActionBriefingInput } from "../sales-briefing";
+
+it("parses only the exact actions view and the briefing pagination bounds", () => {
+  const reference = "0".repeat(24);
+  expect(salesActionBriefingInput.parse({ view: "actions" })).toEqual({ view: "actions", page: 1 });
+  expect(salesActionBriefingInput.parse({ view: "actions", page: 10000, reference })).toEqual({
+    view: "actions",
+    page: 10000,
+    reference,
+  });
+  for (const input of [
+    {},
+    { view: "deals" },
+    { view: " actions " },
+    { view: "ACTIONS" },
+    { view: "actions", page: 0 },
+    { view: "actions", page: 10001 },
+    { view: "actions", page: "2" },
+    { view: "actions", page: 1.5 },
+    { view: "actions", reference: "F".repeat(24) },
+    { view: "actions", reference: reference + " " },
+    { view: "actions", campaign_name: "test" },
+    { view: "actions", deal_id: "test" },
+    { view: "actions", owner: "test" },
+  ])
+    expect(salesActionBriefingInput.safeParse(input).success).toBe(false);
+});
 
 const calendar = { as_of: "2026-12-18T16:00:00Z", timezone: "Asia/Singapore" };
 const old = "2026-12-16T03:00:00Z";

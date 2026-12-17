@@ -4,14 +4,17 @@ import {
   briefingDay,
   briefingInput,
   rankBriefing,
+  salesActionBriefingInput,
+  type SalesActionBriefingRequest,
+  type BriefingDay,
   serializeBriefingSignal,
   type Signal,
 } from "@/lib/sales-briefing";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
-import { queryOne, transaction } from "@/server/db/neon.server";
+import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { guard } from "./repository.server";
 import { tasks, leads, consultations, replies } from "./briefing-inbox.server";
-import { commercial, renewals } from "./briefing-sales.server";
+import { commercial, commercialWithGuidedApproval, renewals } from "./briefing-sales.server";
 import { refFor, type Reader } from "./briefing-access.server";
 import {
   draftSignals,
@@ -20,6 +23,14 @@ import {
   guidedRevisions,
   briefingQuotes,
 } from "./briefing-deals.server";
+import { projectAndRankSalesActions, type SalesActionPage } from "@/lib/sales-actions";
+import { can } from "./access.server";
+import { catalogActionCandidates } from "./sales-action-catalog.server";
+import {
+  attachGuidedApprovalDecisionEvidence,
+  attachGuidedRevisionEvidence,
+  briefingApprovalLoader,
+} from "./guided-approval-signals.server";
 const readers = {
   tasks,
   commercial,
@@ -31,6 +42,7 @@ const readers = {
   leads,
   renewals,
 };
+type BriefingReaders = Partial<Record<keyof typeof readers, Reader>>;
 const quoteReferenceStages = ["routing", "review", "revision", "decision", "handoff"] as const;
 function matchesBriefingReference(owner: string, key: string, reference: string) {
   if (refFor(owner, key) === reference) return true;
@@ -47,14 +59,48 @@ function rowsForReference(rows: Signal[], owner: string, reference: string | und
   const family = rows.filter((row) => matchesBriefingReference(owner, row.key, reference));
   return family.length ? [family[0]] : [];
 }
-export async function getBriefing(
+
+/** One approval loader per request, shared across the quotation readers. */
+export function guidedBriefingReaders(): BriefingReaders {
+  const approvals = briefingApprovalLoader();
+  return {
+    commercial: commercialWithGuidedApproval(approvals),
+    guidedDecisions: async (auth, day, db, snapshot) =>
+      attachGuidedApprovalDecisionEvidence(
+        db,
+        auth.actor.profileId,
+        await guidedDecisions(auth, day, db, snapshot),
+        approvals,
+      ),
+    guidedRevisions: async (auth, day, db, snapshot) =>
+      attachGuidedRevisionEvidence(
+        db,
+        auth.actor.profileId,
+        await guidedRevisions(auth, day, db, snapshot),
+        approvals,
+      ),
+  };
+}
+
+export function salesActionCentreEnabled(): boolean {
+  return nativeCutover() && process.env.CLIENTOPS_SALES_ACTIONS === "true";
+}
+
+export function canUseSalesActionCentre(ctx: RequestAuthorization): boolean {
+  return (
+    salesActionCentreEnabled() &&
+    ctx.actor.role === "sales" &&
+    ctx.actor.status === "active" &&
+    ctx.actor.profileId === ctx.session.profile.id &&
+    can(ctx, "agents.view") &&
+    can(ctx, "agents.run")
+  );
+}
+
+function withBriefingSnapshot<T>(
   ctx: RequestAuthorization,
-  raw: unknown,
-  overrides: Partial<Record<keyof typeof readers, Reader>> = {},
-) {
-  const input = briefingInput.parse(raw);
-  if (!nativeCutover() || (input.view && !dealFollowUp()))
-    throw new AdminError("FORBIDDEN", "Briefing unavailable");
+  read: (day: BriefingDay, db: Queryable) => Promise<T>,
+): Promise<T> {
   guard(ctx, "agents.run");
   const actor = ctx.actor.profileId;
   if (actor !== ctx.session.profile.id) throw new AdminError("FORBIDDEN", "Briefing unavailable");
@@ -67,13 +113,42 @@ export async function getBriefing(
     );
     if (!profile) throw new AdminError("FORBIDDEN", "Briefing unavailable");
     const now = new Date(profile.at).toISOString();
-    const day = { now, ...briefingDay(now, profile.timezone) };
-    const { all, unavailable } = await readCurrentSignals(ctx, day, db, overrides, input.view);
+    return read({ now, ...briefingDay(now, profile.timezone) }, db);
+  });
+}
+
+function referenceNotice(reference: string | undefined, total: number, unavailable: string[]) {
+  if (!reference || total) return {};
+  return {
+    notice: unavailable.length
+      ? "Could not verify this item. Refresh your briefing."
+      : "This item is no longer available. Refresh your briefing.",
+  };
+}
+
+export async function getBriefing(
+  ctx: RequestAuthorization,
+  raw: unknown,
+  overrides: BriefingReaders = {},
+) {
+  const input = briefingInput.parse(raw);
+  if (!nativeCutover() || (input.view && !dealFollowUp()))
+    throw new AdminError("FORBIDDEN", "Briefing unavailable");
+  const actor = ctx.actor.profileId;
+  return withBriefingSnapshot(ctx, async (day, db) => {
+    const { candidates, unavailable } = await readCurrentSignals(
+      ctx,
+      day,
+      db,
+      overrides,
+      input.view,
+    );
+    const all = rankBriefing(candidates);
     const rows = rowsForReference(all, actor, input.reference);
     const start = (input.page - 1) * 5;
     return {
       read_only: true as const,
-      as_of: now,
+      as_of: day.now,
       local_date: day.date,
       timezone: day.zone,
       partial: unavailable.length > 0,
@@ -84,21 +159,66 @@ export async function getBriefing(
       items: rows
         .slice(start, start + 5)
         .map((row) => serializeBriefingSignal(row, refFor(actor, row.key))),
-      ...(input.reference && !rows.length
-        ? {
-            notice: unavailable.length
-              ? "Could not verify this item. Refresh your briefing."
-              : "This item is no longer available. Refresh your briefing.",
-          }
-        : {}),
+      ...referenceNotice(input.reference, rows.length, unavailable),
     };
   });
 }
+
+export async function getSalesActionCentre(
+  ctx: RequestAuthorization,
+  raw: SalesActionBriefingRequest,
+): Promise<SalesActionPage> {
+  const input = salesActionBriefingInput.parse(raw);
+  if (!canUseSalesActionCentre(ctx)) throw new AdminError("FORBIDDEN", "Sales actions unavailable");
+  const owner = ctx.actor.profileId;
+
+  return withBriefingSnapshot(ctx, async (day, db) => {
+    const { candidates, unavailable } = await readCurrentSignals(
+      ctx,
+      day,
+      db,
+      guidedBriefingReaders(),
+    );
+    const actions = catalogActionCandidates(ctx, day, candidates);
+    const familyKeys = new Map<string, string>();
+    for (const action of actions) {
+      if (!action.family) continue;
+      // Reuse the existing owner-scoped quotation routing reference across stages.
+      const key = "quote:" + action.family + ":routing";
+      action.reference = refFor(owner, key);
+      familyKeys.set(action.reference, key);
+    }
+    const ranked = projectAndRankSalesActions(actions, { as_of: day.now, timezone: day.zone });
+    const reference = input.reference;
+    const rows = reference
+      ? ranked.filter((item) => {
+          if (item.reference === reference) return true;
+          const family = familyKeys.get(item.reference);
+          return family !== undefined && matchesBriefingReference(owner, family, reference);
+        })
+      : ranked;
+    const start = (input.page - 1) * 5;
+    return {
+      read_only: true,
+      as_of: day.now,
+      local_date: day.date,
+      timezone: day.zone,
+      partial: unavailable.length > 0,
+      unavailable_sources: unavailable,
+      total: rows.length,
+      page: input.page,
+      next_page: start + 5 < rows.length ? input.page + 1 : null,
+      items: rows.slice(start, start + 5),
+      ...referenceNotice(reference, rows.length, unavailable),
+    };
+  });
+}
+
 async function readCurrentSignals(
   ctx: RequestAuthorization,
-  day: import("@/lib/sales-briefing").BriefingDay,
-  db: import("@/server/db/neon.server").Queryable,
-  overrides: Partial<Record<keyof typeof readers, Reader>> = {},
+  day: BriefingDay,
+  db: Queryable,
+  overrides: BriefingReaders = {},
   view?: "deals",
 ) {
   const unavailable: string[] = [];
@@ -127,17 +247,16 @@ async function readCurrentSignals(
       unavailable.push(key);
     }
   }
-  const all = rankBriefing(candidates);
-
-  return { all, unavailable };
+  return { candidates, unavailable };
 }
 export async function resolveBriefingSubject(
   ctx: RequestAuthorization,
-  db: import("@/server/db/neon.server").Queryable,
-  day: import("@/lib/sales-briefing").BriefingDay,
+  db: Queryable,
+  day: BriefingDay,
   reference: string,
 ) {
-  const { all } = await readCurrentSignals(ctx, day, db, { drafts: async () => [] });
-  return all.find((row) => matchesBriefingReference(ctx.actor.profileId, row.key, reference))
-    ?.subject;
+  const { candidates } = await readCurrentSignals(ctx, day, db, { drafts: async () => [] });
+  return rankBriefing(candidates).find((row) =>
+    matchesBriefingReference(ctx.actor.profileId, row.key, reference),
+  )?.subject;
 }

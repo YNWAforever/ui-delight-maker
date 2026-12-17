@@ -48,6 +48,7 @@ export type SalesActionPage = {
   page: number;
   next_page: number | null;
   items: SalesAction[];
+  notice?: string;
 };
 
 /** Internal evidence stages shared with the server catalogue. */

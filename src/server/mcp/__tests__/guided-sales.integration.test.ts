@@ -8,7 +8,11 @@ import {
   decideGuidedQuote,
   guidedQuoteReview,
 } from "@/server/commands/guided-quote-decision.server";
-import { getBriefing, resolveBriefingSubject } from "@/server/native-ops/briefing.server";
+import {
+  getBriefing,
+  getSalesActionCentre,
+  resolveBriefingSubject,
+} from "@/server/native-ops/briefing.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { assignApproval } from "@/server/repositories/approvals";
 import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.server";
@@ -61,6 +65,7 @@ async function rpc(
   args: Record<string, unknown> = {},
   kind: "oauth" | "personal" = "oauth",
   clientId = "grok-uat",
+  scopes: ("read" | "write")[] = ["read"],
 ) {
   const method = tool ? "tools/call" : "tools/list";
   const token = {
@@ -70,7 +75,7 @@ async function rpc(
         : { kind: "personal" as const, tokenId: "personal-test" },
     profileId: auth.actor.profileId,
     tokenName: "test",
-    scopes: ["read" as const],
+    scopes,
   };
   const request = new Request("https://clientops-uat-20260930.vercel.app/api/mcp", {
     method: "POST",
@@ -7241,6 +7246,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
           evidence: { kind: "signed_document", reference: "UAT signed renewal" },
         }),
       ).toEqual(verifiedAcceptance);
+      vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+      const completedFamily = () =>
+        getSalesActionCentre(owner, {
+          view: "actions",
+          reference: refFor(ownerId, "quote:" + issuedRenewal.briefId + ":routing"),
+        });
+      expect((await completedFamily()).items).toMatchObject([{ reason: "Complete the handoff" }]);
       const newJob = (
         await db().query(
           `select quote_id,status,accounting_owner,sales_owner,total_amount::numeric::text,accepted_quote_version_id
@@ -7304,6 +7316,35 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await expect
         .soft(renewal.reviewRenewalDraft(ownerId, prepared.review_id, "save"))
         .resolves.toMatchObject({ saved: true, receipt: saved.receipt });
+
+      const sheets = await import("@/server/repositories/job-sheets");
+      const sheetId = verifiedAcceptance.jobSheetId;
+      await sheets.updateJobSheetHeader(
+        sheetId,
+        {
+          accountingOwner: accountingId,
+          poNumber: "Disposable Task 3 PO",
+          noPoReason: null,
+          clientOrder: null,
+          billingInstructions: "Review the disposable billing allocation.",
+        },
+        accountingId,
+      );
+      const { portions } = await sheets.getJobSheet(sheetId);
+      await sheets.replaceJobSheetPortions(
+        sheetId,
+        portions.map((portion) => ({
+          ...portion,
+          description: portion.description ?? "",
+          target_invoice_date: followUpDate,
+        })),
+      );
+      await expect(
+        sheets.acceptJobSheet(sheetId, { accepted_by: accountingId }),
+      ).resolves.toMatchObject({
+        status: "accepted",
+      });
+      expect(await completedFamily()).toMatchObject({ total: 0, items: [] });
 
       const secondEngagement = randomUUID();
       await db().query(
@@ -8370,6 +8411,20 @@ describe.runIf(hasDatabase)("guided sales", () => {
         decision_receipt: rejected.receiptId,
         reviewer_notes: notes,
       });
+      vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+      const replacementPage = await getSalesActionCentre(owner, {
+        view: "actions",
+        reference: revisionReference,
+      });
+      expect(replacementPage).toMatchObject({ partial: false, total: 1 });
+      expect(replacementPage.items).toMatchObject([
+        {
+          reference: routingReference,
+          reason: "Changes requested",
+          link: { label: "Review and revise quotation", url: afterReject.items[0].revision_url },
+        },
+      ]);
+      expect(JSON.stringify(replacementPage)).not.toContain(notes);
       const revisionAction = await actionForReplacement();
       expect(revisionAction?.link?.label).toBe("Review and revise quotation");
       expect(JSON.stringify(revisionAction)).not.toContain(notes);
@@ -10647,11 +10702,14 @@ describe.runIf(hasDatabase)("guided sales", () => {
         const { catalogActionCandidates } =
           await import("@/server/native-ops/sales-action-catalog.server");
         vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_ISSUANCE", "true");
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
         vi.stubEnv("CLIENTOPS_QUOTE_FOLLOWTHROUGH", "true");
         const ownerId = salesId,
           owner = sales;
         const f = await listedRenewalFixture("Disposable action catalogue"),
           family = familyOf(f);
+        const reference = refFor(ownerId, "quote:" + family + ":routing");
+        const actionPage = () => getSalesActionCentre(owner, { view: "actions", reference });
         const check = async (label?: string, route?: string) => {
           const commercial = commercialWithGuidedApproval(briefingApprovalLoader());
           const matches: import("@/lib/sales-actions").ActionCandidate[] = [];
@@ -10686,7 +10744,12 @@ describe.runIf(hasDatabase)("guided sales", () => {
           });
           expect(matches[0].link?.label).toBe(label);
           expect(matches[0].link?.url).toBe(route);
-          return matches[0];
+          const centre = await actionPage();
+          expect(centre).toMatchObject({ partial: false, total: 1 });
+          expect(centre.items).toHaveLength(1);
+          expect(centre.items[0].link).toEqual(matches[0].link);
+          expect(centre.items[0].amount).toEqual(matches[0].amount);
+          return centre.items[0];
         };
         const prepared = reviewOf(await prepareGuidedApprovalReview(ownerId, f.q.id));
         await check("Review and submit for approval", origin + submissionPath + prepared.reviewId);
@@ -10727,6 +10790,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           origin + "/api/guided-quotation-conversion?id=" + f.q.id,
         );
         expect(staleDecision.sales_action?.stage).not.toBe("pdf_review");
+        expect((await actionPage()).items[0]?.link).toBeUndefined();
         await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
           f.q.id,
           f.digest,
@@ -10868,7 +10932,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
             send.followUpTaskId,
           ]);
         }
-        await recordQuotationOutcome(ownerId, f.q.id, {
+        const indicated = await recordQuotationOutcome(ownerId, f.q.id, {
           review,
           kind: "client_indicated_acceptance",
           summary: "Disposable client outcome",
@@ -10884,6 +10948,23 @@ describe.runIf(hasDatabase)("guided sales", () => {
         ).toMatchObject({ owner: "Accounting", link: { audience: "accounting" } });
         vi.stubEnv("CLIENTOPS_RENEWAL_DRAFTS", "false");
         expect(await check()).toMatchObject({ owner: "Accounting", urgency: "waiting" });
+
+        vi.stubEnv("CLIENTOPS_RENEWAL_DRAFTS", "true");
+        await recordQuotationOutcome(ownerId, f.q.id, {
+          review,
+          kind: "declined",
+          summary: "Disposable corrected client response",
+          correction: true,
+          previousOutcomeId: indicated.outcomeId,
+          expectedSendId: send.sendId,
+          expectedOutcomeId: indicated.outcomeId,
+          idempotencyKey: randomUUID(),
+        });
+        expect(await actionPage()).toMatchObject({
+          total: 0,
+          items: [],
+          notice: "This item is no longer available. Refresh your briefing.",
+        });
       }, 60000);
 
       it("prepares a selected draft explicitly and returns the same review through the read-only briefing", async () => {
@@ -11824,6 +11905,56 @@ describe.runIf(hasDatabase)("guided sales", () => {
           vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
         }
       }, 90000);
+
+      it("sales action centre advertises actions only to the original read-scoped Sales OAuth connection", async () => {
+        const name = "get_daily_sales_briefing";
+        const readTool = async (
+          kind: "oauth" | "personal" = "oauth",
+          client = "grok-uat",
+          scopes: ("read" | "write")[] = ["read"],
+        ) =>
+          (await rpc(sales, undefined, {}, kind, client, scopes)).find(
+            (tool: { name: string }) => tool.name === name,
+          );
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
+        const off = await readTool();
+        expect(off.inputSchema.properties.view).toMatchObject({ const: "deals" });
+        expect(off.description).not.toContain("view=actions");
+        expect(await rpc(sales, name, { view: "actions" })).toEqual({ error: true });
+        const noView = await rpc(sales, name);
+        const deals = await rpc(sales, name, { view: "deals" });
+        expect(noView.read_only).toBe(true);
+        expect(deals.read_only).toBe(true);
+
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const enabled = await readTool();
+        expect(enabled.inputSchema.properties.view).toMatchObject({ enum: ["deals", "actions"] });
+        expect(enabled.description).toMatch(/view=actions[^.]*what next/i);
+        expect(enabled.description).toMatch(/manager[^.]*Accounting[^.]*handoff/i);
+        expect(await rpc(sales, name, { view: "actions" })).toMatchObject({
+          read_only: true,
+          items: expect.any(Array),
+        });
+        for (const [args, before] of [
+          [{}, noView],
+          [{ view: "deals" }, deals],
+        ] as const) {
+          expect({ ...(await rpc(sales, name, args)), as_of: before.as_of }).toEqual(before);
+        }
+        expect(await readTool("oauth", "other-client")).toMatchObject({
+          inputSchema: { properties: { view: { const: "deals" } } },
+        });
+        expect((await readTool("oauth", "other-client")).description).not.toContain("view=actions");
+        expect(await rpc(sales, name, { view: "actions" }, "oauth", "other-client")).toEqual({
+          error: true,
+        });
+        expect(await readTool("oauth", "grok-uat", ["write"])).toBeUndefined();
+        expect(await readTool("personal")).toBeUndefined();
+        expect(await readTool("personal", "grok-uat", ["read", "write"])).toBeUndefined();
+        expect(await rpc(sales, name, { view: "actions" }, "personal")).toEqual({ error: true });
+        vi.stubEnv("VERCEL_PROJECT_ID", "customer-production");
+        expect(await readTool()).toBeUndefined();
+      });
 
       it("guided approval tool guidance advertises exact verification", async () => {
         const tools: {
