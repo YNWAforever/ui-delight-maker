@@ -335,4 +335,32 @@ describe("sales action catalogue", () => {
     expect(item).not.toHaveProperty("action_evidence_at");
     expect(project([{ ...raw, action_evidence_at: undefined }])).toEqual([]);
   });
+
+  it("projects a locally due authorized outcome without rewriting the Singapore briefing", () => {
+    const waiting = fixture("outcome_review", {
+      group: "waiting_on_others",
+      owner: "Client",
+      follow_up_due: day.date,
+      reason: "Sent recorded by Sales · awaiting client response",
+      next: "Follow up later.",
+    });
+    expect(project([waiting])[0]).toMatchObject({
+      owner: "You",
+      group: "my_actions",
+      urgency: "due_now",
+      reason: "Quotation follow-up due",
+      link: { url: fields.outcome_url, audience: "you" },
+    });
+    expect(waiting.owner).toBe("Client");
+    const [blocked] = project([
+      { ...waiting, sales_action: { stage: "blocked_review", family: "private-family" } },
+    ]);
+    expect(blocked.link).toBeUndefined();
+    expect(blocked).toMatchObject({
+      owner: "You",
+      group: "my_actions",
+      urgency: "due_now",
+      due: day.date,
+    });
+  });
 });

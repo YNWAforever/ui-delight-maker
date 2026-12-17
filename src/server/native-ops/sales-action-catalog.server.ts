@@ -238,32 +238,49 @@ export function catalogActionCandidates(
     const commercial = ["quote", "review", "handoff"].includes(rules[stage].kind);
     const family = commercial ? evidence.family : undefined;
     const followUp = signal.follow_up_due ?? signal.due;
-    const early = stage === "outcome_review" && !!followUp && followUp > day.date;
+    const early =
+      (stage === "client_waiting" || stage === "outcome_review") &&
+      !!followUp &&
+      followUp > day.date;
+    const locallyDue =
+      (stage === "outcome_review" || stage === "blocked_review") &&
+      !!followUp &&
+      followUp <= day.date &&
+      signal.owner === "Client" &&
+      signal.group === "waiting_on_others";
     const rule = rules[early ? "client_waiting" : stage];
     const due =
-      early || stage === "client_waiting" || stage === "outcome_review" ? followUp : signal.due;
+      early || locallyDue || stage === "client_waiting" || stage === "outcome_review"
+        ? followUp
+        : signal.due;
     const blocked = stage === "blocked_review";
     const otherReviewer =
-      blocked && (signal.owner === "Authorized reviewer" || signal.group === "waiting_on_others");
+      blocked &&
+      !locallyDue &&
+      (signal.owner === "Authorized reviewer" || signal.group === "waiting_on_others");
     const owner = otherReviewer ? signal.owner : rule.owner;
     const waiting = owner !== "You";
     const group = waiting ? "waiting_on_others" : "my_actions";
-    const mismatch = !early && !blocked && (signal.owner !== owner || signal.group !== group);
+    const mismatch =
+      !early && !locallyDue && !blocked && (signal.owner !== owner || signal.group !== group);
     // Keep a later unusable stage in the family comparison, so it cannot
     // hand control back to a stale button from an earlier stage.
     if (mismatch && !family) continue;
     const link = mismatch ? undefined : allowedLink(signal, rule, day.now);
     const amount = family && !mismatch ? validAmount(evidence.amount) : undefined;
     const restriction = blocked && signal.owner === "Authorized reviewer";
-    const next = mismatch
-      ? "Check the current owner and permissions."
-      : early
-        ? "Follow up on " + due + "."
-        : blocked && !restriction && signal.kind === "quote"
-          ? "Check the current quotation and resolve the blocker before proceeding."
-          : rule.link && !link
-            ? rule.link.unavailable
-            : signal.next;
+    const next =
+      locallyDue && link
+        ? "Record the client outcome from the follow-up conversation."
+        : mismatch
+          ? "Check the current owner and permissions."
+          : early
+            ? "Follow up on " + due + "."
+            : blocked && !restriction && signal.kind === "quote"
+              ? "Check the current quotation and resolve the blocker before proceeding."
+              : rule.link && !link
+                ? rule.link.unavailable
+                : signal.next;
     result.push({
       reference: referenceFor(actor.profileId, signal.key),
       source_key: signal.key,
@@ -275,7 +292,11 @@ export function catalogActionCandidates(
       owner,
       group,
       title: signal.label,
-      reason: early ? "Sent recorded by Sales · awaiting client response" : signal.reason,
+      reason: locallyDue
+        ? "Quotation follow-up due"
+        : early
+          ? "Sent recorded by Sales · awaiting client response"
+          : signal.reason,
       next,
       due,
       // Task 1 derives age and why_now when supplied the same snapshot calendar.

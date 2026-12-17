@@ -177,7 +177,11 @@ function context(
   role: "admin" | "manager" | "sales" | "accounting",
 ): RequestAuthorization {
   return {
-    session: { profile: { id, role, status: "active" } } as AppSession,
+    session: {
+      user: { id },
+      session: { id: randomUUID() },
+      profile: { id, role, status: "active" },
+    } as AppSession,
     actor: {
       profileId: id,
       role,
@@ -8115,6 +8119,25 @@ describe.runIf(hasDatabase)("guided sales", () => {
             (item) => item.family === briefId,
           );
         });
+      // This Sales profile owns the editable family but is not the configured pilot.
+      const { guidedRevisionRequest } = await import("../guided-quotation-revision-request.server");
+      const authSession = await import("@/lib/auth/neon-auth.server");
+      const session = vi.spyOn(authSession, "getNeonAuthSession").mockResolvedValue(owner.session);
+      const browserRequest = () =>
+        guidedRevisionRequest(
+          new Request(origin + "/api/guided-quotation-revision?id=" + originalId),
+        );
+      try {
+        await expect(browserRequest()).resolves.toMatchObject({ owner: ownerId });
+        vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", salesId);
+        await expect(browserRequest()).rejects.toThrow();
+        const unavailable = await actionForReplacement();
+        expect.soft(unavailable?.link).toBeUndefined();
+        expect.soft(unavailable?.urgency).toBe("needs_review");
+      } finally {
+        session.mockRestore();
+        vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", ownerId);
+      }
       const fullBefore = await fullDeals();
       expect(fullBefore.partial).toBe(false);
       expect(fullBefore.items.some((item) => item.reference === routingReference)).toBe(false);
@@ -8260,6 +8283,102 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const revisionAction = await actionForReplacement();
       expect(revisionAction?.link?.label).toBe("Review and revise quotation");
       expect(JSON.stringify(revisionAction)).not.toContain(notes);
+      // Exercise isolated variants of this exact rejection without mutating its
+      // durable history. Roll back every variant, including the legacy case.
+      const variants = [
+        ["missing approval", "delete from human_approvals where id=$1", receipt.approvalId],
+        [
+          "superseded approval",
+          "update human_approvals set status='superseded',superseded_by=gen_random_uuid() where id=$1",
+          receipt.approvalId,
+        ],
+        ["missing decision", "delete from command_receipts where id=$1", rejected.receiptId],
+        [
+          "wrong decision",
+          "update command_receipts set result=jsonb_set(result,'{approvalId}',to_jsonb(gen_random_uuid())) where id=$1",
+          rejected.receiptId,
+        ],
+        [
+          "missing guided view",
+          "update guided_quote_approval_reviews set snapshot_digest=repeat('0',64) where id=$1",
+          preparedReview.reviewId,
+        ],
+        [
+          "mismatched approval",
+          "insert into human_approvals(approval_type,requested_by,assigned_to,status,context_data,decided_at) select approval_type,requested_by,assigned_to,status,context_data,now() from human_approvals where id=$1",
+          receipt.approvalId,
+        ],
+        [
+          "orphaned submission receipt",
+          "delete from guided_quote_approval_reviews where id=$1",
+          preparedReview.reviewId,
+        ],
+        [
+          "denied legacy rejection",
+          "delete from guided_quote_approval_reviews where id=$1",
+          preparedReview.reviewId,
+        ],
+        [
+          "legacy rejection",
+          "delete from guided_quote_approval_reviews where id=$1",
+          preparedReview.reviewId,
+        ],
+      ] as const;
+      for (const [label, sql, key] of variants) {
+        const client = await db().connect();
+        try {
+          await client.query("begin");
+          await client.query("set local session_replication_role = replica");
+          expect((await client.query(sql, [key])).rowCount).toBe(1);
+          if (label.endsWith("legacy rejection"))
+            await client.query("delete from command_receipts where id=$1", [receipt.receiptId]);
+          if (label === "denied legacy rejection")
+            await client.query(
+              `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+             values($1,'approvals.view','deny','human_approval',$2,'Legacy revision visibility test',$3)`,
+              [ownerId, receipt.approvalId, actorId],
+            );
+          if (label === "mismatched approval")
+            await client.query(
+              `insert into command_receipts(scope,actor_id,idempotency_key,request_hash,result)
+              select c.scope,c.actor_id,a.id::text,c.request_hash,jsonb_set(c.result,'{approvalId}',to_jsonb(a.id::text))
+              from command_receipts c join human_approvals a on a.context_data->>'quote_id'=$1
+              where c.id=$2 and a.id<>$3`,
+              [replacement.quoteId, rejected.receiptId, receipt.approvalId],
+            );
+          await client.query("set local session_replication_role = origin");
+          const tx = client as unknown as Queryable;
+          const now = new Date().toISOString(),
+            day = { now, ...briefingDay(now, "Asia/Singapore") };
+          const raw = await guidedRevisions(owner, day, tx);
+          const rows = await attachGuidedRevisionEvidence(tx, ownerId, raw);
+          const candidate = catalogActionCandidates(owner, day, rows, refFor).find(
+            (row) => row.family === briefId,
+          );
+          expect(rows.find((row) => row.key === revisionKey)?.revision_url).toBe(
+            beforePrepare.items[0].revision_url,
+          );
+          if (label === "legacy rejection") {
+            expect.soft(candidate?.link?.url, label).toBe(beforePrepare.items[0].revision_url);
+            expect(
+              rows.find((row) => row.key === revisionKey)?.approval_request_receipt,
+            ).toBeUndefined();
+          } else {
+            expect.soft(candidate?.link, label).toBeUndefined();
+            expect
+              .soft(
+                catalogActionCandidates(owner, day, raw, refFor).find(
+                  (row) => row.family === briefId,
+                )?.link,
+                label,
+              )
+              .toBeUndefined();
+          }
+        } finally {
+          await client.query("rollback");
+          client.release();
+        }
+      }
       const byOldReference = await briefingAt(afterConfirm.items[0].reference);
       expect(byOldReference.items).toHaveLength(1);
       expect(byOldReference.items[0]).toMatchObject({
@@ -10341,6 +10460,94 @@ describe.runIf(hasDatabase)("guided sales", () => {
         await check(true);
       }, 60000);
 
+      it.each([
+        "disabled renewal",
+        "nonpilot owner",
+        "ambiguous approvals",
+        "invalid document",
+      ] as const)(
+        "matches browser PDF eligibility for %s",
+        async (variant) => {
+          const f = await listedRenewalFixture("PDF eligibility");
+          const id = f.q.id;
+          if (variant === "invalid document") {
+            // Keep the approved digest consistent while the line extension
+            // no longer adds up to the stored document total.
+            await db().query(
+              "update quotes set line_items=jsonb_set(line_items,'{0,unit_price}','1'::jsonb) where id=$1",
+              [id],
+            );
+            const digest = await salesDigest(db(), id);
+            await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
+              id,
+              digest,
+            ]);
+          }
+          const digest = await salesDigest(db(), id);
+          const approval = await requestQuoteApprovalCommand(sales, {
+            id,
+            assignedTo: managerId,
+            expectedDigest: digest,
+          });
+          const decision = await decideGuidedQuote({
+            actor: managerId,
+            approvalId: approval.id,
+            decision: "approve",
+            expectedVersion: approval.row_version,
+            expectedDigest: digest,
+            notes: "Local PDF eligibility",
+          });
+          if (variant === "disabled renewal")
+            vi.stubEnv("CLIENTOPS_RENEWAL_FOLLOWTHROUGH", "false");
+          if (variant === "nonpilot owner") vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", otherId);
+          if (variant === "ambiguous approvals") {
+            const duplicate = randomUUID();
+            await db().query(
+              `insert into human_approvals(id,approval_type,requested_by,assigned_to,status,context_data,decided_at)
+            select $2,approval_type,requested_by,assigned_to,status,context_data,now() from human_approvals where id=$1`,
+              [approval.id, duplicate],
+            );
+            await db().query(
+              `insert into command_receipts(scope,actor_id,idempotency_key,request_hash,result)
+            select scope,actor_id,$2,request_hash,jsonb_set(result,'{approvalId}',to_jsonb($2::text)) from command_receipts where id=$1`,
+              [decision.receiptId, duplicate],
+            );
+          }
+          const { guidedDecisions } = await import("@/server/native-ops/briefing-deals.server");
+          const { briefingDay } = await import("@/lib/sales-briefing");
+          const { catalogActionCandidates } =
+            await import("@/server/native-ops/sales-action-catalog.server");
+          const now = new Date().toISOString(),
+            day = { now, ...briefingDay(now, "Asia/Singapore") };
+          const rows = await transaction(async (tx) => {
+            await tx.query("set transaction isolation level repeatable read, read only");
+            return guidedDecisions(sales, day, tx);
+          });
+          const signal = rows.find((row) => row.key === "quote:" + familyOf(f) + ":decision")!;
+          expect(signal.conversion_url).toBe(origin + "/api/guided-quotation-conversion?id=" + id);
+          const { guidedQuotationPdfRequest } =
+            await import("../guided-quotation-pdf-request.server");
+          const session = vi
+            .spyOn(await import("@/lib/auth/neon-auth.server"), "getNeonAuthSession")
+            .mockResolvedValue(sales.session);
+          try {
+            const browser = guidedQuotationPdfRequest(
+              new Request(signal.conversion_url!),
+              "conversion",
+            );
+            if (variant === "nonpilot owner") await expect(browser).rejects.toThrow();
+            else {
+              await expect(browser).resolves.toMatchObject({ owner: salesId });
+              await expect(guidedQuotationPdf(salesId, id)).rejects.toThrow();
+            }
+          } finally {
+            session.mockRestore();
+          }
+          expect(catalogActionCandidates(sales, day, [signal], refFor)[0]?.link).toBeUndefined();
+        },
+        30000,
+      );
+
       it("attaches sales action evidence inside the briefing snapshot only", async () => {
         const { commercialWithGuidedApproval } =
           await import("@/server/native-ops/briefing-sales.server");
@@ -10468,12 +10675,89 @@ describe.runIf(hasDatabase)("guided sales", () => {
           due: issued.validUntil,
           urgency: "waiting",
         });
+        // Same persisted deadline and instant, different profile calendars.
+        const { briefingDay } = await import("@/lib/sales-briefing");
+        const due = addLocalDays(localDay(new Date(), "Asia/Singapore"), 1);
+        const scheduled = await recordQuotationOutcome(ownerId, f.q.id, {
+          review,
+          kind: "interested",
+          nextFollowUpDate: due,
+          expectedSendId: send.sendId,
+          expectedOutcomeId: "none",
+          idempotencyKey: randomUUID(),
+        });
+        async function localFollowup(zone: string, instant: string, actor = owner) {
+          vi.useFakeTimers({ toFake: ["Date"] });
+          try {
+            vi.setSystemTime(new Date(instant));
+            const day = { now: instant, ...briefingDay(instant, zone) };
+            return await transaction(async (tx) => {
+              await tx.query("set transaction isolation level repeatable read, read only");
+              const signal = (await guidedDecisions(actor, day, tx)).find(
+                (row) => row.key === "quote:" + family + ":decision",
+              )!;
+              const [action] = catalogActionCandidates(actor, day, [signal], refFor);
+              return { action, signal };
+            });
+          } finally {
+            vi.useRealTimers();
+          }
+        }
+        const previousDay = localDay(new Date(), "Asia/Singapore");
+        const ahead = await localFollowup("Asia/Tokyo", previousDay + "T15:00:00Z");
+        expect(ahead.signal.owner).toBe("Client");
+        expect.soft(ahead.action).toMatchObject({
+          owner: "You",
+          urgency: "due_now",
+          due,
+          link: { label: "Record client outcome", url: ahead.signal.outcome_url },
+        });
+        const behind = await localFollowup("America/Los_Angeles", previousDay + "T16:00:00Z");
+        expect(behind.signal.owner).toBe("You");
+        expect(behind.action).toMatchObject({ owner: "Client", urgency: "waiting", due });
+        expect(behind.action.link).toBeUndefined();
+        const deniedTask: RequestAuthorization = {
+          ...owner,
+          overrides: [
+            {
+              profileId: ownerId,
+              capability: "tasks.update",
+              effect: "deny",
+              resourceType: "task",
+              resourceId: send.followUpTaskId,
+              departmentId: null,
+              teamId: null,
+              expiresAt: null,
+              revokedAt: null,
+            },
+          ],
+        };
+        const restricted = await localFollowup(
+          "Asia/Tokyo",
+          previousDay + "T15:00:00Z",
+          deniedTask,
+        );
+        expect(restricted.action.link).toBeUndefined();
+        expect(restricted.action).toMatchObject({ owner: "You", urgency: "due_now", due });
+        await db().query("update tasks set assigned_to=$1 where id=$2", [
+          otherId,
+          send.followUpTaskId,
+        ]);
+        try {
+          const moved = await localFollowup("Asia/Tokyo", previousDay + "T15:00:00Z");
+          expect(moved.action.link).toBeUndefined();
+        } finally {
+          await db().query("update tasks set assigned_to=$1 where id=$2", [
+            ownerId,
+            send.followUpTaskId,
+          ]);
+        }
         const outcome = await recordQuotationOutcome(ownerId, f.q.id, {
           review,
           kind: "interested",
           nextFollowUpDate: localDay(new Date(), "Asia/Singapore"),
           expectedSendId: send.sendId,
-          expectedOutcomeId: "none",
+          expectedOutcomeId: scheduled.outcomeId,
           idempotencyKey: randomUUID(),
         });
         expect(

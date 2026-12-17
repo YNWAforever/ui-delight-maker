@@ -1,6 +1,9 @@
+import { loadProfileAuthorizations } from "@/server/auth/authorization.server";
 import { queryOne, type Queryable } from "@/server/db/neon.server";
 import {
+  GUIDED_APPROVAL_REQUEST_SCOPE,
   guidedApprovalBatch,
+  approvalViewAllowed,
   guidedApprovalReceipts,
   guidedApprovalSubmissionEnabled,
   type GuidedApprovalReviewResult,
@@ -208,25 +211,44 @@ export async function attachGuidedRevisionEvidence(
   const briefIds = [
     ...new Set(revisionRows.map((row) => row.key.slice("quote:".length, -":revision".length))),
   ];
+  const tablePresent = await guidedApprovalReviewsAvailable(db);
   const latest = await db.query<{
     brief_id: string;
     quote_id: string;
+    number: string | null;
     status: string;
     approval_id: string | null;
+    assigned_to: string | null;
+    decision_id: string | null;
+    guided: boolean;
   }>(
-    `select distinct on (sales_brief_id) sales_brief_id brief_id,id quote_id,status,
-        case when status='rejected' then (
-          select a.id from human_approvals a where a.approval_type='quote_send'
-            and a.context_data->>'quote_id'=q.id::text
-          order by a.created_at desc,a.id desc limit 1
-        ) end approval_id
-       from quotes q
-      where created_by=$1 and sales_brief_id=any($2::uuid[])
-      order by sales_brief_id,created_at desc,id desc`,
-    [owner, briefIds],
+    `with latest as (
+       select distinct on (sales_brief_id) sales_brief_id brief_id,id quote_id,number,status
+       from quotes where created_by=$1 and sales_brief_id=any($2::uuid[])
+       order by sales_brief_id,created_at desc,id desc
+     )
+     select q.*,a.id approval_id,a.assigned_to,d.id decision_id,
+       (q.status='rejected' and (
+         ${tablePresent ? "exists(select 1 from guided_quote_approval_reviews r where r.quote_id=q.quote_id and r.state='confirmed')" : "false"}
+         or exists(select 1 from command_receipts c where c.scope=$4 and c.actor_id=$1
+            and c.result->>'quoteId'=q.quote_id::text)
+       )) guided
+     from latest q
+     left join lateral (
+       select id,assigned_to,status,requested_by,superseded_by
+       from human_approvals where approval_type='quote_send' and context_data->>'quote_id'=q.quote_id::text
+       order by created_at desc,id desc limit 1
+     ) a on q.status='rejected'
+     left join command_receipts d on a.status='rejected' and a.superseded_by is null
+       and a.requested_by=$1 and a.assigned_to<>$1 and d.scope=$3 and d.actor_id=a.assigned_to
+       and d.idempotency_key=a.id::text and d.result->>'approvalId'=a.id::text
+       and d.result->>'quoteId'=q.quote_id::text and d.result->>'decision'='rejected'`,
+    [owner, briefIds, GUIDED_DECISION_SCOPE, GUIDED_APPROVAL_REQUEST_SCOPE],
   );
   const quoteByBrief = new Map(latest.rows.map((row) => [row.brief_id, row] as const));
-  const tablePresent = await guidedApprovalReviewsAvailable(db);
+  const legacyAuth = latest.rows.some((q) => q.status === "rejected" && !q.guided && q.decision_id)
+    ? (await loadProfileAuthorizations(db, [owner])).get(owner)
+    : undefined;
   const approvalEnabled = guidedApprovalEnabledFor(owner);
   const candidates = latest.rows.filter(
     (row) =>
@@ -278,7 +300,7 @@ export async function attachGuidedRevisionEvidence(
         ...row,
         ...fields,
         sales_action:
-          prepared && row.sales_action
+          prepared && row.sales_action?.stage === "revision_review"
             ? { ...row.sales_action, stage: "submission_review" }
             : row.sales_action,
         next: prepared
@@ -287,7 +309,7 @@ export async function attachGuidedRevisionEvidence(
       });
       continue;
     }
-    if (quote.status === "rejected" && tablePresent) {
+    if (quote.status === "rejected") {
       // Keep the detailed workspace intact, but do not promote a denied
       // decision or an unverified stale receipt into a revision action.
       if (quote.approval_id && batch?.deniedApprovals.has(quote.approval_id)) {
@@ -295,9 +317,33 @@ export async function attachGuidedRevisionEvidence(
         continue;
       }
       const view = batch?.reviews.get(quote.quote_id);
+      const verified =
+        quote.approval_id &&
+        quote.decision_id &&
+        quote.number &&
+        quote.number === row.replacement_reference &&
+        (quote.guided
+          ? view?.state === "confirmed" &&
+            view.receipt?.quoteId === quote.quote_id &&
+            view.receipt.approvalId === quote.approval_id &&
+            view.current.approvalStatus === "rejected" &&
+            view.current.decisionReceiptId === quote.decision_id
+          : legacyAuth &&
+            approvalViewAllowed(legacyAuth, {
+              id: quote.approval_id,
+              assigned_to: quote.assigned_to,
+            }));
+      const sales_action =
+        row.sales_action?.stage === "draft_review" && row.replacement_status === "rejected"
+          ? {
+              ...row.sales_action,
+              stage: verified ? ("revision_review" as const) : ("blocked_review" as const),
+            }
+          : row.sales_action;
       if (view?.state === "confirmed" && view.receipt) {
         enriched.push({
           ...row,
+          sales_action,
           approval_id: view.receipt.approvalId,
           approval_request_receipt: view.receipt.receiptId,
           reviewer_name: view.receipt.reviewerName,
@@ -310,6 +356,8 @@ export async function attachGuidedRevisionEvidence(
         });
         continue;
       }
+      enriched.push({ ...row, sales_action });
+      continue;
     }
     enriched.push(row);
   }
