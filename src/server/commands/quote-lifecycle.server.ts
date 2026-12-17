@@ -30,6 +30,7 @@ export type RequestQuoteApprovalInput = {
   id: string;
   assignedTo?: string | null;
   expectedDigest?: string;
+  exactNewRequest?: boolean;
 };
 
 /** Quote row, open approval, notifications and lifecycle state commit together. */
@@ -41,6 +42,9 @@ export async function requestQuoteApprovalInTransaction(
   const quote = await lockQuoteAndAuthorize(db, context, input.id, ["quotes.request_approval"]);
   const existing = await findPendingApprovalForQuote(input.id, db);
   if (existing) {
+    if (input.exactNewRequest) {
+      throw new OperationError("INVALID_STATE", "Approval already exists for this quotation");
+    }
     if (quote.status !== "pending_approval") {
       throw new OperationError("INVALID_STATE", "Open approval and quote state disagree");
     }

@@ -54,6 +54,7 @@ import { Route as ApiGuidedQuotationPdfRouteImport } from './routes/api/guided-q
 import { Route as ApiGuidedQuotationRevisionRouteImport } from './routes/api/guided-quotation-revision'
 import { Route as ApiGuidedQuotationSendRouteImport } from './routes/api/guided-quotation-send'
 import { Route as ApiGuidedQuoteApprovalRouteImport } from './routes/api/guided-quote-approval'
+import { Route as ApiGuidedQuoteSubmissionRouteImport } from './routes/api/guided-quote-submission'
 import { Route as ApiLeadDraftReviewRouteImport } from './routes/api/lead-draft-review'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiMcpCallbacksRouteImport } from './routes/api/mcp-callbacks'
@@ -330,6 +331,12 @@ const ApiGuidedQuoteApprovalRoute = ApiGuidedQuoteApprovalRouteImport.update({
   path: '/api/guided-quote-approval',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiGuidedQuoteSubmissionRoute =
+  ApiGuidedQuoteSubmissionRouteImport.update({
+    id: '/api/guided-quote-submission',
+    path: '/api/guided-quote-submission',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiLeadDraftReviewRoute = ApiLeadDraftReviewRouteImport.update({
   id: '/api/lead-draft-review',
   path: '/api/lead-draft-review',
@@ -586,6 +593,7 @@ export interface FileRoutesByFullPath {
   '/api/guided-quotation-revision': typeof ApiGuidedQuotationRevisionRoute
   '/api/guided-quotation-send': typeof ApiGuidedQuotationSendRoute
   '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
+  '/api/guided-quote-submission': typeof ApiGuidedQuoteSubmissionRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
@@ -673,6 +681,7 @@ export interface FileRoutesByTo {
   '/api/guided-quotation-revision': typeof ApiGuidedQuotationRevisionRoute
   '/api/guided-quotation-send': typeof ApiGuidedQuotationSendRoute
   '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
+  '/api/guided-quote-submission': typeof ApiGuidedQuoteSubmissionRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
@@ -762,6 +771,7 @@ export interface FileRoutesById {
   '/api/guided-quotation-revision': typeof ApiGuidedQuotationRevisionRoute
   '/api/guided-quotation-send': typeof ApiGuidedQuotationSendRoute
   '/api/guided-quote-approval': typeof ApiGuidedQuoteApprovalRoute
+  '/api/guided-quote-submission': typeof ApiGuidedQuoteSubmissionRoute
   '/api/lead-draft-review': typeof ApiLeadDraftReviewRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
@@ -852,6 +862,7 @@ export interface FileRouteTypes {
     | '/api/guided-quotation-revision'
     | '/api/guided-quotation-send'
     | '/api/guided-quote-approval'
+    | '/api/guided-quote-submission'
     | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
@@ -939,6 +950,7 @@ export interface FileRouteTypes {
     | '/api/guided-quotation-revision'
     | '/api/guided-quotation-send'
     | '/api/guided-quote-approval'
+    | '/api/guided-quote-submission'
     | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
@@ -1027,6 +1039,7 @@ export interface FileRouteTypes {
     | '/api/guided-quotation-revision'
     | '/api/guided-quotation-send'
     | '/api/guided-quote-approval'
+    | '/api/guided-quote-submission'
     | '/api/lead-draft-review'
     | '/api/mcp'
     | '/api/mcp-callbacks'
@@ -1109,6 +1122,7 @@ export interface RootRouteChildren {
   ApiGuidedQuotationRevisionRoute: typeof ApiGuidedQuotationRevisionRoute
   ApiGuidedQuotationSendRoute: typeof ApiGuidedQuotationSendRoute
   ApiGuidedQuoteApprovalRoute: typeof ApiGuidedQuoteApprovalRoute
+  ApiGuidedQuoteSubmissionRoute: typeof ApiGuidedQuoteSubmissionRoute
   ApiLeadDraftReviewRoute: typeof ApiLeadDraftReviewRoute
   ApiMcpRoute: typeof ApiMcpRoute
   ApiMcpCallbacksRoute: typeof ApiMcpCallbacksRoute
@@ -1454,6 +1468,13 @@ declare module '@tanstack/react-router' {
       path: '/api/guided-quote-approval'
       fullPath: '/api/guided-quote-approval'
       preLoaderRoute: typeof ApiGuidedQuoteApprovalRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/guided-quote-submission': {
+      id: '/api/guided-quote-submission'
+      path: '/api/guided-quote-submission'
+      fullPath: '/api/guided-quote-submission'
+      preLoaderRoute: typeof ApiGuidedQuoteSubmissionRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/lead-draft-review': {
@@ -1937,6 +1958,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiGuidedQuotationRevisionRoute: ApiGuidedQuotationRevisionRoute,
   ApiGuidedQuotationSendRoute: ApiGuidedQuotationSendRoute,
   ApiGuidedQuoteApprovalRoute: ApiGuidedQuoteApprovalRoute,
+  ApiGuidedQuoteSubmissionRoute: ApiGuidedQuoteSubmissionRoute,
   ApiLeadDraftReviewRoute: ApiLeadDraftReviewRoute,
   ApiMcpRoute: ApiMcpRoute,
   ApiMcpCallbacksRoute: ApiMcpCallbacksRoute,

@@ -277,10 +277,16 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
     receipt_id: string;
     conversion_receipt: string | null;
     approval_id: string;
+    lead_id: string | null;
+    client_id: string | null;
+    parent_quote_id: string | null;
+    issued_quote_id: string | null;
   }>(
-    `select q.id,q.sales_brief_id brief_id,q.number,q.status,a.id approval_id,a.reviewer_notes,a.decided_at,r.id receipt_id
+    `select q.id,q.sales_brief_id brief_id,q.number,q.status,a.id approval_id,a.reviewer_notes,a.decided_at,r.id receipt_id,
+       q.lead_id,q.client_id,q.parent_quote_id,b.issued_quote_id
      ${pdfEnabled ? ",pdf.conversion_receipt" : ",null::uuid conversion_receipt"}
      from quotes q
+     join sales_briefs b on b.id=q.sales_brief_id
      join lateral(select id,assigned_to,reviewer_notes,decided_at,status from human_approvals
        where approval_type='quote_send' and context_data->>'quote_id'=q.id::text
        and status in ('approved','rejected') order by decided_at desc,id desc limit 1) a on true
@@ -298,16 +304,16 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
   );
   const signals: Signal[] = [];
   for (const row of rows) {
-    if (revisionEnabled()) {
-      const revision = await optionalRevisionState(db, ctx.actor.profileId, row.id);
-      if (
-        revision &&
-        ["editable_new", "editable_draft", "rejected", "change_order_required"].includes(
-          revision.status,
-        )
+    const revision = revisionEnabled()
+      ? await optionalRevisionState(db, ctx.actor.profileId, row.id)
+      : null;
+    if (
+      revision &&
+      ["editable_new", "editable_draft", "rejected", "change_order_required"].includes(
+        revision.status,
       )
-        continue;
-    }
+    )
+      continue;
     if (
       !visible(ctx, "human_approval", row.approval_id) ||
       !visible(ctx, "sales_brief", row.brief_id)
@@ -428,6 +434,15 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
     if (row.status === "sent" || row.status === "viewed") continue;
     const pdfReady = row.status === "approved" && pdfEnabled && !!row.conversion_receipt;
     const conversionReady = row.status === "approved" && pdfEnabled && !pdfReady;
+    const workspaceUrl = row.lead_id
+        ? uat + "/leads/" + row.lead_id + "?tab=quotes"
+        : row.client_id
+          ? uat + "/clients/" + row.client_id + "?tab=quotes"
+          : quoteLink(row.id),
+      isReplacement =
+        !!row.parent_quote_id || (!!row.issued_quote_id && row.issued_quote_id !== row.id),
+      rejectedActionUrl =
+        isReplacement && revision?.revisionUrl ? revision.revisionUrl : workspaceUrl;
     signals.push({
       ...base,
       reason:
@@ -444,7 +459,7 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
             : conversionReady
               ? "Open the Review official quotation link and confirm creation of one unissued PDF in your signed-in Sales browser."
               : "Prepare the official quotation for internal review. No client delivery yet.",
-      action_url: quoteLink(row.id),
+      action_url: row.status === "rejected" ? rejectedActionUrl : quoteLink(row.id),
       decision: row.status,
       decision_receipt: row.receipt_id,
       reviewer_notes: row.reviewer_notes ?? "",
@@ -478,7 +493,7 @@ export const guidedRevisions: Reader = async (ctx, _day, db) => {
       families.set(quote.brief_id, quote);
   const signals: Signal[] = [];
   for (const [briefId, quote] of families) {
-    const state = await optionalRevisionState(db, ctx.actor.profileId, quote.id);
+    const state = await optionalRevisionState(db, ctx.actor.profileId, quote.id, ctx);
     if (!state) continue;
     if (
       state.status !== "editable_new" &&
@@ -578,8 +593,8 @@ export const guidedRevisions: Reader = async (ctx, _day, db) => {
             revision_delta: revisionDelta,
           }
         : {}),
-      ...(state.status === "rejected"
-        ? { reviewer_notes: state.assignedReviewer?.notes ?? "" }
+      ...(state.status === "rejected" && state.assignedReviewer?.notes != null
+        ? { reviewer_notes: state.assignedReviewer.notes }
         : {}),
     });
   }

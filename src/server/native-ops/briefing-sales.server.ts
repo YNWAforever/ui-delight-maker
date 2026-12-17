@@ -15,6 +15,13 @@ import {
 } from "@/server/commands/guided-quotation-revision.server";
 import { missingReviewerSql } from "./checks.server";
 import { can, permitted } from "./access.server";
+import {
+  guidedApprovalEnabledFor,
+  guidedApprovalReviewsAvailable,
+  guidedApprovalReviewsForQuotes,
+  pendingApprovalReviewFields,
+  verifiedGuidedApprovalEvidence,
+} from "./guided-approval-signals.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
 import { renewalFindings } from "./renewal.server";
 import {
@@ -84,7 +91,12 @@ const roleName = (role: string | null) =>
     super_admin: "Administrator",
   })[role ?? ""] ?? "Reviewer";
 
-export const commercial: Reader = async (ctx, day, db) => {
+async function commercialReader(
+  ctx: Parameters<Reader>[0],
+  day: Parameters<Reader>[1],
+  db: Parameters<Reader>[2],
+  includeGuidedApproval: boolean,
+): Promise<Signal[]> {
   const id = ctx.actor.profileId;
   const candidates =
     salesEnabled() && can(ctx, "quotes.view") ? await ownedQuotes(ctx, undefined, db) : [];
@@ -95,6 +107,8 @@ export const commercial: Reader = async (ctx, day, db) => {
   );
   const quotes = candidates.filter((q) => !q.lead_id || allowedLinks.has(q.lead_id));
   const quoteMap = new Map(quotes.map((q) => [q.id, q]));
+  const approvalTable = includeGuidedApproval ? await guidedApprovalReviewsAvailable(db) : false;
+  const approvalEnabled = includeGuidedApproval && approvalTable && guidedApprovalEnabledFor(id);
   const approvals = can(ctx, "approvals.view")
     ? await query<Approval & LeadLinks>(
         `
@@ -142,6 +156,10 @@ export const commercial: Reader = async (ctx, day, db) => {
     const family = q?.brief_id ?? q?.id;
     if (family && families.has(family)) continue;
     if (family) families.add(family);
+    const verifiedEvidence =
+      includeGuidedApproval && approvalTable && a.kind === "quote_send" && q?.guided
+        ? await verifiedGuidedApprovalEvidence(db, id, a.id, true)
+        : null;
     const pilotReview =
       q && guidedQuoteDecisionEnabled() ? await guidedManagerLinkReady(db, id, q.id, a.id) : null;
     if (pilotReview?.pilot) {
@@ -202,6 +220,7 @@ export const commercial: Reader = async (ctx, day, db) => {
                 : {}),
             }
           : {}),
+        ...(verifiedEvidence ?? {}),
       });
       continue;
     }
@@ -229,6 +248,7 @@ export const commercial: Reader = async (ctx, day, db) => {
             ? "Follow up with the reviewer. No decision has been recorded."
             : "Wait for the reviewer’s decision.",
       ...(dealFollowUp() && q ? { action_url: quoteLink(q.id) } : {}),
+      ...(verifiedEvidence ?? {}),
     });
   }
   const noManager = new Set(
@@ -241,6 +261,28 @@ export const commercial: Reader = async (ctx, day, db) => {
     dealFollowUp() && can(ctx, "approvals.view")
       ? await readyDrafts(ctx, quotes, db)
       : new Map<string, boolean>();
+  const approvalReviews = approvalEnabled
+    ? await guidedApprovalReviewsForQuotes(
+        db,
+        id,
+        [
+          ...new Set(
+            quotes
+              .filter(
+                (q) =>
+                  q.guided &&
+                  (q.status === "draft" || q.status === "revised") &&
+                  !q.issued_version_id &&
+                  !q.accepted_quote_id &&
+                  !noManager.has(q.id) &&
+                  ready.get(q.id) === true,
+              )
+              .map((q) => q.id),
+          ),
+        ],
+        true,
+      )
+    : null;
   for (const q of quotes) {
     const family = q.brief_id ?? q.id;
     if (families.has(family) || q.status === "expired" || q.status === "rejected") continue;
@@ -258,7 +300,22 @@ export const commercial: Reader = async (ctx, day, db) => {
     if (q.guided && (q.status === "draft" || q.status === "revised")) {
       if (q.issued_version_id || q.accepted_quote_id || (!noManager.has(q.id) && !ready.has(q.id)))
         continue;
+      if (revisionEnabled() && dealFollowUp() && can(ctx, "approvals.view")) {
+        const revision = await optionalRevisionState(db, id, q.id);
+        if (
+          revision?.status === "editable_draft" &&
+          (revision.replacement as { quoteId?: string } | null)?.quoteId === q.id
+        ) {
+          families.add(family);
+          continue;
+        }
+      }
       const scopeChanged = !ready.get(q.id);
+      const pendingFields =
+        approvalEnabled && !noManager.has(q.id) && !scopeChanged
+          ? pendingApprovalReviewFields(approvalReviews?.get(q.id))
+          : {};
+      const prepared = !!pendingFields.approval_review_url;
       results.push({
         ...common,
         key: "quote:" + family + ":routing",
@@ -272,8 +329,13 @@ export const commercial: Reader = async (ctx, day, db) => {
           ? "Ask an administrator to check the reporting line before submission."
           : scopeChanged
             ? "Check the scope, quote details and validity date before requesting approval."
-            : "Open the quote and check the scope, total and manager. Choose Submit for approval and confirm in your browser.",
+            : approvalEnabled
+              ? prepared
+                ? "Open the exact approval_review_url as Review and submit for approval after checking the total, validity, reviewer and any pricing exception reason. Only the signed-in salesperson can submit it in their browser."
+                : "Ask Sasha to prepare the approval review, then open the exact returned approval_review_url as Review and submit for approval. Only the signed-in salesperson can submit it in their browser."
+              : "Open the quote and check the scope, total and manager. Choose Submit for approval and confirm in your browser.",
         ...(dealFollowUp() ? { action_url: quoteLink(q.id) } : {}),
+        ...pendingFields,
       });
       families.add(family);
     } else if (q.status === "accepted" && can(ctx, "job_sheets.view")) {
@@ -300,4 +362,8 @@ export const commercial: Reader = async (ctx, day, db) => {
     }
   }
   return results;
-};
+}
+
+export const commercial: Reader = (ctx, day, db) => commercialReader(ctx, day, db, false);
+export const commercialWithGuidedApproval: Reader = (ctx, day, db) =>
+  commercialReader(ctx, day, db, true);

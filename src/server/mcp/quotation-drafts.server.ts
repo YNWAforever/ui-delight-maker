@@ -1,8 +1,14 @@
 import { handoffEnabled, salesHandoff } from "@/server/commands/quotation-handoff.server";
 import { officialStatus } from "@/server/commands/official-quotation.server";
+import {
+  guidedApprovalSubmissionEnabled,
+  prepareGuidedApprovalReview,
+} from "@/server/commands/guided-quote-approval.server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
+import { queryOne } from "@/server/db/neon.server";
+import { preparedGuidedApprovalResult } from "@/server/native-ops/guided-approval-signals.server";
 import { leadReader } from "./lead-draft-access.server";
 import {
   officialEnabled,
@@ -14,6 +20,52 @@ import {
 
 const prepare = "prepare_quotation_draft",
   list = "list_my_quotation_drafts";
+const approvalQuoteNumber = z
+  .string()
+  .trim()
+  .regex(/^Q[0-9]{5,16}(?:-[0-9a-z]{1,12})?$/i)
+  .describe(
+    "Exact owned current quotation number for a guided approval review, for example Q202600001.",
+  );
+const approvalPrepareInput = z.strictObject({ approval_quote_number: approvalQuoteNumber });
+const prepareInputSchema = z.strictObject({
+  ...quotationInput.partial().shape,
+  approval_quote_number: approvalQuoteNumber.optional(),
+});
+const campaignPrepareDescription =
+  "Use the exact campaign_receipt from list_my_campaign_briefs. Confirm pricing with Sales. Use get_sales_catalog for a matching business unit and standard rates. For standard lines pass rate_id and its current unit_price. For custom prices omit rate_id. Give a reason on every custom rate and discount. Quantities are positive integers. Discount is a percentage. Show the exact returned review_url for the salesperson. Never submit or approve. No client issuance or contact.";
+const guidedApprovalPrepareDescription =
+  campaignPrepareDescription +
+  " For an existing eligible drafted quotation owned by the signed-in salesperson while the guided approval UAT flag is active, call with only approval_quote_number to prepare one private approval review; never combine approval_quote_number with campaign quotation fields. Show the exact returned approval_review_url as Review and submit for approval. Repeat the exact quotation total, validity, reviewer and any pricing exception reason from approval_summary, and explain that only the signed-in salesperson can submit it in their browser. After submission, recheck the briefing and require a pending approval with the matching approval_request_receipt before saying it was submitted. Never predict success after a timeout, open the link, submit it, decide approval or describe approval as issuance or sending.";
+async function prepareApprovalReview(ctx: McpToolContext, owner: string, quoteNumber: string) {
+  if (!leadReader(ctx) || !guidedApprovalSubmissionEnabled())
+    return {
+      status: "blocked" as const,
+      saved: false,
+      reason: "flag_disabled" as const,
+      message: "Guided approval submission is disabled.",
+    };
+  const current = await queryOne<{ id: string }>(
+    `select q.id from quotes q
+      where q.created_by=$1 and upper(q.number)=upper($2)
+        and q.sales_brief_id is not null
+        and q.id=(
+          select latest.id from quotes latest
+           where latest.sales_brief_id=q.sales_brief_id and latest.created_by=$1
+           order by latest.created_at desc,latest.id desc limit 1
+        )
+      limit 1`,
+    [owner, quoteNumber],
+  );
+  if (!current)
+    return {
+      status: "blocked" as const,
+      saved: false,
+      reason: "review_unavailable" as const,
+      message: "This approval review is unavailable. Check the quotation and your current access.",
+    };
+  return preparedGuidedApprovalResult(await prepareGuidedApprovalReview(owner, current.id));
+}
 export const isQuotationTool = (name: unknown) =>
   name === prepare ||
   name === list ||
@@ -37,6 +89,7 @@ async function result(work: () => Promise<unknown>) {
 export function registerQuotationTools(server: McpServer, ctx: McpToolContext) {
   if (!leadReader(ctx) || !quotationEnabled(ctx.authorization)) return;
   const owner = ctx.authorization.actor.profileId;
+  const approvalPreparation = guidedApprovalSubmissionEnabled();
   if (handoffEnabled()) {
     server.registerTool(
       "get_quotation_handoff",
@@ -72,12 +125,21 @@ export function registerQuotationTools(server: McpServer, ctx: McpToolContext) {
     prepare,
     {
       title: "Prepare a private UAT quotation from a saved campaign brief",
-      description:
-        "Use the exact campaign_receipt from list_my_campaign_briefs. Confirm pricing with Sales. Use get_sales_catalog for a matching business unit and standard rates. For standard lines pass rate_id and its current unit_price. For custom prices omit rate_id. Give a reason on every custom rate and discount. Quantities are positive integers. Discount is a percentage. Show the exact returned review_url for the salesperson. Never submit or approve. No client issuance or contact.",
-      inputSchema: quotationInput,
+      description: approvalPreparation
+        ? guidedApprovalPrepareDescription
+        : campaignPrepareDescription,
+      inputSchema: approvalPreparation ? prepareInputSchema : quotationInput,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => result(() => prepareQuotation(owner, args)),
+    async (args: Record<string, unknown>) =>
+      result(async () => {
+        if (approvalPreparation && Object.hasOwn(args, "approval_quote_number")) {
+          const input = approvalPrepareInput.parse(args);
+          return prepareApprovalReview(ctx, owner, input.approval_quote_number);
+        }
+        const input = quotationInput.parse(args);
+        return prepareQuotation(owner, input);
+      }),
   );
   server.registerTool(
     list,

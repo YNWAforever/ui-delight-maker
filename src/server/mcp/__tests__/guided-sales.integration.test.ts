@@ -4,7 +4,8 @@ import {
   decideGuidedQuote,
   guidedQuoteReview,
 } from "@/server/commands/guided-quote-decision.server";
-import { getBriefing } from "@/server/native-ops/briefing.server";
+import { getBriefing, resolveBriefingSubject } from "@/server/native-ops/briefing.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
 import { assignApproval } from "@/server/repositories/approvals";
 import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.server";
 import { createInbound } from "@/server/commands/sales-brief.server";
@@ -20,11 +21,29 @@ import {
   issueQuoteCommand,
   acceptQuoteCommand,
 } from "@/server/commands/quote-lifecycle.server";
-import { randomUUID } from "node:crypto";
+import {
+  GUIDED_APPROVAL_REQUEST_SCOPE,
+  confirmGuidedApprovalReview,
+  getGuidedApprovalReceiptForApproval,
+  getGuidedApprovalReviewForQuote,
+  prepareGuidedApprovalReview,
+  readGuidedApprovalReview,
+} from "@/server/commands/guided-quote-approval.server";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool, types as pgTypes } from "pg";
-import type { Queryable } from "@/server/db/neon.server";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { transaction, type Queryable } from "@/server/db/neon.server";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 import {
   handleMcpRequest,
@@ -7929,5 +7948,2635 @@ describe.runIf(hasDatabase)("guided sales", () => {
         total: 24300.65,
       });
     }, 90000);
+
+    it("merges prepared reviews and verified rejection evidence onto one replacement revision signal", async () => {
+      const { ownerId, owner, renewal, input, rateId, service } = await renewalFixture();
+      const origin = "https://clientops-uat-20260930.vercel.app",
+        submissionPath = "/api/guided-quote-submission?id=";
+      const { guidedQuotationIssue } =
+          await import("@/server/commands/guided-quotation-issue.server"),
+        reviewResult = (result: Awaited<ReturnType<typeof prepareGuidedApprovalReview>>) => {
+          if (result.state !== "review") throw new Error(result.message);
+          return result.review;
+        };
+      vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+      vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_SIGNER", "ab".repeat(32));
+      const preparedDraft = await rpc(owner, "prepare_renewal_draft", {
+        ...input,
+        lines: [{ rate_id: rateId, quantity: 1, description: service }],
+      });
+      const saved = await renewal.reviewRenewalDraft(ownerId, preparedDraft.review_id, "save");
+      if (saved.status !== "saved") throw Error("Expected saved renewal draft");
+      const originalId = saved.quotation.quote_id,
+        digest = await salesDigest(db(), originalId),
+        approval = await requestQuoteApprovalCommand(owner, {
+          id: originalId,
+          assignedTo: managerId,
+          expectedDigest: digest,
+        }),
+        decided = await decideGuidedQuote({
+          approvalId: approval.id,
+          actor: managerId,
+          decision: "approve",
+          notes: "Approved original renewal.",
+          expectedVersion: approval.row_version,
+          expectedDigest: digest,
+        }),
+        expires = Date.now() + 3600000,
+        pdf = await guidedQuotationPdf(ownerId, originalId, { digest, expires });
+      if (pdf.status !== "converted") throw Error("Expected original renewal PDF");
+      await db().query(
+        `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+         values($1,$2,$3,$4,$5,'Disposable revision approval test')`,
+        [ownerId, originalId, decided.receiptId, pdf.receipt, actorId],
+      );
+      const issueReady = await guidedQuotationIssue(ownerId, originalId);
+      if (issueReady.status !== "ready") throw Error("Expected original renewal issue review");
+      const original = await guidedQuotationIssue(ownerId, originalId, {
+        digest: issueReady.digest,
+        expires,
+      });
+      if (original.status !== "issued") throw Error("Expected original renewal issued");
+      const { recordManualSend, recordQuotationOutcome } =
+        await import("@/server/commands/guided-quotation-followthrough.server");
+      const review = { digest: original.reviewDigest, expires },
+        send = await recordManualSend(ownerId, originalId, {
+          channel: "email",
+          reportedSentAt: new Date().toISOString(),
+          followUpDate: original.validUntil,
+          expectedSendId: "none",
+          review,
+          idempotencyKey: randomUUID(),
+        });
+      await recordQuotationOutcome(ownerId, originalId, {
+        kind: "changes_requested",
+        summary: "Client requested a revised renewal scope.",
+        expectedSendId: send.sendId,
+        expectedOutcomeId: "none",
+        review,
+        idempotencyKey: randomUUID(),
+      });
+      const rev = await import("@/server/commands/guided-quotation-revision.server"),
+        state = await rev.revisionState(ownerId, originalId);
+      if (!state.seed) throw Error("Missing revision seed");
+      const preview = await rev.previewGuidedRevision(ownerId, originalId, state.seed),
+        replacement = await rev.saveGuidedRevision(ownerId, originalId, preview.preview.draft, {
+          expectedState: state.binding,
+          idempotencyKey: randomUUID(),
+        });
+      const briefId = (
+        await db().query("select sales_brief_id from quotes where id=$1", [replacement.quoteId])
+      ).rows[0].sales_brief_id as string;
+      const revisionKey = "quote:" + briefId + ":revision",
+        revisionReference = refFor(ownerId, revisionKey),
+        routingReference = refFor(ownerId, "quote:" + briefId + ":routing"),
+        briefingAt = (reference: string) =>
+          rpc(owner, "get_daily_sales_briefing", { view: "deals", reference }),
+        fullDeals = async () =>
+          (await rpc(owner, "get_daily_sales_briefing", { view: "deals" })) as {
+            partial: boolean;
+            items: Array<{ reference: string }>;
+          };
+      const fullBefore = await fullDeals();
+      expect(fullBefore.partial).toBe(false);
+      expect(fullBefore.items.some((item) => item.reference === routingReference)).toBe(false);
+      const beforePrepare = await briefingAt(revisionReference);
+      expect(beforePrepare.partial).toBe(false);
+      expect(beforePrepare.items).toHaveLength(1);
+      expect(beforePrepare.items[0]).toMatchObject({
+        reference: revisionReference,
+        reason: "Replacement draft saved by Sales",
+        revision_url: origin + "/api/guided-quotation-revision?id=" + originalId,
+      });
+      expect(beforePrepare.items[0].approval_review_url).toBeUndefined();
+      expect(beforePrepare.items[0].next).toMatch(/prepare/i);
+
+      await db().query(
+        "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+        [replacement.quoteId],
+      );
+      try {
+        const noReviewer = await briefingAt(revisionReference);
+        expect(noReviewer.items).toHaveLength(1);
+        expect(noReviewer.items[0].approval_review_url).toBeUndefined();
+        expect(noReviewer.items[0].next).not.toMatch(/prepare/i);
+        expect(noReviewer.items[0].next).toMatch(/Review the saved changes/);
+      } finally {
+        await db().query(
+          "update sales_quote_reviewer_assignments set revoked_at=null where quote_id=$1",
+          [replacement.quoteId],
+        );
+      }
+      const replacementDigest = await salesDigest(db(), replacement.quoteId);
+      await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
+        replacement.quoteId,
+        "0".repeat(64),
+      ]);
+      try {
+        const unready = await briefingAt(revisionReference);
+        expect(unready.items).toHaveLength(1);
+        expect(unready.items[0].approval_review_url).toBeUndefined();
+        expect(unready.items[0].next).not.toMatch(/prepare/i);
+        expect(unready.items[0].next).toMatch(/Review the saved changes/);
+      } finally {
+        await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
+          replacement.quoteId,
+          replacementDigest,
+        ]);
+      }
+
+      const preparedReview = reviewResult(
+          await prepareGuidedApprovalReview(ownerId, replacement.quoteId),
+        ),
+        afterPrepare = await briefingAt(revisionReference);
+      expect(afterPrepare.items).toHaveLength(1);
+      expect(afterPrepare.items[0]).toMatchObject({
+        reference: revisionReference,
+        reason: "Replacement draft saved by Sales",
+        approval_review_url: origin + submissionPath + preparedReview.reviewId,
+        approval_summary: { quoteId: replacement.quoteId },
+      });
+      expect(afterPrepare.items[0].next).toMatch(/Review and submit for approval/);
+
+      const confirmed = reviewResult(
+          await confirmGuidedApprovalReview(ownerId, preparedReview.reviewId),
+        ),
+        receipt = confirmed.receipt!,
+        afterConfirm = await briefingAt(revisionReference);
+      expect(afterConfirm.items).toHaveLength(1);
+      expect(afterConfirm.items[0]).toMatchObject({
+        reference: refFor(ownerId, "quote:" + briefId + ":review"),
+        reason: "Pending review",
+        approval_id: receipt.approvalId,
+        approval_request_receipt: receipt.receiptId,
+        reviewer_name: managerId,
+      });
+      const approvalRow = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            receipt.approvalId,
+          ])
+        ).rows[0],
+        notes = "Revise <renewal> successor & pricing",
+        rejected = await decideGuidedQuote({
+          approvalId: receipt.approvalId,
+          actor: managerId,
+          decision: "reject",
+          notes,
+          expectedVersion: approvalRow.row_version,
+          expectedDigest: replacementDigest,
+        });
+      const fullReject = await fullDeals();
+      expect(fullReject.items.some((item) => item.reference === routingReference)).toBe(false);
+      const afterReject = await briefingAt(revisionReference);
+      expect(afterReject.partial).toBe(false);
+      expect(afterReject.items).toHaveLength(1);
+      expect(afterReject.items[0]).toMatchObject({
+        reference: revisionReference,
+        reason: "Changes requested",
+        revision_url: origin + "/api/guided-quotation-revision?id=" + originalId,
+        approval_id: receipt.approvalId,
+        approval_request_receipt: receipt.receiptId,
+        reviewer_name: managerId,
+        decision_receipt: rejected.receiptId,
+        reviewer_notes: notes,
+      });
+      const byOldReference = await briefingAt(afterConfirm.items[0].reference);
+      expect(byOldReference.items).toHaveLength(1);
+      expect(byOldReference.items[0]).toMatchObject({
+        reason: "Changes requested",
+        decision_receipt: rejected.receiptId,
+      });
+      await db().query(
+        `insert into permission_overrides(
+           profile_id,capability,effect,resource_type,resource_id,reason,granted_by
+         ) values($1,'approvals.view','deny','human_approval',$2,'Hide rejected revision feedback',$3)`,
+        [ownerId, receipt.approvalId, actorId],
+      );
+      try {
+        const restrictedOwner = {
+          ...owner,
+          overrides: [
+            {
+              profileId: ownerId,
+              capability: "approvals.view" as const,
+              resourceType: "human_approval",
+              resourceId: receipt.approvalId,
+              effect: "deny" as const,
+              departmentId: null,
+              teamId: null,
+              revokedAt: null,
+              expiresAt: null,
+            },
+          ],
+        };
+        const hiddenRejected = await rpc(restrictedOwner, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: revisionReference,
+        });
+        expect(hiddenRejected.partial).toBe(false);
+        expect(hiddenRejected.items).toHaveLength(1);
+        expect(hiddenRejected.items[0]).toMatchObject({
+          reason: "Changes requested",
+          revision_url: origin + "/api/guided-quotation-revision?id=" + originalId,
+        });
+        expect(hiddenRejected.items[0]).not.toHaveProperty("reviewer_notes");
+        expect(hiddenRejected.items[0]).not.toHaveProperty("approval_id");
+        expect(hiddenRejected.items[0]).not.toHaveProperty("approval_request_receipt");
+        expect(hiddenRejected.items[0]).not.toHaveProperty("decision_receipt");
+        expect(JSON.stringify(hiddenRejected)).not.toContain(notes);
+        expect(JSON.stringify(hiddenRejected)).not.toContain(rejected.receiptId);
+      } finally {
+        await db().query(
+          "delete from permission_overrides where profile_id=$1 and reason='Hide rejected revision feedback'",
+          [ownerId],
+        );
+      }
+      const rejectedState = await rev.revisionState(ownerId, originalId);
+      if (rejectedState.seed) {
+        const successorPreview = await rev.previewGuidedRevision(
+            ownerId,
+            originalId,
+            rejectedState.seed,
+          ),
+          successor = await rev.saveGuidedRevision(
+            ownerId,
+            originalId,
+            successorPreview.preview.draft,
+            { expectedState: rejectedState.binding, idempotencyKey: randomUUID() },
+          );
+        expect(successor.quoteId).not.toBe(replacement.quoteId);
+        const fullSuccessor = await fullDeals();
+        expect(fullSuccessor.items.some((item) => item.reference === routingReference)).toBe(false);
+        const afterSuccessor = await briefingAt(revisionReference);
+        expect(afterSuccessor.items).toHaveLength(1);
+        expect(afterSuccessor.items[0]).toMatchObject({
+          reference: revisionReference,
+          reason: "Replacement draft saved by Sales",
+        });
+        expect(afterSuccessor.items[0].approval_request_receipt).toBeUndefined();
+      }
+    }, 120000);
+  });
+
+  describe("guided approval submission", () => {
+    let consent: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(async () => {
+      useNativeOAuth();
+      for (const [key, value] of Object.entries({
+        CLIENTOPS_SALES_PILOT: "true",
+        CLIENTOPS_CAMPAIGN_PILOT: "true",
+        CLIENTOPS_NATIVE_OPS: "true",
+        CLIENTOPS_NATIVE_CUTOVER: "true",
+        CLIENTOPS_MCP_OAUTH: "true",
+        CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
+        CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
+        CLIENTOPS_GUIDED_QUOTE_REVIEWER: managerId,
+        CLIENTOPS_GUIDED_QUOTE_SIGNER: "ab".repeat(32),
+        CLIENTOPS_GUIDED_APPROVAL_SUBMISSION: "true",
+        CLIENTOPS_RENEWAL_FOLLOWTHROUGH: "true",
+        CLIENTOPS_LEAD_DRAFTS: "true",
+        CLIENTOPS_LEAD_DRAFT_OWNER: salesId,
+        CLIENTOPS_LEAD_DRAFT_CLIENT: "11".repeat(32),
+        CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+        CLIENTOPS_CALLBACK_SAVE_KEY: "ab".repeat(32),
+        CLIENTOPS_CALLBACK_REHEARSAL_KEY: "ef".repeat(32),
+        CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+        CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+        CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+        NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+      }))
+        vi.stubEnv(key, value);
+      const gate = await import("../lead-draft-access.server");
+      consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
+    });
+
+    afterEach(() => {
+      consent?.mockRestore();
+      vi.unstubAllEnvs();
+    });
+
+    type ApprovalResult = Awaited<ReturnType<typeof prepareGuidedApprovalReview>>;
+    type ReviewView = Extract<ApprovalResult, { state: "review" }>["review"];
+
+    function reviewOf(result: ApprovalResult): ReviewView {
+      expect(result.state).toBe("review");
+      if (result.state !== "review") throw new Error(result.message);
+      return result.review;
+    }
+
+    function blockedOf(result: ApprovalResult) {
+      expect(result.state).toBe("blocked");
+      if (result.state !== "blocked") throw new Error("Expected blocked approval result");
+      return result;
+    }
+
+    function specialScope() {
+      const next = structuredClone(scope);
+      next.title = "Launch <Plan>";
+      next.objective = "Grow <enquiries> & win";
+      next.dependencies = "Client's assets & <links>";
+      return next;
+    }
+
+    async function approvalFixture(
+      options: {
+        company?: string;
+        scope?: ReturnType<typeof specialScope>;
+        reason?: string;
+        unitPrice?: number;
+        validUntil?: string;
+        pilotAssignment?: boolean;
+      } = {},
+    ) {
+      const leadId = randomUUID(),
+        company = options.company ?? "Atlas & <Studio>",
+        reason = options.reason ?? "Internal <reason> & margin",
+        templateId = (
+          await db().query(
+            "select id from quote_templates where active and business_unit='fimmick' limit 1",
+          )
+        ).rows[0].id as string;
+      await db().query(
+        "insert into leads(id,company_name,assigned_to,source,status) values($1,$2,$3,'email','new')",
+        [leadId, company, salesId],
+      );
+      const brief = await saveBrief(sales, {
+        leadId,
+        version: 0,
+        scope: options.scope ?? specialScope(),
+        receiptId: randomUUID(),
+      });
+      const saved = await saveSalesQuote(sales, {
+        briefId: brief.id,
+        version: 1,
+        templateId,
+        prices: [
+          {
+            rateId: null,
+            unitPrice: options.unitPrice ?? 1100,
+            discount: 10,
+            reason,
+          },
+        ],
+        paymentTerms: "30 days",
+        validUntil: options.validUntil ?? "2099-10-01",
+        overBudget: false,
+        receiptId: randomUUID(),
+      });
+      if (options.pilotAssignment !== false)
+        await db().query(
+          "insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason) values($1,$2,$3,'Guided approval UAT test')",
+          [saved.id, salesId, managerId],
+        );
+      const quote = (await db().query("select * from quotes where id=$1", [saved.id])).rows[0];
+      const digest = await salesDigest(db(), saved.id);
+      return { leadId, brief, saved, q: quote, templateId, digest } as const;
+    }
+
+    async function approvalEvidence(quoteId: string, reviewId: string, owner = salesId) {
+      return (
+        await db().query(
+          `select
+             (select count(*)::int from human_approvals
+               where approval_type='quote_send' and context_data->>'quote_id'=$5) approvals,
+             (select count(*)::int from command_receipts
+               where scope=$3 and actor_id=$2 and idempotency_key=$4) receipts,
+             (select count(*)::int from quote_versions where quote_id=$1) versions,
+             (select count(*)::int from guided_quotation_pdfs where quote_id=$1) pdfs,
+             (select count(*)::int from guided_quotation_issues where quote_id=$1) issues,
+             (select count(*)::int from guided_quotation_sends where quote_id=$1) sends,
+             (select count(*)::int from guided_quotation_followups where quote_id=$1) followups,
+             (select count(*)::int from job_sheets where quote_id=$1) jobs`,
+          [quoteId, owner, GUIDED_APPROVAL_REQUEST_SCOPE, reviewId, quoteId],
+        )
+      ).rows[0];
+    }
+
+    async function pendingReviewRow(reviewId: string) {
+      return (
+        await db().query(
+          `select id,owner_id,quote_id,reviewer_id,brief_version,snapshot_digest,state,
+                  approval_id,receipt_id,confirmed_at,created_at,expires_at
+             from guided_quote_approval_reviews where id=$1`,
+          [reviewId],
+        )
+      ).rows[0];
+    }
+
+    async function expiredPendingReview(f: Awaited<ReturnType<typeof approvalFixture>>) {
+      const reviewId = randomUUID(),
+        createdAt = new Date(Date.now() - 2 * 60 * 60 * 1000),
+        expiresAt = new Date(Date.now() - 60 * 60 * 1000);
+      await db().query(
+        `insert into guided_quote_approval_reviews(
+           id,owner_id,quote_id,reviewer_id,brief_version,snapshot_digest,state,created_at,expires_at
+         ) values($1,$2,$3,$4,1,$5,'pending',$6,$7)`,
+        [reviewId, salesId, f.q.id, managerId, f.digest, createdAt, expiresAt],
+      );
+      return reviewId;
+    }
+
+    async function renewalApprovalFixture() {
+      const suffix = randomUUID().slice(0, 8),
+        accountId = randomUUID(),
+        clientId = randomUUID(),
+        productId = randomUUID(),
+        engagementId = randomUUID(),
+        dealId = randomUUID(),
+        renewalReviewId = randomUUID(),
+        renewalReceiptId = randomUUID(),
+        renewalDraftId = randomUUID(),
+        templateId = (
+          await db().query(
+            "select id from quote_templates where active and business_unit='fimmick' limit 1",
+          )
+        ).rows[0].id as string;
+      await db().query("insert into accounts(id,name,account_owner) values($1,$2,$3)", [
+        accountId,
+        "Renewal approval UAT account " + suffix,
+        salesId,
+      ]);
+      await db().query(
+        "insert into clients(id,company_name,account_id,account_owner) values($1,$2,$3,$4)",
+        [clientId, "Renewal <Client> & Co " + suffix, accountId, salesId],
+      );
+      await db().query(
+        "insert into products(id,name,billing_type) values($1,'UAT renewal product','retainer')",
+        [productId],
+      );
+      await db().query(
+        `insert into engagements(id,client_id,product_id,owner,value,billing_period,start_date,renewal_date,status,health_score,renewal_risk,last_touch_at)
+         values($1,$2,$3,$4,1980,'monthly','2026-01-01','2027-01-10','active',60,'medium','2026-10-01')`,
+        [engagementId, clientId, productId, salesId],
+      );
+      const brief = await saveBrief(sales, {
+        clientId,
+        version: 0,
+        scope: specialScope(),
+        receiptId: randomUUID(),
+      });
+      const saved = await saveSalesQuote(sales, {
+        briefId: brief.id,
+        version: 1,
+        templateId,
+        prices: [
+          {
+            rateId: null,
+            unitPrice: 1100,
+            discount: 10,
+            reason: "Renewal <reason> & margin",
+          },
+        ],
+        paymentTerms: "30 days",
+        validUntil: "2099-10-01",
+        overBudget: false,
+        receiptId: randomUUID(),
+      });
+      await db().query(
+        "insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason) values($1,$2,$3,'Guided renewal approval UAT test')",
+        [saved.id, salesId, managerId],
+      );
+      await db().query(
+        `insert into command_receipts(id,scope,actor_id,idempotency_key,request_hash)
+         values($1,'test.renewal.draft',$2,$3,$4)`,
+        [renewalReceiptId, salesId, renewalReceiptId, "a".repeat(64)],
+      );
+      await db().query(
+        `insert into sales_renewal_reviews(
+           id,owner_id,engagement_id,client_digest,consent_digest,sealed,state,expires_at
+         ) values($1,$2,$3,$4,$5,null,'saved',now()+interval '1 day')`,
+        [renewalReviewId, salesId, engagementId, "0".repeat(64), "1".repeat(64)],
+      );
+      await db().query(
+        `insert into deals(
+           id,account_id,quote_id,name,stage,status,probability,value,currency,
+           expected_close_date,owner,renewal_engagement_id
+         ) values($1,$2,$3,$4,'proposal','open',0,1980,'HKD','2027-01-10',$5,$6)`,
+        [dealId, accountId, saved.id, "Renewal approval <deal> " + suffix, salesId, engagementId],
+      );
+      await db().query(
+        `insert into sales_renewal_drafts(
+           id,owner_id,engagement_id,client_id,account_id,review_id,receipt_id,
+           deal_id,brief_id,quote_id,proposal
+         ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)`,
+        [
+          renewalDraftId,
+          salesId,
+          engagementId,
+          clientId,
+          accountId,
+          renewalReviewId,
+          renewalReceiptId,
+          dealId,
+          brief.id,
+          saved.id,
+          JSON.stringify({
+            company: "Renewal <Client> & Co " + suffix,
+            goal: "renew",
+            title: "Renewal approval <title>",
+            currency: "HKD",
+            lines: [],
+            total: 1980,
+            source_hash: "b".repeat(64),
+          }),
+        ],
+      );
+      await db().query("update quotes set account_id=$1,deal_id=$2 where id=$3", [
+        accountId,
+        dealId,
+        saved.id,
+      ]);
+      const digest = await salesDigest(db(), saved.id);
+      await db().query("update sales_quote_reviews set digest=$1 where quote_id=$2", [
+        digest,
+        saved.id,
+      ]);
+      const quote = (await db().query("select * from quotes where id=$1", [saved.id])).rows[0];
+      return {
+        accountId,
+        clientId,
+        engagementId,
+        brief,
+        q: quote,
+        digest,
+      } as const;
+    }
+
+    it("prepares the exact private summary, reuses the pending review, and serializes prepares", async () => {
+      const f = await approvalFixture();
+      const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+      expect(prepared).toMatchObject({
+        state: "pending",
+        digest: f.digest,
+        reviewerId: managerId,
+        receipt: null,
+        summary: {
+          quoteId: f.q.id,
+          quoteNumber: f.q.number,
+          company: "Atlas & <Studio>",
+          businessUnit: "fimmick",
+          briefTitle: "Launch <Plan>",
+          briefVersion: 1,
+          currency: "HKD",
+          total: 1980,
+          validUntil: "2099-10-01",
+          reviewer: { id: managerId, name: managerId },
+          pricing: [
+            {
+              service: "Creative",
+              description: "Launch video",
+              quantity: 2,
+              standard: null,
+              gross: 1100,
+              discount: 10,
+              net: 990,
+              total: 1980,
+              exception: true,
+              reason: "Internal <reason> & margin",
+            },
+          ],
+          budget: 2000,
+          budgetVariance: 20,
+          scope: {
+            objective: "Grow <enquiries> & win",
+            audience: "Retail teams",
+            timeline: "Two weeks",
+            kpi: "300 enquiries",
+            dependencies: "Client's assets & <links>",
+            exclusions: "Paid media",
+          },
+        },
+        current: { quoteStatus: "draft", approvalStatus: "none" },
+      });
+      expect(new Date(prepared.expiresAt).toISOString()).toBe(prepared.expiresAt);
+      expect(Date.parse(prepared.expiresAt)).toBeGreaterThan(Date.now() + 29 * 60 * 1000);
+      expect(Date.parse(prepared.expiresAt)).toBeLessThanOrEqual(
+        Date.now() + 30 * 60 * 1000 + 5000,
+      );
+      expect(Object.keys(prepared.summary)).not.toContain("digest");
+      expect(await approvalEvidence(f.q.id, prepared.reviewId)).toEqual({
+        approvals: 0,
+        receipts: 0,
+        versions: 0,
+        pdfs: 0,
+        issues: 0,
+        sends: 0,
+        followups: 0,
+        jobs: 0,
+      });
+
+      expect(await prepareGuidedApprovalReview(salesId, f.q.id)).toEqual({
+        state: "review",
+        review: prepared,
+      });
+
+      const concurrent = await approvalFixture();
+      const [first, second] = await Promise.all([
+        prepareGuidedApprovalReview(salesId, concurrent.q.id),
+        prepareGuidedApprovalReview(salesId, concurrent.q.id),
+      ]);
+      expect(reviewOf(first).reviewId).toBe(reviewOf(second).reviewId);
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from guided_quote_approval_reviews where owner_id=$1 and quote_id=$2 and state='pending'",
+            [salesId, concurrent.q.id],
+          )
+        ).rows[0].count,
+      ).toBe(1);
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from human_approvals where context_data->>'quote_id'=$1",
+            [concurrent.q.id],
+          )
+        ).rows[0].count,
+      ).toBe(0);
+    }, 30000);
+
+    it("replaces expired and changed pending reviews while refusing cancelled and expired confirmation writes", async () => {
+      const expired = await approvalFixture();
+      const expiredId = await expiredPendingReview(expired);
+      const expiredView = await readGuidedApprovalReview(salesId, expiredId);
+      expect(expiredView).toMatchObject({
+        reviewId: expiredId,
+        state: "expired",
+      });
+      expect(new Date(expiredView!.expiresAt).toISOString()).toBe(expiredView!.expiresAt);
+      const expiredConfirm = blockedOf(await confirmGuidedApprovalReview(salesId, expiredId));
+      expect(expiredConfirm.reason).toBe("review_expired");
+      expect((await pendingReviewRow(expiredId)).state).toBe("pending");
+      expect(await approvalEvidence(expired.q.id, expiredId)).toMatchObject({
+        approvals: 0,
+        receipts: 0,
+      });
+      const replacement = reviewOf(await prepareGuidedApprovalReview(salesId, expired.q.id));
+      expect(replacement.reviewId).not.toBe(expiredId);
+      expect((await pendingReviewRow(expiredId)).state).toBe("superseded");
+
+      const changed = await approvalFixture();
+      const original = reviewOf(await prepareGuidedApprovalReview(salesId, changed.q.id));
+      const edited = await saveSalesQuote(sales, {
+        briefId: changed.brief.id,
+        version: 1,
+        templateId: changed.templateId,
+        previousId: changed.q.id,
+        previousDigest: changed.digest,
+        prices: [
+          {
+            rateId: null,
+            unitPrice: 1100,
+            discount: 10,
+            reason: "Updated <reason> & margin",
+          },
+        ],
+        paymentTerms: "30 days",
+        validUntil: "2099-10-01",
+        overBudget: false,
+        receiptId: randomUUID(),
+      });
+      expect(edited.id).toBe(changed.q.id);
+      const refreshed = reviewOf(await prepareGuidedApprovalReview(salesId, changed.q.id));
+      expect(refreshed.reviewId).not.toBe(original.reviewId);
+      expect(refreshed.digest).not.toBe(original.digest);
+      expect((await pendingReviewRow(original.reviewId)).state).toBe("superseded");
+      const supersededConfirm = blockedOf(
+        await confirmGuidedApprovalReview(salesId, original.reviewId),
+      );
+      expect(supersededConfirm.reason).toBe("review_unavailable");
+      expect(
+        (
+          await db().query("select state from guided_quote_approval_reviews where id=$1", [
+            original.reviewId,
+          ])
+        ).rows[0].state,
+      ).toBe("superseded");
+
+      const stale = await approvalFixture();
+      const staleReview = reviewOf(await prepareGuidedApprovalReview(salesId, stale.q.id));
+      await db().query(
+        "update sales_quote_reviews set pricing=jsonb_set(pricing,'{0,reason}',to_jsonb($2::text)) where quote_id=$1",
+        [stale.q.id, "Changed after prepare"],
+      );
+      expect(await readGuidedApprovalReview(salesId, staleReview.reviewId)).toBeNull();
+      const staleConfirm = blockedOf(
+        await confirmGuidedApprovalReview(salesId, staleReview.reviewId),
+      );
+      expect(staleConfirm.reason).toBe("quote_changed");
+      expect(await approvalEvidence(stale.q.id, staleReview.reviewId)).toMatchObject({
+        approvals: 0,
+        receipts: 0,
+      });
+      expect((await pendingReviewRow(staleReview.reviewId)).state).toBe("pending");
+
+      const cancelled = await approvalFixture();
+      const cancelledReview = reviewOf(await prepareGuidedApprovalReview(salesId, cancelled.q.id));
+      await db().query(
+        "update guided_quote_approval_reviews set state='cancelled' where id=$1 and state='pending'",
+        [cancelledReview.reviewId],
+      );
+      const cancelledConfirm = blockedOf(
+        await confirmGuidedApprovalReview(salesId, cancelledReview.reviewId),
+      );
+      expect(cancelledConfirm.reason).toBe("review_unavailable");
+      expect((await pendingReviewRow(cancelledReview.reviewId)).state).toBe("cancelled");
+      expect(await approvalEvidence(cancelled.q.id, cancelledReview.reviewId)).toMatchObject({
+        approvals: 0,
+        receipts: 0,
+      });
+    }, 30000);
+
+    it("confirms one approval and receipt, replays it, and serializes concurrent confirms and legacy requests", async () => {
+      const f = await approvalFixture();
+      const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+      const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+      expect(confirmed).toMatchObject({
+        reviewId: prepared.reviewId,
+        state: "confirmed",
+        digest: f.digest,
+        reviewerId: managerId,
+        receipt: {
+          reviewId: prepared.reviewId,
+          quoteId: f.q.id,
+          quoteNumber: f.q.number,
+          ownerId: salesId,
+          reviewerId: managerId,
+          reviewerName: managerId,
+          currency: "HKD",
+          total: 1980,
+          briefVersion: 1,
+          digest: f.digest,
+        },
+        current: { quoteStatus: "pending_approval", approvalStatus: "pending" },
+      });
+      const receipt = confirmed.receipt!;
+      expect(receipt.approvalId).toEqual(expect.any(String));
+      expect(receipt.receiptId).toEqual(expect.any(String));
+      expect(new Date(receipt.confirmedAt).toISOString()).toBe(receipt.confirmedAt);
+      expect(confirmed.current).toMatchObject({
+        approvalId: receipt.approvalId,
+        managerUrl:
+          "https://clientops-uat-20260930.vercel.app/api/guided-quote-approval?id=" +
+          receipt.approvalId,
+      });
+      expect(await approvalEvidence(f.q.id, prepared.reviewId)).toEqual({
+        approvals: 1,
+        receipts: 1,
+        versions: 0,
+        pdfs: 0,
+        issues: 0,
+        sends: 0,
+        followups: 0,
+        jobs: 0,
+      });
+      expect(
+        (
+          await db().query(
+            "select status,approved_by,issued_version_id,accepted_version_id from quotes where id=$1",
+            [f.q.id],
+          )
+        ).rows[0],
+      ).toEqual({
+        status: "pending_approval",
+        approved_by: null,
+        issued_version_id: null,
+        accepted_version_id: null,
+      });
+      expect(
+        (
+          await db().query(
+            `select requested_by,assigned_to,status,context_data
+               from human_approvals where id=$1`,
+            [receipt.approvalId],
+          )
+        ).rows[0],
+      ).toMatchObject({
+        requested_by: salesId,
+        assigned_to: managerId,
+        status: "pending",
+        context_data: {
+          quote_id: f.q.id,
+          quote_number: f.q.number,
+          total_value: 1980,
+          currency: "HKD",
+          sales_digest: f.digest,
+        },
+      });
+      const storedReceipt = (
+        await db().query(
+          `select scope,actor_id,idempotency_key,result
+             from command_receipts where id=$1`,
+          [receipt.receiptId],
+        )
+      ).rows[0];
+      expect(storedReceipt).toMatchObject({
+        scope: GUIDED_APPROVAL_REQUEST_SCOPE,
+        actor_id: salesId,
+        idempotency_key: prepared.reviewId,
+        result: receipt,
+      });
+      const reviewRow = await pendingReviewRow(prepared.reviewId);
+      expect(reviewRow).toMatchObject({
+        state: "confirmed",
+        approval_id: receipt.approvalId,
+        receipt_id: receipt.receiptId,
+      });
+      expect(reviewRow.confirmed_at).toBeInstanceOf(Date);
+
+      expect(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).toEqual({
+        state: "review",
+        review: confirmed,
+      });
+
+      const racedConfirm = await approvalFixture();
+      const raced = reviewOf(await prepareGuidedApprovalReview(salesId, racedConfirm.q.id));
+      const [confirmOne, confirmTwo] = await Promise.all([
+        confirmGuidedApprovalReview(salesId, raced.reviewId),
+        confirmGuidedApprovalReview(salesId, raced.reviewId),
+      ]);
+      expect(reviewOf(confirmOne).receipt).toEqual(reviewOf(confirmTwo).receipt);
+      expect(await approvalEvidence(racedConfirm.q.id, raced.reviewId)).toEqual({
+        approvals: 1,
+        receipts: 1,
+        versions: 0,
+        pdfs: 0,
+        issues: 0,
+        sends: 0,
+        followups: 0,
+        jobs: 0,
+      });
+
+      const legacy = await approvalFixture();
+      const legacyReview = reviewOf(await prepareGuidedApprovalReview(salesId, legacy.q.id));
+      const [legacyOutcome, confirmOutcome] = await Promise.allSettled([
+        requestQuoteApprovalCommand(sales, {
+          id: legacy.q.id,
+          assignedTo: managerId,
+          expectedDigest: legacy.digest,
+        }),
+        confirmGuidedApprovalReview(salesId, legacyReview.reviewId),
+      ]);
+      expect(legacyOutcome.status).toBe("fulfilled");
+      expect(confirmOutcome.status).toBe("fulfilled");
+      if (legacyOutcome.status !== "fulfilled" || confirmOutcome.status !== "fulfilled")
+        throw new Error("Legacy race failed");
+      const legacyApproval = legacyOutcome.value;
+      const raceResult = confirmOutcome.value;
+      if (raceResult.state === "review") {
+        expect(raceResult.review.receipt?.approvalId).toBe(legacyApproval.id);
+      } else {
+        expect(raceResult).toMatchObject({
+          reason: "existing_approval",
+          approvalId: legacyApproval.id,
+        });
+      }
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from human_approvals where context_data->>'quote_id'=$1",
+            [legacy.q.id],
+          )
+        ).rows[0].count,
+      ).toBe(1);
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from command_receipts where scope=$1 and actor_id=$2 and idempotency_key=$3",
+            [GUIDED_APPROVAL_REQUEST_SCOPE, salesId, legacyReview.reviewId],
+          )
+        ).rows[0].count,
+      ).toBeLessThanOrEqual(1);
+    }, 30000);
+
+    it("replays confirmed evidence before lifecycle and reviewer checks while reporting current decision details", async () => {
+      const f = await approvalFixture();
+      const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+      const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+      const receipt = confirmed.receipt!;
+      const decision = await decideGuidedQuote({
+        approvalId: receipt.approvalId,
+        actor: managerId,
+        decision: "approve",
+        notes: "Approved <internally> & recorded",
+        expectedVersion: 0,
+        expectedDigest: f.digest,
+      });
+      expect(decision.decision).toBe("approved");
+      await db().query("update profiles set status='suspended' where id=$1", [managerId]);
+      try {
+        const replayed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+        expect(replayed.receipt).toEqual(receipt);
+        expect(replayed.current).toEqual({
+          quoteStatus: "approved",
+          approvalStatus: "approved",
+          approvalId: receipt.approvalId,
+          decisionReceiptId: decision.receiptId,
+          reviewerNotes: "Approved <internally> & recorded",
+        });
+        const read = await readGuidedApprovalReview(salesId, prepared.reviewId);
+        expect(read).toEqual(replayed);
+      } finally {
+        await db().query("update profiles set status='active' where id=$1", [managerId]);
+      }
+    }, 30000);
+
+    it("refuses every changed binding and terminal or unavailable state without writes", async () => {
+      const changes: Array<{
+        name: string;
+        reason: string;
+        mutate: (f: Awaited<ReturnType<typeof approvalFixture>>) => Promise<void>;
+      }> = [
+        {
+          name: "quote total",
+          reason: "quote_changed",
+          mutate: async (f) =>
+            void (await db().query("update quotes set total_value=total_value+1 where id=$1", [
+              f.q.id,
+            ])),
+        },
+        {
+          name: "pricing reason",
+          reason: "quote_changed",
+          mutate: async (f) =>
+            void (await db().query(
+              "update sales_quote_reviews set pricing=jsonb_set(pricing,'{0,reason}',to_jsonb($2::text)) where quote_id=$1",
+              [f.q.id, "Changed <reason>"],
+            )),
+        },
+        {
+          name: "brief version",
+          reason: "quote_changed",
+          mutate: async (f) =>
+            void (await db().query("update sales_briefs set version=version+1 where id=$1", [
+              f.brief.id,
+            ])),
+        },
+        {
+          name: "currency",
+          reason: "quote_changed",
+          mutate: async (f) =>
+            void (await db().query("update quotes set currency='USD' where id=$1", [f.q.id])),
+        },
+        {
+          name: "validity",
+          reason: "quote_changed",
+          mutate: async (f) =>
+            void (await db().query("update quotes set valid_until='2099-11-01'::date where id=$1", [
+              f.q.id,
+            ])),
+        },
+        {
+          name: "owner",
+          reason: "quote_changed",
+          mutate: async (f) =>
+            void (await db().query("update quotes set created_by=$2 where id=$1", [
+              f.q.id,
+              otherId,
+            ])),
+        },
+      ];
+      for (const change of changes) {
+        const f = await approvalFixture();
+        const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+        await change.mutate(f);
+        const blocked = blockedOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+        expect(blocked.reason, change.name).toBe(change.reason);
+        expect(blocked).not.toHaveProperty("review");
+        expect(JSON.stringify(blocked), change.name).not.toContain("Atlas & <Studio>");
+        expect(await approvalEvidence(f.q.id, prepared.reviewId), change.name).toMatchObject({
+          approvals: 0,
+          receipts: 0,
+        });
+        expect((await pendingReviewRow(prepared.reviewId)).state).toBe("pending");
+      }
+
+      const reviewer = await approvalFixture();
+      const reviewerPrepared = reviewOf(await prepareGuidedApprovalReview(salesId, reviewer.q.id));
+      await db().query(
+        "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+        [reviewer.q.id],
+      );
+      try {
+        expect(await readGuidedApprovalReview(salesId, reviewerPrepared.reviewId)).toBeNull();
+        expect(await getGuidedApprovalReviewForQuote(db(), salesId, reviewer.q.id)).toBeNull();
+        const blocked = blockedOf(
+          await confirmGuidedApprovalReview(salesId, reviewerPrepared.reviewId),
+        );
+        expect(blocked.reason).toBe("reviewer_unavailable");
+        expect(await approvalEvidence(reviewer.q.id, reviewerPrepared.reviewId)).toMatchObject({
+          approvals: 0,
+          receipts: 0,
+        });
+        expect((await pendingReviewRow(reviewerPrepared.reviewId)).state).toBe("pending");
+      } finally {
+        await db().query(
+          "update sales_quote_reviewer_assignments set revoked_at=null where quote_id=$1",
+          [reviewer.q.id],
+        );
+      }
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", otherId);
+      try {
+        expect(await readGuidedApprovalReview(salesId, reviewerPrepared.reviewId)).toBeNull();
+        expect(
+          blockedOf(await confirmGuidedApprovalReview(salesId, reviewerPrepared.reviewId)).reason,
+        ).toBe("reviewer_unavailable");
+      } finally {
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
+      }
+      expect(
+        reviewOf(await confirmGuidedApprovalReview(salesId, reviewerPrepared.reviewId)).state,
+      ).toBe("confirmed");
+
+      const existing = await approvalFixture();
+      const existingReview = reviewOf(await prepareGuidedApprovalReview(salesId, existing.q.id));
+      const legacy = await requestQuoteApprovalCommand(sales, {
+        id: existing.q.id,
+        assignedTo: managerId,
+        expectedDigest: existing.digest,
+      });
+      const existingBlocked = blockedOf(
+        await confirmGuidedApprovalReview(salesId, existingReview.reviewId),
+      );
+      expect(existingBlocked).toMatchObject({
+        reason: "existing_approval",
+        approvalId: legacy.id,
+      });
+      expect(await approvalEvidence(existing.q.id, existingReview.reviewId)).toMatchObject({
+        approvals: 1,
+        receipts: 0,
+      });
+      expect((await pendingReviewRow(existingReview.reviewId)).state).toBe("pending");
+
+      for (const decision of ["approve", "reject"] as const) {
+        const terminal = await approvalFixture();
+        const approval = await requestQuoteApprovalCommand(sales, {
+          id: terminal.q.id,
+          assignedTo: managerId,
+          expectedDigest: terminal.digest,
+        });
+        await decideGuidedQuote({
+          approvalId: approval.id,
+          actor: managerId,
+          decision,
+          notes: decision === "reject" ? "Changes <requested>" : "Approved <internally>",
+          expectedVersion: approval.row_version,
+          expectedDigest: terminal.digest,
+        });
+        const terminalBlocked = blockedOf(
+          await prepareGuidedApprovalReview(salesId, terminal.q.id),
+        );
+        expect(terminalBlocked.reason).toBe("existing_approval");
+        expect(
+          (
+            await db().query(
+              "select count(*)::int count from guided_quote_approval_reviews where quote_id=$1",
+              [terminal.q.id],
+            )
+          ).rows[0].count,
+        ).toBe(0);
+      }
+
+      const ordinary = await approvalFixture({ pilotAssignment: false });
+      expect(blockedOf(await prepareGuidedApprovalReview(salesId, ordinary.q.id)).reason).toBe(
+        "no_reviewer",
+      );
+      expect(
+        (
+          await db().query(
+            "select count(*)::int count from guided_quote_approval_reviews where quote_id=$1",
+            [ordinary.q.id],
+          )
+        ).rows[0].count,
+      ).toBe(0);
+
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", otherId);
+      try {
+        const configured = await approvalFixture();
+        expect(blockedOf(await prepareGuidedApprovalReview(salesId, configured.q.id)).reason).toBe(
+          "no_reviewer",
+        );
+      } finally {
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
+      }
+
+      const conflictingManager = "approval-pilot-" + randomUUID();
+      await db().query(
+        "insert into profiles(id,email,name,role,status) values($1,$2,$1,'manager','active')",
+        [conflictingManager, conflictingManager + "@example.invalid"],
+      );
+      const reviewerMismatch = await approvalFixture({ pilotAssignment: false });
+      await db().query(
+        "insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason) values($1,$2,$3,'Conflicting pilot reviewer UAT test')",
+        [reviewerMismatch.q.id, salesId, conflictingManager],
+      );
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", conflictingManager);
+      try {
+        expect(
+          blockedOf(await prepareGuidedApprovalReview(salesId, reviewerMismatch.q.id)).reason,
+        ).toBe("no_reviewer");
+        expect(
+          (
+            await db().query(
+              "select count(*)::int count from guided_quote_approval_reviews where quote_id=$1",
+              [reviewerMismatch.q.id],
+            )
+          ).rows[0].count,
+        ).toBe(0);
+      } finally {
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
+      }
+
+      const plain = await db().query(
+        `insert into quotes(lead_id,status,currency,valid_until,line_items,created_by)
+         values($1,'draft','HKD','2099-10-01','[]'::jsonb,$2) returning id`,
+        [ordinary.leadId, salesId],
+      );
+      expect(blockedOf(await prepareGuidedApprovalReview(salesId, plain.rows[0].id)).reason).toBe(
+        "not_guided",
+      );
+    }, 30000);
+
+    it("requires current owner access, lead consent, permissions, and renewal ownership", async () => {
+      const f = await approvalFixture();
+      const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+      expect(await readGuidedApprovalReview(otherId, prepared.reviewId)).toBeNull();
+      const crossOwner = blockedOf(await confirmGuidedApprovalReview(otherId, prepared.reviewId));
+      expect(crossOwner.reason).toBe("review_unavailable");
+      expect(JSON.stringify(crossOwner)).not.toContain("Atlas & <Studio>");
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", otherId);
+      const wrongConfig = blockedOf(await prepareGuidedApprovalReview(otherId, f.q.id));
+      expect(wrongConfig.reason).toBe("review_unavailable");
+      expect(JSON.stringify(wrongConfig)).not.toContain("Internal <reason>");
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", salesId);
+      expect((await pendingReviewRow(prepared.reviewId)).state).toBe("pending");
+
+      consent.mockResolvedValue("");
+      try {
+        expect(await readGuidedApprovalReview(salesId, prepared.reviewId)).toBeNull();
+        const noConsent = blockedOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+        expect(noConsent.reason).toBe("review_unavailable");
+        expect((await pendingReviewRow(prepared.reviewId)).state).toBe("pending");
+      } finally {
+        consent.mockResolvedValue("a".repeat(64));
+      }
+
+      const permissionDenied = await approvalFixture();
+      const permissionReview = reviewOf(
+        await prepareGuidedApprovalReview(salesId, permissionDenied.q.id),
+      );
+      await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,reason,granted_by)
+         values($1,'quotes.request_approval','deny','Guided approval test deny',$2)`,
+        [salesId, actorId],
+      );
+      try {
+        expect(
+          blockedOf(await prepareGuidedApprovalReview(salesId, permissionDenied.q.id)).reason,
+        ).toBe("review_unavailable");
+        expect(
+          blockedOf(await confirmGuidedApprovalReview(salesId, permissionReview.reviewId)).reason,
+        ).toBe("review_unavailable");
+        expect(
+          await approvalEvidence(permissionDenied.q.id, permissionReview.reviewId),
+        ).toMatchObject({ approvals: 0, receipts: 0 });
+        expect((await pendingReviewRow(permissionReview.reviewId)).state).toBe("pending");
+      } finally {
+        await db().query(
+          "delete from permission_overrides where profile_id=$1 and reason='Guided approval test deny'",
+          [salesId],
+        );
+      }
+      await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,reason,granted_by)
+         values($1,'quotes.view','deny','Guided approval test deny',$2)`,
+        [salesId, actorId],
+      );
+      try {
+        expect(await readGuidedApprovalReview(salesId, permissionReview.reviewId)).toBeNull();
+        const hidden = blockedOf(
+          await confirmGuidedApprovalReview(salesId, permissionReview.reviewId),
+        );
+        expect(JSON.stringify(hidden)).not.toContain("Atlas & <Studio>");
+      } finally {
+        await db().query(
+          "delete from permission_overrides where profile_id=$1 and reason='Guided approval test deny'",
+          [salesId],
+        );
+      }
+
+      const renewal = await renewalApprovalFixture();
+      const renewalReview = reviewOf(await prepareGuidedApprovalReview(salesId, renewal.q.id));
+      await db().query("update engagements set owner=$2 where id=$1", [
+        renewal.engagementId,
+        otherId,
+      ]);
+      try {
+        expect(
+          blockedOf(await confirmGuidedApprovalReview(salesId, renewalReview.reviewId)).reason,
+        ).toBe("quote_changed");
+        expect((await pendingReviewRow(renewalReview.reviewId)).state).toBe("pending");
+      } finally {
+        await db().query("update engagements set owner=$2 where id=$1", [
+          renewal.engagementId,
+          salesId,
+        ]);
+      }
+      await db().query("update accounts set account_owner=$2 where id=$1", [
+        renewal.accountId,
+        otherId,
+      ]);
+      try {
+        expect(await readGuidedApprovalReview(salesId, renewalReview.reviewId)).toBeNull();
+        expect(
+          blockedOf(await confirmGuidedApprovalReview(salesId, renewalReview.reviewId)).reason,
+        ).toBe("quote_changed");
+      } finally {
+        await db().query("update accounts set account_owner=$2 where id=$1", [
+          renewal.accountId,
+          salesId,
+        ]);
+      }
+      const confirmedRenewal = reviewOf(
+        await confirmGuidedApprovalReview(salesId, renewalReview.reviewId),
+      );
+      expect(confirmedRenewal.state).toBe("confirmed");
+      expect(await approvalEvidence(renewal.q.id, renewalReview.reviewId)).toMatchObject({
+        approvals: 1,
+        receipts: 1,
+      });
+    }, 30000);
+
+    it("keeps confirmed history readable with the flag off and supports lock-free read-only helpers", async () => {
+      const pending = await approvalFixture();
+      const pendingReview = reviewOf(await prepareGuidedApprovalReview(salesId, pending.q.id));
+      const confirmedFixture = await approvalFixture();
+      const confirmedReview = reviewOf(
+        await prepareGuidedApprovalReview(salesId, confirmedFixture.q.id),
+      );
+      const confirmed = reviewOf(
+        await confirmGuidedApprovalReview(salesId, confirmedReview.reviewId),
+      );
+      const receipt = confirmed.receipt!;
+
+      await transaction(async (readDb) => {
+        await readDb.query("set transaction isolation level repeatable read, read only");
+        const pendingLookup = await getGuidedApprovalReviewForQuote(readDb, salesId, pending.q.id);
+        expect(pendingLookup).toMatchObject({
+          reviewId: pendingReview.reviewId,
+          state: "pending",
+          digest: pendingReview.digest,
+          reviewerId: managerId,
+        });
+        const confirmedLookup = await getGuidedApprovalReviewForQuote(
+          readDb,
+          salesId,
+          confirmedFixture.q.id,
+        );
+        expect(confirmedLookup?.receipt).toEqual(receipt);
+        expect(await getGuidedApprovalReceiptForApproval(readDb, receipt.approvalId)).toEqual(
+          receipt,
+        );
+        expect(
+          await getGuidedApprovalReviewForQuote(readDb, otherId, confirmedFixture.q.id),
+        ).toBeNull();
+        expect(await getGuidedApprovalReceiptForApproval(readDb, randomUUID())).toBeNull();
+      });
+
+      vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+      expect(blockedOf(await prepareGuidedApprovalReview(salesId, pending.q.id)).reason).toBe(
+        "flag_disabled",
+      );
+      expect(
+        blockedOf(await confirmGuidedApprovalReview(salesId, pendingReview.reviewId)).reason,
+      ).toBe("flag_disabled");
+      expect(
+        blockedOf(await confirmGuidedApprovalReview(salesId, confirmedReview.reviewId)).reason,
+      ).toBe("flag_disabled");
+      const historical = await readGuidedApprovalReview(salesId, confirmedReview.reviewId);
+      expect(historical).toMatchObject({
+        reviewId: confirmedReview.reviewId,
+        state: "confirmed",
+        receipt,
+        digest: confirmed.digest,
+        reviewerId: managerId,
+      });
+      const pendingRead = await readGuidedApprovalReview(salesId, pendingReview.reviewId);
+      expect(pendingRead?.state).toBe("pending");
+      expect((await pendingReviewRow(pendingReview.reviewId)).state).toBe("pending");
+      expect((await pendingReviewRow(confirmedReview.reviewId)).state).toBe("confirmed");
+    }, 30000);
+
+    it("locks renewal ownership rows and revalidates a racing ownership change", async () => {
+      async function assertOwnershipRace(table: "accounts" | "engagements", updateSql: string) {
+        const f = await renewalApprovalFixture();
+        const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+        const id = table === "accounts" ? f.accountId : f.engagementId;
+        const gate = await db().connect();
+        let pendingConfirm: ReturnType<typeof confirmGuidedApprovalReview> | null = null;
+        let released = false;
+        try {
+          await gate.query("begin");
+          await gate.query(`select id from ${table} where id=$1 for update`, [id]);
+          pendingConfirm = confirmGuidedApprovalReview(salesId, prepared.reviewId);
+          let waiting = false;
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const row = (
+              await db().query<{ count: number }>(
+                `select count(*)::int count
+                   from pg_stat_activity
+                  where datname=current_database() and pid<>pg_backend_pid()
+                    and wait_event_type='Lock'
+                    and query ilike $1 and query ilike '%for share%'`,
+                [`%from ${table}%`],
+              )
+            ).rows[0];
+            if (row.count > 0) {
+              waiting = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          expect(waiting).toBe(true);
+          await gate.query(updateSql, [id, otherId]);
+          await gate.query("commit");
+          released = true;
+          const blocked = blockedOf(await pendingConfirm);
+          expect(blocked.reason).toBe("quote_changed");
+          expect(await approvalEvidence(f.q.id, prepared.reviewId)).toMatchObject({
+            approvals: 0,
+            receipts: 0,
+          });
+          expect((await pendingReviewRow(prepared.reviewId)).state).toBe("pending");
+        } finally {
+          if (!released) await gate.query("rollback").catch(() => undefined);
+          gate.release();
+          if (!released && pendingConfirm) await pendingConfirm.catch(() => undefined);
+        }
+      }
+
+      await assertOwnershipRace("accounts", "update accounts set account_owner=$2 where id=$1");
+      await assertOwnershipRace("engagements", "update engagements set owner=$2 where id=$1");
+    }, 30000);
+
+    it("preserves confirmed receipt and snapshot terms independently of live edits", async () => {
+      const f = await approvalFixture();
+      const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+      const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+      const receipt = confirmed.receipt!;
+      const summary = confirmed.summary;
+      const stored = (
+        await db().query("select result from command_receipts where id=$1", [receipt.receiptId])
+      ).rows[0].result;
+      expect(stored).toMatchObject({ ...receipt, snapshot: summary });
+
+      await transaction(async (mutateDb) => {
+        await mutateDb.query("alter table quotes disable trigger quote_commercial_integrity_guard");
+        try {
+          await mutateDb.query(
+            `update quotes
+                set total_value=9999.50,currency='USD',valid_until='2100-01-15'::date
+              where id=$1`,
+            [f.q.id],
+          );
+          await mutateDb.query(
+            "update sales_quote_reviews set pricing=jsonb_set(pricing,'{0,reason}',to_jsonb($2::text)) where quote_id=$1",
+            [f.q.id, "Live edited reason after confirmation"],
+          );
+        } finally {
+          await mutateDb.query(
+            "alter table quotes enable trigger quote_commercial_integrity_guard",
+          );
+        }
+      });
+      expect(
+        (await db().query("select total_value,currency from quotes where id=$1", [f.q.id])).rows[0],
+      ).toMatchObject({ total_value: 9999.5, currency: "USD" });
+
+      expect(await readGuidedApprovalReview(salesId, prepared.reviewId)).toEqual(confirmed);
+      expect(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).toEqual({
+        state: "review",
+        review: confirmed,
+      });
+      expect(await getGuidedApprovalReceiptForApproval(db(), receipt.approvalId)).toEqual(receipt);
+      expect(await getGuidedApprovalReviewForQuote(db(), salesId, f.q.id)).toEqual(confirmed);
+    }, 30000);
+
+    it("hides resolved approval details through a closed review without approval-specific access", async () => {
+      const f = await approvalFixture();
+      const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+      const approval = await requestQuoteApprovalCommand(sales, {
+        id: f.q.id,
+        assignedTo: managerId,
+        expectedDigest: f.digest,
+      });
+      const decision = await decideGuidedQuote({
+        approvalId: approval.id,
+        actor: managerId,
+        decision: "approve",
+        notes: "Private <reviewer> note after review",
+        expectedVersion: approval.row_version,
+        expectedDigest: f.digest,
+      });
+      await db().query(
+        "update guided_quote_approval_reviews set state='superseded' where id=$1 and state='pending'",
+        [prepared.reviewId],
+      );
+      const visible = await readGuidedApprovalReview(salesId, prepared.reviewId);
+      expect(visible?.state).toBe("superseded");
+      expect(visible?.current).toMatchObject({
+        quoteStatus: "approved",
+        approvalStatus: "approved",
+        approvalId: approval.id,
+        decisionReceiptId: decision.receiptId,
+        reviewerNotes: "Private <reviewer> note after review",
+      });
+
+      await db().query(
+        `insert into permission_overrides(
+           profile_id,capability,effect,resource_type,resource_id,reason,granted_by
+         ) values($1,'approvals.view','deny','human_approval',$2,'Hide approval details UAT test',$3)`,
+        [salesId, approval.id, actorId],
+      );
+      try {
+        const hidden = await readGuidedApprovalReview(salesId, prepared.reviewId);
+        expect(hidden?.state).toBe("superseded");
+        expect(hidden?.current).toEqual({
+          quoteStatus: "approved",
+          approvalStatus: "none",
+        });
+        expect(JSON.stringify(hidden)).not.toContain(approval.id);
+        expect(JSON.stringify(hidden)).not.toContain(decision.receiptId);
+        expect(JSON.stringify(hidden)).not.toContain("Private <reviewer> note after review");
+      } finally {
+        await db().query(
+          "delete from permission_overrides where profile_id=$1 and reason='Hide approval details UAT test'",
+          [salesId],
+        );
+      }
+    }, 30000);
+
+    it("rolls back approval, quote transition, receipt and confirmation together, then retries once", async () => {
+      const f = await approvalFixture();
+      const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+      const commands = await import("@/server/commands/receipts.server");
+      const complete = commands.completeCommandReceipt;
+      const failure = vi
+        .spyOn(commands, "completeCommandReceipt")
+        .mockRejectedValueOnce(new Error("Guided approval receipt failed"));
+      try {
+        await expect(confirmGuidedApprovalReview(salesId, prepared.reviewId)).rejects.toThrow(
+          "Guided approval receipt failed",
+        );
+      } finally {
+        failure.mockRestore();
+      }
+      expect(
+        (
+          await db().query("select status,approved_by,issued_version_id from quotes where id=$1", [
+            f.q.id,
+          ])
+        ).rows[0],
+      ).toEqual({
+        status: "draft",
+        approved_by: null,
+        issued_version_id: null,
+      });
+      expect(await approvalEvidence(f.q.id, prepared.reviewId)).toEqual({
+        approvals: 0,
+        receipts: 0,
+        versions: 0,
+        pdfs: 0,
+        issues: 0,
+        sends: 0,
+        followups: 0,
+        jobs: 0,
+      });
+      expect(await pendingReviewRow(prepared.reviewId)).toMatchObject({
+        state: "pending",
+        approval_id: null,
+        receipt_id: null,
+        confirmed_at: null,
+      });
+
+      const retried = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+      expect(retried.state).toBe("confirmed");
+      expect(retried.receipt?.reviewId).toBe(prepared.reviewId);
+      expect(await approvalEvidence(f.q.id, prepared.reviewId)).toEqual({
+        approvals: 1,
+        receipts: 1,
+        versions: 0,
+        pdfs: 0,
+        issues: 0,
+        sends: 0,
+        followups: 0,
+        jobs: 0,
+      });
+      expect(complete).toBe(commands.completeCommandReceipt);
+    }, 30000);
+
+    describe("guided approval in Sasha readers", () => {
+      const origin = "https://clientops-uat-20260930.vercel.app",
+        submissionPath = "/api/guided-quote-submission?id=",
+        managerPath = "/api/guided-quote-approval?id=",
+        readerClient = createHash("sha256").update("grok-uat").digest("hex"),
+        consentDigest = "a".repeat(64);
+
+      beforeEach(() => {
+        vi.stubEnv("CLIENTOPS_LEAD_DRAFT_CLIENT", readerClient);
+        vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVISIONS", "false");
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_PDFS", "true");
+        vi.stubEnv("CLIENTOPS_OFFICIAL_QUOTATIONS", "true");
+        vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "true");
+        vi.stubEnv("CLIENTOPS_CAMPAIGN_BRIEFS", "true");
+        vi.stubEnv("CLIENTOPS_RENEWAL_PLANNER", "true");
+        vi.stubEnv("CLIENTOPS_RENEWAL_DRAFTS", "true");
+      });
+
+      function familyOf(f: Awaited<ReturnType<typeof approvalFixture>>) {
+        return f.q.sales_brief_id ?? f.q.id;
+      }
+
+      async function reviewRows(quoteId: string) {
+        return (
+          await db().query(
+            "select id,state from guided_quote_approval_reviews where quote_id=$1 order by created_at,id",
+            [quoteId],
+          )
+        ).rows as Array<{ id: string; state: string }>;
+      }
+
+      async function briefingByKey(key: string) {
+        return rpc(sales, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: refFor(salesId, key),
+        });
+      }
+
+      async function listedRenewalFixture() {
+        const f = await renewalApprovalFixture(),
+          listingCompany = "Listed Renewal <" + randomUUID().slice(0, 8) + "> & Co",
+          draft = (
+            await db().query(
+              "select id,receipt_id,deal_id,quote_id,review_id from sales_renewal_drafts where quote_id=$1",
+              [f.q.id],
+            )
+          ).rows[0] as {
+            id: string;
+            receipt_id: string;
+            deal_id: string;
+            quote_id: string;
+            review_id: string;
+          },
+          proposal = {
+            company: listingCompany,
+            goal: "renew",
+            goal_label: "Renew",
+            title: "Renewal approval <title>",
+            objective: "Continue the monthly CRM operating rhythm",
+            audience: "Retention team",
+            kpi: "Monthly review delivered on schedule",
+            timeline: "Twelve months",
+            exclusions: "Paid media",
+            dependencies: "Client assets",
+            rights: "Internal client use",
+            payment_terms: "Monthly in advance",
+            valid_until: "2099-10-01",
+            business_unit: "fimmick",
+            currency: "HKD",
+            lines: [],
+            total: 1980,
+            planned_budget: 2500,
+            source_hash: "b".repeat(64),
+          };
+        await db().query("update sales_renewal_drafts set proposal=$2::jsonb where id=$1", [
+          draft.id,
+          JSON.stringify(proposal),
+        ]);
+        const digest = (
+          await db().query(
+            "select encode(sha256(convert_to(proposal::text,'UTF8')),'hex') digest from sales_renewal_drafts where id=$1",
+            [draft.id],
+          )
+        ).rows[0].digest as string;
+        await db().query(
+          "update sales_renewal_reviews set client_digest=$2,consent_digest=$3 where id=$1",
+          [draft.review_id, readerClient, consentDigest],
+        );
+        await db().query(
+          `update command_receipts set scope='sales.renewal.draft',idempotency_key=$2,result=$3::jsonb where id=$1`,
+          [
+            draft.receipt_id,
+            draft.review_id,
+            JSON.stringify({
+              id: draft.id,
+              quoteId: draft.quote_id,
+              dealId: draft.deal_id,
+              digest,
+            }),
+          ],
+        );
+        return {
+          ...f,
+          listingCompany,
+          renewalDraftId: draft.id,
+          receiptId: draft.receipt_id,
+          reviewId: draft.review_id,
+          dealId: draft.deal_id,
+        };
+      }
+
+      it("prepares a selected draft explicitly and returns the same review through the read-only briefing", async () => {
+        const f = await approvalFixture(),
+          family = familyOf(f),
+          routeKey = "quote:" + family + ":routing";
+
+        const ordinary = await briefingByKey(routeKey);
+        expect(ordinary.items).toHaveLength(1);
+        expect(ordinary.items[0]).toMatchObject({
+          kind: "quote",
+          reason: "Draft ready for manager review",
+          group: "my_actions",
+          owner: "You",
+        });
+        expect(ordinary.items[0].approval_review_url).toBeUndefined();
+        expect(ordinary.items[0].approval_summary).toBeUndefined();
+        expect(ordinary.items[0].next).toMatch(/prepare/i);
+        expect(await reviewRows(f.q.id)).toEqual([]);
+
+        expect(
+          await rpc(sales, "prepare_quotation_draft", {
+            approval_quote_number: f.q.number,
+            currency: "HKD",
+          }),
+        ).toEqual({ error: true });
+        expect(
+          await rpc(sales, "prepare_quotation_draft", { approval_quote_number: "not-a-quote" }),
+        ).toEqual({ error: true });
+        expect(await reviewRows(f.q.id)).toEqual([]);
+
+        const prepared = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(prepared).toMatchObject({
+          status: "awaiting_browser",
+          saved: false,
+          review_state: "pending",
+        });
+        const reviewId = new URL(prepared.approval_review_url).searchParams.get("id")!;
+        expect(prepared.approval_review_url).toBe(origin + submissionPath + reviewId);
+        expect(prepared.approval_review_url).not.toContain("/api/guided-quote-approval");
+        expect(prepared).not.toHaveProperty("digest");
+        expect(prepared).not.toHaveProperty("binding");
+        expect(prepared).not.toHaveProperty("reviewerId");
+        expect(JSON.stringify(prepared)).not.toContain(f.digest);
+        expect(prepared.approval_summary).toEqual({
+          quoteId: f.q.id,
+          quoteNumber: f.q.number,
+          company: "Atlas & <Studio>",
+          businessUnit: "fimmick",
+          briefTitle: "Launch <Plan>",
+          briefVersion: 1,
+          currency: "HKD",
+          total: 1980,
+          validUntil: "2099-10-01",
+          reviewer: { id: managerId, name: managerId },
+          pricing: [
+            {
+              service: "Creative",
+              description: "Launch video",
+              quantity: 2,
+              standard: null,
+              gross: 1100,
+              discount: 10,
+              net: 990,
+              total: 1980,
+              exception: true,
+              reason: "Internal <reason> & margin",
+            },
+          ],
+          budget: 2000,
+          budgetVariance: 20,
+          scope: {
+            objective: "Grow <enquiries> & win",
+            audience: "Retail teams",
+            timeline: "Two weeks",
+            kpi: "300 enquiries",
+            dependencies: "Client's assets & <links>",
+            exclusions: "Paid media",
+          },
+        });
+        expect(JSON.stringify(prepared)).toContain("Atlas & <Studio>");
+        expect(JSON.stringify(prepared)).toContain("Internal <reason> & margin");
+        expect(JSON.stringify(prepared)).not.toMatch(/&lt;|&gt;|&amp;/);
+
+        const regular = await rpc(sales, "get_daily_sales_briefing", {});
+        expect(JSON.stringify(regular)).not.toContain("approval_review_url");
+        expect(JSON.stringify(regular)).not.toContain("approval_summary");
+        expect(JSON.stringify(regular)).not.toContain("Internal <reason> & margin");
+        expect(JSON.stringify(regular)).not.toContain("1980");
+        for (const item of regular.items) {
+          expect(item.approval_review_url).toBeUndefined();
+          expect(item.approval_summary).toBeUndefined();
+        }
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const rechecked = await briefingByKey(routeKey);
+          expect(rechecked.items).toHaveLength(1);
+          expect(rechecked.items[0]).toMatchObject({
+            reason: "Draft ready for manager review",
+            approval_review_url: prepared.approval_review_url,
+            approval_review_expires_at: prepared.approval_review_expires_at,
+            approval_summary: prepared.approval_summary,
+          });
+          expect(rechecked.items[0].approval_request_receipt).toBeUndefined();
+          expect(rechecked.items[0].next).toMatch(/Review and submit for approval/);
+        }
+        expect(await reviewRows(f.q.id)).toEqual([{ id: reviewId, state: "pending" }]);
+        expect(await approvalEvidence(f.q.id, reviewId)).toEqual({
+          approvals: 0,
+          receipts: 0,
+          versions: 0,
+          pdfs: 0,
+          issues: 0,
+          sends: 0,
+          followups: 0,
+          jobs: 0,
+        });
+
+        const replay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(replay.approval_review_url).toBe(prepared.approval_review_url);
+        expect(await reviewRows(f.q.id)).toEqual([{ id: reviewId, state: "pending" }]);
+      }, 60000);
+
+      it("reports the matching receipt while pending, then manager approval or rejection without extra claims", async () => {
+        const f = await approvalFixture(),
+          family = familyOf(f),
+          initialReference = (await briefingByKey("quote:" + family + ":routing")).items[0]
+            .reference as string,
+          prepared = await rpc(sales, "prepare_quotation_draft", {
+            approval_quote_number: f.q.number,
+          }),
+          reviewId = new URL(prepared.approval_review_url).searchParams.get("id")!,
+          confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, reviewId)),
+          receipt = confirmed.receipt!;
+        expect(confirmed.state).toBe("confirmed");
+
+        const pending = await rpc(sales, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: initialReference,
+        });
+        expect(pending.items).toHaveLength(1);
+        expect(pending.items[0]).toMatchObject({
+          kind: "review",
+          reason: "Pending review",
+          group: "waiting_on_others",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+        const pendingReference = pending.items[0].reference as string;
+        expect(pending.items[0].approval_review_url).toBeUndefined();
+        expect(JSON.stringify(pending)).not.toContain(f.digest);
+        const pendingReplay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(pendingReplay).toMatchObject({
+          status: "pending_approval",
+          review_state: "confirmed",
+          approval_status: "pending",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+        expect(pendingReplay.approval_review_url).toBeUndefined();
+        const approvalRow = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            receipt.approvalId,
+          ])
+        ).rows[0];
+        const decision = await decideGuidedQuote({
+          approvalId: receipt.approvalId,
+          actor: managerId,
+          decision: "approve",
+          notes: "Approved <internally> & UAT",
+          expectedVersion: approvalRow.row_version,
+          expectedDigest: f.digest,
+        });
+        const approved = await rpc(sales, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: pendingReference,
+        });
+        expect(approved.items).toHaveLength(1);
+        expect(approved.items[0]).toMatchObject({
+          kind: "quote",
+          reason: "Approved internally",
+          decision: "approved",
+          decision_receipt: decision.receiptId,
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          conversion_url: origin + "/api/guided-quotation-conversion?id=" + f.q.id,
+        });
+        expect(approved.items[0].reason).not.toMatch(/issued|sent/i);
+        expect(approved.items[0].issue_url).toBeUndefined();
+        expect(approved.items[0].issued_version).toBeUndefined();
+        expect(approved.items[0].send_url).toBeUndefined();
+        const approvedViaOriginal = await rpc(sales, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: initialReference,
+        });
+        expect(approvedViaOriginal.items).toHaveLength(1);
+        expect(approvedViaOriginal.items[0]).toMatchObject({
+          reason: "Approved internally",
+          decision_receipt: decision.receiptId,
+        });
+        const approvedReplay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(approvedReplay).toMatchObject({
+          status: "approved",
+          review_state: "confirmed",
+          approval_status: "approved",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          decision_receipt: decision.receiptId,
+        });
+        expect(approvedReplay.approval_review_url).toBeUndefined();
+        await db().query("update quotes set status='sent' where id=$1", [f.q.id]);
+        const issuedReplay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(issuedReplay).toMatchObject({
+          status: "issued",
+          quote_status: "sent",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+        });
+        expect(issuedReplay.message).toMatch(/Issued · Sending unconfirmed/);
+        expect(issuedReplay.approval_review_url).toBeUndefined();
+        await db().query("update quotes set status='expired' where id=$1", [f.q.id]);
+        const expiredReplay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        expect(expiredReplay).toMatchObject({
+          status: "expired",
+          quote_status: "expired",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+        });
+        expect(expiredReplay.message).toMatch(/expired/i);
+        await db().query("update quotes set status='accepted' where id=$1", [f.q.id]);
+        const decisionReference = approved.items[0].reference as string;
+        const handoff = await rpc(sales, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: decisionReference,
+        });
+        expect(handoff.partial).toBe(false);
+        expect(handoff.items).toHaveLength(1);
+        expect(handoff.items[0]).toMatchObject({
+          kind: "handoff",
+          reason: "Version review needed",
+          reference: refFor(salesId, "quote:" + family + ":handoff"),
+        });
+        expect(
+          await transaction((tx) =>
+            resolveBriefingSubject(
+              sales,
+              tx,
+              {
+                now: new Date().toISOString(),
+                date: "2026-12-17",
+                zone: "Asia/Singapore",
+                since: "2026-12-16",
+              },
+              decisionReference,
+            ),
+          ),
+        ).toMatchObject({ lead_id: f.leadId });
+
+        const rejectedFixture = await approvalFixture(),
+          rejectedFamily = familyOf(rejectedFixture),
+          rejectedInitialReference = (await briefingByKey("quote:" + rejectedFamily + ":routing"))
+            .items[0].reference as string,
+          rejectedPrepared = reviewOf(
+            await prepareGuidedApprovalReview(salesId, rejectedFixture.q.id),
+          ),
+          rejectedConfirmed = reviewOf(
+            await confirmGuidedApprovalReview(salesId, rejectedPrepared.reviewId),
+          ),
+          rejectedApprovalId = rejectedConfirmed.receipt!.approvalId,
+          rejectedRow = (
+            await db().query("select row_version from human_approvals where id=$1", [
+              rejectedApprovalId,
+            ])
+          ).rows[0],
+          notes = "Add the confirmed <registration> link & resend";
+        const rejected = await decideGuidedQuote({
+          approvalId: rejectedApprovalId,
+          actor: managerId,
+          decision: "reject",
+          notes,
+          expectedVersion: rejectedRow.row_version,
+          expectedDigest: rejectedFixture.digest,
+        });
+        expect(
+          (
+            await db().query("select status,approved_by from quotes where id=$1", [
+              rejectedFixture.q.id,
+            ])
+          ).rows[0],
+        ).toEqual({ status: "rejected", approved_by: null });
+        const changed = await rpc(sales, "get_daily_sales_briefing", {
+          view: "deals",
+          reference: rejectedInitialReference,
+        });
+        expect(changed.items).toHaveLength(1);
+        expect(changed.items[0]).toMatchObject({
+          reason: "Changes requested",
+          decision: "rejected",
+          decision_receipt: rejected.receiptId,
+          approval_id: rejectedApprovalId,
+          approval_request_receipt: rejectedConfirmed.receipt!.receiptId,
+          reviewer_name: managerId,
+          reviewer_notes: notes,
+          action_url: origin + "/leads/" + rejectedFixture.leadId + "?tab=quotes",
+        });
+        expect(changed.items[0].issue_url).toBeUndefined();
+        expect(changed.items[0].send_url).toBeUndefined();
+        expect(JSON.stringify(changed)).not.toContain(rejectedFixture.digest);
+        const rejectedReplay = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: rejectedFixture.q.number,
+        });
+        expect(rejectedReplay).toMatchObject({
+          status: "rejected",
+          review_state: "confirmed",
+          approval_status: "rejected",
+          approval_id: rejectedApprovalId,
+          approval_request_receipt: rejectedConfirmed.receipt!.receiptId,
+          reviewer_name: managerId,
+          decision_receipt: rejected.receiptId,
+          reviewer_notes: notes,
+        });
+        expect(rejectedReplay.approval_review_url).toBeUndefined();
+      }, 60000);
+
+      it("withholds submission links from other owners, existing approvals and blocked reviewers", async () => {
+        const foreign = await approvalFixture();
+        await db().query("update leads set assigned_to=$2 where id=$1", [foreign.leadId, otherId]);
+        await db().query("update sales_briefs set created_by=$2 where id=$1", [
+          foreign.brief.id,
+          otherId,
+        ]);
+        await db().query("update quotes set created_by=$2 where id=$1", [foreign.q.id, otherId]);
+        const foreignAttempt = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: foreign.q.number,
+        });
+        expect(foreignAttempt).toMatchObject({ status: "blocked", saved: false });
+        expect(foreignAttempt.approval_review_url).toBeUndefined();
+        expect(await reviewRows(foreign.q.id)).toEqual([]);
+        const foreignBriefing = await briefingByKey("quote:" + familyOf(foreign) + ":routing");
+        expect(foreignBriefing.items).toEqual([]);
+
+        const legacy = await approvalFixture();
+        const legacyApproval = await requestQuoteApprovalCommand(sales, {
+          id: legacy.q.id,
+          assignedTo: managerId,
+          expectedDigest: legacy.digest,
+        });
+        const legacyAttempt = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: legacy.q.number,
+        });
+        expect(legacyAttempt.approval_review_url).toBeUndefined();
+        expect(await reviewRows(legacy.q.id)).toEqual([]);
+        const legacySignal = await briefingByKey("quote:" + familyOf(legacy) + ":review");
+        expect(legacySignal.items).toHaveLength(1);
+        expect(legacySignal.items[0]).toMatchObject({
+          reason: "Pending review",
+          manager_url: origin + managerPath + legacyApproval.id,
+        });
+        expect(legacySignal.items[0].approval_id).toBeUndefined();
+        expect(legacySignal.items[0].approval_request_receipt).toBeUndefined();
+        expect(legacySignal.items[0].approval_review_url).toBeUndefined();
+        const legacyRow = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            legacyApproval.id,
+          ])
+        ).rows[0];
+        const legacyDecision = await decideGuidedQuote({
+          approvalId: legacyApproval.id,
+          actor: managerId,
+          decision: "reject",
+          notes: "Legacy <rejection> feedback",
+          expectedVersion: legacyRow.row_version,
+          expectedDigest: legacy.digest,
+        });
+        const legacyChanged = await briefingByKey("quote:" + familyOf(legacy) + ":decision");
+        expect(legacyChanged.items[0]).toMatchObject({
+          reason: "Changes requested",
+          decision_receipt: legacyDecision.receiptId,
+          reviewer_notes: "Legacy <rejection> feedback",
+        });
+        expect(legacyChanged.items[0].approval_id).toBeUndefined();
+        expect(legacyChanged.items[0].approval_request_receipt).toBeUndefined();
+
+        const approvedQuote = await approvalFixture();
+        const approvedReview = reviewOf(
+          await prepareGuidedApprovalReview(salesId, approvedQuote.q.id),
+        );
+        const approvedConfirmed = reviewOf(
+          await confirmGuidedApprovalReview(salesId, approvedReview.reviewId),
+        );
+        const approvedApprovalId = approvedConfirmed.receipt!.approvalId;
+        const approvedRow = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            approvedApprovalId,
+          ])
+        ).rows[0];
+        await decideGuidedQuote({
+          approvalId: approvedApprovalId,
+          actor: managerId,
+          decision: "approve",
+          notes: "Approved before checking readers.",
+          expectedVersion: approvedRow.row_version,
+          expectedDigest: approvedQuote.digest,
+        });
+        const approvedAttempt = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: approvedQuote.q.number,
+        });
+        expect(approvedAttempt).toMatchObject({
+          status: "approved",
+          review_state: "confirmed",
+          approval_id: approvedApprovalId,
+          approval_request_receipt: approvedConfirmed.receipt!.receiptId,
+          reviewer_name: managerId,
+        });
+        expect(approvedAttempt.approval_review_url).toBeUndefined();
+        expect(await reviewRows(approvedQuote.q.id)).toEqual([
+          { id: approvedReview.reviewId, state: "confirmed" },
+        ]);
+
+        const blocked = await approvalFixture(),
+          blockedReview = reviewOf(await prepareGuidedApprovalReview(salesId, blocked.q.id));
+        const offered = await briefingByKey("quote:" + familyOf(blocked) + ":routing");
+        expect(offered.items[0].approval_review_url).toBe(
+          origin + submissionPath + blockedReview.reviewId,
+        );
+        await db().query(
+          "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+          [blocked.q.id],
+        );
+        const hidden = await briefingByKey("quote:" + familyOf(blocked) + ":routing");
+        expect(hidden.items).toHaveLength(1);
+        expect(hidden.items[0].approval_review_url).toBeUndefined();
+        expect(hidden.items[0].approval_summary).toBeUndefined();
+        const blockedAttempt = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: blocked.q.number,
+        });
+        expect(blockedAttempt).toMatchObject({ status: "blocked", saved: false });
+        expect(blockedAttempt.approval_review_url).toBeUndefined();
+        expect(await reviewRows(blocked.q.id)).toEqual([
+          { id: blockedReview.reviewId, state: "pending" },
+        ]);
+      }, 90000);
+
+      it("lists the same prepared review and verified receipt for a saved renewal draft", async () => {
+        const f = await listedRenewalFixture(),
+          listed = async () => rpc(sales, "list_my_renewal_drafts", { company: f.listingCompany });
+        const initial = await listed();
+        expect(initial.items).toHaveLength(1);
+        expect(initial.items[0].progress).toMatchObject({
+          stage: "draft",
+          label: "Draft saved",
+          quote_url: origin + "/quotes/" + f.q.id,
+        });
+        expect(initial.items[0].progress.approval_review_url).toBeUndefined();
+        expect(initial.items[0].progress.next_action).toMatch(/prepare/i);
+        expect(initial.items[0].progress.next_action).toMatch(/Review and submit for approval/);
+
+        const prepared = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: f.q.number,
+        });
+        const reviewId = new URL(prepared.approval_review_url).searchParams.get("id")!;
+        const drafted = await listed();
+        expect(drafted.items[0].progress).toMatchObject({
+          stage: "draft",
+          approval_review_url: prepared.approval_review_url,
+          approval_review_expires_at: prepared.approval_review_expires_at,
+          approval_summary: prepared.approval_summary,
+        });
+        expect(drafted.items[0].progress.approval_request_receipt).toBeUndefined();
+
+        const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, reviewId));
+        const receipt = confirmed.receipt!;
+        const pending = await listed();
+        expect(pending.items[0].progress).toMatchObject({
+          stage: "awaiting_manager",
+          label: "Awaiting assigned manager",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+        const archived = await listed();
+        expect(archived.items[0].progress).toMatchObject({
+          stage: "awaiting_manager",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+        expect(archived.items[0].progress.approval_review_url).toBeUndefined();
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+
+        const refusedFixture = await listedRenewalFixture(),
+          refusedPrepared = reviewOf(
+            await prepareGuidedApprovalReview(salesId, refusedFixture.q.id),
+          ),
+          refusedConfirmed = reviewOf(
+            await confirmGuidedApprovalReview(salesId, refusedPrepared.reviewId),
+          ),
+          refusedApprovalId = refusedConfirmed.receipt!.approvalId,
+          refusedRow = (
+            await db().query("select row_version from human_approvals where id=$1", [
+              refusedApprovalId,
+            ])
+          ).rows[0],
+          notes = "Revise the <renewal> scope & rates";
+        const rejected = await decideGuidedQuote({
+          approvalId: refusedApprovalId,
+          actor: managerId,
+          decision: "reject",
+          notes,
+          expectedVersion: refusedRow.row_version,
+          expectedDigest: refusedFixture.digest,
+        });
+        expect(
+          (
+            await db().query("select status,approved_by from quotes where id=$1", [
+              refusedFixture.q.id,
+            ])
+          ).rows[0],
+        ).toEqual({ status: "rejected", approved_by: null });
+        const refusedList = await rpc(sales, "list_my_renewal_drafts", {
+          company: refusedFixture.listingCompany,
+        });
+        expect(refusedList.items).toHaveLength(1);
+        expect(refusedList.items[0].progress).toMatchObject({
+          stage: "changes_requested",
+          label: "Changes requested",
+          decision_receipt: rejected.receiptId,
+          approval_id: refusedApprovalId,
+          approval_request_receipt: refusedConfirmed.receipt!.receiptId,
+          reviewer_name: managerId,
+          reviewer_notes: notes,
+          quote_url: origin + "/quotes/" + refusedFixture.q.id,
+        });
+        expect(refusedList.items[0].progress.next_action).toMatch(/revise/i);
+        expect(refusedList.items[0].progress.revision_url).toBe(
+          origin + "/clients/" + refusedFixture.clientId + "?tab=quotes",
+        );
+        expect(JSON.stringify(refusedList)).not.toContain(refusedFixture.digest);
+      }, 90000);
+
+      it("stops new reviews and links when the submission flag is off while keeping approval history readable", async () => {
+        const confirmedFixture = await approvalFixture(),
+          confirmedPrepared = reviewOf(
+            await prepareGuidedApprovalReview(salesId, confirmedFixture.q.id),
+          ),
+          confirmed = reviewOf(
+            await confirmGuidedApprovalReview(salesId, confirmedPrepared.reviewId),
+          ),
+          receipt = confirmed.receipt!,
+          preparedOnly = await approvalFixture(),
+          preparedReview = reviewOf(await prepareGuidedApprovalReview(salesId, preparedOnly.q.id)),
+          untouched = await approvalFixture();
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+
+        const refused = await rpc(sales, "prepare_quotation_draft", {
+          approval_quote_number: untouched.q.number,
+        });
+        expect(refused).toEqual({ error: true });
+        expect(await reviewRows(untouched.q.id)).toEqual([]);
+        const offTools = (await rpc(sales)) as Array<{
+          name: string;
+          description: string;
+          inputSchema: { properties?: Record<string, unknown>; required?: string[] };
+        }>;
+        const offPrepare = offTools.find((tool) => tool.name === "prepare_quotation_draft")!;
+        expect(offPrepare.inputSchema.properties).not.toHaveProperty("approval_quote_number");
+        expect(offPrepare.inputSchema.properties).toHaveProperty("campaign_receipt");
+        expect(offPrepare.inputSchema.required).toEqual(
+          expect.arrayContaining([
+            "campaign_receipt",
+            "business_unit",
+            "currency",
+            "valid_days",
+            "payment_terms",
+            "rights",
+            "exclusions",
+            "lines",
+          ]),
+        );
+        expect(offPrepare.description).not.toContain("approval_review_url");
+        expect(offPrepare.description).not.toContain("approval_quote_number");
+        const offBriefing = offTools.find((tool) => tool.name === "get_daily_sales_briefing")!;
+        expect(offBriefing.description).not.toContain("approval_review_url");
+        expect(offBriefing.description).not.toContain("approval_request_receipt");
+        const offRenewalList = offTools.find((tool) => tool.name === "list_my_renewal_drafts")!;
+        expect(offRenewalList.description).not.toContain("approval_review_url");
+        expect(offRenewalList.description).not.toContain("approval_request_receipt");
+
+        const draftSignal = await briefingByKey("quote:" + familyOf(preparedOnly) + ":routing");
+        expect(draftSignal.items).toHaveLength(1);
+        expect(draftSignal.items[0].approval_review_url).toBeUndefined();
+        expect(draftSignal.items[0].approval_review_expires_at).toBeUndefined();
+        expect(draftSignal.items[0].approval_summary).toBeUndefined();
+        expect(await reviewRows(preparedOnly.q.id)).toEqual([
+          { id: preparedReview.reviewId, state: "pending" },
+        ]);
+
+        const pendingSignal = await briefingByKey(
+          "quote:" + familyOf(confirmedFixture) + ":review",
+        );
+        expect(pendingSignal.items[0]).toMatchObject({
+          reason: "Pending review",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+        expect(pendingSignal.items[0].approval_review_url).toBeUndefined();
+        const pendingRow = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            receipt.approvalId,
+          ])
+        ).rows[0];
+        const decided = await decideGuidedQuote({
+          approvalId: receipt.approvalId,
+          actor: managerId,
+          decision: "approve",
+          notes: "Approved while the submission flag is off.",
+          expectedVersion: pendingRow.row_version,
+          expectedDigest: confirmedFixture.digest,
+        });
+        const decidedSignal = await briefingByKey(
+          "quote:" + familyOf(confirmedFixture) + ":decision",
+        );
+        expect(decidedSignal.items[0]).toMatchObject({
+          reason: "Approved internally",
+          decision_receipt: decided.receiptId,
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+        });
+        expect(decidedSignal.items[0].approval_review_url).toBeUndefined();
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+        const readable = await briefingByKey("quote:" + familyOf(confirmedFixture) + ":decision");
+        expect(readable.items[0]).toMatchObject({
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+          reviewer_name: managerId,
+        });
+      }, 90000);
+
+      it("uses the conversion next step for approved renewals and withholds revoked approval details", async () => {
+        const approved = await listedRenewalFixture(),
+          approvedPrepared = reviewOf(await prepareGuidedApprovalReview(salesId, approved.q.id)),
+          approvedConfirmed = reviewOf(
+            await confirmGuidedApprovalReview(salesId, approvedPrepared.reviewId),
+          ),
+          approvedReceipt = approvedConfirmed.receipt!,
+          approvedRow = (
+            await db().query("select row_version from human_approvals where id=$1", [
+              approvedReceipt.approvalId,
+            ])
+          ).rows[0],
+          approvedDecision = await decideGuidedQuote({
+            approvalId: approvedReceipt.approvalId,
+            actor: managerId,
+            decision: "approve",
+            notes: "Approved renewal.",
+            expectedVersion: approvedRow.row_version,
+            expectedDigest: approved.digest,
+          });
+        const listedApproved = await rpc(sales, "list_my_renewal_drafts", {
+          company: approved.listingCompany,
+        });
+        expect(listedApproved.items[0].progress).toMatchObject({
+          stage: "approved_pdf_needed",
+          conversion_url: origin + "/api/guided-quotation-conversion?id=" + approved.q.id,
+          decision_receipt: approvedDecision.receiptId,
+          approval_id: approvedReceipt.approvalId,
+          approval_request_receipt: approvedReceipt.receiptId,
+          reviewer_name: managerId,
+        });
+        expect(listedApproved.items[0].progress.pdf_url).toBeUndefined();
+
+        const refused = await listedRenewalFixture(),
+          refusedPrepared = reviewOf(await prepareGuidedApprovalReview(salesId, refused.q.id)),
+          refusedConfirmed = reviewOf(
+            await confirmGuidedApprovalReview(salesId, refusedPrepared.reviewId),
+          ),
+          refusedReceipt = refusedConfirmed.receipt!,
+          hideApproval = async () =>
+            db().query(
+              `insert into permission_overrides(
+                 profile_id,capability,effect,resource_type,resource_id,reason,granted_by
+               ) values($1,'approvals.view','deny','human_approval',$2,'Hide renewal approval details',$3)`,
+              [salesId, refusedReceipt.approvalId, actorId],
+            ),
+          restoreApproval = async () =>
+            db().query(
+              "delete from permission_overrides where profile_id=$1 and reason='Hide renewal approval details'",
+              [salesId],
+            );
+        await hideApproval();
+        try {
+          const hiddenPending = await rpc(sales, "list_my_renewal_drafts", {
+            company: refused.listingCompany,
+          });
+          expect(hiddenPending.items[0].progress).toMatchObject({ stage: "awaiting_manager" });
+          expect(hiddenPending.items[0].progress).not.toHaveProperty("manager_url");
+          expect(hiddenPending.items[0].progress).not.toHaveProperty("approval_id");
+          expect(hiddenPending.items[0].progress).not.toHaveProperty("approval_request_receipt");
+          expect(hiddenPending.items[0].progress).not.toHaveProperty("reviewer_name");
+          expect(hiddenPending.items[0].quotation).not.toHaveProperty("approval_id");
+          expect(hiddenPending.items[0].quotation.approval_status).toBe("unavailable");
+          expect(JSON.stringify(hiddenPending)).not.toContain(refusedReceipt.approvalId);
+          expect(JSON.stringify(hiddenPending)).not.toContain(refusedReceipt.receiptId);
+        } finally {
+          await restoreApproval();
+        }
+        const refusedRow = (
+            await db().query("select row_version from human_approvals where id=$1", [
+              refusedReceipt.approvalId,
+            ])
+          ).rows[0],
+          refusedDecision = await decideGuidedQuote({
+            approvalId: refusedReceipt.approvalId,
+            actor: managerId,
+            decision: "reject",
+            notes: "Private <feedback> for denied view",
+            expectedVersion: refusedRow.row_version,
+            expectedDigest: refused.digest,
+          });
+        await hideApproval();
+        try {
+          const hiddenRejected = await rpc(sales, "list_my_renewal_drafts", {
+            company: refused.listingCompany,
+          });
+          expect(hiddenRejected.items[0].progress).toMatchObject({
+            stage: "changes_requested",
+            label: "Changes requested",
+          });
+          expect(hiddenRejected.items[0].progress).not.toHaveProperty("decision_receipt");
+          expect(hiddenRejected.items[0].progress).not.toHaveProperty("reviewer_notes");
+          expect(hiddenRejected.items[0].progress).not.toHaveProperty("approval_id");
+          expect(hiddenRejected.items[0].progress).not.toHaveProperty("approval_request_receipt");
+          expect(hiddenRejected.items[0].progress).not.toHaveProperty("reviewer_name");
+          expect(hiddenRejected.items[0].quotation).not.toHaveProperty("approval_id");
+          expect(hiddenRejected.items[0].quotation.approval_status).toBe("unavailable");
+          expect(JSON.stringify(hiddenRejected)).not.toContain(refusedReceipt.approvalId);
+          expect(JSON.stringify(hiddenRejected)).not.toContain(refusedReceipt.receiptId);
+          expect(JSON.stringify(hiddenRejected)).not.toContain(refusedDecision.receiptId);
+          expect(JSON.stringify(hiddenRejected)).not.toContain(
+            "Private <feedback> for denied view",
+          );
+        } finally {
+          await restoreApproval();
+        }
+      }, 90000);
+
+      it("revalidates the linked renewal opportunity ownership and open stage during confirmation", async () => {
+        const renewal = await listedRenewalFixture(),
+          prepared = reviewOf(await prepareGuidedApprovalReview(salesId, renewal.q.id));
+        await db().query("update deals set owner=$2 where id=$1", [renewal.dealId, otherId]);
+        try {
+          expect(
+            blockedOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).reason,
+          ).toBe("quote_changed");
+          expect((await pendingReviewRow(prepared.reviewId)).state).toBe("pending");
+        } finally {
+          await db().query("update deals set owner=$2 where id=$1", [renewal.dealId, salesId]);
+        }
+        await db().query("update deals set status='won' where id=$1", [renewal.dealId]);
+        try {
+          expect(
+            blockedOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).reason,
+          ).toBe("quote_changed");
+        } finally {
+          await db().query("update deals set status='open' where id=$1", [renewal.dealId]);
+        }
+        await db().query("update deals set currency='USD' where id=$1", [renewal.dealId]);
+        try {
+          expect(
+            blockedOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).reason,
+          ).toBe("quote_changed");
+        } finally {
+          await db().query("update deals set currency='HKD' where id=$1", [renewal.dealId]);
+        }
+        expect(reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).state).toBe(
+          "confirmed",
+        );
+      }, 60000);
+
+      it("requires decision enablement and a valid signer and reviewer for new submissions while keeping history readable", async () => {
+        const f = await approvalFixture(),
+          prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id)),
+          confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId)),
+          receipt = confirmed.receipt!,
+          history = await readGuidedApprovalReview(salesId, prepared.reviewId);
+        expect(history?.state).toBe("confirmed");
+        for (const [key, value, restore] of [
+          ["CLIENTOPS_GUIDED_QUOTE_DECISIONS", "false", "true"],
+          ["CLIENTOPS_GUIDED_QUOTE_SIGNER", "not-a-hex-signer", "ab".repeat(32)],
+          ["CLIENTOPS_GUIDED_QUOTE_SIGNER", "", "ab".repeat(32)],
+          ["CLIENTOPS_GUIDED_QUOTE_REVIEWER", "", managerId],
+        ] as const) {
+          vi.stubEnv(key, value);
+          try {
+            const untouched = await approvalFixture();
+            expect(
+              blockedOf(await prepareGuidedApprovalReview(salesId, untouched.q.id)).reason,
+            ).toBe("flag_disabled");
+            expect(
+              blockedOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).reason,
+            ).toBe("flag_disabled");
+            expect(await readGuidedApprovalReview(salesId, prepared.reviewId)).toMatchObject({
+              reviewId: history!.reviewId,
+              state: "confirmed",
+              expiresAt: history!.expiresAt,
+              digest: history!.digest,
+              reviewerId: history!.reviewerId,
+              summary: history!.summary,
+              receipt: history!.receipt,
+              current: {
+                quoteStatus: "pending_approval",
+                approvalStatus: "pending",
+                approvalId: receipt.approvalId,
+              },
+            });
+            expect(await getGuidedApprovalReceiptForApproval(db(), receipt.approvalId)).toEqual(
+              receipt,
+            );
+          } finally {
+            vi.stubEnv(key, restore);
+          }
+        }
+      }, 90000);
+
+      it("keeps existing briefing and renewal readers available before migration 059 is applied", async () => {
+        const pending = await approvalFixture(),
+          pendingApproval = await requestQuoteApprovalCommand(sales, {
+            id: pending.q.id,
+            assignedTo: managerId,
+            expectedDigest: pending.digest,
+          }),
+          decided = await approvalFixture(),
+          decidedApproval = await requestQuoteApprovalCommand(sales, {
+            id: decided.q.id,
+            assignedTo: managerId,
+            expectedDigest: decided.digest,
+          }),
+          decidedRow = (
+            await db().query("select row_version from human_approvals where id=$1", [
+              decidedApproval.id,
+            ])
+          ).rows[0],
+          decision = await decideGuidedQuote({
+            approvalId: decidedApproval.id,
+            actor: managerId,
+            decision: "approve",
+            notes: "Approved before migration 059.",
+            expectedVersion: decidedRow.row_version,
+            expectedDigest: decided.digest,
+          }),
+          renewal = await listedRenewalFixture(),
+          renewalApproval = await requestQuoteApprovalCommand(sales, {
+            id: renewal.q.id,
+            assignedTo: managerId,
+            expectedDigest: renewal.digest,
+          });
+        try {
+          await db().query(
+            "alter table guided_quote_approval_reviews rename to guided_quote_approval_reviews_pre059",
+          );
+          vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+          const pendingBrief = await briefingByKey("quote:" + familyOf(pending) + ":review");
+          expect(pendingBrief.partial).toBe(false);
+          expect(pendingBrief.items).toHaveLength(1);
+          expect(pendingBrief.items[0]).toMatchObject({
+            reason: "Pending review",
+            manager_url: origin + managerPath + pendingApproval.id,
+          });
+          expect(pendingBrief.items[0].approval_request_receipt).toBeUndefined();
+
+          const decidedBrief = await briefingByKey("quote:" + familyOf(decided) + ":decision");
+          expect(decidedBrief.partial).toBe(false);
+          expect(decidedBrief.items[0]).toMatchObject({
+            reason: "Approved internally",
+            decision_receipt: decision.receiptId,
+          });
+          expect(decidedBrief.items[0].approval_request_receipt).toBeUndefined();
+
+          const renewalList = await rpc(sales, "list_my_renewal_drafts", {
+            company: renewal.listingCompany,
+          });
+          expect(renewalList.items).toHaveLength(1);
+          expect(renewalList.items[0].progress).toMatchObject({
+            stage: "awaiting_manager",
+            manager_url: origin + managerPath + renewalApproval.id,
+          });
+          expect(renewalList.items[0].progress.approval_request_receipt).toBeUndefined();
+          expect(renewalList.items[0].quotation).toMatchObject({ approval_status: "pending" });
+        } finally {
+          await db().query(
+            "alter table guided_quote_approval_reviews_pre059 rename to guided_quote_approval_reviews",
+          );
+          vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+        }
+      }, 90000);
+
+      it("keeps the advertised OAuth read-only tool surface and object schema", async () => {
+        const tools = (await rpc(sales)) as Array<{
+          name: string;
+          description: string;
+          inputSchema: Record<string, unknown>;
+          annotations?: Record<string, unknown>;
+        }>;
+        const names = tools.map((tool) => tool.name);
+        expect(names).toEqual(
+          expect.arrayContaining([
+            "get_daily_sales_briefing",
+            "prepare_quotation_draft",
+            "list_my_renewal_drafts",
+          ]),
+        );
+        expect(
+          names.filter((name) => /(submit|approve|approval|decid|issue|send)/i.test(name)),
+        ).toEqual([]);
+        const prepareTool = tools.find((tool) => tool.name === "prepare_quotation_draft")!;
+        expect(prepareTool.annotations?.readOnlyHint).toBe(false);
+        expect(prepareTool.inputSchema.type).toBe("object");
+        expect(prepareTool.inputSchema.properties).toMatchObject({
+          approval_quote_number: expect.any(Object),
+          campaign_receipt: expect.any(Object),
+        });
+        expect(prepareTool.inputSchema).not.toHaveProperty("anyOf");
+        expect(prepareTool.inputSchema).not.toHaveProperty("oneOf");
+        expect(prepareTool.description).toContain("approval_review_url");
+        expect(prepareTool.description).toContain("Review and submit for approval");
+        expect(prepareTool.description).toContain("approval_quote_number");
+        const briefingTool = tools.find((tool) => tool.name === "get_daily_sales_briefing")!;
+        expect(briefingTool.annotations?.readOnlyHint).toBe(true);
+        expect(briefingTool.description).toContain("approval_review_url");
+        expect(briefingTool.description).toContain("approval_request_receipt");
+        const renewalListTool = tools.find((tool) => tool.name === "list_my_renewal_drafts")!;
+        expect(renewalListTool.description).toContain("approval_review_url");
+        expect(renewalListTool.description).toContain("approval_request_receipt");
+
+        const personal = (await rpc(sales, undefined, undefined, "personal")) as Array<{
+          name: string;
+        }>;
+        expect(personal.map((tool) => tool.name)).not.toContain("prepare_quotation_draft");
+        const who = await rpc(sales, "whoami");
+        expect(who.token).toMatchObject({ kind: "oauth", scopes: ["read"] });
+
+        const reviewFixture = await approvalFixture();
+        const review = reviewOf(await prepareGuidedApprovalReview(salesId, reviewFixture.q.id));
+        const otherConnection = await rpc(
+          sales,
+          "get_daily_sales_briefing",
+          {
+            view: "deals",
+            reference: refFor(salesId, "quote:" + familyOf(reviewFixture) + ":routing"),
+          },
+          "oauth",
+          "other-client",
+        );
+        expect(otherConnection.items).toHaveLength(1);
+        expect(otherConnection.items[0].approval_review_url).toBeUndefined();
+        expect(otherConnection.items[0].approval_summary).toBeUndefined();
+        expect(JSON.stringify(otherConnection)).not.toContain(review.reviewId);
+        expect(
+          (
+            (await rpc(sales, undefined, undefined, "oauth", "other-client")) as Array<{
+              name: string;
+            }>
+          ).map((tool) => tool.name),
+        ).not.toContain("prepare_quotation_draft");
+      }, 30000);
+    });
   });
 });

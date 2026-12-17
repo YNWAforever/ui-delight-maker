@@ -208,7 +208,7 @@ describe("agent policy store, proven against a real database", () => {
     // from agent runs, 025 references runs from sweep items, and 035 links delivery to runs
     // and approvals. Reset the explicit dependent tables together on the disposable DB.
     await db().query(
-      "truncate retention_sweep_items, retention_sweeps, governed_reply_dispatches, approval_message_handoffs, human_approvals, agent_tool_calls, agent_runs, agent_policy_versions",
+      "truncate retention_sweep_items, retention_sweeps, governed_reply_dispatches, approval_message_handoffs, guided_quote_approval_reviews, human_approvals, agent_tool_calls, agent_runs, agent_policy_versions",
     );
     holder.session = ADMIN_SESSION;
   });

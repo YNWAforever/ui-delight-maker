@@ -27,6 +27,7 @@ import { eligibleReviewer, salesDigest } from "./sales-guard.server";
 import { denied, saveBrief } from "./sales-brief.server";
 import { checkRenewalEdit } from "./renewal-pricing.server";
 import { salesCatalog, saveSalesQuote } from "./sales-quote.server";
+import { approvalViewAllowed } from "./guided-quote-approval.server";
 
 export const REVISION_SAVE_SCOPE = "sales.guided_quotation.revision.save";
 export const REVISION_REQUEST_SCOPE = "sales.guided_quotation.revision.request";
@@ -177,23 +178,46 @@ async function receiptResult(db: Queryable, scope: string, owner: string, quoteI
   );
 }
 
-async function reviewerFor(db: Queryable, owner: string, quoteId: string, status: string) {
+async function reviewerFor(
+  db: Queryable,
+  owner: string,
+  quoteId: string,
+  status: string,
+  auth?: RequestAuthorization,
+) {
   if (status === "pending_review" || status === "approved_unissued" || status === "rejected") {
-    const row = await queryOne<{ id: string; name: string; notes: string | null }>(
-      `select p.id,p.name,a.reviewer_notes notes from human_approvals a join profiles p on p.id=a.assigned_to
+    const row = await queryOne<{
+      id: string;
+      name: string;
+      notes: string | null;
+      approval_id: string;
+      assigned_to: string | null;
+    }>(
+      `select p.id,p.name,a.reviewer_notes notes,a.id approval_id,a.assigned_to
+       from human_approvals a join profiles p on p.id=a.assigned_to
        where a.approval_type='quote_send' and a.context_data->>'quote_id'=$1
        and a.status in ('pending','escalated','approved','rejected') order by a.created_at desc,a.id desc limit 1`,
       [quoteId],
       db,
     );
-    if (row) return row;
+    if (row) {
+      const canView =
+        !!auth && approvalViewAllowed(auth, { id: row.approval_id, assigned_to: row.assigned_to });
+      return { id: row.id, name: row.name, notes: canView ? row.notes : null };
+    }
   }
   const reviewer = await eligibleReviewer(db, owner, quoteId);
   return reviewer ? { ...reviewer, notes: null } : null;
 }
 
 /** Read the exact family state. Locks only when the caller already holds a write transaction. */
-export async function loadRevisionState(db: Queryable, owner: string, id: string, lock = false) {
+export async function loadRevisionState(
+  db: Queryable,
+  owner: string,
+  id: string,
+  lock = false,
+  auth?: RequestAuthorization,
+) {
   const family = await familyFor(db, owner, id, lock);
   const { source, latest } = await familyQuotes(db, family);
   if (!source || !latest || source.id !== family.issued_quote_id || !source.issued_version_id)
@@ -273,7 +297,7 @@ export async function loadRevisionState(db: Queryable, owner: string, id: string
     if (outcome?.kind === "changes_requested") {
       status = "editable_new";
       canSave = true;
-      reviewer = await reviewerFor(db, owner, source.id, status);
+      reviewer = await reviewerFor(db, owner, source.id, status, auth);
       seed = {
         templateId: source.quote_template_id!,
         validUntil: source.valid_until ?? "",
@@ -322,6 +346,7 @@ export async function loadRevisionState(db: Queryable, owner: string, id: string
         owner,
         baseQuoteId,
         status === "editable_draft" || status === "rejected" ? "draft" : status,
+        auth,
       );
       const pricedLines = Array.isArray(latest.pricing) ? latest.pricing : [];
       const currentDelta = savedReceipt?.result.delta as
@@ -563,9 +588,14 @@ export async function revisionState(owner: string, id: string) {
 }
 
 /** Briefing sources skip unrelated or unissued quotations without making the whole source partial. */
-export async function optionalRevisionState(db: Queryable, owner: string, id: string) {
+export async function optionalRevisionState(
+  db: Queryable,
+  owner: string,
+  id: string,
+  auth?: RequestAuthorization,
+) {
   try {
-    return await loadRevisionState(db, owner, id);
+    return await loadRevisionState(db, owner, id, false, auth);
   } catch (error) {
     if (error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code))
       return null;

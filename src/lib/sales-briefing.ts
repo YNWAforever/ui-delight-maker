@@ -1,4 +1,6 @@
 import { z } from "zod";
+import type { GuidedApprovalSummary } from "@/server/commands/guided-quote-approval.server";
+
 export const briefingInput = z.strictObject({
   view: z
     .literal("deals")
@@ -61,6 +63,11 @@ export type Signal = {
     percent_change: number | null;
   };
   approval_request_receipt?: string;
+  approval_review_url?: string;
+  approval_review_expires_at?: string;
+  approval_summary?: GuidedApprovalSummary;
+  approval_id?: string;
+  reviewer_name?: string;
   conversion_receipt?: string;
   decision_receipt?: string;
   reviewer_notes?: string;

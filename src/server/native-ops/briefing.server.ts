@@ -24,6 +24,22 @@ const readers = {
   leads,
   renewals,
 };
+const quoteReferenceStages = ["routing", "review", "revision", "decision", "handoff"] as const;
+function matchesBriefingReference(owner: string, key: string, reference: string) {
+  if (refFor(owner, key) === reference) return true;
+  const match = /^quote:(.+):(routing|review|revision|decision|handoff)$/.exec(key);
+  if (!match) return false;
+  return quoteReferenceStages.some(
+    (stage) => refFor(owner, "quote:" + match[1] + ":" + stage) === reference,
+  );
+}
+function rowsForReference(rows: Signal[], owner: string, reference: string | undefined) {
+  if (!reference) return rows;
+  const exact = rows.filter((row) => refFor(owner, row.key) === reference);
+  if (exact.length) return exact;
+  const family = rows.filter((row) => matchesBriefingReference(owner, row.key, reference));
+  return family.length ? [family[0]] : [];
+}
 export async function getBriefing(
   ctx: RequestAuthorization,
   raw: unknown,
@@ -46,9 +62,7 @@ export async function getBriefing(
     const now = new Date(profile.at).toISOString();
     const day = { now, ...briefingDay(now, profile.timezone) };
     const { all, unavailable } = await readCurrentSignals(ctx, day, db, overrides, input.view);
-    const rows = input.reference
-      ? all.filter((r) => refFor(actor, r.key) === input.reference)
-      : all;
+    const rows = rowsForReference(all, actor, input.reference);
     const start = (input.page - 1) * 5;
     return {
       read_only: true as const,
@@ -118,5 +132,6 @@ export async function resolveBriefingSubject(
   reference: string,
 ) {
   const { all } = await readCurrentSignals(ctx, day, db, { drafts: async () => [] });
-  return all.find((r) => refFor(ctx.actor.profileId, r.key) === reference)?.subject;
+  return all.find((row) => matchesBriefingReference(ctx.actor.profileId, row.key, reference))
+    ?.subject;
 }
