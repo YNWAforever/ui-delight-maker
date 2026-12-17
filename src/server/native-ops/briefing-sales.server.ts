@@ -5,7 +5,7 @@ import { localDay, type Signal } from "@/lib/sales-briefing";
 import { query } from "@/server/db/neon.server";
 import { salesEnabled } from "@/server/commands/sales-brief.server";
 import {
-  guidedManagerLinkReady,
+  guidedManagerLinks,
   guidedManagerReviewUrl,
   guidedQuoteDecisionEnabled,
 } from "@/server/commands/guided-quote-decision.server";
@@ -20,7 +20,7 @@ import {
   guidedApprovalReviewsAvailable,
   guidedApprovalReviewsForQuotes,
   pendingApprovalReviewFields,
-  verifiedGuidedApprovalEvidence,
+  approvalEvidenceById,
 } from "./guided-approval-signals.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
 import { renewalFindings } from "./renewal.server";
@@ -130,6 +130,24 @@ async function commercialReader(
         db,
       )
     : [];
+  const evidence = approvalTable
+    ? await approvalEvidenceById(
+        db,
+        id,
+        approvals
+          .filter((a) => a.kind === "quote_send" && a.quote && quoteMap.get(a.quote)?.guided)
+          .map((a) => a.id),
+      )
+    : null;
+  const managerLinks = guidedQuoteDecisionEnabled()
+    ? await guidedManagerLinks(
+        db,
+        id,
+        approvals.flatMap((a) =>
+          a.quote && quoteMap.has(a.quote) ? [{ quote: a.quote, id: a.id }] : [],
+        ),
+      )
+    : null;
   const results: Signal[] = [];
   const families = new Set<string>();
   for (const a of approvals) {
@@ -156,14 +174,11 @@ async function commercialReader(
     const family = q?.brief_id ?? q?.id;
     if (family && families.has(family)) continue;
     if (family) families.add(family);
-    const verifiedEvidence =
-      includeGuidedApproval && approvalTable && a.kind === "quote_send" && q?.guided
-        ? await verifiedGuidedApprovalEvidence(db, id, a.id, true)
-        : null;
-    const pilotReview =
-      q && guidedQuoteDecisionEnabled() ? await guidedManagerLinkReady(db, id, q.id, a.id) : null;
+    const verifiedEvidence = evidence?.get(a.id);
+    const pilotReview = managerLinks?.get(a.id);
     if (pilotReview?.pilot) {
-      const revision = q && revisionEnabled() ? await optionalRevisionState(db, id, q.id) : null;
+      const revision =
+        q?.issued_quote_id && revisionEnabled() ? await optionalRevisionState(db, id, q.id) : null;
       if (revision?.status === "change_order_required") continue;
       const rawDelta = revision?.savedReceipt?.result.delta as
         | {
@@ -300,7 +315,7 @@ async function commercialReader(
     if (q.guided && (q.status === "draft" || q.status === "revised")) {
       if (q.issued_version_id || q.accepted_quote_id || (!noManager.has(q.id) && !ready.has(q.id)))
         continue;
-      if (revisionEnabled() && dealFollowUp() && can(ctx, "approvals.view")) {
+      if (q.issued_quote_id && revisionEnabled() && dealFollowUp() && can(ctx, "approvals.view")) {
         const revision = await optionalRevisionState(db, id, q.id);
         if (
           revision?.status === "editable_draft" &&

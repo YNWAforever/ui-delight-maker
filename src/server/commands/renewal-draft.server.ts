@@ -35,6 +35,7 @@ import { saveSalesQuote, salesCatalog } from "./sales-quote.server";
 import { renewalProgress } from "./renewal-progress.server";
 import { renewalFollowthroughEnabled } from "./guided-quote-subject.server";
 import {
+  approvalEvidenceById,
   guidedApprovalEnabledFor,
   guidedApprovalReviewsAvailable,
   guidedApprovalReviewsForQuotes,
@@ -53,12 +54,12 @@ type Access = {
   auth: RequestAuthorization;
 };
 
-async function renewalAccess(owner: string, db: Queryable): Promise<Access> {
+async function renewalAccess(owner: string, db: Queryable, lock = true): Promise<Access> {
   const c = leadConfig();
   if (!c || c.owner !== owner || !renewalDraftEnabled()) return denied();
-  const binding = await leadConsent(owner, db);
+  const binding = await leadConsent(owner, db, lock);
   if (!binding) return denied();
-  const auth = await authFor(owner, db);
+  const auth = await authFor(owner, db, lock);
   for (const capability of [
     "engagements.view",
     "accounts.view",
@@ -70,9 +71,9 @@ async function renewalAccess(owner: string, db: Queryable): Promise<Access> {
   return { c, binding, auth };
 }
 
-async function authFor(owner: string, db: Queryable) {
+async function authFor(owner: string, db: Queryable, lock = true) {
   const profile = await queryOne<Profile>(
-    "select * from profiles where id=$1 and role='sales' and status='active' for update",
+    `select * from profiles where id=$1 and role='sales' and status='active'${lock ? " for update" : ""}`,
     [owner],
     db,
   );
@@ -1317,7 +1318,8 @@ export async function reviewRenewalDraft(owner: string, id: string, action?: "sa
 
 export async function listRenewalDrafts(owner: string, company?: string) {
   return transaction(async (db) => {
-    const a = await renewalAccess(owner, db);
+    await db.query("set transaction isolation level repeatable read, read only");
+    const a = await renewalAccess(owner, db, false);
     const rows = await query<SavedRenewalRow>(
       savedSelect(true) +
         " and ($4::text is null or strpos(lower(d.proposal->>'company'),lower($4))>0)" +
@@ -1332,28 +1334,46 @@ export async function listRenewalDrafts(owner: string, company?: string) {
         ? await guidedApprovalReviewsForQuotes(
             db,
             owner,
-            rows.map((row) => row.quote_id),
+            rows
+              .filter((row) => row.quote_status === "draft" || row.quote_status === "revised")
+              .map((row) => row.quote_id),
             true,
           )
         : null;
-    const items = [];
+    const summaries: SavedRenewal[] = [];
     for (const row of rows) {
       const summary = await savedSummary(db, a, row, true);
-      if (summary)
-        items.push({
-          ...summary,
-          ...(followthrough
-            ? {
-                progress: await renewalProgress(
-                  db,
-                  a.auth,
-                  row.quote_id,
-                  reviews ? (reviews.get(row.quote_id) ?? null) : undefined,
-                  approvalTable,
-                ),
-              }
-            : {}),
-        });
+      if (summary) summaries.push(summary);
+    }
+    const evidence =
+      followthrough && approvalTable
+        ? await approvalEvidenceById(
+            db,
+            owner,
+            summaries.flatMap(({ quotation }) =>
+              "approval_id" in quotation && quotation.approval_id ? [quotation.approval_id] : [],
+            ),
+          )
+        : null;
+    const items = [];
+    for (const summary of summaries) {
+      const { quote_id } = summary.quotation;
+      const approval_id = "approval_id" in summary.quotation ? summary.quotation.approval_id : null;
+      items.push({
+        ...summary,
+        ...(followthrough
+          ? {
+              progress: await renewalProgress(
+                db,
+                a.auth,
+                quote_id,
+                reviews?.get(quote_id) ?? null,
+                approvalTable,
+                approval_id ? (evidence?.get(approval_id) ?? null) : null,
+              ),
+            }
+          : {}),
+      });
     }
     return { items };
   });

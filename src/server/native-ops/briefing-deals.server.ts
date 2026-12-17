@@ -304,9 +304,10 @@ export const guidedDecisions: Reader = async (ctx, _day, db) => {
   );
   const signals: Signal[] = [];
   for (const row of rows) {
-    const revision = revisionEnabled()
-      ? await optionalRevisionState(db, ctx.actor.profileId, row.id)
-      : null;
+    const revision =
+      row.issued_quote_id && revisionEnabled()
+        ? await optionalRevisionState(db, ctx.actor.profileId, row.id)
+        : null;
     if (
       revision &&
       ["editable_new", "editable_draft", "rejected", "change_order_required"].includes(
@@ -489,7 +490,7 @@ export const guidedRevisions: Reader = async (ctx, _day, db) => {
   const owned = await ownedQuotes(ctx, undefined, db);
   const families = new Map<string, (typeof owned)[number]>();
   for (const quote of owned)
-    if (quote.guided && quote.brief_id && !families.has(quote.brief_id))
+    if (quote.guided && quote.issued_quote_id && quote.brief_id && !families.has(quote.brief_id))
       families.set(quote.brief_id, quote);
   const signals: Signal[] = [];
   for (const [briefId, quote] of families) {

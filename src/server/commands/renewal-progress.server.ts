@@ -15,6 +15,7 @@ import {
   guidedApprovalReviewsAvailable,
   pendingApprovalReviewFields,
   verifiedGuidedApprovalEvidence,
+  type VerifiedGuidedApprovalEvidence,
 } from "@/server/native-ops/guided-approval-signals.server";
 import { queryOne, type Queryable } from "@/server/db/neon.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
@@ -83,6 +84,7 @@ export async function renewalProgress(
   quoteId: string,
   prefetchedReview?: GuidedApprovalReviewView | null,
   approvalTable?: boolean,
+  prefetchedApproval?: VerifiedGuidedApprovalEvidence | null,
 ): Promise<RenewalProgress> {
   if (!renewalFollowthroughEnabled()) return denied();
   const owner = auth.actor.profileId;
@@ -185,7 +187,11 @@ export async function renewalProgress(
       : null;
   const approvalEvidence =
     approvalVisible && approvalTableAvailable && approval
-      ? await verifiedGuidedApprovalEvidence(db, owner, approval.id, true)
+      ? prefetchedApproval === undefined
+        ? await verifiedGuidedApprovalEvidence(db, owner, approval.id, true)
+        : prefetchedApproval?.approval_id === approval.id
+          ? prefetchedApproval
+          : null
       : null;
   if (quote.status === "pending_approval") {
     return {

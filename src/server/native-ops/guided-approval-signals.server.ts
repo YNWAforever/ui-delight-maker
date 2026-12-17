@@ -1,8 +1,7 @@
 import { queryOne, type Queryable } from "@/server/db/neon.server";
 import {
-  getGuidedApprovalReceiptForApproval,
-  getGuidedApprovalReviewForQuote,
-  guidedApprovalReviewReady,
+  guidedApprovalBatch,
+  guidedApprovalReceipts,
   guidedApprovalSubmissionEnabled,
   type GuidedApprovalReviewResult,
   type GuidedApprovalReviewView,
@@ -70,20 +69,25 @@ export async function verifiedGuidedApprovalEvidence(
 ): Promise<VerifiedGuidedApprovalEvidence | null> {
   if (tablePresent === false) return null;
   if (tablePresent === undefined && !(await guidedApprovalReviewsAvailable(db))) return null;
-  const receipt = await getGuidedApprovalReceiptForApproval(db, approvalId);
-  if (!receipt || receipt.ownerId !== owner || receipt.approvalId !== approvalId) return null;
-  return {
-    approval_id: receipt.approvalId,
-    approval_request_receipt: receipt.receiptId,
-    reviewer_name: receipt.reviewerName,
-  };
+  return (await approvalEvidenceById(db, owner, [approvalId])).get(approvalId) ?? null;
 }
 
-/**
- * Callers pass only the bounded quote ids they intend to display (ready drafts, listed renewal
- * drafts). Prefilter to quotes that already hold a review, then validate each through the
- * read-only command helper before using its fields.
- */
+export async function approvalEvidenceById(
+  db: Queryable,
+  owner: string,
+  approvalIds: readonly string[],
+) {
+  const evidence = new Map<string, VerifiedGuidedApprovalEvidence>();
+  for (const receipt of await guidedApprovalReceipts(db, owner, approvalIds)) {
+    evidence.set(receipt.approvalId, {
+      approval_id: receipt.approvalId,
+      approval_request_receipt: receipt.receiptId,
+      reviewer_name: receipt.reviewerName,
+    });
+  }
+  return evidence;
+}
+
 export async function guidedApprovalReviewsForQuotes(
   db: Queryable,
   owner: string,
@@ -94,17 +98,7 @@ export async function guidedApprovalReviewsForQuotes(
   if (!quoteIds.length || !guidedApprovalEnabledFor(owner)) return reviews;
   if (tablePresent === false) return reviews;
   if (tablePresent === undefined && !(await guidedApprovalReviewsAvailable(db))) return reviews;
-  const rows = await db.query<{ quote_id: string }>(
-    `select distinct quote_id from guided_quote_approval_reviews
-      where owner_id=$1 and quote_id=any($2::uuid[])
-        and (state='confirmed' or (state='pending' and expires_at>clock_timestamp()))`,
-    [owner, quoteIds],
-  );
-  for (const row of rows.rows) {
-    const view = await getGuidedApprovalReviewForQuote(db, owner, row.quote_id);
-    if (view) reviews.set(row.quote_id, view);
-  }
-  return reviews;
+  return (await guidedApprovalBatch(db, quoteIds)).reviews;
 }
 
 /**
@@ -141,11 +135,9 @@ export async function attachGuidedApprovalDecisionEvidence(
   const approvalByDecision = new Map(
     confirmed.rows.map((row) => [row.decision_receipt, row.approval_id] as const),
   );
-  const evidenceByApproval = new Map<string, VerifiedGuidedApprovalEvidence>();
-  for (const approvalId of new Set(approvalByDecision.values())) {
-    const evidence = await verifiedGuidedApprovalEvidence(db, owner, approvalId);
-    if (evidence) evidenceByApproval.set(approvalId, evidence);
-  }
+  const evidenceByApproval = await approvalEvidenceById(db, owner, [
+    ...approvalByDecision.values(),
+  ]);
   return rows.map((row) => {
     if (!row.decision || !row.key.startsWith("quote:") || !row.key.endsWith(":decision"))
       return row;
@@ -185,13 +177,18 @@ export async function attachGuidedRevisionEvidence(
   const quoteByBrief = new Map(latest.rows.map((row) => [row.brief_id, row] as const));
   const tablePresent = await guidedApprovalReviewsAvailable(db);
   const approvalEnabled = guidedApprovalEnabledFor(owner);
-  const draftQuoteIds = latest.rows
-    .filter((row) => row.status === "draft" || row.status === "revised")
-    .map((row) => row.quote_id);
-  const pendingReviews =
-    approvalEnabled && tablePresent && draftQuoteIds.length
-      ? await guidedApprovalReviewsForQuotes(db, owner, draftQuoteIds, true)
-      : new Map<string, GuidedApprovalReviewView>();
+  const candidates = latest.rows.filter(
+    (row) =>
+      row.status === "rejected" ||
+      (approvalEnabled && (row.status === "draft" || row.status === "revised")),
+  );
+  const batch = tablePresent
+    ? await guidedApprovalBatch(
+        db,
+        candidates.map((row) => row.quote_id),
+        approvalEnabled,
+      )
+    : null;
   const enriched: Signal[] = [];
   for (const row of rows) {
     if (!row.key.startsWith("quote:") || !row.key.endsWith(":revision")) {
@@ -209,9 +206,9 @@ export async function attachGuidedRevisionEvidence(
         enriched.push(row);
         continue;
       }
-      const fields = pendingApprovalReviewFields(pendingReviews.get(quote.quote_id));
+      const fields = pendingApprovalReviewFields(batch?.reviews.get(quote.quote_id));
       const prepared = !!fields.approval_review_url;
-      if (!prepared && !(await guidedApprovalReviewReady(db, owner, quote.quote_id))) {
+      if (!prepared && !batch?.ready.has(quote.quote_id)) {
         enriched.push(row);
         continue;
       }
@@ -225,7 +222,7 @@ export async function attachGuidedRevisionEvidence(
       continue;
     }
     if (quote.status === "rejected" && tablePresent) {
-      const view = await getGuidedApprovalReviewForQuote(db, owner, quote.quote_id);
+      const view = batch?.reviews.get(quote.quote_id);
       if (view?.state === "confirmed" && view.receipt) {
         enriched.push({
           ...row,

@@ -12,9 +12,9 @@ import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import {
   activePilotReviewer,
   assertGuidedQuoteReady,
-  pilotAssignment,
+  pilotAssignments,
   quoteReviewerPilotEnabled,
-  salesDigest,
+  salesDigestSql,
   type GuidedQuote,
 } from "./sales-guard.server";
 
@@ -288,7 +288,11 @@ export async function guidedQuoteReview(
   db: Queryable,
   approvalId: string,
 ): Promise<GuidedQuoteReview | null> {
-  const row = await queryOne<ReviewRow>(
+  return (await guidedQuoteReviews(db, [approvalId])).get(approvalId) ?? null;
+}
+
+async function guidedQuoteReviews(db: Queryable, approvalIds: readonly string[]) {
+  const { rows } = await db.query<ReviewRow & { current_digest: string }>(
     `select a.id approval_id,a.status approval_status,a.row_version,a.requested_by,a.assigned_to,
  m.name reviewer_name,m.role reviewer_role,m.status reviewer_status,
  exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=a.context_data->>'quote_id')) reviewer_blocked,
@@ -297,7 +301,7 @@ export async function guidedQuoteReview(
  q.id quote_id,q.number,q.status quote_status,q.currency,q.total_value,q.valid_until::text valid_until,q.business_unit,q.approved_by,q.issued_version_id,q.payment_terms,
  r.pricing,r.digest,r.brief_version,b.version current_brief_version,r.replaces_id,b.issued_quote_id,v.scope-'customer_name' scope,v.scope->>'customer_name' customer_name,
  coalesce(l.company_name,c.company_name) company,a.created_at,a.decided_at,a.reviewer_notes notes,
- receipt.id decision_receipt_id
+ receipt.id decision_receipt_id, ${salesDigestSql} current_digest
  from human_approvals a
  join quotes q on q.id::text=a.context_data->>'quote_id'
  join profiles owner on owner.id=a.requested_by
@@ -310,17 +314,18 @@ export async function guidedQuoteReview(
  join profiles m on m.id=assignment.reviewer_id
  left join command_receipts receipt on receipt.scope=$2 and receipt.actor_id=a.assigned_to
    and receipt.idempotency_key=a.id::text and receipt.result is not null
- where a.id=$1 and a.approval_type='quote_send'`,
-    [approvalId, GUIDED_DECISION_SCOPE],
-    db,
+ where a.id=any($1::uuid[]) and a.approval_type='quote_send'`,
+    [approvalIds, GUIDED_DECISION_SCOPE],
   );
-  if (!row) return null;
+  return new Map(rows.map((row) => [row.approval_id, guidedReviewView(row)]));
+}
+
+function guidedReviewView(row: ReviewRow & { current_digest: string }): GuidedQuoteReview | null {
   const scope = scopeSchema.safeParse(row.scope);
   if (!scope.success || !Array.isArray(row.pricing)) return null;
-  const currentDigest = await salesDigest(db, row.quote_id);
   const stale =
     row.current_brief_version !== row.brief_version ||
-    row.digest !== currentDigest ||
+    row.digest !== row.current_digest ||
     row.replaces_id !== row.issued_quote_id ||
     row.currency !== scope.data.currency ||
     row.company !== row.customer_name ||
@@ -384,16 +389,43 @@ export async function guidedManagerLinkReady(
   quoteId: string,
   approvalId: string,
 ) {
-  const assignment = await pilotAssignment(db, owner, quoteId);
-  if (!assignment) return { pilot: false as const, ready: false as const };
-  const view = await guidedQuoteReview(db, approvalId);
-  return {
-    pilot: true as const,
-    ready:
-      !!view &&
-      view.requestedBy === owner &&
-      view.quoteId === quoteId &&
-      view.reviewer.id === assignment.reviewer_id &&
-      view.pendingReady,
-  };
+  return (
+    (await guidedManagerLinks(db, owner, [{ quote: quoteId, id: approvalId }])).get(approvalId) ?? {
+      pilot: false as const,
+      ready: false as const,
+    }
+  );
+}
+
+export async function guidedManagerLinks(
+  db: Queryable,
+  owner: string,
+  approvals: readonly { quote: string; id: string }[],
+) {
+  const links = new Map<string, { pilot: true; ready: boolean }>();
+  if (!approvals.length) return links;
+  const assignments = await pilotAssignments(
+    db,
+    owner,
+    approvals.map((a) => a.quote),
+  );
+  const candidates = approvals.filter((a) => assignments.has(a.quote));
+  if (!candidates.length) return links;
+  const views = await guidedQuoteReviews(
+    db,
+    candidates.map((a) => a.id),
+  );
+  for (const { quote, id } of candidates) {
+    const view = views.get(id);
+    links.set(id, {
+      pilot: true,
+      ready:
+        !!view &&
+        view.requestedBy === owner &&
+        view.quoteId === quote &&
+        view.reviewer.id === assignments.get(quote)?.reviewer_id &&
+        view.pendingReady,
+    });
+  }
+  return links;
 }

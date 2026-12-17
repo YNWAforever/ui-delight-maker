@@ -3,7 +3,7 @@ import {
   requireResolvedCapability,
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
-import { queryOne, type Queryable } from "@/server/db/neon.server";
+import type { Queryable } from "@/server/db/neon.server";
 
 export type GuidedQuoteSubject =
   | { kind: "lead"; id: string; name: string }
@@ -13,70 +13,87 @@ export function renewalFollowthroughEnabled() {
   return process.env.CLIENTOPS_RENEWAL_FOLLOWTHROUGH === "true";
 }
 
-/** Current ownership and capability decide which one subject may see this quotation. */
+type SubjectQuote = Pick<Quote, "id" | "created_by" | "lead_id" | "client_id">;
+
+/** Resolve ownership in sets, then apply the same resource checks to each quotation. */
+export async function guidedQuoteSubjects(
+  db: Queryable,
+  auth: RequestAuthorization,
+  quotes: readonly SubjectQuote[],
+) {
+  const owner = auth.actor.profileId;
+  const owned = quotes.filter(
+    (q) => q.created_by === owner && (q.lead_id === null) !== (q.client_id === null),
+  );
+  const leads = owned.flatMap((q) => (q.lead_id ? [q.lead_id] : []));
+  const clients = renewalFollowthroughEnabled()
+    ? owned.flatMap((q) => (q.client_id ? [q.client_id] : []))
+    : [];
+  const leadNames = new Map(
+    leads.length
+      ? (
+          await db.query<{ id: string; company_name: string }>(
+            "select id,company_name from leads where id=any($1::uuid[]) and assigned_to=$2",
+            [leads, owner],
+          )
+        ).rows.map((row) => [row.id, row.company_name])
+      : [],
+  );
+  const accounts = new Map(
+    clients.length
+      ? (
+          await db.query<{ id: string; name: string; account_id: string }>(
+            `select c.id,c.company_name name,c.account_id from clients c join accounts a on a.id=c.account_id
+       where c.id=any($1::uuid[]) and c.account_owner=$2 and a.account_owner=$2`,
+            [clients, owner],
+          )
+        ).rows.map((row) => [row.id, row])
+      : [],
+  );
+  const subjects = new Map<string, GuidedQuoteSubject>();
+  for (const quote of owned) {
+    try {
+      if (quote.lead_id) {
+        const name = leadNames.get(quote.lead_id);
+        if (name === undefined) continue;
+        requireResolvedCapability(auth, "leads.view", {
+          resourceType: "lead",
+          resourceId: quote.lead_id,
+          ownerProfileId: owner,
+        });
+        subjects.set(quote.id, { kind: "lead", id: quote.lead_id, name });
+      } else if (quote.client_id) {
+        const row = accounts.get(quote.client_id);
+        if (!row) continue;
+        requireResolvedCapability(auth, "accounts.view", {
+          resourceType: "client",
+          resourceId: row.id,
+          ownerProfileId: owner,
+        });
+        requireResolvedCapability(auth, "accounts.view", {
+          resourceType: "account",
+          resourceId: row.account_id,
+          ownerProfileId: owner,
+        });
+        subjects.set(quote.id, {
+          kind: "client",
+          id: row.id,
+          accountId: row.account_id,
+          name: row.name,
+        });
+      }
+    } catch {
+      // A denied subject must not suppress the other authorized quotations.
+      continue;
+    }
+  }
+  return subjects;
+}
+
 export async function guidedQuoteSubject(
   db: Queryable,
   auth: RequestAuthorization,
-  quote: Pick<Quote, "id" | "created_by" | "lead_id" | "client_id">,
+  quote: SubjectQuote,
 ): Promise<GuidedQuoteSubject | null> {
-  const owner = auth.actor.profileId;
-  if (!quote.created_by || quote.created_by !== owner) return null;
-  const lead = quote.lead_id !== null;
-  const client = quote.client_id !== null;
-  if (lead === client) return null;
-  if (lead) {
-    const row = await queryOne<{ id: string; company_name: string; assigned_to: string }>(
-      "select id,company_name,assigned_to from leads where id=$1 and assigned_to=$2",
-      [quote.lead_id, owner],
-      db,
-    );
-    if (!row) return null;
-    try {
-      requireResolvedCapability(auth, "leads.view", {
-        resourceType: "lead",
-        resourceId: row.id,
-        ownerProfileId: owner,
-      });
-      return { kind: "lead", id: row.id, name: row.company_name };
-    } catch {
-      return null;
-    }
-  }
-  if (!renewalFollowthroughEnabled()) return null;
-  const row = await queryOne<{
-    id: string;
-    name: string;
-    account_id: string | null;
-    account_owner: string | null;
-  }>(
-    "select id,company_name name,account_id,account_owner from clients where id=$1",
-    [quote.client_id],
-    db,
-  );
-  if (
-    !row ||
-    !row.account_id ||
-    row.account_owner !== owner ||
-    !(await queryOne<{ id: string }>(
-      "select id from accounts where id=$1 and account_owner=$2",
-      [row.account_id, owner],
-      db,
-    ))
-  )
-    return null;
-  try {
-    requireResolvedCapability(auth, "accounts.view", {
-      resourceType: "client",
-      resourceId: row.id,
-      ownerProfileId: owner,
-    });
-    requireResolvedCapability(auth, "accounts.view", {
-      resourceType: "account",
-      resourceId: row.account_id,
-      ownerProfileId: owner,
-    });
-  } catch {
-    return null;
-  }
-  return { kind: "client", id: row.id, accountId: row.account_id, name: row.name };
+  return (await guidedQuoteSubjects(db, auth, [quote])).get(quote.id) ?? null;
 }
