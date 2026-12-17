@@ -1781,7 +1781,8 @@ async function loadApprovalBatch(
   const reviews = new Map<string, GuidedApprovalReviewView>();
   const ready = new Set<string>();
   const deniedRequests = new Set<string>();
-  const result = { reviews, ready, deniedRequests };
+  const deniedApprovals = new Set<string>();
+  const result = { reviews, ready, deniedRequests, deniedApprovals };
   const owner = leadConfig()?.owner;
   if (!quoteIds.length || !owner) return result;
 
@@ -1854,12 +1855,15 @@ async function loadApprovalBatch(
     }
     if (review?.state === "confirmed") {
       const link = links.get(review.id);
+      if (!link) continue;
       if (
-        !link ||
-        (status && mappedApprovalStatus(link.approval_status) === "none") ||
         !approvalViewAllowed(auth, { id: link.approval_id, assigned_to: link.approval_assigned_to })
-      )
+      ) {
+        // A visibility denial must not fall through to legacy manager routing.
+        deniedApprovals.add(link.approval_id);
         continue;
+      }
+      if (status && mappedApprovalStatus(link.approval_status) === "none") continue;
       const confirmation = verifyReceiptLink(review, link);
       if (!confirmation) continue;
       const authorized =

@@ -105,6 +105,7 @@ export function briefingApprovalLoader() {
   let snapshot: Queryable | undefined;
   const checked = new Set<string>();
   const deniedRequests = new Set<string>();
+  const deniedApprovals = new Set<string>();
   const reviews = new Map<string, GuidedApprovalReviewView>();
   const ready = new Set<string>();
   return async (db: Queryable, ids: readonly string[], includeReadiness: boolean) => {
@@ -117,8 +118,9 @@ export function briefingApprovalLoader() {
       for (const [id, review] of batch.reviews) reviews.set(id, review);
       for (const id of batch.ready) ready.add(id);
       for (const id of batch.deniedRequests) deniedRequests.add(id);
+      for (const id of batch.deniedApprovals) deniedApprovals.add(id);
     }
-    return { reviews, ready, deniedRequests };
+    return { reviews, ready, deniedRequests, deniedApprovals };
   };
 }
 
@@ -243,6 +245,13 @@ export async function attachGuidedRevisionEvidence(
     if (quote.status === "draft" || quote.status === "revised") {
       if (!approvalEnabled || !tablePresent) {
         enriched.push(row);
+        continue;
+      }
+      if (batch?.deniedRequests.has(quote.quote_id)) {
+        enriched.push({
+          ...row,
+          next: "Review the saved changes and check your access with an administrator.",
+        });
         continue;
       }
       const fields = pendingApprovalReviewFields(batch?.reviews.get(quote.quote_id));

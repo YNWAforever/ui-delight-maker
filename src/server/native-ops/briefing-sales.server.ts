@@ -3,6 +3,8 @@ import { SLA_HOURS } from "@/lib/approval-sla";
 import { AdminError } from "@/lib/admin/errors";
 import { localDay, type Signal } from "@/lib/sales-briefing";
 import { query } from "@/server/db/neon.server";
+import { loadProfileAuthorizations } from "@/server/auth/authorization.server";
+import { approvalViewAllowed } from "@/server/commands/guided-quote-approval.server";
 import { salesEnabled } from "@/server/commands/sales-brief.server";
 import {
   guidedManagerLinks,
@@ -162,11 +164,30 @@ async function commercialReader(
           quotes.some((q) => q.issued_quote_id && (q.status === "draft" || q.status === "revised")),
       )
     : null;
+  const deniedApprovals = new Set(approvalReviews?.deniedApprovals);
+  // A legacy approval or a flag-off read has no guided view to establish
+  // Sales visibility. Recheck these together in this same snapshot.
+  const fallback = approvals.filter(
+    (a) =>
+      a.kind === "quote_send" &&
+      a.quote &&
+      quoteMap.get(a.quote)?.guided &&
+      !deniedApprovals.has(a.id) &&
+      approvalReviews?.reviews.get(a.quote)?.receipt?.approvalId !== a.id,
+  );
+  if (fallback.length) {
+    const fresh = (await loadProfileAuthorizations(db, [id])).get(id);
+    for (const a of fallback) {
+      if (!fresh || !approvalViewAllowed(fresh, { id: a.id, assigned_to: a.reviewer }))
+        deniedApprovals.add(a.id);
+    }
+  }
+  const visibleApprovals = approvals.filter((a) => !deniedApprovals.has(a.id));
   const evidence = approvalTable
     ? await approvalEvidenceById(
         db,
         id,
-        approvals
+        visibleApprovals
           .filter((a) => a.kind === "quote_send" && a.quote && quoteMap.get(a.quote)?.guided)
           .map((a) => a.id),
         approvalReviews?.reviews,
@@ -176,7 +197,7 @@ async function commercialReader(
     ? await guidedManagerLinks(
         db,
         id,
-        approvals.flatMap((a) =>
+        visibleApprovals.flatMap((a) =>
           a.quote &&
           quoteMap.has(a.quote) &&
           approvalReviews?.reviews.get(a.quote)?.receipt?.approvalId !== a.id
@@ -187,7 +208,7 @@ async function commercialReader(
     : null;
   const results: Signal[] = [];
   const families = new Set<string>();
-  for (const a of approvals) {
+  for (const a of visibleApprovals) {
     const q = a.quote ? quoteMap.get(a.quote) : null;
     if (!q && (!a.lead || !allowedLead(ctx, a, a.lead))) continue;
     if (a.quote && !q) continue;

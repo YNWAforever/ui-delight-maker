@@ -8164,7 +8164,12 @@ describe.runIf(hasDatabase)("guided sales", () => {
         const denied = await briefingAt(revisionReference);
         expect(denied.partial).toBe(false);
         expect.soft(denied.items[0].approval_review_url).toBeUndefined();
-        expect.soft(denied.items[0].next).not.toMatch(/prepare|submit|request approval/i);
+        expect(denied.items[0].next).toBe(
+          "Review the saved changes and check your access with an administrator.",
+        );
+        expect(denied.items[0].revision_url).toBe(afterPrepare.items[0].revision_url);
+        expect(denied.items[0]).not.toHaveProperty("approval_summary");
+        expect(denied.items[0]).not.toHaveProperty("approval_review_expires_at");
       } finally {
         await db().query(
           "delete from permission_overrides where profile_id=$1 and resource_id=$2 and reason='Revision permission test'",
@@ -8172,6 +8177,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
         );
       }
 
+      expect((await briefingAt(revisionReference)).items[0].approval_review_url).toBe(
+        afterPrepare.items[0].approval_review_url,
+      );
       const confirmed = reviewResult(
           await confirmGuidedApprovalReview(ownerId, preparedReview.reviewId),
         ),
@@ -10075,6 +10083,16 @@ describe.runIf(hasDatabase)("guided sales", () => {
           expect(multiple.calls).toBeLessThanOrEqual(firstManager);
           expect(multiple.calls).toBeLessThanOrEqual(76);
 
+          // Include a genuine legacy request so both pages stay populated
+          // after filtering. It has no guided submission receipt.
+          const legacy = await approvalFixture({}, auth);
+          const legacyApproval = await requestQuoteApprovalCommand(auth, {
+            id: legacy.q.id,
+            assignedTo: managerId,
+            expectedDigest: legacy.digest,
+          });
+          expect(await reviewRows(legacy.q.id)).toEqual([]);
+
           // An approval-specific denial must not hide a peer with the same
           // manager, or reuse a result from the previous authorized request.
           await db().query(
@@ -10086,6 +10104,71 @@ describe.runIf(hasDatabase)("guided sales", () => {
           expect(restricted.result.has(ids[1])).toBe(false);
           expect(restricted.result.get(ids[2])?.receipt).toEqual(waiting[1]);
           expect(restricted.result.get(ids[5])?.receipt).toEqual(receipt);
+
+          // Reuse the pre-denial OAuth context. Check the public response on
+          // both pages, including the per-quotation reviewer action text.
+          const hidden = waiting[0];
+          const hiddenReference = managerItems.find(
+            (item) => item.approval_id === hidden.approvalId,
+          )?.reference;
+          expect(hiddenReference).toBeTruthy();
+          const checkPages = async (firstPage: Awaited<ReturnType<typeof page>>) => {
+            expect(firstPage.next_page).toBe(2);
+            const secondPage = await page(2);
+            expect(secondPage.next_page).toBeNull();
+            for (const response of [firstPage, secondPage]) {
+              expect(response.partial).toBe(false);
+              const body = JSON.stringify(response);
+              for (const value of [
+                origin + managerPath + hidden.approvalId,
+                hidden.approvalId,
+                hidden.receiptId,
+                hidden.reviewId,
+              ]) {
+                expect.soft(body.includes(value)).toBe(false);
+              }
+              expect
+                .soft(
+                  response.items.some(
+                    (item: { label: string; action_url?: string; reference: string }) =>
+                      item.reference === hiddenReference ||
+                      item.label === hidden.quoteNumber ||
+                      item.action_url === origin + "/quotes/" + hidden.quoteId,
+                  ),
+                )
+                .toBe(false);
+            }
+            const items = [...firstPage.items, ...secondPage.items];
+            expect(
+              items.some(
+                (item) =>
+                  item.manager_url === origin + managerPath + waiting[2].approvalId &&
+                  item.approval_request_receipt === waiting[2].receiptId,
+              ),
+            ).toBe(true);
+            const fallback = items.find(
+              (item) => item.manager_url === origin + managerPath + legacyApproval.id,
+            );
+            expect(fallback?.reason).toBe("Pending review");
+            expect(fallback).not.toHaveProperty("approval_request_receipt");
+            return items;
+          };
+          const exact = await rpc(auth, "get_quotation_approval_status", {
+            quote_number: hidden.quoteNumber,
+          });
+          expect(exact.stage).toBe("unavailable");
+          expect(exact).not.toHaveProperty("manager_url");
+          expect(exact).not.toHaveProperty("approval_id");
+          expect(exact).not.toHaveProperty("approval_request_receipt");
+          await checkPages(await page());
+          // A rollback still offers authorized legacy history, but cannot
+          // revive an explicitly denied manager action.
+          vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+          try {
+            await checkPages(await page());
+          } finally {
+            vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+          }
 
           if (allRevised) {
             const request = waiting[1];
@@ -10109,7 +10192,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
               20000,
             );
             expect(mixed.partial).toBe(false);
-            const items = [...mixed.items, ...(await page(2)).items];
+            const items = await checkPages(mixed);
             expect(
               items.some(
                 (item) =>
@@ -10938,6 +11021,21 @@ describe.runIf(hasDatabase)("guided sales", () => {
           });
           expect(hiddenPending.items[0].progress).toMatchObject({ stage: "awaiting_manager" });
           expect(hiddenPending.items[0].progress).not.toHaveProperty("manager_url");
+          expect(hiddenPending.items[0].progress.next_action).toBe(
+            "Check the approval status and reviewer assignment with an administrator.",
+          );
+          const hiddenExact = await rpc(sales, "get_quotation_approval_status", {
+            quote_number: refused.q.number,
+          });
+          expect(hiddenExact.stage).toBe("unavailable");
+          const hiddenBrief = await briefingByKey("quote:" + familyOf(refused) + ":review");
+          expect(hiddenBrief.partial).toBe(false);
+          expect.soft(hiddenBrief.items).toHaveLength(0);
+          for (const response of [hiddenBrief, hiddenExact]) {
+            const body = JSON.stringify(response);
+            expect.soft(body.includes(refusedReceipt.approvalId)).toBe(false);
+            expect.soft(body.includes(refusedReceipt.receiptId)).toBe(false);
+          }
           expect(hiddenPending.items[0].progress).not.toHaveProperty("approval_id");
           expect(hiddenPending.items[0].progress).not.toHaveProperty("approval_request_receipt");
           expect(hiddenPending.items[0].progress).not.toHaveProperty("reviewer_name");
@@ -10948,6 +11046,11 @@ describe.runIf(hasDatabase)("guided sales", () => {
         } finally {
           await restoreApproval();
         }
+        const restoredBrief = await briefingByKey("quote:" + familyOf(refused) + ":review");
+        expect(restoredBrief.items[0]).toMatchObject({
+          manager_url: origin + managerPath + refusedReceipt.approvalId,
+          approval_request_receipt: refusedReceipt.receiptId,
+        });
         const refusedRow = (
             await db().query("select row_version from human_approvals where id=$1", [
               refusedReceipt.approvalId,
