@@ -1,3 +1,6 @@
+import { addLocalDays } from "@/lib/renewal-draft";
+import { localDay } from "@/lib/sales-briefing";
+import { renewalProgress } from "@/server/commands/renewal-progress.server";
 import { guidedApprovalReviewsForQuotes } from "@/server/native-ops/guided-approval-signals.server";
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
 import { assertCopySource, salesDigest } from "@/server/commands/sales-guard.server";
@@ -7071,21 +7074,48 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ).toEqual({ issued: 1, jobs: 0, receipts: 1 });
       const { recordManualSend, recordQuotationOutcome } =
         await import("@/server/commands/guided-quotation-followthrough.server");
+      const sentAt = new Date();
+      const followUpDate = addLocalDays(localDay(sentAt, "Asia/Singapore"), 2);
       const renewalSend = await recordManualSend(ownerId, saved.quotation.quote_id, {
         channel: "email",
-        reportedSentAt: new Date().toISOString(),
-        followUpDate: "2026-12-18",
+        reportedSentAt: sentAt.toISOString(),
+        followUpDate,
         expectedSendId: "none",
         review: { digest: issuedRenewal.reviewDigest, expires: Date.now() + 3600000 },
         idempotencyKey: randomUUID(),
       });
-      expect(renewalSend).toMatchObject({ status: "recorded", followUpDate: "2026-12-18" });
-      expect(
-        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
-      ).toMatchObject({ progress: { stage: "awaiting_client_response" } });
+      expect(renewalSend).toMatchObject({ status: "recorded", followUpDate });
+
+      // The same persisted follow-up becomes due at Singapore midnight.
+      // Exercise both the prefetched listing and the standalone reader.
+      const dueAt = Date.parse(followUpDate + "T00:00:00+08:00");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        for (const [at, stage] of [
+          [dueAt - 1, "awaiting_client_response"],
+          [dueAt, "follow_up_due"],
+        ] as const) {
+          vi.setSystemTime(at);
+          const expected = {
+            stage,
+            follow_up_due: followUpDate,
+            follow_up_task_id: renewalSend.followUpTaskId,
+            send_receipt: renewalSend.receiptId,
+          };
+          const listed = await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" });
+          expect(listed.items[0].progress).toMatchObject(expected);
+          const direct = await transaction(async (tx) => {
+            await tx.query("set transaction isolation level repeatable read, read only");
+            return renewalProgress(tx, owner, saved.quotation.quote_id);
+          });
+          expect(direct).toMatchObject(expected);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
       const firstOutcome = await recordQuotationOutcome(ownerId, saved.quotation.quote_id, {
         kind: "interested",
-        nextFollowUpDate: "2026-12-21",
+        nextFollowUpDate: addLocalDays(followUpDate, 3),
         expectedSendId: renewalSend.sendId,
         expectedOutcomeId: "none",
         review: { digest: issuedRenewal.reviewDigest, expires: Date.now() + 3600000 },
