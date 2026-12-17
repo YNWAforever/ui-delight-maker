@@ -20,6 +20,7 @@ import { guidedDecisions, guidedRevisions } from "@/server/native-ops/briefing-d
 import {
   attachGuidedApprovalDecisionEvidence,
   attachGuidedRevisionEvidence,
+  briefingApprovalLoader,
 } from "@/server/native-ops/guided-approval-signals.server";
 import { guidedApprovalSubmissionEnabled } from "@/server/commands/guided-quote-approval.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
@@ -340,8 +341,9 @@ function briefingTool(): McpTool {
           guidedDecisions: async () => [],
         });
       if (input.view !== "deals") return getBriefing(ctx.authorization, args);
+      const approvals = briefingApprovalLoader();
       return getBriefing(ctx.authorization, args, {
-        commercial: commercialWithGuidedApproval,
+        commercial: commercialWithGuidedApproval(approvals),
         guidedDecisions: async (auth, day, db) =>
           attachGuidedApprovalDecisionEvidence(
             db,
@@ -353,6 +355,7 @@ function briefingTool(): McpTool {
             db,
             auth.actor.profileId,
             await guidedRevisions(auth, day, db),
+            approvals,
           ),
       });
     },

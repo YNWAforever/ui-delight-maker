@@ -18,7 +18,7 @@ import { can, permitted } from "./access.server";
 import {
   guidedApprovalEnabledFor,
   guidedApprovalReviewsAvailable,
-  guidedApprovalReviewsForQuotes,
+  briefingApprovalLoader,
   pendingApprovalReviewFields,
   approvalEvidenceById,
 } from "./guided-approval-signals.server";
@@ -95,7 +95,7 @@ async function commercialReader(
   ctx: Parameters<Reader>[0],
   day: Parameters<Reader>[1],
   db: Parameters<Reader>[2],
-  includeGuidedApproval: boolean,
+  loadApprovals?: ReturnType<typeof briefingApprovalLoader>,
 ): Promise<Signal[]> {
   const id = ctx.actor.profileId;
   const candidates =
@@ -107,8 +107,8 @@ async function commercialReader(
   );
   const quotes = candidates.filter((q) => !q.lead_id || allowedLinks.has(q.lead_id));
   const quoteMap = new Map(quotes.map((q) => [q.id, q]));
-  const approvalTable = includeGuidedApproval ? await guidedApprovalReviewsAvailable(db) : false;
-  const approvalEnabled = includeGuidedApproval && approvalTable && guidedApprovalEnabledFor(id);
+  const approvalTable = loadApprovals ? await guidedApprovalReviewsAvailable(db) : false;
+  const approvalEnabled = loadApprovals && approvalTable && guidedApprovalEnabledFor(id);
   const approvals = can(ctx, "approvals.view")
     ? await query<Approval & LeadLinks>(
         `
@@ -277,9 +277,8 @@ async function commercialReader(
       ? await readyDrafts(ctx, quotes, db)
       : new Map<string, boolean>();
   const approvalReviews = approvalEnabled
-    ? await guidedApprovalReviewsForQuotes(
+    ? await loadApprovals(
         db,
-        id,
         [
           ...new Set(
             quotes
@@ -295,7 +294,8 @@ async function commercialReader(
               .map((q) => q.id),
           ),
         ],
-        true,
+        revisionEnabled() &&
+          quotes.some((q) => q.issued_quote_id && (q.status === "draft" || q.status === "revised")),
       )
     : null;
   for (const q of quotes) {
@@ -328,7 +328,7 @@ async function commercialReader(
       const scopeChanged = !ready.get(q.id);
       const pendingFields =
         approvalEnabled && !noManager.has(q.id) && !scopeChanged
-          ? pendingApprovalReviewFields(approvalReviews?.get(q.id))
+          ? pendingApprovalReviewFields(approvalReviews?.reviews.get(q.id))
           : {};
       const prepared = !!pendingFields.approval_review_url;
       results.push({
@@ -379,6 +379,8 @@ async function commercialReader(
   return results;
 }
 
-export const commercial: Reader = (ctx, day, db) => commercialReader(ctx, day, db, false);
-export const commercialWithGuidedApproval: Reader = (ctx, day, db) =>
-  commercialReader(ctx, day, db, true);
+export const commercial: Reader = (ctx, day, db) => commercialReader(ctx, day, db);
+export const commercialWithGuidedApproval =
+  (load: ReturnType<typeof briefingApprovalLoader>): Reader =>
+  (ctx, day, db) =>
+    commercialReader(ctx, day, db, load);

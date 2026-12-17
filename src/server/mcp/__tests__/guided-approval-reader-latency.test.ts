@@ -2,12 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import type { AppSession } from "@/lib/auth/neon-auth.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
-import * as approval from "@/server/commands/guided-quote-approval.server";
-import * as briefing from "@/server/native-ops/briefing.server";
-import {
-  guidedApprovalReviewsForQuotes,
-  pendingApprovalReviewFields,
-} from "@/server/native-ops/guided-approval-signals.server";
+import * as neon from "@/server/db/neon.server";
+import * as lead from "../lead-draft-access.server";
 import { handleMcpRequest, resetMcpRateLimitForTests } from "../protocol.server";
 
 const owner = "local-sales";
@@ -93,49 +89,173 @@ it("returns a slow deals briefing with pending reviews within the registered all
   vi.stubEnv("CLIENTOPS_LEAD_DRAFT_CLIENT", createHash("sha256").update(clientId).digest("hex"));
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const timers = vi.spyOn(globalThis, "setTimeout");
-  const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-  const ids = Array.from({ length: 6 }, () => randomUUID());
-
-  // 18s for the other sources leaves room for one 1.2s round of verification.
-  // Even a second sequential round exceeds the real dispatch deadline.
-  vi.spyOn(approval, "guidedApprovalBatch").mockImplementation(async (_db, quoteIds) => {
-    await wait(1200);
-    const reviews = new Map<string, approval.GuidedApprovalReviewView>();
-    for (const id of quoteIds) {
-      reviews.set(id, {
-        state: "pending",
-        reviewId: id,
-        current: { approvalStatus: "none" },
-        summary: { quoteId: id },
-        receipt: null,
-      } as approval.GuidedApprovalReviewView);
+  vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVISIONS", "true");
+  vi.spyOn(lead, "leadConsent").mockResolvedValue("a".repeat(64));
+  const manager = "local-manager";
+  const source = randomUUID();
+  const quotes = Array.from({ length: 6 }, (_, index) => ({
+    id: randomUUID(),
+    number: "Q20260000" + index,
+    created_by: owner,
+    brief_id: randomUUID(),
+    lead_id: randomUUID(),
+    client_id: null,
+    guided: true,
+    status: index === 0 ? "revised" : "draft",
+    issued_quote_id: index === 0 ? source : null,
+    updated_at: "2026-12-10T10:00:00Z",
+    reviewId: randomUUID(),
+    digest: String(index).repeat(64),
+  }));
+  const revised = quotes[0];
+  const issuedVersion = randomUUID();
+  const scope = {
+    title: "Renewal",
+    objective: "Reach",
+    audience: "Teams",
+    kpi: "Leads",
+    timeline: "June",
+    exclusions: "",
+    dependencies: "",
+    budget: null,
+    currency: "HKD",
+    deliverables: [],
+  };
+  function rows(sql: string, params: readonly unknown[]) {
+    const requested = (ids: unknown) =>
+      quotes.filter((q) => Array.isArray(ids) && ids.includes(q.id));
+    if (sql.includes("b.id brief_id,b.version current_brief_version"))
+      return [
+        {
+          brief_id: revised.brief_id,
+          issued_quote_id: source,
+          current_brief_version: 1,
+          owner_id: owner,
+        },
+      ];
+    if (
+      sql.includes("q.parent_quote_id,q.business_unit,q.quote_template_id") &&
+      sql.includes("r.pricing,r.digest,v.scope,q.created_at")
+    ) {
+      const original = params[0] === source;
+      return [
+        {
+          ...revised,
+          scope,
+          brief_version: 1,
+          pricing: [],
+          total_value: 10,
+          currency: "HKD",
+          id: original ? source : revised.id,
+          parent_quote_id: original ? null : source,
+          issued_version_id: original ? issuedVersion : null,
+          status: original ? "sent" : "revised",
+          number: original ? "Q202500001" : revised.number,
+        },
+      ];
     }
-    return { reviews, ready: new Set<string>() };
-  });
-  vi.spyOn(briefing, "getBriefing").mockImplementation(async (ctx, _args, overrides) => {
-    if (!overrides?.commercial) throw Error("Expected the Sales OAuth deals reader");
-    await wait(18000);
-    const db = {
-      query: async () => {
-        throw Error("Unexpected extra read");
-      },
-    };
-    const views = await guidedApprovalReviewsForQuotes(db, ctx.actor.profileId, ids, true);
-    return {
-      read_only: true,
-      partial: false,
-      total: views.size,
-      items: [...views.values()].slice(0, 5).map(pendingApprovalReviewFields),
-    } as Awaited<ReturnType<typeof briefing.getBriefing>>;
-  });
-  const result = call("get_daily_sales_briefing");
-  await vi.advanceTimersByTimeAsync(20_000);
-  expect(await result).toMatchObject({
-    read_only: true,
-    partial: false,
-    total: 6,
-    items: ids.slice(0, 5).map((id) => ({ approval_review_url: expect.stringContaining(id) })),
-  });
+    if (sql.includes("select timezone,now()"))
+      return [{ timezone: "Asia/Singapore", at: "2026-12-17T10:00:00Z" }];
+    if (sql.includes("as brief_id,q.number")) return quotes;
+    if (sql.includes("select l.id,l.account_id")) return quotes.map((q) => ({ id: q.lead_id }));
+    if (sql.includes("to_regclass")) return [{ present: true }];
+    if (sql.includes(" as rule,") || sql.includes("'no_manager'")) return [];
+    if (sql.includes("current_date and r.digest"))
+      return quotes.map((q) => ({ id: q.id, ready: true }));
+    if (sql.includes("select distinct on (sales_brief_id)"))
+      return [{ brief_id: revised.brief_id, quote_id: revised.id, status: revised.status }];
+    if (sql.includes("from guided_quote_approval_reviews r"))
+      return requested(params[1]).map((q) => ({
+        id: q.reviewId,
+        owner_id: owner,
+        quote_id: q.id,
+        reviewer_id: manager,
+        brief_version: 1,
+        snapshot_digest: q.digest,
+        state: "pending",
+        expires_at: "2099-10-01T00:00:00Z",
+        expired: false,
+      }));
+    if (sql.includes("select * from profiles")) return [auth.session.profile];
+    if (sql.includes("stored_digest"))
+      return requested(params[0]).map((q) => ({
+        ...q,
+        brief_owner: owner,
+        sales_brief_id: q.brief_id,
+        review_brief_id: q.brief_id,
+        quote_status: q.status,
+        quote_number: q.number,
+        business_unit: "fimmick",
+        currency: "HKD",
+        total_value: 10,
+        valid_today: true,
+        valid_until: "2099-10-01",
+        review_brief_version: 1,
+        current_brief_version: 1,
+        stored_digest: q.digest,
+        current_digest: q.digest,
+        replaces_id: q.issued_quote_id,
+        company: "Studio",
+        scope_customer: "Studio",
+        scope,
+        template_id: "template",
+        template_active: true,
+        template_business_unit: "fimmick",
+        pricing: [
+          {
+            service: "Design",
+            description: "Layout",
+            quantity: 1,
+            standard: null,
+            gross: 10,
+            discount: 0,
+            net: 10,
+            total: 10,
+            exception: false,
+            reason: "",
+          },
+        ],
+      }));
+    if (sql.includes("select id,company_name from leads"))
+      return quotes.map((q) => ({ id: q.lead_id, company_name: "Studio" }));
+    if (sql.includes("select a.quote_id,m.id,m.name") || sql.includes("select candidate.quote_id"))
+      return requested(params[1]).map((q) => ({ quote_id: q.id, id: manager, name: "Manager" }));
+    return [];
+  }
+
+  // Charge every SQL round trip, including the approval and revision sources.
+  const roundTrip = 450;
+  let calls = 0;
+  const checked: string[] = [];
+  const adapter: neon.Queryable = {
+    async query<T>(sql: string, params: readonly unknown[] = []) {
+      calls++;
+      if (sql.includes("stored_digest") && Array.isArray(params[0])) checked.push(...params[0]);
+      await new Promise<void>((resolve) => setTimeout(resolve, roundTrip));
+      return { rows: rows(sql, params) as T[] };
+    },
+  };
+  vi.spyOn(neon, "transaction").mockImplementation((work) => work(adapter));
+  const [briefing] = await Promise.all([
+    call("get_daily_sales_briefing"),
+    vi.advanceTimersByTimeAsync(20_000),
+  ]);
+  expect(checked.sort()).toEqual(quotes.map((q) => q.id).sort());
+  expect(briefing).toMatchObject({ read_only: true, partial: false, total: 6, next_page: 2 });
+  expect(briefing.items).toHaveLength(5);
+  expect(
+    briefing.items.some((item: { approval_review_url: string }) =>
+      item.approval_review_url?.endsWith(revised.reviewId),
+    ),
+  ).toBe(true);
+  for (const item of briefing.items) {
+    const quote = quotes.find((q) => q.id === item.approval_summary.quoteId);
+    expect(item.approval_review_url).toContain(quote!.reviewId);
+    expect(item.approval_request_receipt).toBeUndefined();
+  }
+  expect(calls * roundTrip).toBeLessThan(20_000);
+  // Even one additional round trip per extra candidate would exhaust this budget.
+  expect((calls + quotes.length - 1) * roundTrip).toBeGreaterThan(20_000);
   expect(timers.mock.calls.map(([, ms]) => ms)).toContain(20_000);
   timers.mockClear();
   await call("whoami");

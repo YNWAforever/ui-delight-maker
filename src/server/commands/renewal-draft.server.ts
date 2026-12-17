@@ -32,15 +32,14 @@ import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied, saveBrief } from "./sales-brief.server";
 import { eligibleReviewer, quoteReviewerPilotEnabled, salesDigest } from "./sales-guard.server";
 import { saveSalesQuote, salesCatalog } from "./sales-quote.server";
-import { renewalProgress } from "./renewal-progress.server";
+import { renewalProgress, renewalProgressRows } from "./renewal-progress.server";
 import { renewalFollowthroughEnabled } from "./guided-quote-subject.server";
+import { guidedApprovalReviewsAvailable } from "@/server/native-ops/guided-approval-signals.server";
 import {
-  approvalEvidenceById,
-  guidedApprovalEnabledFor,
-  guidedApprovalReviewsAvailable,
-  guidedApprovalReviewsForQuotes,
-} from "@/server/native-ops/guided-approval-signals.server";
-import { approvalViewAllowed } from "./guided-quote-approval.server";
+  approvalViewAllowed,
+  renewalApprovalBatch,
+  type RenewalApproval,
+} from "./guided-quote-approval.server";
 
 import { renewalDraftEnabled, renewalExceptionsEnabled } from "./renewal-pricing.server";
 export { renewalDraftEnabled, renewalExceptionsEnabled };
@@ -835,7 +834,13 @@ const savedSelect = (
    and c.result->>'quoteId'=d.quote_id::text and c.result->>'dealId'=d.deal_id::text
  where d.owner_id=$1 and r.state='saved' and r.client_digest=$2 and r.consent_digest=$3`;
 
-async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow, current = false) {
+async function savedSummary(
+  db: Queryable,
+  a: Access,
+  row: SavedRenewalRow,
+  current = false,
+  listed?: RenewalApproval,
+) {
   if (
     !permitted(a.auth, "account", row.account_id, row.owner_id) ||
     !permitted(a.auth, "client", row.client_id, row.owner_id) ||
@@ -847,18 +852,23 @@ async function savedSummary(db: Queryable, a: Access, row: SavedRenewalRow, curr
     const baseline = await baselineDetail(db, a.auth, row.baseline_quote_id, row.client_id);
     if (!baseline || (row.source_job_id && row.source_job_id !== baseline.job_id)) return null;
   }
-  if ((await salesDigest(db, row.quote_id)) !== row.review_digest) return null;
-  const reviewer = await eligibleReviewer(db, row.owner_id, row.quote_id);
-  const approval = await queryOne<{
-    id: string;
-    status: string;
-    assigned_to: string | null;
-  }>(
-    `select id,status,assigned_to from human_approvals where approval_type='quote_send'
+  const digest = listed ? listed.digest : await salesDigest(db, row.quote_id);
+  if (!digest || digest !== row.review_digest) return null;
+  const reviewer = listed
+    ? listed.reviewer
+    : await eligibleReviewer(db, row.owner_id, row.quote_id);
+  const approval = listed
+    ? listed.approval
+    : await queryOne<{
+        id: string;
+        status: string;
+        assigned_to: string | null;
+      }>(
+        `select id,status,assigned_to from human_approvals where approval_type='quote_send'
        and context_data->>'quote_id'=$1 order by created_at desc,id desc limit 1`,
-    [row.quote_id],
-    db,
-  );
+        [row.quote_id],
+        db,
+      );
   const approvalVisible = !!approval && approvalViewAllowed(a.auth, approval);
   // Receipts replay the confirmed browser input. The owner list follows the current issue.
   const proposal = current
@@ -1329,50 +1339,40 @@ export async function listRenewalDrafts(owner: string, company?: string) {
     );
     const followthrough = renewalFollowthroughEnabled();
     const approvalTable = await guidedApprovalReviewsAvailable(db);
-    const reviews =
-      followthrough && approvalTable && guidedApprovalEnabledFor(owner)
-        ? await guidedApprovalReviewsForQuotes(
-            db,
-            owner,
-            rows
-              .filter((row) => row.quote_status === "draft" || row.quote_status === "revised")
-              .map((row) => row.quote_id),
-            true,
-          )
-        : null;
-    const summaries: SavedRenewal[] = [];
-    for (const row of rows) {
-      const summary = await savedSummary(db, a, row, true);
-      if (summary) summaries.push(summary);
-    }
-    const evidence =
-      followthrough && approvalTable
-        ? await approvalEvidenceById(
-            db,
-            owner,
-            summaries.flatMap(({ quotation }) =>
-              "approval_id" in quotation && quotation.approval_id ? [quotation.approval_id] : [],
-            ),
-          )
-        : null;
+    const ids = rows.map((row) => row.quote_id);
+    const approvals = await renewalApprovalBatch(db, a.auth, ids, followthrough && approvalTable);
+    const progressRows = followthrough ? await renewalProgressRows(db, a.auth, ids) : null;
     const items = [];
-    for (const summary of summaries) {
-      const { quote_id } = summary.quotation;
-      const approval_id = "approval_id" in summary.quotation ? summary.quotation.approval_id : null;
+    for (const row of rows) {
+      const listed = approvals.get(row.quote_id);
+      if (!listed) continue;
+      const summary = await savedSummary(db, a, row, true, listed);
+      if (!summary) continue;
+      if (!progressRows) {
+        items.push(summary);
+        continue;
+      }
+      const quote = progressRows.get(row.quote_id);
+      if (!quote) return denied();
+      const { review, approval } = listed;
+      const receipt = review?.receipt;
+      const evidence =
+        receipt &&
+        receipt.approvalId === approval?.id &&
+        receipt.quoteId === quote.id &&
+        receipt.ownerId === owner
+          ? {
+              approval_id: receipt.approvalId,
+              approval_request_receipt: receipt.receiptId,
+              reviewer_name: receipt.reviewerName,
+            }
+          : null;
       items.push({
         ...summary,
-        ...(followthrough
-          ? {
-              progress: await renewalProgress(
-                db,
-                a.auth,
-                quote_id,
-                reviews?.get(quote_id) ?? null,
-                approvalTable,
-                approval_id ? (evidence?.get(approval_id) ?? null) : null,
-              ),
-            }
-          : {}),
+        progress: await renewalProgress(db, a.auth, quote.id, review, approvalTable, evidence, {
+          quote,
+          approval,
+        }),
       });
     }
     return { items };

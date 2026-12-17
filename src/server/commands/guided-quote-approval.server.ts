@@ -475,20 +475,20 @@ async function lockOwnershipRows(db: Queryable, quote: QuoteRow): Promise<void> 
     await db.query("select id from deals where id=$1 for share", [renewal.deal_id]);
 }
 
-async function guidedApprovalReviewers(db: Queryable, owner: string, ids: readonly string[]) {
+async function approvalReviewers(db: Queryable, owner: string, ids: readonly string[]) {
   const configured = process.env.CLIENTOPS_GUIDED_QUOTE_REVIEWER;
   const pilots = await activePilotReviewers(db, owner, ids);
-  if (!pilots.size) return pilots;
-  // The reporting manager takes precedence over the pilot fallback in eligibleReviewer.
-  const managers = await reportingManagers(db, owner, [...pilots.keys()]);
+  const managers = await reportingManagers(db, owner, ids);
+  const guided = new Map<string, Evidence["reviewer"]>();
+  const eligible = new Map([...pilots, ...managers]);
   for (const [id, pilot] of pilots) {
-    if (pilot.id !== configured || (managers.get(id) ?? pilot).id !== pilot.id) pilots.delete(id);
+    if (pilot.id === configured && eligible.get(id)?.id === pilot.id) guided.set(id, pilot);
   }
-  return pilots;
+  return { guided, eligible };
 }
 
 async function guidedApprovalReviewer(db: Queryable, owner: string, quoteId: string) {
-  return (await guidedApprovalReviewers(db, owner, [quoteId])).get(quoteId) ?? null;
+  return (await approvalReviewers(db, owner, [quoteId])).guided.get(quoteId) ?? null;
 }
 
 async function currentQuoteSubject(
@@ -1696,6 +1696,21 @@ export async function guidedApprovalBatch(
   quoteIds: readonly string[],
   includeReadiness = false,
 ) {
+  return loadApprovalBatch(db, quoteIds, includeReadiness);
+}
+
+type ApprovalInputs = {
+  approvals: Map<string, ListedApproval>;
+  snapshots: ApprovalSnapshot[];
+  reviewers: Awaited<ReturnType<typeof approvalReviewers>>;
+};
+
+async function loadApprovalBatch(
+  db: Queryable,
+  quoteIds: readonly string[],
+  includeReadiness: boolean,
+  inputs?: ApprovalInputs,
+) {
   const reviews = new Map<string, GuidedApprovalReviewView>();
   const ready = new Set<string>();
   const result = { reviews, ready };
@@ -1706,27 +1721,33 @@ export async function guidedApprovalBatch(
     `select distinct on (r.quote_id) ${REVIEW_COLUMNS}
        from guided_quote_approval_reviews r
       where r.owner_id=$1 and r.quote_id=any($2::uuid[])
-        and (r.state='confirmed' or (r.state='pending' and r.expires_at>clock_timestamp()))
+        and ((r.state='confirmed' and ($3::uuid[] is null or r.approval_id=any($3))) or (r.state='pending' and r.expires_at>clock_timestamp()))
       order by r.quote_id,(r.state='confirmed') desc,r.created_at desc,r.id desc`,
-    [owner, quoteIds],
+    [
+      owner,
+      quoteIds,
+      inputs
+        ? inputs.snapshots.flatMap((q) => (q.existing_approval ? [q.existing_approval] : []))
+        : null,
+    ],
   );
   if (!rows.length && !includeReadiness) return result;
   const access = await readOnlyAccess(owner, db);
   if (!access) return result;
   const { auth } = access;
   const byQuote = new Map(rows.map((review) => [review.quote_id, review]));
-  const snapshots = await approvalSnapshots(
-    db,
-    owner,
-    includeReadiness ? quoteIds : [...byQuote.keys()],
-  );
+  const snapshots =
+    inputs?.snapshots ??
+    (await approvalSnapshots(db, owner, includeReadiness ? quoteIds : [...byQuote.keys()]));
   const visible = await visibleSnapshots(db, access.auth, snapshots);
   if (!visible.length) return result;
-  const reviewers = await guidedApprovalReviewers(
-    db,
-    owner,
-    visible.map((q) => q.id),
-  );
+  const reviewers =
+    inputs?.reviewers ??
+    (await approvalReviewers(
+      db,
+      owner,
+      visible.map((q) => q.id),
+    ));
   const confirmedIds = rows
     .filter((review) => review.state === "confirmed")
     .map((review) => review.id);
@@ -1740,7 +1761,7 @@ export async function guidedApprovalBatch(
   const issues = await batchIssueStates(db, auth, visible);
   for (const quote of visible) {
     const review = byQuote.get(quote.id);
-    const reviewer = reviewers.get(quote.id) ?? null;
+    const reviewer = reviewers.guided.get(quote.id) ?? null;
     if (review?.state === "confirmed") {
       const link = links.get(review.id);
       if (
@@ -1750,6 +1771,13 @@ export async function guidedApprovalBatch(
         continue;
       const confirmation = verifyReceiptLink(review, link);
       if (!confirmation) continue;
+      inputs?.approvals.set(link.approval_id, {
+        id: link.approval_id,
+        status: link.approval_status,
+        assigned_to: link.approval_assigned_to,
+        reviewer_notes: link.reviewer_notes,
+        decision_id: link.decision_id,
+      });
       const view = await reviewView(db, review, auth, undefined, {
         confirmation,
         issuance: issues.get(quote.id),
@@ -1779,6 +1807,67 @@ export async function guidedApprovalBatch(
       { approval: null, reviewer, confirmation: null },
     );
     if (view?.state === "pending") reviews.set(quote.id, view);
+  }
+  return result;
+}
+
+type ListedApproval = Pick<ApprovalRow, "id" | "status" | "assigned_to" | "reviewer_notes"> & {
+  decision_id: string | null;
+};
+export type RenewalApproval = {
+  digest: string | null;
+  reviewer: Evidence["reviewer"] | null;
+  approval: ListedApproval | null;
+  review: GuidedApprovalReviewView | null;
+};
+
+/** Reuse the exact snapshots and reviewer choices for the renewal summary,
+ * progress and guided fields. Unguided approvals still need their own decision. */
+export async function renewalApprovalBatch(
+  db: Queryable,
+  auth: RequestAuthorization,
+  quoteIds: readonly string[],
+  withReviews: boolean,
+) {
+  const result = new Map<string, RenewalApproval>();
+  const owner = auth.actor.profileId;
+  if (!quoteIds.length || leadConfig()?.owner !== owner) return result;
+  const snapshots = await approvalSnapshots(db, owner, quoteIds);
+  const reviewers = await approvalReviewers(
+    db,
+    owner,
+    snapshots.map((q) => q.id),
+  );
+  const approvals = new Map<string, ListedApproval>();
+  const batch = withReviews
+    ? await loadApprovalBatch(db, quoteIds, false, { snapshots, reviewers, approvals })
+    : null;
+  // Legacy and unavailable confirmations still need a visibility-checked
+  // approval status. Avoid rereading the ones verified through receiptLinks.
+  const missing = snapshots.flatMap((q) =>
+    q.existing_approval && !approvals.has(q.existing_approval) ? [q.existing_approval] : [],
+  );
+  if (missing.length) {
+    const { rows } = await db.query<ListedApproval>(
+      `select a.id,a.status,a.assigned_to,a.reviewer_notes,
+         (select id from command_receipts where scope=$2 and actor_id=a.assigned_to and idempotency_key=a.id::text
+           and result is not null and result->>'approvalId'=a.id::text
+           and result->>'quoteId'=a.context_data->>'quote_id' and result->>'decision'=a.status
+           order by created_at desc,id desc limit 1) decision_id
+       from human_approvals a where a.id=any($1::uuid[]) and a.approval_type='quote_send'`,
+      [missing, GUIDED_DECISION_SCOPE],
+    );
+    for (const row of rows) approvals.set(row.id, row);
+  }
+  for (const quote of snapshots) {
+    const review = batch?.reviews.get(quote.id) ?? null;
+    const approval = quote.existing_approval ? approvals.get(quote.existing_approval) : null;
+    result.set(quote.id, {
+      digest: quote.current_digest,
+      reviewer: reviewers.eligible.get(quote.id) ?? null,
+      approval: approval ?? null,
+      review,
+    });
   }
   return result;
 }

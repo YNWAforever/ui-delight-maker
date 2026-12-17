@@ -106,6 +106,7 @@ function useNativeOAuth() {
   vi.stubEnv("CLIENTOPS_OPS_SIMULATE", "true");
 }
 const holder = vi.hoisted(() => ({
+  verified: [] as string[],
   calls: undefined as number | undefined,
   pool: null as Pool | null,
   connectionPids: new Set<number>(),
@@ -132,6 +133,12 @@ vi.mock("@/server/db/neon.server", () => ({
           : {
               query(sql, params) {
                 holder.calls!++;
+                if (
+                  sql.includes("current_digest") &&
+                  sql.includes("stored_digest") &&
+                  Array.isArray(params?.[0])
+                )
+                  holder.verified.push(...params[0]);
                 return connection.query(sql, params);
               },
             },
@@ -9533,9 +9540,19 @@ describe.runIf(hasDatabase)("guided sales", () => {
         });
       }
 
-      async function listedRenewalFixture() {
+      async function measure<T>(read: () => Promise<T>) {
+        holder.calls = 0;
+        holder.verified = [];
+        try {
+          const result = await read();
+          return { result, calls: holder.calls, verified: holder.verified };
+        } finally {
+          holder.calls = undefined;
+        }
+      }
+      async function listedRenewalFixture(prefix = "Listed Renewal") {
         const f = await renewalApprovalFixture(),
-          listingCompany = "Listed Renewal <" + randomUUID().slice(0, 8) + "> & Co",
+          listingCompany = prefix + " <" + randomUUID().slice(0, 8) + "> & Co",
           draft = (
             await db().query(
               "select id,receipt_id,deal_id,quote_id,review_id from sales_renewal_drafts where quote_id=$1",
@@ -9606,6 +9623,90 @@ describe.runIf(hasDatabase)("guided sales", () => {
         };
       }
 
+      it("bounds renewal approval verification for one and five listings", async () => {
+        const prefix = "Batch " + randomUUID().slice(0, 8);
+        const cases = [];
+        for (let i = 0; i < 5; i++) {
+          const f = await listedRenewalFixture(prefix);
+          const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+          cases.push({ f, prepared });
+        }
+        const list = (company: string) =>
+          measure(() => rpc(sales, "list_my_renewal_drafts", { company }));
+        const one = await list(cases[0].f.listingCompany);
+        const five = await list(prefix);
+        expect(one.result.items).toHaveLength(1);
+        expect(five.result.items).toHaveLength(5);
+        for (const { prepared } of cases) {
+          const item = five.result.items.find(
+            (item: { quotation: { quote_id: string } }) =>
+              item.quotation.quote_id === prepared.summary.quoteId,
+          );
+          expect(item?.progress.approval_review_url).toBe(
+            origin + submissionPath + prepared.reviewId,
+          );
+          expect(item?.progress.approval_request_receipt).toBeUndefined();
+        }
+        const receipts = [];
+        for (const { prepared } of cases) {
+          receipts.push(
+            reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).receipt!,
+          );
+        }
+        const approvalId = receipts[0].approvalId;
+        const row = (
+          await db().query("select row_version from human_approvals where id=$1", [approvalId])
+        ).rows[0];
+        const decision = await decideGuidedQuote({
+          actor: managerId,
+          approvalId,
+          decision: "approve",
+          expectedVersion: row.row_version,
+          expectedDigest: cases[0].prepared.digest,
+          notes: "Local renewal test",
+        });
+        const confirmedOne = await list(cases[0].f.listingCompany);
+        const confirmedFive = await list(prefix);
+        expect(confirmedOne.result.items[0].progress.decision_receipt).toBe(decision.receiptId);
+        expect(confirmedFive.result.items).toHaveLength(5);
+        for (const receipt of receipts) {
+          const item = confirmedFive.result.items.find(
+            (item: { quotation: { quote_id: string } }) =>
+              item.quotation.quote_id === receipt.quoteId,
+          );
+          expect(item?.progress.approval_request_receipt).toBe(receipt.receiptId);
+          expect(item?.progress.decision_receipt).toBe(
+            receipt.approvalId === approvalId ? decision.receiptId : undefined,
+          );
+        }
+        expect(five.calls).toBeLessThanOrEqual(21);
+        expect(confirmedFive.calls).toBeLessThanOrEqual(22);
+        expect(five.verified.sort()).toEqual(cases.map(({ f }) => f.q.id).sort());
+        expect(confirmedFive.verified.sort()).toEqual(cases.map(({ f }) => f.q.id).sort());
+        expect.soft(five.calls).toBeLessThanOrEqual(one.calls);
+        expect(confirmedFive.calls).toBeLessThanOrEqual(confirmedOne.calls);
+
+        await db().query(
+          `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+           values($1,'approvals.view','deny','human_approval',$2,'Renewal budget visibility test',$3)`,
+          [salesId, approvalId, actorId],
+        );
+        try {
+          const restricted = await list(prefix);
+          const serialized = JSON.stringify(restricted.result);
+          expect(restricted.result.items).toHaveLength(5);
+          expect(serialized).not.toContain(receipts[0].receiptId);
+          expect(serialized).not.toContain(approvalId);
+          expect(serialized).not.toContain(decision.receiptId);
+          expect(serialized).toContain(receipts[1].receiptId);
+        } finally {
+          await db().query(
+            "delete from permission_overrides where profile_id=$1 and resource_id=$2 and reason='Renewal budget visibility test'",
+            [salesId, approvalId],
+          );
+        }
+      }, 60000);
+
       it("bounds pending approval verification as the number of quotations grows", async () => {
         const owner = "bounded-" + randomUUID(),
           auth = context(owner, "sales");
@@ -9615,20 +9716,14 @@ describe.runIf(hasDatabase)("guided sales", () => {
         );
         vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", owner);
 
-        async function measure<T>(read: () => Promise<T>) {
-          holder.calls = 0;
-          try {
-            const result = await read();
-            return { result, calls: holder.calls };
-          } finally {
-            holder.calls = undefined;
-          }
-        }
         const page = (page = 1) => rpc(auth, "get_daily_sales_briefing", { view: "deals", page });
         async function first(revisions: boolean) {
           vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVISIONS", String(revisions));
           const measured = await measure(() => page());
           expect(measured.result.partial).toBe(false);
+          expect(measured.verified.filter((id) => id === pending[0].summary.quoteId)).toHaveLength(
+            1,
+          );
           return measured;
         }
         const counts = new Map<boolean, number>();
@@ -9687,7 +9782,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         for (const flag of [false, true]) {
           const six = await first(flag);
           expect(six.calls).toBeLessThanOrEqual(counts.get(flag)!);
-          expect(six.calls).toBeLessThanOrEqual(flag ? 53 : 24);
+          expect(six.calls).toBeLessThanOrEqual(flag ? 43 : 24);
           expect(six.result.items).toHaveLength(5);
           expect(six.result.next_page).toBe(2);
           const items = [...six.result.items, ...(await page(2)).items];

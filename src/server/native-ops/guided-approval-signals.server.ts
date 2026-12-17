@@ -88,6 +88,27 @@ export async function approvalEvidenceById(
   return evidence;
 }
 
+// The commercial and revision sources run serially inside one repeatable-read
+// briefing. Remember both matches and misses, only for this request and snapshot.
+export function briefingApprovalLoader() {
+  let snapshot: Queryable | undefined;
+  const checked = new Set<string>();
+  const reviews = new Map<string, GuidedApprovalReviewView>();
+  const ready = new Set<string>();
+  return async (db: Queryable, ids: readonly string[], includeReadiness: boolean) => {
+    if (snapshot && snapshot !== db) throw new Error("Approval snapshot changed");
+    snapshot = db;
+    const missing = ids.filter((id) => !checked.has(id));
+    if (missing.length) {
+      const batch = await guidedApprovalBatch(db, missing, includeReadiness);
+      for (const id of missing) checked.add(id);
+      for (const [id, review] of batch.reviews) reviews.set(id, review);
+      for (const id of batch.ready) ready.add(id);
+    }
+    return { reviews, ready };
+  };
+}
+
 export async function guidedApprovalReviewsForQuotes(
   db: Queryable,
   owner: string,
@@ -157,6 +178,7 @@ export async function attachGuidedRevisionEvidence(
   db: Queryable,
   owner: string,
   rows: Signal[],
+  load: ReturnType<typeof briefingApprovalLoader> = briefingApprovalLoader(),
 ): Promise<Signal[]> {
   const config = leadConfig();
   if (config?.owner !== owner) return rows;
@@ -183,7 +205,7 @@ export async function attachGuidedRevisionEvidence(
       (approvalEnabled && (row.status === "draft" || row.status === "revised")),
   );
   const batch = tablePresent
-    ? await guidedApprovalBatch(
+    ? await load(
         db,
         candidates.map((row) => row.quote_id),
         approvalEnabled,
