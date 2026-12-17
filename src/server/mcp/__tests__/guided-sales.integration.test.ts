@@ -11956,6 +11956,126 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(await readTool()).toBeUndefined();
       });
 
+      it("sales action centre guidance follows the original reader and flag", async () => {
+        const name = "get_daily_sales_briefing";
+        const readTool = async (kind: "oauth" | "personal" = "oauth", client = "grok-uat") =>
+          (await rpc(sales, undefined, {}, kind, client)).find(
+            (tool: { name: string }) => tool.name === name,
+          );
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
+        const off = await readTool();
+        const otherOff = await readTool("oauth", "other-client");
+        const legacyDefault = "No arguments for the five highest priorities.";
+        expect(off.description).toContain(legacyDefault);
+        expect(off.inputSchema.properties.view).toMatchObject({ const: "deals" });
+        expect(off.description).not.toContain("view=actions");
+
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const enabled = await readTool();
+        expect(enabled.annotations.readOnlyHint).toBe(true);
+        expect(enabled.inputSchema.properties.view).toMatchObject({ enum: ["deals", "actions"] });
+        expect
+          .soft(enabled.description)
+          .toMatch(/view=actions[^.]*default[^.]*what next[^.]*top priorities/i);
+        expect.soft(enabled.description).not.toContain(legacyDefault);
+        expect
+          .soft(enabled.description)
+          .toMatch(
+            /My next actions[^.]*my_actions[^.]*before Waiting on others[^.]*waiting_on_others/i,
+          );
+        expect
+          .soft(enabled.description)
+          .toMatch(/number[^.]*within each section[^.]*exact returned order/i);
+        expect
+          .soft(enabled.description)
+          .toMatch(
+            /title[^.]*reason[^.]*next[^.]*why_now[^.]*owner[^.]*due[^.]*amount[^.]*when returned/i,
+          );
+        expect
+          .soft(enabled.description)
+          .toMatch(
+            /one primary button[^.]*my_actions[^.]*audience you[^.]*exact[^.]*label[^.]*URL/i,
+          );
+        expect
+          .soft(enabled.description)
+          .toMatch(
+            /manager[^.]*Accounting[^.]*labelled handoffs[^.]*assigned manager or Accounting/i,
+          );
+        expect
+          .soft(enabled.description)
+          .toMatch(/partial[^.]*unavailable_sources[^.]*incomplete[^.]*even when empty/i);
+        expect
+          .soft(enabled.description)
+          .toMatch(/after (?:a|any) browser confirmation[^.]*fresh[^.]*action read/i);
+        expect.soft(enabled.description).toMatch(/click[^.]*timeout[^.]*unverified/i);
+        expect.soft(enabled.description).toMatch(/fresh notice[^.]*unavailable/i);
+
+        const otherOn = await readTool("oauth", "other-client");
+        expect(otherOn).toEqual(otherOff);
+        expect(otherOn.description).toContain(legacyDefault);
+        expect(otherOn.inputSchema.properties.view).toMatchObject({ const: "deals" });
+        expect(await readTool("personal")).toBeUndefined();
+        expect(await rpc(sales, name, { view: "actions" }, "oauth", "other-client")).toEqual({
+          error: true,
+        });
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
+        expect(await readTool()).toEqual(off);
+        expect(await rpc(sales, name, { view: "actions" })).toEqual({ error: true });
+      });
+
+      it("sales action centre keeps detailed views separate", async () => {
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const name = "get_daily_sales_briefing";
+        const fixture = await approvalFixture({ company: "Disposable Task 5 approval guidance" });
+        const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, fixture.q.id));
+        const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+        const receipt = confirmed.receipt!;
+        const reference = refFor(salesId, "quote:" + familyOf(fixture) + ":routing");
+        const tools: { name: string; description: string }[] = await rpc(sales);
+        const description = tools.find((tool) => tool.name === name)!.description;
+        const actionGuidance = description.slice(description.indexOf("Use view=actions"));
+        expect
+          .soft(actionGuidance)
+          .toMatch(
+            /view=deals[^.]*preparation[^.]*PDFs?[^.]*issuance[^.]*send[^.]*outcome[^.]*revision/i,
+          );
+        expect.soft(actionGuidance).toMatch(/list_my_renewal_drafts[^.]*renewal[^.]*progress/i);
+        expect
+          .soft(actionGuidance)
+          .toMatch(
+            /get_quotation_approval_status[^.]*exact owned quotation number[^.]*submission[^.]*manager decision/i,
+          );
+        expect.soft(actionGuidance).toMatch(/verify[^.]*persisted[^.]*receipts/i);
+
+        const queue = await rpc(sales, name, { view: "actions", reference });
+        expect(queue.items).toMatchObject([
+          {
+            reference,
+            title: fixture.q.number,
+            group: "waiting_on_others",
+            owner: "Manager",
+            link: { audience: "manager", url: origin + managerPath + receipt.approvalId },
+          },
+        ]);
+        expect(queue.items[0]).not.toHaveProperty("approval_request_receipt");
+        expect(queue.items[0]).not.toHaveProperty("manager_url");
+        const deals = await rpc(sales, name, { view: "deals", reference });
+        expect(deals.items).toMatchObject([
+          {
+            approval_request_receipt: receipt.receiptId,
+            manager_url: queue.items[0].link.url,
+          },
+        ]);
+        expect(deals.items[0]).not.toHaveProperty("why_now");
+        expect(
+          await rpc(sales, "get_quotation_approval_status", { quote_number: fixture.q.number }),
+        ).toMatchObject({
+          stage: "pending_manager",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+        });
+      });
+
       it("guided approval tool guidance advertises exact verification", async () => {
         const tools: {
           name: string;
