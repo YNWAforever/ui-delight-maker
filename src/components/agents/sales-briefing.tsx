@@ -26,7 +26,12 @@ const groups = [
   ["waiting_on_others", "Waiting on others"],
 ] as const;
 
-type Props = { actorId: string; canClient360: boolean; canCallback?: boolean };
+type Props = {
+  actorId: string;
+  canClient360: boolean;
+  canCallback?: boolean;
+  canSalesActions?: boolean;
+};
 function BriefingBody({ actorId, canClient360, canCallback }: Props) {
   const [page, showPage] = useState(1);
   const [item, select] = useState<string | null>(null);
@@ -211,30 +216,37 @@ function BriefingBody({ actorId, canClient360, canCallback }: Props) {
     </>
   );
 }
-export function DailyBriefing({ actorId, canClient360, canCallback }: Props) {
+export function DailyBriefing({ actorId, canClient360, canCallback, canSalesActions }: Props) {
   return (
-    <Dialog>
-      <DialogTrigger asChild>
-        <Button variant="outline" size="sm">
-          <CalendarDays aria-hidden className="size-4" />
-          Daily briefing
+    <>
+      <Dialog>
+        <DialogTrigger asChild>
+          <Button variant="outline" size="sm">
+            <CalendarDays aria-hidden className="size-4" />
+            Daily briefing
+          </Button>
+        </DialogTrigger>
+        <DialogContent className="max-h-[90dvh] w-[calc(100%-1.5rem)] max-w-2xl gap-3 overflow-y-auto rounded-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <CalendarDays className="size-5 text-primary" aria-hidden />
+              Daily sales briefing
+            </DialogTitle>
+            <DialogDescription>Your priorities and who can move them forward.</DialogDescription>
+          </DialogHeader>
+          <BriefingBody
+            key={actorId}
+            actorId={actorId}
+            canClient360={canClient360}
+            canCallback={canCallback}
+          />
+        </DialogContent>
+      </Dialog>
+      {canSalesActions && (
+        <Button asChild variant="outline" size="sm">
+          <a href="/sales-actions">Sales action centre</a>
         </Button>
-      </DialogTrigger>
-      <DialogContent className="max-h-[90dvh] w-[calc(100%-1.5rem)] max-w-2xl gap-3 overflow-y-auto rounded-xl">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <CalendarDays className="size-5 text-primary" aria-hidden />
-            Daily sales briefing
-          </DialogTitle>
-          <DialogDescription>Your priorities and who can move them forward.</DialogDescription>
-        </DialogHeader>
-        <BriefingBody
-          key={actorId}
-          actorId={actorId}
-          canClient360={canClient360}
-          canCallback={canCallback}
-        />
-      </DialogContent>
-    </Dialog>
+      )}
+    </>
   );
 }

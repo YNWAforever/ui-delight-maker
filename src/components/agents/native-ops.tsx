@@ -540,6 +540,7 @@ export function NativeOps({
               <DailyBriefing
                 actorId={actorId}
                 canClient360={view.canClient360}
+                canSalesActions={view.canSalesActions}
                 canCallback={view.canCallback}
               />
               {view.canClient360 && <Client360 actorId={actorId} canCallback={view.canCallback} />}
@@ -681,6 +682,7 @@ export function NativeOps({
                           <DailyBriefing
                             actorId={actorId}
                             canClient360={view.canClient360}
+                            canSalesActions={view.canSalesActions}
                             canCallback={view.canCallback}
                           />
                         )}
