@@ -32,7 +32,7 @@ import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.serve
 import { acceptQuoteCommand } from "@/server/commands/quote-lifecycle.server";
 import { saveBrief } from "@/server/commands/sales-brief.server";
 import { saveSalesQuote } from "@/server/commands/sales-quote.server";
-import type { Queryable } from "@/server/db/neon.server";
+import { transaction, type Queryable } from "@/server/db/neon.server";
 import * as leadAccess from "../lead-draft-access.server";
 import { createMcpServer } from "../protocol.server";
 
@@ -141,37 +141,41 @@ async function json(client: Client, name: string, args: Record<string, unknown>)
 
 const lookup = (client: Client, quote_number: string) => json(client, tool, { quote_number });
 
-async function quote(label: string, owner = sales, validUntil = "2099-10-01") {
-  const lead = (
-    await db().query<{ id: string }>(
-      "insert into leads(company_name,assigned_to,source,status) values($1,$2,'email','new') returning id",
-      ["Disposable Task 2 " + label, owner.actor.profileId],
-    )
-  ).rows[0];
+const scope = {
+  title: "Task 2 quote",
+  objective: "Increase enquiries",
+  audience: "Retail teams",
+  kpi: "300 enquiries",
+  timeline: "Two weeks",
+  exclusions: "Paid media",
+  dependencies: "Client assets",
+  currency: "HKD",
+  budget: 2000,
+  deliverables: [
+    {
+      service: "Creative",
+      description: "Launch video",
+      quantity: 2,
+      rights: "30 days",
+      kind: "priced" as const,
+    },
+  ],
+};
+
+async function quote(label: string, owner = sales, clientId?: string) {
+  const lead = clientId
+    ? null
+    : (
+        await db().query<{ id: string }>(
+          "insert into leads(company_name,assigned_to,source,status) values($1,$2,'email','new') returning id",
+          ["Disposable Task 2 " + label, owner.actor.profileId],
+        )
+      ).rows[0];
   const brief = await saveBrief(owner, {
-    leadId: lead.id,
+    ...(lead ? { leadId: lead.id } : { clientId }),
     version: 0,
     receiptId: randomUUID(),
-    scope: {
-      title: "Task 2 quote",
-      objective: "Increase enquiries",
-      audience: "Retail teams",
-      kpi: "300 enquiries",
-      timeline: "Two weeks",
-      exclusions: "Paid media",
-      dependencies: "Client assets",
-      currency: "HKD",
-      budget: 2000,
-      deliverables: [
-        {
-          service: "Creative",
-          description: "Launch video",
-          quantity: 2,
-          rights: "30 days",
-          kind: "priced",
-        },
-      ],
-    },
+    scope: scope,
   });
   const template = (
     await db().query<{ id: string }>(
@@ -186,7 +190,7 @@ async function quote(label: string, owner = sales, validUntil = "2099-10-01") {
       { rateId: null, unitPrice: 1100, discount: 10, reason: "Disposable internal exception" },
     ],
     paymentTerms: "30 days",
-    validUntil,
+    validUntil: "2099-10-01",
     overBudget: false,
     receiptId: randomUUID(),
   });
@@ -195,7 +199,7 @@ async function quote(label: string, owner = sales, validUntil = "2099-10-01") {
     [saved.id, owner.actor.profileId, ids.manager],
   );
   if (!saved.number) throw new Error("Expected a generated quotation number");
-  return { id: saved.id, number: saved.number, briefId: brief.id };
+  return { id: saved.id, number: saved.number, briefId: brief.id, templateId: template.id };
 }
 
 function review(result: GuidedApprovalReviewResult) {
@@ -237,6 +241,113 @@ async function decide(
       [result.receiptId],
     )
   ).rows[0];
+}
+
+async function issue(id: string) {
+  const submission = await submitted(id);
+  const decision = await decide(submission, "approve");
+  const expires = Date.now() + 3600000;
+  const pdf = await guidedQuotationPdf(ids.owner, id, {
+    digest: submission.confirmed.digest,
+    expires,
+  });
+  await db().query(
+    `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+       values($1,$2,$3,$4,$5,'Disposable Task 2 issue')`,
+    [ids.owner, id, decision.id, pdf.receipt, ids.admin],
+  );
+  const ready = await guidedQuotationIssue(ids.owner, id);
+  if (ready.status !== "ready") throw new Error("Expected issue to be ready");
+  const issued = await guidedQuotationIssue(ids.owner, id, {
+    digest: ready.digest,
+    expires,
+  });
+  if (issued.status !== "issued") throw new Error("Expected saved issue");
+  const version = (
+    await db().query(
+      `select v.version_number from quotes q join quote_versions v on v.id=q.issued_version_id where q.id=$1`,
+      [id],
+    )
+  ).rows[0].version_number;
+  const evidence = {
+    approval_id: submission.stored.approval_id,
+    approval_request_receipt: submission.stored.receipt_id,
+    decision_receipt: decision.id,
+    issued_version: version,
+  };
+  return evidence;
+}
+
+async function issuedQuote(label: string) {
+  const current = await quote(label);
+  return { current, evidence: await issue(current.id) };
+}
+
+async function renewalQuote() {
+  const [accountId, clientId, productId, engagementId, dealId, reviewId, receiptId] = Array.from(
+    { length: 7 },
+    () => randomUUID(),
+  );
+  const name = "Disposable Task 2 renewal " + accountId;
+  await db().query("insert into accounts(id,name,account_owner) values($1,$2,$3)", [
+    accountId,
+    name,
+    ids.owner,
+  ]);
+  await db().query(
+    "insert into clients(id,company_name,account_id,account_owner) values($1,$2,$3,$4)",
+    [clientId, name, accountId, ids.owner],
+  );
+  await db().query("insert into products(id,name,billing_type) values($1,$2,'retainer')", [
+    productId,
+    name,
+  ]);
+  await db().query(
+    `insert into engagements(id,client_id,product_id,owner,value,billing_period,start_date,renewal_date,status,health_score,renewal_risk,last_touch_at)
+       values($1,$2,$3,$4,1980,'monthly','2026-01-01','2099-01-10','active',60,'medium','2026-10-01')`,
+    [engagementId, clientId, productId, ids.owner],
+  );
+  const current = await quote("renewal", sales, clientId);
+  await db().query(
+    "insert into command_receipts(id,scope,actor_id,idempotency_key,request_hash) values($1,'test.renewal.draft',$2,$1::uuid::text,$3)",
+    [receiptId, ids.owner, "a".repeat(64)],
+  );
+  await db().query(
+    `insert into sales_renewal_reviews(id,owner_id,engagement_id,client_digest,consent_digest,sealed,state,expires_at)
+       values($1,$2,$3,$4,$4,null,'saved',now()+interval '1 day')`,
+    [reviewId, ids.owner, engagementId, "b".repeat(64)],
+  );
+  await db().query(
+    `insert into deals(id,account_id,quote_id,name,stage,status,probability,value,currency,expected_close_date,owner,renewal_engagement_id)
+       values($1,$2,$3,$4,'proposal','open',0,1980,'HKD','2099-01-10',$5,$6)`,
+    [dealId, accountId, current.id, name, ids.owner, engagementId],
+  );
+  await db().query(
+    `insert into sales_renewal_drafts(id,owner_id,engagement_id,client_id,account_id,review_id,receipt_id,deal_id,brief_id,quote_id,proposal)
+       values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+    [
+      randomUUID(),
+      ids.owner,
+      engagementId,
+      clientId,
+      accountId,
+      reviewId,
+      receiptId,
+      dealId,
+      current.briefId,
+      current.id,
+      {
+        company: name,
+        goal: "renew",
+        title: name,
+        currency: "HKD",
+        lines: [],
+        total: 1980,
+        source_hash: "c".repeat(64),
+      },
+    ],
+  );
+  return { current, engagementId };
 }
 
 async function counts() {
@@ -432,38 +543,8 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))(
     );
 
     it("preserves earlier receipts through actual issuance and client acceptance", async () => {
-      const current = await quote("issued and accepted");
-      const submission = await submitted(current.id);
-      const decision = await decide(submission, "approve");
-      const expires = Date.now() + 3600000;
-      const pdf = await guidedQuotationPdf(ids.owner, current.id, {
-        digest: submission.confirmed.digest,
-        expires,
-      });
-      await db().query(
-        `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
-       values($1,$2,$3,$4,$5,'Disposable Task 2 issue')`,
-        [ids.owner, current.id, decision.id, pdf.receipt, ids.admin],
-      );
-      const ready = await guidedQuotationIssue(ids.owner, current.id);
-      if (ready.status !== "ready") throw new Error("Expected issue to be ready");
-      const issued = await guidedQuotationIssue(ids.owner, current.id, {
-        digest: ready.digest,
-        expires,
-      });
-      if (issued.status !== "issued") throw new Error("Expected saved issue");
-      const version = (
-        await db().query(
-          `select v.version_number from quotes q join quote_versions v on v.id=q.issued_version_id where q.id=$1`,
-          [current.id],
-        )
-      ).rows[0].version_number;
+      const { current, evidence } = await issuedQuote("issued and accepted");
       const client = await connect();
-      const evidence = {
-        approval_request_receipt: submission.stored.receipt_id,
-        decision_receipt: decision.id,
-        issued_version: version,
-      };
       expect(await lookup(client, current.number)).toMatchObject({
         stage: "issued",
         quotation_status: "sent",
@@ -551,6 +632,173 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))(
       } finally {
         await db().query("update profiles set status='active' where id=$1", [ids.manager]);
       }
+    });
+
+    it("reports elapsed validity on a stored sent quotation and retains its receipt", async () => {
+      const { current, evidence } = await issuedQuote("elapsed issuance");
+      await transaction(async (db) => {
+        // Simulate elapsed validity for this frozen fixture without changing the database clock.
+        await db.query("set local session_replication_role = replica");
+        await db.query(
+          "update quotes set valid_until=current_date-2 where id=$1 and created_by=$2",
+          [current.id, ids.owner],
+        );
+      });
+      const result = await lookup(await connect(), current.number);
+      expect(result).toMatchObject({ ...evidence, stage: "expired", quotation_status: "sent" });
+      expect(result).not.toHaveProperty("manager_url");
+    });
+
+    it("withholds the manager action after the signed-off brief terms change", async () => {
+      const current = await quote("stale pending manager");
+      const submission = await submitted(current.id);
+      const client = await connect();
+      expect(await lookup(client, current.number)).toHaveProperty("manager_url");
+      await saveBrief(sales, {
+        briefId: current.briefId,
+        version: 1,
+        receiptId: randomUUID(),
+        scope: { ...scope, timeline: "Six weeks" },
+      });
+      const result = await lookup(client, current.number);
+      expect(result).toMatchObject({
+        stage: "unavailable",
+        quotation_status: "pending_approval",
+        approval_request_receipt: submission.stored.receipt_id,
+      });
+      expect(result).not.toHaveProperty("manager_url");
+    });
+
+    it("preserves the receipt for an earlier issued quotation after its family moves on", async () => {
+      const { current, evidence } = await issuedQuote("earlier issued version");
+      const replacement = await saveSalesQuote(sales, {
+        briefId: current.briefId,
+        version: 1,
+        previousId: current.id,
+        templateId: current.templateId,
+        prices: [{ rateId: null, unitPrice: 1000, discount: 10, reason: "Disposable replacement" }],
+        paymentTerms: "30 days",
+        validUntil: "2099-10-01",
+        overBudget: false,
+        receiptId: randomUUID(),
+      });
+      const replacementEvidence = await issue(replacement.id);
+      if (!replacement.number) throw new Error("Expected a replacement quotation number");
+      const client = await connect();
+      expect(await lookup(client, replacement.number)).toMatchObject({
+        ...replacementEvidence,
+        stage: "issued",
+      });
+      const result = await lookup(client, current.number);
+      const { issued_version: earlierVersion, ...history } = evidence;
+      expect(earlierVersion).toBeGreaterThan(0);
+      expect(result).toMatchObject({ ...history, stage: "unavailable", quotation_status: "sent" });
+      expect(result).not.toHaveProperty("issued_version");
+    });
+
+    it("retains the submission and decision after guided issuance rollback", async () => {
+      const { current, evidence } = await issuedQuote("issuance rollback");
+      const client = await connect();
+      expect(await lookup(client, current.number)).toMatchObject({ ...evidence, stage: "issued" });
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_ISSUANCE", "false");
+      const { approval_request_receipt, decision_receipt } = evidence;
+      const result = await lookup(client, current.number);
+      expect(result).toMatchObject({
+        approval_request_receipt,
+        decision_receipt,
+        stage: "unavailable",
+        quotation_status: "sent",
+      });
+      expect(result).not.toHaveProperty("issued_version");
+    });
+
+    it("reloads Sales authorization after the MCP context was created", async () => {
+      const current = await quote("revoked Sales");
+      const client = await connect();
+      await db().query("update profiles set status='deactivated' where id=$1", [ids.owner]);
+      try {
+        expectUnavailable(await lookup(client, current.number), current.number);
+      } finally {
+        await db().query("update profiles set status='active' where id=$1", [ids.owner]);
+      }
+    });
+
+    it("withholds a quotation with no visible subject", async () => {
+      const current = await quote("missing subject");
+      await db().query(
+        "update leads set assigned_to=null where id=(select lead_id from quotes where id=$1)",
+        [current.id],
+      );
+      expectUnavailable(await lookup(await connect(), current.number), current.number);
+    });
+
+    it("withholds a quotation linked to another salesperson's brief", async () => {
+      const current = await quote("foreign brief");
+      await db().query("update sales_briefs set created_by=$2 where id=$1", [
+        current.briefId,
+        ids.other,
+      ]);
+      expectUnavailable(await lookup(await connect(), current.number), current.number);
+    });
+
+    it("withholds a renewal quotation when the engagement owner changes", async () => {
+      vi.stubEnv("CLIENTOPS_RENEWAL_FOLLOWTHROUGH", "true");
+      const { current, engagementId } = await renewalQuote();
+      const client = await connect();
+      expect(await lookup(client, current.number)).toHaveProperty("stage", "draft");
+      await db().query("update engagements set owner=$2 where id=$1", [engagementId, ids.other]);
+      expectUnavailable(await lookup(client, current.number), current.number);
+    });
+
+    it.each(["revoked assignment", "inactive reviewer", "approval permission denial"] as const)(
+      "withholds a completed decision after %s while retaining browser history",
+      async (change) => {
+        const current = await quote(change);
+        const submission = await submitted(current.id);
+        const decision = await decide(submission, "reject");
+        const client = await connect();
+        expect(await lookup(client, current.number)).toHaveProperty(
+          "decision_receipt",
+          decision.id,
+        );
+        if (change === "revoked assignment") {
+          await db().query(
+            "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+            [current.id],
+          );
+        }
+        if (change === "inactive reviewer") {
+          await db().query("update profiles set status='deactivated' where id=$1", [ids.manager]);
+        }
+        if (change === "approval permission denial") {
+          await db().query(
+            `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+               values($1,'approvals.decide','deny','human_approval',$2,'Disposable Task 2 reviewer denial',$3)`,
+            [ids.manager, submission.stored.approval_id, ids.admin],
+          );
+        }
+        try {
+          expectUnavailable(await lookup(client, current.number), current.number);
+          const history = await readGuidedApprovalReview(ids.owner, submission.confirmed.reviewId);
+          expect(history?.receipt?.receiptId).toBe(submission.stored.receipt_id);
+          expect(history?.current.decisionReceiptId).toBe(decision.id);
+        } finally {
+          if (change === "inactive reviewer")
+            await db().query("update profiles set status='active' where id=$1", [ids.manager]);
+        }
+      },
+    );
+
+    it("withholds accepted status when the exact approval is denied to Sales", async () => {
+      const { current, evidence } = await issuedQuote("denied acceptance fallback");
+      await db().query("update quotes set status='accepted' where id=$1", [current.id]);
+      const client = await connect();
+      await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+           values($1,'approvals.view','deny','human_approval',$2,'Disposable Task 2 owner denial',$3)`,
+        [ids.owner, evidence.approval_id, ids.admin],
+      );
+      expectUnavailable(await lookup(client, current.number), current.number);
     });
 
     it("hides the lookup after rollback while retaining the confirmed history", async () => {

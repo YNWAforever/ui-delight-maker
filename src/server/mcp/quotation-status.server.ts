@@ -32,7 +32,10 @@ export function registerQuotationApprovalStatus(server: McpServer, ctx: McpToolC
     },
     async ({ quote_number }) => {
       try {
-        const status = await getQuotationApprovalStatus(ctx.authorization, quote_number);
+        const status = await getQuotationApprovalStatus(
+          ctx.authorization.actor.profileId,
+          quote_number,
+        );
         return { content: [{ type: "text", text: JSON.stringify(status) }] };
       } catch {
         return {

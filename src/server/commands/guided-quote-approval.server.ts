@@ -1710,6 +1710,7 @@ async function loadApprovalBatch(
   quoteIds: readonly string[],
   includeReadiness: boolean,
   inputs?: ApprovalInputs,
+  status?: Map<string, QuotationStatusEvidence>,
 ) {
   const reviews = new Map<string, GuidedApprovalReviewView>();
   const ready = new Set<string>();
@@ -1731,14 +1732,18 @@ async function loadApprovalBatch(
         : null,
     ],
   );
-  if (!rows.length && !includeReadiness) return result;
+  if (!rows.length && !includeReadiness && !status) return result;
   const access = await readOnlyAccess(owner, db);
   if (!access) return result;
   const { auth } = access;
   const byQuote = new Map(rows.map((review) => [review.quote_id, review]));
   const snapshots =
     inputs?.snapshots ??
-    (await approvalSnapshots(db, owner, includeReadiness ? quoteIds : [...byQuote.keys()]));
+    (await approvalSnapshots(
+      db,
+      owner,
+      includeReadiness || status ? quoteIds : [...byQuote.keys()],
+    ));
   const visible = await visibleSnapshots(db, access.auth, snapshots);
   if (!visible.length) return result;
   const reviewers =
@@ -1758,10 +1763,18 @@ async function loadApprovalBatch(
     ]),
   );
 
-  const issues = await batchIssueStates(db, auth, visible);
+  const issues = status ? undefined : await batchIssueStates(db, auth, visible);
   for (const quote of visible) {
     const review = byQuote.get(quote.id);
     const reviewer = reviewers.guided.get(quote.id) ?? null;
+    const statusEvidence = {
+      expired: quote.status === "expired" || (!!quote.valid_until && !quote.valid_today),
+      currentDigest: quote.current_digest,
+    };
+    if (status && quote.existing_approval && quote.existing_approval !== review?.approval_id) {
+      const approval = await approvalById(db, quote.existing_approval);
+      if (!approval || !approvalViewAllowed(auth, approval)) continue;
+    }
     if (review?.state === "confirmed") {
       const link = links.get(review.id);
       if (
@@ -1771,6 +1784,14 @@ async function loadApprovalBatch(
         continue;
       const confirmation = verifyReceiptLink(review, link);
       if (!confirmation) continue;
+      if (
+        status &&
+        (!reviewer ||
+          reviewer.id !== review.reviewer_id ||
+          !(await reviewerCanAccessDecision(db, reviewer.id, link.approval_id)))
+      )
+        continue;
+      status?.set(quote.id, statusEvidence);
       inputs?.approvals.set(link.approval_id, {
         id: link.approval_id,
         status: link.approval_status,
@@ -1780,7 +1801,7 @@ async function loadApprovalBatch(
       });
       const view = await reviewView(db, review, auth, undefined, {
         confirmation,
-        issuance: issues.get(quote.id),
+        issuance: issues?.get(quote.id),
         reviewer,
         decisionReceiptId: link.decision_id ?? undefined,
         approval: {
@@ -1793,6 +1814,7 @@ async function loadApprovalBatch(
       if (view) reviews.set(quote.id, view);
       continue;
     }
+    status?.set(quote.id, statusEvidence);
     // Reuse the same snapshot and digest even if an old preparation no longer
     // matches and the replacement needs a fresh preparation.
     const evidence = readyEvidence(quote, reviewer, review);
@@ -1870,6 +1892,35 @@ export async function renewalApprovalBatch(
     });
   }
   return result;
+}
+
+type QuotationStatusEvidence = { expired: boolean; currentDigest: string | null };
+
+async function reviewerCanAccessDecision(db: Queryable, reviewerId: string, approvalId: string) {
+  const profile = await queryOne<Profile>("select * from profiles where id=$1", [reviewerId], db);
+  if (!profile) return false;
+  const auth = await loadAuthorizationForProfile(profile, db);
+  return (["quotes.view", "approvals.view", "quotes.approve", "approvals.decide"] as const).every(
+    (capability) =>
+      capabilityAllowed(auth, capability, {
+        resourceType: "human_approval",
+        resourceId: approvalId,
+        ownerProfileId: reviewerId,
+      }),
+  );
+}
+
+/** Use the same authorization snapshot for quotations with and without a guided review. */
+export async function readGuidedApprovalStatusEvidence(
+  db: Queryable,
+  owner: string,
+  quoteId: string,
+) {
+  if (leadConfig()?.owner !== owner) return null;
+  const status = new Map<string, QuotationStatusEvidence>();
+  const { reviews } = await loadApprovalBatch(db, [quoteId], false, undefined, status);
+  const evidence = status.get(quoteId);
+  return evidence ? { ...evidence, review: reviews.get(quoteId) ?? null } : null;
 }
 
 export async function getGuidedApprovalReviewForQuote(
