@@ -10883,6 +10883,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
       }, 90000);
 
       it("keeps the advertised OAuth read-only tool surface and object schema", async () => {
+        vi.stubEnv("CLIENTOPS_GOVERNED_REPLY_SANDBOX", "true");
+        const lookupName = "get_quotation_approval_status";
         const tools = (await rpc(sales)) as Array<{
           name: string;
           description: string;
@@ -10895,11 +10897,44 @@ describe.runIf(hasDatabase)("guided sales", () => {
             "get_daily_sales_briefing",
             "prepare_quotation_draft",
             "list_my_renewal_drafts",
+            lookupName,
           ]),
         );
         expect(
           names.filter((name) => /(submit|approve|approval|decid|issue|send)/i.test(name)),
-        ).toEqual([]);
+        ).toEqual([lookupName]);
+        expect(tools.find((tool) => tool.name === lookupName)).toMatchObject({
+          annotations: { readOnlyHint: true },
+          inputSchema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["quote_number"],
+            properties: { quote_number: { type: "string" } },
+          },
+        });
+        expect(names).not.toContain("propose_agent_dispatch");
+        for (const [tool, args] of [
+          [
+            "propose_manual_message_sent",
+            {
+              approval_id: randomUUID(),
+              reference: "Disposable scope test",
+              idempotency_key: randomUUID(),
+            },
+          ],
+          [
+            "propose_touchpoint_note",
+            {
+              client_id: randomUUID(),
+              note: "Disposable scope test",
+              occurred_at: "2026-12-17",
+              idempotency_key: randomUUID(),
+            },
+          ],
+        ] as const) {
+          expect(await rpc(sales, tool, args)).toEqual({ error: true });
+          expect(receipts.at(-1)).toMatchObject({ tool, errorCode: "forbidden" });
+        }
         const prepareTool = tools.find((tool) => tool.name === "prepare_quotation_draft")!;
         expect(prepareTool.annotations?.readOnlyHint).toBe(false);
         expect(prepareTool.inputSchema.type).toBe("object");
@@ -10923,7 +10958,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
         const personal = (await rpc(sales, undefined, undefined, "personal")) as Array<{
           name: string;
         }>;
-        expect(personal.map((tool) => tool.name)).not.toContain("prepare_quotation_draft");
+        const personalNames = personal.map((tool) => tool.name);
+        expect(personalNames).not.toContain("prepare_quotation_draft");
+        expect(personalNames).not.toContain(lookupName);
         const who = await rpc(sales, "whoami");
         expect(who.token).toMatchObject({ kind: "oauth", scopes: ["read"] });
 
@@ -10943,13 +10980,18 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(otherConnection.items[0].approval_review_url).toBeUndefined();
         expect(otherConnection.items[0].approval_summary).toBeUndefined();
         expect(JSON.stringify(otherConnection)).not.toContain(review.reviewId);
-        expect(
-          (
-            (await rpc(sales, undefined, undefined, "oauth", "other-client")) as Array<{
-              name: string;
-            }>
-          ).map((tool) => tool.name),
-        ).not.toContain("prepare_quotation_draft");
+        const otherTools = (await rpc(sales, undefined, undefined, "oauth", "other-client")) as {
+          name: string;
+        }[];
+        expect(otherTools.map((tool) => tool.name)).not.toContain("prepare_quotation_draft");
+        expect(otherTools.map((tool) => tool.name)).not.toContain(lookupName);
+
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+        const disabledTools = (await rpc(sales)) as { name: string }[];
+        expect(disabledTools.map((tool) => tool.name)).not.toContain(lookupName);
+        expect(await rpc(sales, lookupName, { quote_number: reviewFixture.q.number })).toEqual({
+          error: true,
+        });
       }, 30000);
     });
   });

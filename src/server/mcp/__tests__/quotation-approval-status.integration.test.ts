@@ -350,6 +350,17 @@ async function renewalQuote() {
   return { current, engagementId };
 }
 
+async function elapseQuoteValidity(quoteId: string) {
+  await transaction(async (db) => {
+    // Simulate elapsed validity for this frozen fixture without changing the database clock.
+    await db.query("set local session_replication_role = replica");
+    await db.query("update quotes set valid_until=current_date-2 where id=$1 and created_by=$2", [
+      quoteId,
+      ids.owner,
+    ]);
+  });
+}
+
 async function counts() {
   return (
     await db().query(
@@ -634,16 +645,33 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))(
       }
     });
 
+    it("keeps withdrawn approval evidence unavailable after quotation validity elapses", async () => {
+      const current = await quote("expired withdrawal");
+      const { confirmed, stored } = await submitted(current.id);
+      const replacement = await submitted((await quote("withdrawal replacement")).id);
+      const client = await connect();
+      expect(await lookup(client, current.number)).toMatchObject({
+        stage: "pending_manager",
+        approval_request_receipt: stored.receipt_id,
+        manager_url: expect.any(String),
+      });
+      await db().query(
+        "update human_approvals set status='superseded',superseded_by=$2 where id=$1",
+        [stored.approval_id, replacement.stored.approval_id],
+      );
+      expectUnavailable(await lookup(client, current.number), current.number);
+
+      await elapseQuoteValidity(current.id);
+
+      expectUnavailable(await lookup(client, current.number), current.number);
+      expect(
+        (await readGuidedApprovalReview(ids.owner, confirmed.reviewId))?.receipt?.receiptId,
+      ).toBe(stored.receipt_id);
+    });
+
     it("reports elapsed validity on a stored sent quotation and retains its receipt", async () => {
       const { current, evidence } = await issuedQuote("elapsed issuance");
-      await transaction(async (db) => {
-        // Simulate elapsed validity for this frozen fixture without changing the database clock.
-        await db.query("set local session_replication_role = replica");
-        await db.query(
-          "update quotes set valid_until=current_date-2 where id=$1 and created_by=$2",
-          [current.id, ids.owner],
-        );
-      });
+      await elapseQuoteValidity(current.id);
       const result = await lookup(await connect(), current.number);
       expect(result).toMatchObject({ ...evidence, stage: "expired", quotation_status: "sent" });
       expect(result).not.toHaveProperty("manager_url");

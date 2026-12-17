@@ -1779,6 +1779,7 @@ async function loadApprovalBatch(
       const link = links.get(review.id);
       if (
         !link ||
+        (status && mappedApprovalStatus(link.approval_status) === "none") ||
         !approvalViewAllowed(auth, { id: link.approval_id, assigned_to: link.approval_assigned_to })
       )
         continue;
