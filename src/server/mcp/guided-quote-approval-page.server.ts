@@ -1,6 +1,9 @@
 import { escape as esc, reviewPage } from "./browser-review-html.server";
 import { receiptRedirect } from "./sales-review-request.server";
-import { guidedQuoteApprovalRequest } from "./guided-quote-approval-request.server";
+import {
+  GuidedApprovalRequestRefusal,
+  guidedQuoteApprovalRequest,
+} from "./guided-quote-approval-request.server";
 import {
   confirmGuidedApprovalReview,
   readGuidedApprovalReviewBinding,
@@ -78,6 +81,7 @@ function summaryHtml(view: GuidedApprovalReviewView) {
 <p>${esc(s.briefTitle)}</p>
 <p><strong>Internal UAT approval request.</strong> Submitting sends this exact quotation to the assigned manager for approval. Submission does not issue or send the quotation.</p>
 ${details([
+  ["Review link ID", view.reviewId],
   ["Reviewer", s.reviewer.name],
   ["Quotation valid until", s.validUntil ?? "See quotation"],
   ["Review expires", `${dateTime(view.expiresAt)} Singapore time`],
@@ -97,10 +101,7 @@ ${s.pricing.map((line) => pricingLine(line, s.currency)).join("")}
 ${details([
   ["Planning budget", budget],
   ["Budget variance", variance],
-])}
-<details><summary>Technical audit details</summary>
-${details([["Review link ID", view.reviewId]])}
-</details>`;
+])}`;
 }
 
 function currentStatus(current: GuidedApprovalReviewView["current"]) {
@@ -137,6 +138,7 @@ function receiptHtml(view: GuidedApprovalReviewView) {
   return `<h2>${esc(view.summary.company)}</h2>
 <p><strong>This immutable receipt records the exact quotation submitted for manager approval.</strong> Later decisions or quotation changes do not alter it. Submission does not issue or send the quotation.</p>
 ${details([
+  ["Review link ID", r.reviewId],
   ["Approval request ID", r.approvalId],
   ["Submission receipt ID", r.receiptId],
   ["Quote number", r.quoteNumber],
@@ -144,13 +146,13 @@ ${details([
   ["Submitted", `${dateTime(r.confirmedAt)} Singapore time`],
   ["Submitted total", amountText(r.currency, r.total)],
   ["Status", currentStatus(view.current)],
-])}
-<details><summary>Technical audit details</summary>
-${details([["Review link ID", r.reviewId]])}
-</details>`;
+])}`;
 }
 
-const terminalState = (state: GuidedApprovalReviewView["state"]) =>
+type ReviewState = GuidedApprovalReviewView["state"];
+type TerminalState = Extract<ReviewState, "expired" | "cancelled" | "superseded">;
+
+const terminalState = (state: ReviewState): state is TerminalState =>
   state === "expired" || state === "cancelled" || state === "superseded";
 
 function historyPage(state: GuidedApprovalReviewView["state"]) {
@@ -192,56 +194,97 @@ function blockedPage(result: Extract<GuidedApprovalReviewResult, { state: "block
   return page(409, "Approval request out of date", `<p>${esc(message)}</p>`);
 }
 
+type BrowserOutcome = ReviewState | "blocked" | "denied" | "internal_error";
+type ReviewEvidence = Pick<GuidedApprovalReviewView, "reviewId"> &
+  Partial<Pick<GuidedApprovalReviewView, "state" | "summary" | "receipt">>;
+
+function browserOutcomeLogger(method: string) {
+  return (response: Response, outcome: BrowserOutcome, evidence?: ReviewEvidence) => {
+    const receipt = outcome === "confirmed" ? evidence?.receipt : undefined;
+    const quoteNumber =
+      outcome === "pending" ? evidence?.summary?.quoteNumber : receipt?.quoteNumber;
+
+    console.info("[guided-approval]", {
+      method: method === "GET" || method === "POST" ? method : "OTHER",
+      httpStatus: response.status,
+      outcome,
+      state: evidence?.state ?? null,
+      ...(evidence && { reviewId: evidence.reviewId }),
+      ...(quoteNumber && { quoteNumber }),
+      ...(receipt && { approvalId: receipt.approvalId, receiptId: receipt.receiptId }),
+    });
+    return response;
+  };
+}
+
 export async function guidedQuoteApprovalPage(request: Request) {
+  const finish = browserOutcomeLogger(request.method);
+  const refuse = () => finish(denied(), "denied");
+  let verifiedPostReviewId: string | undefined;
+
   try {
     const { id, actor, enabled, form, proof, verify } = await guidedQuoteApprovalRequest(request);
     const view = await readGuidedApprovalReview(actor, id);
     if (view && (view.reviewId !== id || (view.state === "confirmed" && !view.receipt)))
-      return denied();
+      return refuse();
 
     if (request.method === "POST") {
-      if (!enabled || !form) return denied();
-      const binding = view
-        ? {
-            reviewId: view.reviewId,
-            state: view.state,
-            digest: view.digest,
-            reviewerId: view.reviewerId,
-          }
-        : await readGuidedApprovalReviewBinding(actor, id);
-      if (!binding) return denied();
+      if (!enabled || !form) return refuse();
+      const binding = view ?? (await readGuidedApprovalReviewBinding(actor, id));
+      if (!binding || binding.reviewId !== id) return refuse();
       const csrf = proof(binding.digest, binding.reviewerId);
       verify(csrf);
+      verifiedPostReviewId = binding.reviewId;
       const result = await confirmGuidedApprovalReview(actor, id);
       if (result.state === "blocked") {
         if (result.reason === "review_unavailable") {
           const current = terminalState(binding.state)
             ? binding
             : await readGuidedApprovalReviewBinding(actor, id);
-          if (current && terminalState(current.state)) return historyPage(current.state);
-          return denied();
+          if (current?.reviewId === id && terminalState(current.state))
+            return finish(historyPage(current.state), current.state, current);
+          return refuse();
         }
-        return blockedPage(result);
+        if (result.reason === "flag_disabled") return refuse();
+        const outcome = result.reason === "review_expired" ? "expired" : "blocked";
+        return finish(blockedPage(result), outcome, { reviewId: binding.reviewId });
       }
-      if (result.review.state === "confirmed" && result.review.receipt)
-        return receiptRedirect(request);
-      if (terminalState(result.review.state)) return historyPage(result.review.state);
-      return blockedPage({ state: "blocked", reason: "conflict", message: "" });
+      const saved = result.review;
+      if (saved.reviewId !== id) return refuse();
+      if (saved.state === "confirmed" && saved.receipt)
+        return finish(receiptRedirect(request), "confirmed", saved);
+      if (terminalState(saved.state)) return finish(historyPage(saved.state), saved.state, saved);
+      return finish(blockedPage({ state: "blocked", reason: "conflict", message: "" }), "blocked", {
+        reviewId: saved.reviewId,
+      });
     }
 
-    if (!view) return denied();
+    if (!view) return refuse();
     if (view.state === "confirmed")
-      return page(200, "Sent for the assigned manager's approval", receiptHtml(view));
-    if (terminalState(view.state)) return historyPage(view.state);
-    if (!enabled || view.state !== "pending") return denied();
+      return finish(
+        page(200, "Sent for the assigned manager's approval", receiptHtml(view)),
+        "confirmed",
+        view,
+      );
+    if (terminalState(view.state)) return finish(historyPage(view.state), view.state, view);
+    if (!enabled || view.state !== "pending") return refuse();
     const csrf = proof(view.digest, view.reviewerId);
-    return page(
-      200,
-      "Review and submit for approval",
-      `${summaryHtml(view)}
+    return finish(
+      page(
+        200,
+        "Review and submit for approval",
+        `${summaryHtml(view)}
 <form method="post"><button type="submit" name="action" value="submit">Submit for approval</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
+      ),
+      "pending",
+      view,
     );
-  } catch {
-    return denied();
+  } catch (error) {
+    if (error instanceof GuidedApprovalRequestRefusal) return refuse();
+    return finish(
+      denied(),
+      "internal_error",
+      verifiedPostReviewId ? { reviewId: verifiedPostReviewId } : undefined,
+    );
   }
 }

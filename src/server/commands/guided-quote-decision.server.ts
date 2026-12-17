@@ -1,8 +1,11 @@
+import { localDay } from "@/lib/sales-briefing";
 import type { Profile } from "@/lib/types";
 import { scopeSchema, type Scope } from "@/lib/sales-scope";
 import { AdminError } from "@/lib/admin/errors";
 import {
   loadAuthorizationForProfile,
+  loadProfileAuthorizations,
+  type RequestAuthorization,
   requireResolvedCapability,
 } from "@/server/auth/authorization.server";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
@@ -12,9 +15,10 @@ import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import {
   activePilotReviewer,
   assertGuidedQuoteReady,
-  pilotAssignment,
+  pilotAssignments,
+  reviewerCandidates,
   quoteReviewerPilotEnabled,
-  salesDigest,
+  salesDigestSql,
   type GuidedQuote,
 } from "./sales-guard.server";
 
@@ -214,6 +218,10 @@ type PricingLine = {
   exception: boolean;
 };
 type ReviewRow = {
+  effective: boolean;
+  context_digest: string | null;
+  context_total: string | null;
+  valid_today: boolean;
   approval_id: string;
   approval_status: string;
   row_version: number;
@@ -288,8 +296,20 @@ export async function guidedQuoteReview(
   db: Queryable,
   approvalId: string,
 ): Promise<GuidedQuoteReview | null> {
-  const row = await queryOne<ReviewRow>(
+  return (await guidedQuoteReviews(db, [approvalId])).get(approvalId) ?? null;
+}
+
+async function guidedQuoteReviews(db: Queryable, approvalIds: readonly string[]) {
+  const { rows } = await db.query<ReviewRow & { current_digest: string }>(
     `select a.id approval_id,a.status approval_status,a.row_version,a.requested_by,a.assigned_to,
+ a.context_data->>'sales_digest' context_digest,a.context_data->>'total_value' context_total,
+ coalesce(q.valid_until >= (clock_timestamp() at time zone 'Asia/Singapore')::date,false) valid_today,
+ (a.superseded_by is null and a.id=(select h.id from human_approvals h where h.approval_type='quote_send'
+   and h.context_data->>'quote_id'=q.id::text order by h.created_at desc,h.id desc limit 1)
+   and q.created_by=a.requested_by and b.created_by=q.created_by and b.accepted_quote_id is null
+   and q.issued_version_id is null and q.accepted_version_id is null and q.approved_by is null
+   and a.context_data->>'quote_number'=q.number and a.context_data->>'currency'=q.currency
+   and a.context_data->>'total_value' is not null) effective,
  m.name reviewer_name,m.role reviewer_role,m.status reviewer_status,
  exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=a.context_data->>'quote_id')) reviewer_blocked,
  assignment.id assignment_id,assignment.reviewer_id assignment_reviewer,assignment.revoked_at assignment_revoked_at,
@@ -297,7 +317,7 @@ export async function guidedQuoteReview(
  q.id quote_id,q.number,q.status quote_status,q.currency,q.total_value,q.valid_until::text valid_until,q.business_unit,q.approved_by,q.issued_version_id,q.payment_terms,
  r.pricing,r.digest,r.brief_version,b.version current_brief_version,r.replaces_id,b.issued_quote_id,v.scope-'customer_name' scope,v.scope->>'customer_name' customer_name,
  coalesce(l.company_name,c.company_name) company,a.created_at,a.decided_at,a.reviewer_notes notes,
- receipt.id decision_receipt_id
+ receipt.id decision_receipt_id, ${salesDigestSql} current_digest
  from human_approvals a
  join quotes q on q.id::text=a.context_data->>'quote_id'
  join profiles owner on owner.id=a.requested_by
@@ -310,32 +330,72 @@ export async function guidedQuoteReview(
  join profiles m on m.id=assignment.reviewer_id
  left join command_receipts receipt on receipt.scope=$2 and receipt.actor_id=a.assigned_to
    and receipt.idempotency_key=a.id::text and receipt.result is not null
- where a.id=$1 and a.approval_type='quote_send'`,
-    [approvalId, GUIDED_DECISION_SCOPE],
-    db,
+ where a.id=any($1::uuid[]) and a.approval_type='quote_send'`,
+    [approvalIds, GUIDED_DECISION_SCOPE],
   );
-  if (!row) return null;
-  const scope = scopeSchema.safeParse(row.scope);
-  if (!scope.success || !Array.isArray(row.pricing)) return null;
-  const currentDigest = await salesDigest(db, row.quote_id);
+  return new Map(rows.map((row) => [row.approval_id, guidedReviewView(row)]));
+}
+
+// Both the stored submission snapshot and legacy approval views use this
+// predicate. A current assignment is independent of the historical receipt.
+export function managerReadiness(
+  row: Pick<
+    ReviewRow,
+    | "current_brief_version"
+    | "brief_version"
+    | "digest"
+    | "replaces_id"
+    | "issued_quote_id"
+    | "currency"
+    | "company"
+    | "customer_name"
+    | "valid_today"
+    | "valid_until"
+    | "effective"
+    | "context_digest"
+    | "context_total"
+    | "total_value"
+    | "approval_status"
+    | "quote_status"
+  > & { current_digest: string | null },
+  scopeCurrency: string,
+  assignmentActive: boolean,
+) {
   const stale =
     row.current_brief_version !== row.brief_version ||
-    row.digest !== currentDigest ||
+    row.digest !== row.current_digest ||
     row.replaces_id !== row.issued_quote_id ||
-    row.currency !== scope.data.currency ||
+    row.currency !== scopeCurrency ||
     row.company !== row.customer_name ||
-    (!!row.valid_until && row.valid_until < new Date().toISOString().slice(0, 10));
+    !row.valid_today ||
+    !row.valid_until ||
+    row.valid_until < localDay(new Date(), "Asia/Singapore");
+  const pendingReady =
+    row.effective === true &&
+    row.context_digest === row.current_digest &&
+    Number(row.context_total) === Number(row.total_value) &&
+    row.approval_status === "pending" &&
+    row.quote_status === "pending_approval" &&
+    assignmentActive &&
+    !stale;
+
+  return { stale, pendingReady };
+}
+
+function guidedReviewView(row: ReviewRow & { current_digest: string }): GuidedQuoteReview | null {
+  const scope = scopeSchema.safeParse(row.scope);
+  if (!scope.success || !Array.isArray(row.pricing)) return null;
   const activeManager =
     row.reviewer_role === "manager" && row.reviewer_status === "active" && !row.reviewer_blocked;
   const ownerActive = row.owner_role === "sales" && row.owner_status === "active";
-  const pendingReady =
-    row.approval_status === "pending" &&
-    row.quote_status === "pending_approval" &&
-    row.assignment_reviewer === row.assigned_to &&
-    !row.assignment_revoked_at &&
+  const { stale, pendingReady } = managerReadiness(
+    row,
+    scope.data.currency,
     activeManager &&
-    ownerActive &&
-    !stale;
+      ownerActive &&
+      !row.assignment_revoked_at &&
+      row.assignment_reviewer === row.assigned_to,
+  );
   return {
     approvalId: row.approval_id,
     approvalStatus: row.approval_status,
@@ -384,16 +444,86 @@ export async function guidedManagerLinkReady(
   quoteId: string,
   approvalId: string,
 ) {
-  const assignment = await pilotAssignment(db, owner, quoteId);
-  if (!assignment) return { pilot: false as const, ready: false as const };
-  const view = await guidedQuoteReview(db, approvalId);
-  return {
-    pilot: true as const,
-    ready:
-      !!view &&
-      view.requestedBy === owner &&
-      view.quoteId === quoteId &&
-      view.reviewer.id === assignment.reviewer_id &&
-      view.pendingReady,
-  };
+  return (
+    (await guidedManagerLinks(db, owner, [{ quote: quoteId, id: approvalId }])).get(approvalId) ?? {
+      pilot: false as const,
+      ready: false as const,
+    }
+  );
+}
+
+export function reviewerCanAccessDecision(
+  auth: RequestAuthorization | undefined,
+  approvalId: string,
+) {
+  if (!auth || auth.actor.status !== "active" || auth.actor.role !== "manager") return false;
+  try {
+    for (const capability of [
+      "quotes.view",
+      "approvals.view",
+      "quotes.approve",
+      "approvals.decide",
+    ] as const)
+      requireResolvedCapability(auth, capability, {
+        resourceType: "human_approval",
+        resourceId: approvalId,
+        ownerProfileId: auth.actor.profileId,
+      });
+    return true;
+  } catch (error) {
+    if (error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code))
+      return false;
+    throw error;
+  }
+}
+
+/** One permission and commercial-readiness policy for every manager action.
+ * Discovery also needs to flag revoked pilot assignments for reconciliation. */
+export async function guidedManagerLinks(
+  db: Queryable,
+  owner: string,
+  approvals: readonly { quote: string; id: string }[],
+) {
+  const links = new Map<string, { pilot: true; ready: boolean }>();
+  if (!approvals.length || !guidedQuoteDecisionEnabled()) return links;
+  const ids = approvals.map((a) => a.quote);
+  const assignments = await pilotAssignments(db, owner, ids);
+  const candidates = approvals.filter((a) => assignments.has(a.quote));
+  if (!candidates.length) return links;
+  const guided = (await guidedReviewers(db, owner, ids)).guided;
+  const auths = await loadProfileAuthorizations(
+    db,
+    [...guided.values()].map((r) => r.id),
+  );
+  const views = await guidedQuoteReviews(
+    db,
+    candidates.map((a) => a.id),
+  );
+  for (const { quote, id } of candidates) {
+    const view = views.get(id);
+    const reviewer = guided.get(quote);
+    links.set(id, {
+      pilot: true,
+      ready:
+        !!view &&
+        !!reviewer &&
+        view.requestedBy === owner &&
+        view.quoteId === quote &&
+        view.reviewer.id === reviewer.id &&
+        view.pendingReady &&
+        reviewerCanAccessDecision(auths.get(reviewer.id), id),
+    });
+  }
+  return links;
+}
+
+export async function guidedReviewers(db: Queryable, owner: string, ids: readonly string[]) {
+  const configured = process.env.CLIENTOPS_GUIDED_QUOTE_REVIEWER;
+  const { pilots, managers } = await reviewerCandidates(db, owner, ids);
+  const guided = new Map<string, { id: string; name: string }>();
+  const eligible = new Map([...pilots, ...managers]);
+  for (const [id, pilot] of pilots) {
+    if (pilot.id === configured && eligible.get(id)?.id === pilot.id) guided.set(id, pilot);
+  }
+  return { guided, eligible };
 }

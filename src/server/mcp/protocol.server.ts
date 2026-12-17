@@ -2,6 +2,10 @@ import { registerCampaignOps, isCampaignOpsTool } from "./campaign-operations.se
 import { registerOutcomes, isOutcomeTool } from "./callback-outcomes.server";
 import { registerQuotationTools, isQuotationTool } from "./quotation-drafts.server";
 import { registerRenewalDraftTools, isRenewalDraftTool } from "./renewal-drafts.server";
+import {
+  registerQuotationApprovalStatus,
+  isQuotationApprovalStatusTool,
+} from "./quotation-status.server";
 import { registerBriefTools, isBriefTool } from "./campaign-brief.server";
 import { registerLeadTools, isLeadTool } from "./lead-drafts.server";
 import { browserSaveKey } from "./callback-browser-mode.server";
@@ -327,6 +331,7 @@ export function createMcpServer(
   registerBriefTools(server, context);
   registerQuotationTools(server, context);
   registerRenewalDraftTools(server, context);
+  registerQuotationApprovalStatus(server, context);
   registerCampaignOps(server, context);
   registerOutcomes(server, context);
   return server;
@@ -384,7 +389,8 @@ async function recordToolCall(
   // Arguments live only long enough to be digested; the canary in the protocol tests proves the
   // raw values never reach the audit record or the trace writer.
   const args = isRecord(params) && "arguments" in params ? params.arguments : undefined;
-  const privateCall = tool === useCard || isSalesReviewTool(tool);
+  const privateCall =
+    tool === useCard || isSalesReviewTool(tool) || isQuotationApprovalStatusTool(tool);
   const digest = toolArgumentDigest("mcp", tool, privateCall ? {} : args);
   const known =
     privateCall ||

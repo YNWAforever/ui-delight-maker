@@ -143,12 +143,12 @@ const PROPOSE_AGENT_DISPATCH_TOOL_NAME = "propose_agent_dispatch";
  * must not advertise a tool whose proposals the command would refuse. The tool handler re-checks
  * the same switch, so a client that calls it anyway is refused safely.
  */
-export function availableMcpTools(): readonly McpTool[] {
+export function availableMcpTools(context?: McpToolContext): readonly McpTool[] {
   const enabled = [
     ...MCP_TOOLS,
     ...availableCampaignTools(),
     ...availableSalesTools(),
-    ...availableWorkforceTools(),
+    ...availableWorkforceTools(context),
   ];
   return enabled.filter(
     (tool) => tool.definition.name !== PROPOSE_AGENT_DISPATCH_TOOL_NAME || isGovernedReplyEnabled(),
@@ -164,7 +164,7 @@ export function availableMcpTools(): readonly McpTool[] {
 export function mcpToolsForContext(context: McpToolContext): readonly McpTool[] {
   const canProposeDispatch =
     context.credential.kind === "personal" && context.scopes.includes("write");
-  return availableMcpTools().filter((tool) => {
+  return availableMcpTools(context).filter((tool) => {
     const eligible = tool.oauthReadOnly
       ? context.credential.kind === "oauth" &&
         context.scopes.includes("read") &&

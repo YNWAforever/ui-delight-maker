@@ -23,45 +23,67 @@ export type PilotReviewerAssignment = {
   assigned_at: string;
   revoked_at: string | null;
 };
-export async function pilotAssignment(db: Queryable, owner: string, quoteId: string) {
-  return (
-    (
-      await db.query<PilotReviewerAssignment>(
-        `select id,quote_id,owner_id,reviewer_id,reason,assigned_at,revoked_at
- from sales_quote_reviewer_assignments where owner_id=$1 and quote_id=$2
- order by (revoked_at is null) desc,assigned_at desc,id desc limit 1`,
-        [owner, quoteId],
-      )
-    ).rows[0] ?? null
+export async function pilotAssignments(db: Queryable, owner: string, quoteIds: readonly string[]) {
+  const { rows } = await db.query<PilotReviewerAssignment>(
+    `select distinct on (quote_id) id,quote_id,owner_id,reviewer_id,reason,assigned_at,revoked_at
+ from sales_quote_reviewer_assignments where owner_id=$1 and quote_id=any($2::uuid[])
+ order by quote_id,(revoked_at is null) desc,assigned_at desc,id desc`,
+    [owner, quoteIds],
   );
+  return new Map(rows.map((row) => [row.quote_id, row]));
 }
-export async function activePilotReviewer(db: Queryable, owner: string, quoteId: string) {
-  if (!quoteReviewerPilotEnabled()) return null;
-  return (
-    (
-      await db.query<{ id: string; name: string }>(
-        `select m.id,m.name from sales_quote_reviewer_assignments a
+export async function pilotAssignment(db: Queryable, owner: string, quoteId: string) {
+  return (await pilotAssignments(db, owner, [quoteId])).get(quoteId) ?? null;
+}
+type Reviewer = { id: string; name: string };
+
+const pilotSql = `select a.quote_id,m.id,m.name from sales_quote_reviewer_assignments a
  join profiles m on m.id=a.reviewer_id and m.status='active' and m.role='manager'
  join profiles p on p.id=a.owner_id and p.status='active' and p.role='sales'
- where a.quote_id=$2 and a.owner_id=$1 and a.revoked_at is null and m.id<>p.id
+ where a.quote_id=any($2::uuid[]) and a.owner_id=$1 and a.revoked_at is null and m.id<>p.id
  and current_database()='clientops_uat'
- and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$3))`,
-        [owner, quoteId, quoteId],
-      )
-    ).rows[0] ?? null
-  );
+ and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=a.quote_id::text))`;
+const managerSql = `select candidate.quote_id,m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
+ cross join unnest($2::uuid[]) candidate(quote_id)
+ where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
+ and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=candidate.quote_id::text))`;
+
+export async function reviewerCandidates(db: Queryable, owner: string, ids: readonly string[]) {
+  const managers = new Map<string, Reviewer>();
+  const pilots = new Map<string, Reviewer>();
+  if (ids.length) {
+    const { rows } = await db.query<Reviewer & { quote_id: string; pilot: boolean }>(
+      `select true pilot, a.* from (${pilotSql}) a where $3
+       union all select false pilot, m.* from (${managerSql}) m`,
+      [owner, ids, quoteReviewerPilotEnabled()],
+    );
+    for (const { quote_id, id, name, pilot } of rows)
+      (pilot ? pilots : managers).set(quote_id, { id, name });
+  }
+  return { managers, pilots };
+}
+
+export async function activePilotReviewers(
+  db: Queryable,
+  owner: string,
+  quoteIds: readonly string[],
+) {
+  if (!quoteReviewerPilotEnabled()) return new Map<string, Reviewer>();
+  const { rows } = await db.query<Reviewer & { quote_id: string }>(pilotSql, [owner, quoteIds]);
+  return new Map(rows.map(({ quote_id, id, name }) => [quote_id, { id, name }]));
+}
+
+export async function reportingManagers(db: Queryable, owner: string, quoteIds: readonly string[]) {
+  const { rows } = await db.query<Reviewer & { quote_id: string }>(managerSql, [owner, quoteIds]);
+  return new Map(rows.map(({ quote_id, id, name }) => [quote_id, { id, name }]));
+}
+
+export async function activePilotReviewer(db: Queryable, owner: string, quoteId: string) {
+  return (await activePilotReviewers(db, owner, [quoteId])).get(quoteId) ?? null;
 }
 export async function eligibleReviewer(db: Queryable, owner: string, quoteId: string) {
-  const manager = (
-    await db.query<{ id: string; name: string }>(
-      `select m.id,m.name from profiles p join profiles m on m.id=p.manager_profile_id
- where p.id=$1 and m.id<>p.id and p.status='active' and m.status='active' and m.role='manager'
- and not exists(select 1 from permission_overrides o where o.profile_id=m.id and o.effect='deny' and o.capability in ('quotes.view','approvals.view','quotes.approve','approvals.decide') and o.revoked_at is null and (o.expires_at is null or o.expires_at>now()) and (o.resource_id is null or o.resource_id::text=$2))`,
-      [owner, quoteId],
-    )
-  ).rows[0];
-  if (manager || !quoteReviewerPilotEnabled()) return manager ?? null;
-  return activePilotReviewer(db, owner, quoteId);
+  const manager = (await reportingManagers(db, owner, [quoteId])).get(quoteId);
+  return manager ?? activePilotReviewer(db, owner, quoteId);
 }
 export const salesDigestSql = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.lead_id,q.client_id,q.contact_id,q.account_id,q.deal_id,q.parent_quote_id,q.business_unit,q.quote_template_id,q.valid_until,q.currency,q.line_items,q.total_value,q.payment_terms,q.document_sections,q.assumptions,q.cover_text,q.terms_and_conditions,r.pricing,r.brief_version,r.replaces_id,r.over_budget,v.scope)::text,'UTF8')),'hex')`;
 // Only the commercial projection enters the digest. Mutable status fields must not invalidate a decision.

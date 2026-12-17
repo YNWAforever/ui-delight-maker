@@ -1,11 +1,17 @@
-import { GUIDED_DECISION_SCOPE, guidedManagerReviewUrl } from "./guided-quote-decision.server";
+import {
+  GUIDED_DECISION_SCOPE,
+  guidedManagerReviewUrl,
+  guidedManagerLinkReady,
+} from "./guided-quote-decision.server";
 import {
   approvalViewAllowed,
+  quoteRequestAllowed,
   getGuidedApprovalReviewForQuote,
   type GuidedApprovalReviewView,
   type GuidedApprovalSummary,
+  type RenewalApproval,
 } from "./guided-quote-approval.server";
-import { guidedQuoteSubject, renewalFollowthroughEnabled } from "./guided-quote-subject.server";
+import { guidedQuoteSubjects, renewalFollowthroughEnabled } from "./guided-quote-subject.server";
 import { optionalRevisionState, revisionEnabled } from "./guided-quotation-revision.server";
 import { visibleGuidedIssue } from "./guided-quotation-issue.server";
 import { followthroughStatus } from "./guided-quotation-followthrough.server";
@@ -15,6 +21,7 @@ import {
   guidedApprovalReviewsAvailable,
   pendingApprovalReviewFields,
   verifiedGuidedApprovalEvidence,
+  type VerifiedGuidedApprovalEvidence,
 } from "@/server/native-ops/guided-approval-signals.server";
 import { queryOne, type Queryable } from "@/server/db/neon.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
@@ -76,6 +83,52 @@ export type RenewalProgress = {
   revision_url?: string;
 };
 
+type ProgressRow = {
+  id: string;
+  created_by: string;
+  lead_id: string | null;
+  client_id: string | null;
+  number: string | null;
+  status: string;
+  acceptance: {
+    receipt_id: string;
+    status: string;
+    job_id: string;
+    job_number: string;
+    deal_status: string;
+  } | null;
+  conversion_receipt: string | null;
+};
+
+export async function renewalProgressRows(
+  db: Queryable,
+  auth: RequestAuthorization,
+  ids: readonly string[],
+) {
+  const visible = new Map<string, ProgressRow>();
+  if (!ids.length) return visible;
+  const pdf = guidedQuotationPdfEnabled();
+  const { rows } = await db.query<ProgressRow>(
+    `select q.id,q.created_by,q.lead_id,q.client_id,q.number,q.status,
+       ${pdf ? "p.conversion_receipt" : "null::uuid conversion_receipt"},
+       to_jsonb(accepted) acceptance
+     from quotes q
+     ${pdf ? "left join guided_quotation_pdfs p on p.quote_id=q.id" : ""}
+     left join lateral (
+       select a.receipt_id,j.status,j.id job_id,coalesce(j.job_number,j.number) job_number,deal.status deal_status
+       from guided_quotation_acceptances a join job_sheets j on j.id=a.job_sheet_id
+       join sales_renewal_drafts d on d.id=a.renewal_draft_id
+       join deals deal on deal.id=d.deal_id
+       where a.quote_id=q.id and a.sales_owner_id=$2
+     ) accepted on true
+     where q.id=any($1::uuid[]) and q.created_by=$2`,
+    [ids, auth.actor.profileId],
+  );
+  const subjects = await guidedQuoteSubjects(db, auth, rows);
+  for (const row of rows) if (subjects.has(row.id)) visible.set(row.id, row);
+  return visible;
+}
+
 /** Read-only projection of the existing approval, PDF and issuance evidence. */
 export async function renewalProgress(
   db: Queryable,
@@ -83,43 +136,22 @@ export async function renewalProgress(
   quoteId: string,
   prefetchedReview?: GuidedApprovalReviewView | null,
   approvalTable?: boolean,
+  prefetchedApproval?: VerifiedGuidedApprovalEvidence | null,
+  listed?: {
+    quote: ProgressRow;
+    approval: RenewalApproval["approval"];
+    canRequest: boolean;
+    managerReady: boolean;
+  },
 ): Promise<RenewalProgress> {
   if (!renewalFollowthroughEnabled()) return denied();
   const owner = auth.actor.profileId;
-  const quote = await queryOne<{
-    id: string;
-    created_by: string | null;
-    lead_id: string | null;
-    client_id: string | null;
-    number: string | null;
-    status: string;
-    approved_by: string | null;
-  }>(
-    `select id,created_by,lead_id,client_id,number,status,approved_by
-     from quotes where id=$1 and created_by=$2`,
-    [quoteId, owner],
-    db,
-  );
-  if (!quote) return denied();
-  if (!(await guidedQuoteSubject(db, auth, quote))) return denied();
-  const base = {
-    quote_url: origin + "/quotes/" + quote.id,
-  };
-  const accepted = await queryOne<{
-    receipt_id: string;
-    status: string;
-    job_id: string;
-    job_number: string;
-    deal_status: string;
-  }>(
-    `select a.receipt_id,j.status,j.id job_id,coalesce(j.job_number,j.number) job_number,deal.status deal_status
-     from guided_quotation_acceptances a join job_sheets j on j.id=a.job_sheet_id
-     join sales_renewal_drafts d on d.id=a.renewal_draft_id
-     join deals deal on deal.id=d.deal_id
-     where a.quote_id=$1 and a.sales_owner_id=$2`,
-    [quote.id, owner],
-    db,
-  );
+  const quote = listed
+    ? listed.quote
+    : (await renewalProgressRows(db, auth, [quoteId])).get(quoteId);
+  if (!quote || quote.id !== quoteId || quote.created_by !== owner) return denied();
+  const base = { quote_url: origin + "/quotes/" + quote.id };
+  const accepted = quote.acceptance;
   if (accepted) {
     const accountingAccepted = accepted.status === "accepted";
     return {
@@ -140,7 +172,8 @@ export async function renewalProgress(
   const approvalTableAvailable = approvalTable ?? (await guidedApprovalReviewsAvailable(db));
   if (quote.status === "draft" || quote.status === "revised") {
     const approvalEnabled = guidedApprovalEnabledFor(owner);
-    const approvalReady = approvalEnabled && approvalTableAvailable;
+    const canRequest = listed?.canRequest ?? quoteRequestAllowed(auth, owner, quote);
+    const approvalReady = approvalEnabled && approvalTableAvailable && canRequest;
     const review =
       approvalReady && prefetchedReview === undefined
         ? await getGuidedApprovalReviewForQuote(db, owner, quote.id)
@@ -152,49 +185,72 @@ export async function renewalProgress(
       stage: "draft",
       label: "Draft saved",
       next_owner: "Sales",
-      next_action: approvalReady
-        ? prepared
-          ? "Open the exact approval_review_url as Review and submit for approval after checking the total, validity, reviewer and any pricing exception reason. Only the signed-in salesperson can submit it in their browser."
-          : "Ask Sasha to prepare the approval review, then open the exact returned approval_review_url as Review and submit for approval. Only the signed-in salesperson can submit it in their browser."
-        : "Review the saved renewal quotation and request approval in your signed-in Sales browser.",
+      next_action: !canRequest
+        ? "Review the saved quotation and check your access with an administrator."
+        : approvalReady
+          ? prepared
+            ? "Open the exact approval_review_url as Review and submit for approval after checking the total, validity, reviewer and any pricing exception reason. Only the signed-in salesperson can submit it in their browser."
+            : "Ask Sasha to prepare the approval review, then open the exact returned approval_review_url as Review and submit for approval. Only the signed-in salesperson can submit it in their browser."
+          : "Review the saved renewal quotation and request approval in your signed-in Sales browser.",
       ...fields,
     };
   }
-  const approval = await queryOne<{
-    id: string;
-    status: string;
-    assigned_to: string | null;
-    reviewer_notes: string | null;
-  }>(
-    `select id,status,assigned_to,reviewer_notes from human_approvals where approval_type='quote_send'
+  const approval = listed
+    ? listed.approval
+    : await queryOne<{
+        id: string;
+        status: string;
+        assigned_to: string | null;
+        reviewer_notes: string | null;
+      }>(
+        `select id,status,assigned_to,reviewer_notes from human_approvals where approval_type='quote_send'
        and context_data->>'quote_id'=$1 order by created_at desc,id desc limit 1`,
-    [quote.id],
-    db,
-  );
+        [quote.id],
+        db,
+      );
   const approvalVisible = !!approval && approvalViewAllowed(auth, approval);
   const decision =
     approvalVisible && approval?.assigned_to
-      ? await queryOne<{ id: string }>(
-          `select id from command_receipts where scope=$1
+      ? listed
+        ? listed.approval?.decision_id
+          ? { id: listed.approval.decision_id }
+          : null
+        : await queryOne<{ id: string }>(
+            `select id from command_receipts where scope=$1
              and actor_id=$2 and idempotency_key=$3 and result is not null
              and result->>'approvalId'=$3 and result->>'quoteId'=$4 and result->>'decision'=$5
            order by created_at desc,id desc limit 1`,
-          [GUIDED_DECISION_SCOPE, approval.assigned_to, approval.id, quote.id, approval.status],
-          db,
-        )
+            [GUIDED_DECISION_SCOPE, approval.assigned_to, approval.id, quote.id, approval.status],
+            db,
+          )
       : null;
   const approvalEvidence =
     approvalVisible && approvalTableAvailable && approval
-      ? await verifiedGuidedApprovalEvidence(db, owner, approval.id, true)
+      ? prefetchedApproval === undefined
+        ? await verifiedGuidedApprovalEvidence(db, owner, approval.id, true)
+        : prefetchedApproval?.approval_id === approval.id
+          ? prefetchedApproval
+          : null
       : null;
   if (quote.status === "pending_approval") {
+    const ready =
+      approvalVisible &&
+      approval?.status === "pending" &&
+      (listed
+        ? listed.managerReady
+        : (await guidedManagerLinkReady(db, owner, quote.id, approval.id)).ready);
     return {
       ...base,
-      stage: "awaiting_manager",
-      label: "Awaiting assigned manager",
-      next_owner: "Assigned manager",
-      next_action: "The assigned manager must sign in separately and review the quotation.",
-      ...(approvalVisible && approval ? { manager_url: guidedManagerReviewUrl(approval.id) } : {}),
+      stage: approvalVisible && approval?.status !== "pending" ? "reconcile" : "awaiting_manager",
+      label:
+        approvalVisible && approval?.status !== "pending"
+          ? "Approval needs reconciliation"
+          : "Awaiting assigned manager",
+      next_owner: ready ? "Assigned manager" : "Sales",
+      next_action: ready
+        ? "The assigned manager must sign in separately and review the quotation."
+        : "Check the approval status and reviewer assignment with an administrator.",
+      ...(ready && approval ? { manager_url: guidedManagerReviewUrl(approval.id) } : {}),
       ...(approvalEvidence ?? {}),
     };
   }
@@ -223,14 +279,7 @@ export async function renewalProgress(
       ...(revisionUrl ? { revision_url: revisionUrl } : {}),
     };
   }
-  const pdfEnabled = guidedQuotationPdfEnabled();
-  const pdf = pdfEnabled
-    ? await queryOne<{ quote_id: string; conversion_receipt: string }>(
-        "select quote_id,conversion_receipt from guided_quotation_pdfs where quote_id=$1",
-        [quote.id],
-        db,
-      )
-    : null;
+  const pdf = quote.conversion_receipt ? { conversion_receipt: quote.conversion_receipt } : null;
   if (quote.status === "approved" && !pdf)
     return {
       ...base,

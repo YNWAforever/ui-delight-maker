@@ -118,6 +118,57 @@ async function buildAuthorization(
     ? ([await reads[0](), await reads[1](), await reads[2](), await reads[3]()] as const)
     : await Promise.all([reads[0](), reads[1](), reads[2](), reads[3]()] as const);
 
+  return authorizationFromRows(session, departments, teams, reports, overrideRows);
+}
+
+// A single snapshot read for a group of actors. Use the same mapping and policy
+// as session authorization, including reporting lines and scoped overrides.
+export async function loadProfileAuthorizations(db: Queryable, ids: readonly string[]) {
+  const result = new Map<string, RequestAuthorization>();
+  if (!ids.length) return result;
+  const rows = await query<{
+    profile: Profile;
+    departments: IdRow[];
+    teams: IdRow[];
+    reports: IdRow[];
+    overrides: PermissionOverrideRow[];
+  }>(
+    `select to_jsonb(p) profile,
+    coalesce((select jsonb_agg(jsonb_build_object('id',d.id)) from departments d
+      where d.status='active' and (d.head_profile_id=p.id or d.deputy_profile_id=p.id)), '[]') departments,
+    coalesce((select jsonb_agg(jsonb_build_object('id',t.id)) from teams t
+      where t.status='active' and (t.lead_profile_id=p.id or t.deputy_profile_id=p.id)), '[]') teams,
+    coalesce((select jsonb_agg(jsonb_build_object('id',r.id)) from profiles r where r.manager_profile_id=p.id), '[]') reports,
+    coalesce((select jsonb_agg(to_jsonb(o)) from (
+      select profile_id, capability, effect, department_id, team_id, resource_type, resource_id, expires_at, revoked_at
+      from permission_overrides where profile_id=p.id and revoked_at is null and (expires_at is null or expires_at>now())
+    ) o), '[]') overrides
+    from profiles p where p.id=any($1::text[])`,
+    [[...new Set(ids)]],
+    db,
+  );
+  for (const row of rows)
+    result.set(
+      row.profile.id,
+      authorizationFromRows(
+        sessionForProfile(row.profile),
+        row.departments,
+        row.teams,
+        row.reports,
+        row.overrides,
+      ),
+    );
+  return result;
+}
+
+function authorizationFromRows(
+  session: AppSession,
+  departments: IdRow[],
+  teams: IdRow[],
+  reports: IdRow[],
+  overrideRows: PermissionOverrideRow[],
+): RequestAuthorization {
+  const actorId = session.profile.id;
   return {
     session,
     now: new Date(),

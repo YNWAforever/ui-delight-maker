@@ -1,3 +1,7 @@
+import { addLocalDays } from "@/lib/renewal-draft";
+import { localDay } from "@/lib/sales-briefing";
+import { renewalProgress } from "@/server/commands/renewal-progress.server";
+import { guidedApprovalReviewsForQuotes } from "@/server/native-ops/guided-approval-signals.server";
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
 import { assertCopySource, salesDigest } from "@/server/commands/sales-guard.server";
 import {
@@ -104,7 +108,14 @@ function useNativeOAuth() {
   vi.stubEnv("CLIENTOPS_OPS_EXPLAIN", "false");
   vi.stubEnv("CLIENTOPS_OPS_SIMULATE", "true");
 }
-const holder = vi.hoisted(() => ({ pool: null as Pool | null, connectionPids: new Set<number>() }));
+const holder = vi.hoisted(() => ({
+  verified: [] as string[],
+  charge: undefined as (() => void) | undefined,
+  consents: 0,
+  calls: undefined as number | undefined,
+  pool: null as Pool | null,
+  connectionPids: new Set<number>(),
+}));
 vi.mock("@/server/db/neon.server", () => ({
   query: async <T>(text: string, values: readonly unknown[] = [], db?: Queryable): Promise<T[]> =>
     (await (db ?? holder.pool!).query(text, [...values])).rows as T[],
@@ -119,8 +130,27 @@ vi.mock("@/server/db/neon.server", () => ({
     try {
       // Observe the connection before BEGIN so a read-only snapshot can set its isolation level.
       holder.connectionPids.add((await client.query("select pg_backend_pid() as pid")).rows[0].pid);
+      holder.charge?.();
       await client.query("begin");
-      const result = await work(client as unknown as Queryable);
+      const connection = client as unknown as Queryable;
+      const result = await work(
+        holder.calls === undefined
+          ? connection
+          : {
+              query(sql, params) {
+                holder.calls!++;
+                holder.charge?.();
+                if (
+                  sql.includes("current_digest") &&
+                  sql.includes("stored_digest") &&
+                  Array.isArray(params?.[0])
+                )
+                  holder.verified.push(...params[0]);
+                return connection.query(sql, params);
+              },
+            },
+      );
+      holder.charge?.();
       await client.query("commit");
       return result;
     } catch (error) {
@@ -7049,21 +7079,48 @@ describe.runIf(hasDatabase)("guided sales", () => {
       ).toEqual({ issued: 1, jobs: 0, receipts: 1 });
       const { recordManualSend, recordQuotationOutcome } =
         await import("@/server/commands/guided-quotation-followthrough.server");
+      const sentAt = new Date();
+      const followUpDate = addLocalDays(localDay(sentAt, "Asia/Singapore"), 2);
       const renewalSend = await recordManualSend(ownerId, saved.quotation.quote_id, {
         channel: "email",
-        reportedSentAt: new Date().toISOString(),
-        followUpDate: "2026-12-18",
+        reportedSentAt: sentAt.toISOString(),
+        followUpDate,
         expectedSendId: "none",
         review: { digest: issuedRenewal.reviewDigest, expires: Date.now() + 3600000 },
         idempotencyKey: randomUUID(),
       });
-      expect(renewalSend).toMatchObject({ status: "recorded", followUpDate: "2026-12-18" });
-      expect(
-        (await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" })).items[0],
-      ).toMatchObject({ progress: { stage: "awaiting_client_response" } });
+      expect(renewalSend).toMatchObject({ status: "recorded", followUpDate });
+
+      // The same persisted follow-up becomes due at Singapore midnight.
+      // Exercise both the prefetched listing and the standalone reader.
+      const dueAt = Date.parse(followUpDate + "T00:00:00+08:00");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        for (const [at, stage] of [
+          [dueAt - 1, "awaiting_client_response"],
+          [dueAt, "follow_up_due"],
+        ] as const) {
+          vi.setSystemTime(at);
+          const expected = {
+            stage,
+            follow_up_due: followUpDate,
+            follow_up_task_id: renewalSend.followUpTaskId,
+            send_receipt: renewalSend.receiptId,
+          };
+          const listed = await rpc(owner, "list_my_renewal_drafts", { company: "Maple Quay" });
+          expect(listed.items[0].progress).toMatchObject(expected);
+          const direct = await transaction(async (tx) => {
+            await tx.query("set transaction isolation level repeatable read, read only");
+            return renewalProgress(tx, owner, saved.quotation.quote_id);
+          });
+          expect(direct).toMatchObject(expected);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
       const firstOutcome = await recordQuotationOutcome(ownerId, saved.quotation.quote_id, {
         kind: "interested",
-        nextFollowUpDate: "2026-12-21",
+        nextFollowUpDate: addLocalDays(followUpDate, 3),
         expectedSendId: renewalSend.sendId,
         expectedOutcomeId: "none",
         review: { digest: issuedRenewal.reviewDigest, expires: Date.now() + 3600000 },
@@ -8098,7 +8155,31 @@ describe.runIf(hasDatabase)("guided sales", () => {
         approval_summary: { quoteId: replacement.quoteId },
       });
       expect(afterPrepare.items[0].next).toMatch(/Review and submit for approval/);
+      await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+        values($1,'quotes.request_approval','deny','quote',$2,'Revision permission test',$3)`,
+        [ownerId, replacement.quoteId, actorId],
+      );
+      try {
+        const denied = await briefingAt(revisionReference);
+        expect(denied.partial).toBe(false);
+        expect.soft(denied.items[0].approval_review_url).toBeUndefined();
+        expect(denied.items[0].next).toBe(
+          "Review the saved changes and check your access with an administrator.",
+        );
+        expect(denied.items[0].revision_url).toBe(afterPrepare.items[0].revision_url);
+        expect(denied.items[0]).not.toHaveProperty("approval_summary");
+        expect(denied.items[0]).not.toHaveProperty("approval_review_expires_at");
+      } finally {
+        await db().query(
+          "delete from permission_overrides where profile_id=$1 and resource_id=$2 and reason='Revision permission test'",
+          [ownerId, replacement.quoteId],
+        );
+      }
 
+      expect((await briefingAt(revisionReference)).items[0].approval_review_url).toBe(
+        afterPrepare.items[0].approval_review_url,
+      );
       const confirmed = reviewResult(
           await confirmGuidedApprovalReview(ownerId, preparedReview.reviewId),
         ),
@@ -8249,7 +8330,11 @@ describe.runIf(hasDatabase)("guided sales", () => {
       }))
         vi.stubEnv(key, value);
       const gate = await import("../lead-draft-access.server");
-      consent = vi.spyOn(gate, "leadConsent").mockResolvedValue("a".repeat(64));
+      consent = vi.spyOn(gate, "leadConsent").mockImplementation(async () => {
+        holder.consents++;
+        holder.charge?.();
+        return "a".repeat(64);
+      });
     });
 
     afterEach(() => {
@@ -8289,7 +8374,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
         validUntil?: string;
         pilotAssignment?: boolean;
       } = {},
+      actor = sales,
     ) {
+      const owner = actor.actor.profileId;
       const leadId = randomUUID(),
         company = options.company ?? "Atlas & <Studio>",
         reason = options.reason ?? "Internal <reason> & margin",
@@ -8300,15 +8387,15 @@ describe.runIf(hasDatabase)("guided sales", () => {
         ).rows[0].id as string;
       await db().query(
         "insert into leads(id,company_name,assigned_to,source,status) values($1,$2,$3,'email','new')",
-        [leadId, company, salesId],
+        [leadId, company, owner],
       );
-      const brief = await saveBrief(sales, {
+      const brief = await saveBrief(actor, {
         leadId,
         version: 0,
         scope: options.scope ?? specialScope(),
         receiptId: randomUUID(),
       });
-      const saved = await saveSalesQuote(sales, {
+      const saved = await saveSalesQuote(actor, {
         briefId: brief.id,
         version: 1,
         templateId,
@@ -8328,7 +8415,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       if (options.pilotAssignment !== false)
         await db().query(
           "insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason) values($1,$2,$3,'Guided approval UAT test')",
-          [saved.id, salesId, managerId],
+          [saved.id, owner, managerId],
         );
       const quote = (await db().query("select * from quotes where id=$1", [saved.id])).rows[0];
       const digest = await salesDigest(db(), saved.id);
@@ -9142,6 +9229,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
           await approvalEvidence(permissionDenied.q.id, permissionReview.reviewId),
         ).toMatchObject({ approvals: 0, receipts: 0 });
         expect((await pendingReviewRow(permissionReview.reviewId)).state).toBe("pending");
+        expect(
+          await getGuidedApprovalReviewForQuote(db(), salesId, permissionDenied.q.id),
+        ).toBeNull();
       } finally {
         await db().query(
           "delete from permission_overrides where profile_id=$1 and reason='Guided approval test deny'",
@@ -9362,6 +9452,12 @@ describe.runIf(hasDatabase)("guided sales", () => {
       });
       expect(await getGuidedApprovalReceiptForApproval(db(), receipt.approvalId)).toEqual(receipt);
       expect(await getGuidedApprovalReviewForQuote(db(), salesId, f.q.id)).toEqual(confirmed);
+      const actionable = await transaction(async (tx) => {
+        await tx.query("set transaction isolation level repeatable read, read only");
+        return (await guidedApprovalReviewsForQuotes(tx, salesId, [f.q.id])).get(f.q.id);
+      });
+      expect(actionable?.receipt).toEqual(receipt);
+      expect(actionable?.current.managerUrl).toBeUndefined();
     }, 30000);
 
     it("hides resolved approval details through a closed review without approval-specific access", async () => {
@@ -9496,7 +9592,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         vi.stubEnv("CLIENTOPS_RENEWAL_DRAFTS", "true");
       });
 
-      function familyOf(f: Awaited<ReturnType<typeof approvalFixture>>) {
+      function familyOf(f: { q: { id: string; sales_brief_id: string | null } }) {
         return f.q.sales_brief_id ?? f.q.id;
       }
 
@@ -9516,9 +9612,25 @@ describe.runIf(hasDatabase)("guided sales", () => {
         });
       }
 
-      async function listedRenewalFixture() {
+      async function measure<T>(read: () => Promise<T>) {
+        holder.consents = 0;
+        holder.calls = 0;
+        holder.verified = [];
+        try {
+          const result = await read();
+          return {
+            result,
+            calls: holder.calls,
+            consents: holder.consents,
+            verified: holder.verified,
+          };
+        } finally {
+          holder.calls = undefined;
+        }
+      }
+      async function listedRenewalFixture(prefix = "Listed Renewal") {
         const f = await renewalApprovalFixture(),
-          listingCompany = "Listed Renewal <" + randomUUID().slice(0, 8) + "> & Co",
+          listingCompany = prefix + " <" + randomUUID().slice(0, 8) + "> & Co",
           draft = (
             await db().query(
               "select id,receipt_id,deal_id,quote_id,review_id from sales_renewal_drafts where quote_id=$1",
@@ -9588,6 +9700,607 @@ describe.runIf(hasDatabase)("guided sales", () => {
           dealId: draft.deal_id,
         };
       }
+
+      it("bounds renewal approval verification for one and five listings", async () => {
+        const prefix = "Batch " + randomUUID().slice(0, 8);
+        const cases = [];
+        for (let i = 0; i < 5; i++) {
+          const f = await listedRenewalFixture(prefix);
+          const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+          cases.push({ f, prepared });
+        }
+        const list = (company: string) =>
+          measure(() => rpc(sales, "list_my_renewal_drafts", { company }));
+        const one = await list(cases[0].f.listingCompany);
+        const five = await list(prefix);
+        expect(one.result.items).toHaveLength(1);
+        expect(five.result.items).toHaveLength(5);
+        for (const { prepared } of cases) {
+          const item = five.result.items.find(
+            (item: { quotation: { quote_id: string } }) =>
+              item.quotation.quote_id === prepared.summary.quoteId,
+          );
+          expect(item?.progress.approval_review_url).toBe(
+            origin + submissionPath + prepared.reviewId,
+          );
+          expect(item?.progress.approval_request_receipt).toBeUndefined();
+        }
+        const receipts = [];
+        for (const { prepared } of cases) {
+          receipts.push(
+            reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId)).receipt!,
+          );
+        }
+        const approvalId = receipts[0].approvalId;
+        const row = (
+          await db().query("select row_version from human_approvals where id=$1", [approvalId])
+        ).rows[0];
+        const decision = await decideGuidedQuote({
+          actor: managerId,
+          approvalId,
+          decision: "approve",
+          expectedVersion: row.row_version,
+          expectedDigest: cases[0].prepared.digest,
+          notes: "Local renewal test",
+        });
+        const confirmedOne = await list(cases[0].f.listingCompany);
+        const confirmedFive = await list(prefix);
+        expect(confirmedOne.result.items[0].progress.decision_receipt).toBe(decision.receiptId);
+        expect(confirmedFive.result.items).toHaveLength(5);
+        for (const receipt of receipts) {
+          const item = confirmedFive.result.items.find(
+            (item: { quotation: { quote_id: string } }) =>
+              item.quotation.quote_id === receipt.quoteId,
+          );
+          expect(item?.progress.approval_request_receipt).toBe(receipt.receiptId);
+          expect(item?.progress.decision_receipt).toBe(
+            receipt.approvalId === approvalId ? decision.receiptId : undefined,
+          );
+        }
+        expect(five.calls).toBeLessThanOrEqual(21);
+        expect(confirmedFive.calls).toBeLessThanOrEqual(22);
+        expect(five.verified.sort()).toEqual(cases.map(({ f }) => f.q.id).sort());
+        expect(confirmedFive.verified.sort()).toEqual(cases.map(({ f }) => f.q.id).sort());
+        expect.soft(five.calls).toBeLessThanOrEqual(one.calls);
+        expect(confirmedFive.calls).toBeLessThanOrEqual(confirmedOne.calls);
+
+        await db().query(
+          `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+           values($1,'approvals.view','deny','human_approval',$2,'Renewal budget visibility test',$3)`,
+          [salesId, approvalId, actorId],
+        );
+        try {
+          const restricted = await list(prefix);
+          const serialized = JSON.stringify(restricted.result);
+          expect(restricted.result.items).toHaveLength(5);
+          expect(serialized).not.toContain(receipts[0].receiptId);
+          expect(serialized).not.toContain(approvalId);
+          expect(serialized).not.toContain(decision.receiptId);
+          expect(serialized).toContain(receipts[1].receiptId);
+        } finally {
+          await db().query(
+            "delete from permission_overrides where profile_id=$1 and resource_id=$2 and reason='Renewal budget visibility test'",
+            [salesId, approvalId],
+          );
+        }
+      }, 60000);
+
+      // Charge the registered MCP dispatch for every PostgreSQL round trip,
+      // including BEGIN/COMMIT and the single query replaced by the consent fixture.
+      async function timedRead(
+        auth: RequestAuthorization,
+        name: string,
+        args: Record<string, unknown>,
+        deadline: number,
+      ) {
+        const baseline = await measure(() => rpc(auth, name, args));
+        const trips = baseline.calls + 2 + baseline.consents;
+        expect(trips * 450).toBeLessThan(deadline);
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const timers = vi.spyOn(globalThis, "setTimeout");
+        try {
+          holder.charge = () => vi.advanceTimersByTime(450);
+          const timed = await measure(() => rpc(auth, name, args));
+          expect(timers.mock.calls.map(([, ms]) => ms)).toContain(deadline);
+          expect(timed.calls).toBe(baseline.calls);
+          expect(timed.consents).toBe(baseline.consents);
+          return timed.result;
+        } finally {
+          holder.charge = undefined;
+          timers.mockRestore();
+          vi.useRealTimers();
+        }
+      }
+      it("withholds revoked submission actions across exact, renewal and briefing reads", async () => {
+        const f = await listedRenewalFixture();
+        const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+        const lookup = () =>
+          rpc(sales, "get_quotation_approval_status", { quote_number: f.q.number });
+        expect((await lookup()).stage).toBe("awaiting_browser");
+        await db().query(
+          `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+          values($1,'quotes.request_approval','deny','quote',$2,'Temporary reader denial',$3)`,
+          [salesId, f.q.id, actorId],
+        );
+        try {
+          const exact = await lookup();
+          expect.soft(exact.stage).toBe("unavailable");
+          expect.soft(exact.approval_review_url).toBeUndefined();
+          const progress = (
+            await rpc(sales, "list_my_renewal_drafts", { company: f.listingCompany })
+          ).items[0].progress;
+          expect.soft(progress.approval_review_url).toBeUndefined();
+          expect.soft(progress.next_action).not.toMatch(/prepare|submit|request approval/i);
+          const listing = await briefingByKey("quote:" + familyOf(f) + ":routing");
+          expect
+            .soft(JSON.stringify(listing))
+            .not.toMatch(/approval_review_url|prepare the approval|submit for approval/i);
+          expect((await pendingReviewRow(prepared.reviewId)).state).toBe("pending");
+        } finally {
+          await db().query(
+            "delete from permission_overrides where profile_id=$1 and resource_id=$2 and reason='Temporary reader denial'",
+            [salesId, f.q.id],
+          );
+        }
+        expect((await lookup()).stage).toBe("awaiting_browser");
+      }, 60000);
+
+      it("enforces manager readiness for denial, Singapore midnight and withdrawal in all readers", async () => {
+        const f = await listedRenewalFixture();
+        const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, f.q.id));
+        const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+        const receipt = confirmed.receipt!;
+        async function check(actionable: boolean, stage: string) {
+          const exact = await rpc(sales, "get_quotation_approval_status", {
+            quote_number: f.q.number,
+          });
+          const briefing = await briefingByKey("quote:" + familyOf(f) + ":review");
+          const renewal = (
+            await rpc(sales, "list_my_renewal_drafts", { company: f.listingCompany })
+          ).items[0].progress;
+          expect(briefing.partial).toBe(false);
+          expect.soft(exact.stage).toBe(stage);
+          for (const entry of [exact, briefing.items[0], renewal]) {
+            expect
+              .soft(entry?.manager_url)
+              .toBe(actionable ? origin + managerPath + receipt.approvalId : undefined);
+          }
+          expect.soft(renewal.approval_request_receipt).toBe(receipt.receiptId);
+          if (!actionable) expect(renewal.next_action).not.toMatch(/sign in separately/);
+          expect(
+            (await readGuidedApprovalReview(salesId, prepared.reviewId))?.receipt?.receiptId,
+          ).toBe(receipt.receiptId);
+        }
+        await check(true, "pending_manager");
+        await db().query(
+          `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+          values($1,'approvals.decide','deny','human_approval',$2,'Scoped manager denial',$3)`,
+          [managerId, receipt.approvalId, actorId],
+        );
+        try {
+          await check(false, "unavailable");
+        } finally {
+          await db().query(
+            "delete from permission_overrides where profile_id=$1 and resource_id=$2 and reason='Scoped manager denial'",
+            [managerId, receipt.approvalId],
+          );
+        }
+        const midnight = Date.parse(confirmed.summary.validUntil + "T00:00:00+08:00") + 86400000;
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          vi.setSystemTime(midnight - 1);
+          await check(true, "pending_manager");
+          vi.setSystemTime(midnight);
+          await check(false, "expired");
+        } finally {
+          vi.useRealTimers();
+        }
+        const other = await listedRenewalFixture();
+        const otherReview = reviewOf(await prepareGuidedApprovalReview(salesId, other.q.id));
+        const otherReceipt = reviewOf(
+          await confirmGuidedApprovalReview(salesId, otherReview.reviewId),
+        ).receipt!;
+        await db().query(
+          "update human_approvals set status='superseded',superseded_by=$2 where id=$1",
+          [receipt.approvalId, otherReceipt.approvalId],
+        );
+        await check(false, "unavailable");
+        expect(
+          (await rpc(sales, "list_my_renewal_drafts", { company: f.listingCompany })).items[0]
+            .progress.stage,
+        ).toBe("reconcile");
+      }, 90000);
+
+      it.each([false, true])(
+        "bounds pending approval verification as the number of quotations grows (all revised %s)",
+        async (allRevised) => {
+          const owner = "bounded-" + randomUUID(),
+            auth = context(owner, "sales");
+          await db().query(
+            "insert into profiles(id,email,name,role,status,manager_profile_id) values ($1,$2,$1,'sales','active',$3)",
+            [owner, owner + "@example.invalid", managerId],
+          );
+          vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", owner);
+
+          const page = (page = 1) => rpc(auth, "get_daily_sales_briefing", { view: "deals", page });
+          async function first(revisions: boolean) {
+            vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVISIONS", String(revisions));
+            const measured = await measure(() => page());
+            expect(measured.result.partial).toBe(false);
+            expect(
+              measured.verified.filter((id) => id === pending[0].summary.quoteId),
+            ).toHaveLength(1);
+            return measured;
+          }
+          const counts = new Map<boolean, number>();
+          const pending: ReviewView[] = [];
+          for (let i = 0; i < 6; i++) {
+            const f = await approvalFixture({ pilotAssignment: !allRevised && i !== 0 }, auth);
+            let id = f.q.id;
+            if (allRevised || i === 0) {
+              const approval = await requestQuoteApprovalCommand(auth, {
+                id,
+                assignedTo: managerId,
+                expectedDigest: f.digest,
+              });
+              await decideQuoteSendCommand(
+                { ...manager, actor: { ...manager.actor, directReportIds: [owner] } },
+                {
+                  id,
+                  decision: "approved",
+                  approvalId: approval.id,
+                  expectedVersion: approval.row_version,
+                  notes: "Local revision source",
+                },
+              );
+              await issueQuoteCommand(issuer, { id });
+              await db().query(
+                "insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason) values($1,$2,$3,'Revision pilot')",
+                [id, owner, managerId],
+              );
+              id = (
+                await saveSalesQuote(auth, {
+                  briefId: f.brief.id,
+                  version: 1,
+                  templateId: f.templateId,
+                  previousId: id,
+                  prices: [
+                    { rateId: null, unitPrice: 1050, discount: 10, reason: "Revised package" },
+                  ],
+                  paymentTerms: "30 days",
+                  validUntil: "2099-10-01",
+                  overBudget: false,
+                  receiptId: randomUUID(),
+                })
+              ).id;
+            }
+            pending.push(reviewOf(await prepareGuidedApprovalReview(owner, id)));
+            if (i === 0) {
+              for (const flag of [false, true]) {
+                const one = await first(flag);
+                expect(one.result.items[0]?.approval_review_url).toBe(
+                  origin + submissionPath + pending[0].reviewId,
+                );
+                counts.set(flag, one.calls);
+              }
+            }
+          }
+          for (const flag of [false, true]) {
+            const six = await first(flag);
+            expect(six.calls).toBeLessThanOrEqual(counts.get(flag)!);
+            expect(six.calls).toBeLessThanOrEqual(flag ? 22 : 18);
+            expect(six.result.items).toHaveLength(5);
+            expect(six.result.next_page).toBe(2);
+            const items = [...six.result.items, ...(await page(2)).items];
+            expect(items).toHaveLength(6);
+            for (const view of pending) {
+              const item = items.find(
+                (item) => item.approval_review_url === origin + submissionPath + view.reviewId,
+              );
+              expect(item?.approval_summary?.quoteId).toBe(view.summary.quoteId);
+              expect(item).not.toHaveProperty("approval_request_receipt");
+            }
+          }
+          const confirmed = reviewOf(await confirmGuidedApprovalReview(owner, pending[5].reviewId));
+          const receipt = confirmed.receipt!;
+          const version = (
+            await db().query("select row_version from human_approvals where id=$1", [
+              receipt.approvalId,
+            ])
+          ).rows[0].row_version;
+          const decision = await decideGuidedQuote({
+            actor: managerId,
+            approvalId: receipt.approvalId,
+            decision: "approve",
+            expectedVersion: version,
+            expectedDigest: confirmed.digest,
+            notes: "Local approval",
+          });
+          for (const flag of [false, true]) {
+            const mixed = await first(flag);
+            expect(mixed.calls).toBeLessThanOrEqual(flag ? 65 : 36);
+            const items = [...mixed.result.items, ...(await page(2)).items];
+            expect(
+              items.some(
+                (item) =>
+                  item.approval_request_receipt === receipt.receiptId &&
+                  item.decision_receipt === decision.receiptId,
+              ),
+            ).toBe(true);
+            for (const view of pending.slice(0, 5))
+              expect(
+                items.some(
+                  (item) => item.approval_review_url === origin + submissionPath + view.reviewId,
+                ),
+              ).toBe(true);
+          }
+          const ids = pending.map((view) => view.summary.quoteId);
+          await db().query("update quotes set payment_terms='Stale' where id=any($1::uuid[])", [
+            ids.slice(0, 5),
+          ]);
+          vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", salesId);
+          const foreign = await approvalFixture();
+          reviewOf(await prepareGuidedApprovalReview(salesId, foreign.q.id));
+          vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", owner);
+          const lookup = (quoteIds: string[]) =>
+            measure(() =>
+              transaction(async (db) => {
+                await db.query("set transaction isolation level repeatable read, read only");
+                return guidedApprovalReviewsForQuotes(db, owner, quoteIds);
+              }),
+            );
+          const single = await lookup([ids[5]]);
+          const seven = await lookup([...ids, foreign.q.id]);
+          expect([...seven.result.keys()]).toEqual([ids[5]]);
+          expect(seven.result.get(ids[5])?.receipt).toEqual(receipt);
+          expect(seven.calls).toBeLessThanOrEqual(single.calls);
+          expect(seven.calls).toBeLessThanOrEqual(13);
+
+          // Keep the revision and decision in the same briefing while several
+          // other requests move from prepared to awaiting manager review.
+          await db().query("update quotes set payment_terms='30 days' where id=any($1::uuid[])", [
+            ids.slice(0, 5),
+          ]);
+          const waiting: NonNullable<ReviewView["receipt"]>[] = [];
+          let firstManager = 0;
+          for (const review of pending.slice(1, 5)) {
+            waiting.push(
+              reviewOf(await confirmGuidedApprovalReview(owner, review.reviewId)).receipt!,
+            );
+            if (waiting.length === 1) firstManager = (await first(true)).calls;
+          }
+          const multiple = await first(true);
+          const managerItems = [...multiple.result.items, ...(await page(2)).items];
+          for (const request of waiting) {
+            expect(
+              managerItems.some(
+                (item) =>
+                  item.manager_url === origin + managerPath + request.approvalId &&
+                  item.approval_request_receipt === request.receiptId,
+              ),
+            ).toBe(true);
+          }
+          expect(multiple.calls).toBeLessThanOrEqual(firstManager);
+          expect(multiple.calls).toBeLessThanOrEqual(76);
+
+          // Include a genuine legacy request so both pages stay populated
+          // after filtering. It has no guided submission receipt.
+          const legacy = await approvalFixture({}, auth);
+          const legacyApproval = await requestQuoteApprovalCommand(auth, {
+            id: legacy.q.id,
+            assignedTo: managerId,
+            expectedDigest: legacy.digest,
+          });
+          expect(await reviewRows(legacy.q.id)).toEqual([]);
+
+          // An approval-specific denial must not hide a peer with the same
+          // manager, or reuse a result from the previous authorized request.
+          await db().query(
+            `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+           values($1,'approvals.view','deny','human_approval',$2,'Bounded reader visibility test',$3)`,
+            [owner, waiting[0].approvalId, actorId],
+          );
+          const restricted = await lookup(ids);
+          expect(restricted.result.has(ids[1])).toBe(false);
+          expect(restricted.result.get(ids[2])?.receipt).toEqual(waiting[1]);
+          expect(restricted.result.get(ids[5])?.receipt).toEqual(receipt);
+
+          // Reuse the pre-denial OAuth context. Check the public response on
+          // both pages, including the per-quotation reviewer action text.
+          const hidden = waiting[0];
+          const hiddenReference = managerItems.find(
+            (item) => item.approval_id === hidden.approvalId,
+          )?.reference;
+          expect(hiddenReference).toBeTruthy();
+          const checkPages = async (firstPage: Awaited<ReturnType<typeof page>>) => {
+            expect(firstPage.next_page).toBe(2);
+            const secondPage = await page(2);
+            expect(secondPage.next_page).toBeNull();
+            for (const response of [firstPage, secondPage]) {
+              expect(response.partial).toBe(false);
+              const body = JSON.stringify(response);
+              for (const value of [
+                origin + managerPath + hidden.approvalId,
+                hidden.approvalId,
+                hidden.receiptId,
+                hidden.reviewId,
+              ]) {
+                expect.soft(body.includes(value)).toBe(false);
+              }
+              expect
+                .soft(
+                  response.items.some(
+                    (item: { label: string; action_url?: string; reference: string }) =>
+                      item.reference === hiddenReference ||
+                      item.label === hidden.quoteNumber ||
+                      item.action_url === origin + "/quotes/" + hidden.quoteId,
+                  ),
+                )
+                .toBe(false);
+            }
+            const items = [...firstPage.items, ...secondPage.items];
+            expect(
+              items.some(
+                (item) =>
+                  item.manager_url === origin + managerPath + waiting[2].approvalId &&
+                  item.approval_request_receipt === waiting[2].receiptId,
+              ),
+            ).toBe(true);
+            const fallback = items.find(
+              (item) => item.manager_url === origin + managerPath + legacyApproval.id,
+            );
+            expect(fallback?.reason).toBe("Pending review");
+            expect(fallback).not.toHaveProperty("approval_request_receipt");
+            return items;
+          };
+          const exact = await rpc(auth, "get_quotation_approval_status", {
+            quote_number: hidden.quoteNumber,
+          });
+          expect(exact.stage).toBe("unavailable");
+          expect(exact).not.toHaveProperty("manager_url");
+          expect(exact).not.toHaveProperty("approval_id");
+          expect(exact).not.toHaveProperty("approval_request_receipt");
+          await checkPages(await page());
+          // A rollback still offers authorized legacy history, but cannot
+          // revive an explicitly denied manager action.
+          vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+          try {
+            await checkPages(await page());
+          } finally {
+            vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+          }
+
+          if (allRevised) {
+            const request = waiting[1];
+            const version = (
+              await db().query("select row_version from human_approvals where id=$1", [
+                request.approvalId,
+              ])
+            ).rows[0].row_version;
+            const rejected = await decideGuidedQuote({
+              actor: managerId,
+              approvalId: request.approvalId,
+              decision: "reject",
+              expectedDigest: request.digest,
+              expectedVersion: version,
+              notes: "Revise scope",
+            });
+            const mixed = await timedRead(
+              auth,
+              "get_daily_sales_briefing",
+              { view: "deals" },
+              20000,
+            );
+            expect(mixed.partial).toBe(false);
+            const items = await checkPages(mixed);
+            expect(
+              items.some(
+                (item) =>
+                  item.decision_receipt === rejected.receiptId &&
+                  item.reviewer_notes === "Revise scope",
+              ),
+            ).toBe(true);
+            expect(items.some((item) => item.decision_receipt === decision.receiptId)).toBe(true);
+            expect(
+              items.some(
+                (item) => item.manager_url === origin + managerPath + waiting[2].approvalId,
+              ),
+            ).toBe(true);
+            expect(
+              items.some(
+                (item) =>
+                  item.approval_review_url === origin + submissionPath + pending[0].reviewId,
+              ),
+            ).toBe(true);
+          }
+          // A later lifecycle status alone is not proof of a recorded issue.
+          vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_ISSUANCE", "true");
+          await db().query("update quotes set status='sent' where id=$1", [ids[5]]);
+          const later = await lookup(ids);
+          expect(later.result.get(ids[5])?.receipt).toEqual(receipt);
+          expect(later.result.get(ids[5])?.current).toMatchObject({
+            quoteStatus: "sent",
+            decisionReceiptId: decision.receiptId,
+          });
+          expect(later.result.get(ids[5])?.current.issued).toBeUndefined();
+          expect(later.calls).toBeLessThanOrEqual(single.calls + 1);
+        },
+        60000,
+      );
+
+      it("preserves the verified approval receipt as an issued quotation progresses", async () => {
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_ISSUANCE", "true");
+        vi.stubEnv("CLIENTOPS_QUOTE_FOLLOWTHROUGH", "true");
+        const f = await approvalFixture(),
+          id = f.q.id;
+        const pending = reviewOf(await prepareGuidedApprovalReview(salesId, id));
+        const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, pending.reviewId));
+        const receipt = confirmed.receipt!;
+        const exact = () =>
+          timedRead(sales, "get_quotation_approval_status", { quote_number: f.q.number }, 5000);
+        expect(await exact()).toMatchObject({
+          stage: "pending_manager",
+          approval_request_receipt: receipt.receiptId,
+          manager_url: origin + managerPath + receipt.approvalId,
+        });
+        const row = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            receipt.approvalId,
+          ])
+        ).rows[0];
+        const decision = await decideGuidedQuote({
+          actor: managerId,
+          approvalId: receipt.approvalId,
+          decision: "approve",
+          expectedVersion: row.row_version,
+          expectedDigest: f.digest,
+          notes: "Local issue test",
+        });
+        const expires = Date.now() + 3600000;
+        const pdf = await guidedQuotationPdf(salesId, id, { digest: f.digest, expires });
+        await db().query(
+          `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+           values($1,$2,$3,$4,$5,'Disposable reader test')`,
+          [salesId, id, decision.receiptId, pdf.receipt, actorId],
+        );
+        const { guidedQuotationIssue } =
+          await import("@/server/commands/guided-quotation-issue.server");
+        const ready = await guidedQuotationIssue(salesId, id);
+        if (ready.status !== "ready") throw Error("Expected ready issue");
+        const issued = await guidedQuotationIssue(salesId, id, { digest: ready.digest, expires });
+        if (issued.status !== "issued") throw Error("Expected recorded issue");
+        expect(await exact()).toMatchObject({
+          stage: "issued",
+          issued_version: issued.version,
+          approval_request_receipt: receipt.receiptId,
+          decision_receipt: decision.receiptId,
+        });
+        async function check(sendRecorded: boolean) {
+          const views = await transaction(async (tx) => {
+            await tx.query("set transaction isolation level repeatable read, read only");
+            return guidedApprovalReviewsForQuotes(tx, salesId, [id]);
+          });
+          expect(views.get(id)?.receipt).toEqual(receipt);
+          expect(views.get(id)?.current).toMatchObject({
+            issued: true,
+            currentIssued: true,
+            sendRecorded,
+            decisionReceiptId: decision.receiptId,
+          });
+        }
+        await check(false);
+        const { recordManualSend } =
+          await import("@/server/commands/guided-quotation-followthrough.server");
+        await recordManualSend(salesId, id, {
+          channel: "email",
+          reportedSentAt: new Date().toISOString(),
+          followUpDate: issued.validUntil,
+          expectedSendId: "none",
+          review: { digest: issued.reviewDigest, expires },
+          idempotencyKey: randomUUID(),
+        });
+        await check(true);
+      }, 60000);
 
       it("prepares a selected draft explicitly and returns the same review through the read-only briefing", async () => {
         const f = await approvalFixture(),
@@ -10308,6 +11021,21 @@ describe.runIf(hasDatabase)("guided sales", () => {
           });
           expect(hiddenPending.items[0].progress).toMatchObject({ stage: "awaiting_manager" });
           expect(hiddenPending.items[0].progress).not.toHaveProperty("manager_url");
+          expect(hiddenPending.items[0].progress.next_action).toBe(
+            "Check the approval status and reviewer assignment with an administrator.",
+          );
+          const hiddenExact = await rpc(sales, "get_quotation_approval_status", {
+            quote_number: refused.q.number,
+          });
+          expect(hiddenExact.stage).toBe("unavailable");
+          const hiddenBrief = await briefingByKey("quote:" + familyOf(refused) + ":review");
+          expect(hiddenBrief.partial).toBe(false);
+          expect.soft(hiddenBrief.items).toHaveLength(0);
+          for (const response of [hiddenBrief, hiddenExact]) {
+            const body = JSON.stringify(response);
+            expect.soft(body.includes(refusedReceipt.approvalId)).toBe(false);
+            expect.soft(body.includes(refusedReceipt.receiptId)).toBe(false);
+          }
           expect(hiddenPending.items[0].progress).not.toHaveProperty("approval_id");
           expect(hiddenPending.items[0].progress).not.toHaveProperty("approval_request_receipt");
           expect(hiddenPending.items[0].progress).not.toHaveProperty("reviewer_name");
@@ -10318,6 +11046,11 @@ describe.runIf(hasDatabase)("guided sales", () => {
         } finally {
           await restoreApproval();
         }
+        const restoredBrief = await briefingByKey("quote:" + familyOf(refused) + ":review");
+        expect(restoredBrief.items[0]).toMatchObject({
+          manager_url: origin + managerPath + refusedReceipt.approvalId,
+          approval_request_receipt: refusedReceipt.receiptId,
+        });
         const refusedRow = (
             await db().query("select row_version from human_approvals where id=$1", [
               refusedReceipt.approvalId,
@@ -10508,7 +11241,126 @@ describe.runIf(hasDatabase)("guided sales", () => {
         }
       }, 90000);
 
+      it("guided approval tool guidance advertises exact verification", async () => {
+        const tools: {
+          name: string;
+          description: string;
+          annotations?: { readOnlyHint?: boolean };
+        }[] = await rpc(sales);
+        const lookup = tools.find((tool) => tool.name === "get_quotation_approval_status");
+        expect(lookup?.annotations?.readOnlyHint).toBe(true);
+        const description = lookup!.description;
+
+        expect
+          .soft(description)
+          .toMatch(/get_quotation_approval_status[^.]*exact (?:owned )?quotation number/i);
+        expect.soft(description).toMatch(/after (?:a |the )?browser submission/i);
+        expect.soft(description).toMatch(/approved_internally[^.]*issuance/i);
+        expect.soft(description).toMatch(/changes_requested[^.]*reviewer_notes/i);
+        expect.soft(description).toMatch(/withhold[^.]*save failed/i);
+
+        for (const toolName of [
+          "get_daily_sales_briefing",
+          "prepare_quotation_draft",
+          "list_my_renewal_drafts",
+          "get_quotation_approval_status",
+        ]) {
+          const guidance = tools.find((tool) => tool.name === toolName)?.description ?? "";
+          if (toolName !== "get_quotation_approval_status") {
+            expect
+              .soft(guidance, toolName)
+              .toMatch(
+                /after a browser submission or a claimed manager decision[^.]*get_quotation_approval_status[^.]*exact owned quotation number/i,
+              );
+          }
+          expect
+            .soft(guidance, toolName)
+            .toMatch(
+              /report pending manager approval only for pending_manager[^.]*matching persisted[^.]*approval_id[^.]*approval_request_receipt[^.]*reviewer_name[^.]*manager_url/i,
+            );
+          expect
+            .soft(guidance, toolName)
+            .toMatch(
+              /later verified stages[^.]*approved_internally[^.]*changes_requested[^.]*\bissued\b[^.]*\baccepted\b[^.]*report the original approval_request_receipt when returned[^.]*report the current lifecycle separately/i,
+            );
+          expect.soft(guidance, toolName).toMatch(/separate decision_receipt/i);
+          expect.soft(guidance, toolName).toMatch(/timeout[^.]*unverified/i);
+          expect.soft(guidance, toolName).not.toMatch(/after submission, recheck/i);
+          expect
+            .soft(guidance, toolName)
+            .not.toMatch(
+              /(?:report submission only for|before reporting submission, require) pending_manager/i,
+            );
+        }
+
+        const otherOAuthTools: { name: string; description: string }[] = await rpc(
+          sales,
+          undefined,
+          undefined,
+          "oauth",
+          "other-client",
+        );
+        const otherBriefing = otherOAuthTools.find(
+          (tool) => tool.name === "get_daily_sales_briefing",
+        );
+        expect(otherBriefing?.description).toContain("Read-only personal briefing");
+        expect(otherBriefing!.description).not.toMatch(
+          /get_quotation_approval_status|approval_quote_number|approval_review_url|approval_request_receipt|pending_manager/i,
+        );
+        expect(otherOAuthTools.map((tool) => tool.name)).not.toContain(
+          "get_quotation_approval_status",
+        );
+      });
+
+      it("guided approval tool guidance follows the submission flag", async () => {
+        const lookupName = "get_quotation_approval_status";
+        const toolsOn: { name: string }[] = await rpc(sales);
+        expect(toolsOn.map((tool) => tool.name)).toContain(lookupName);
+        const fixture = await approvalFixture({ company: "Disposable Task 4 guidance" });
+        const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, fixture.q.id));
+        const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+        expect(confirmed.state).toBe("confirmed");
+        const receipt = confirmed.receipt!;
+
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+        const toolsOff: { name: string; description: string }[] = await rpc(sales);
+        expect(toolsOff.map((tool) => tool.name)).not.toContain(lookupName);
+        expect(toolsOff.find((tool) => tool.name === "prepare_quotation_draft")?.description).toBe(
+          "Use the exact campaign_receipt from list_my_campaign_briefs. Confirm pricing with Sales. Use get_sales_catalog for a matching business unit and standard rates. For standard lines pass rate_id and its current unit_price. For custom prices omit rate_id. Give a reason on every custom rate and discount. Quantities are positive integers. Discount is a percentage. Show the exact returned review_url for the salesperson. Never submit or approve. No client issuance or contact.",
+        );
+
+        for (const name of [
+          "get_daily_sales_briefing",
+          "list_my_renewal_drafts",
+          "prepare_quotation_draft",
+        ]) {
+          const reader = toolsOff.find((tool) => tool.name === name);
+          expect(reader).toBeDefined();
+          expect(reader!.description).not.toMatch(
+            /get_quotation_approval_status|approval_review_url|approval_quote_number|review and submit for approval/i,
+          );
+        }
+        expect(await rpc(sales, lookupName, { quote_number: fixture.q.number })).toEqual({
+          error: true,
+        });
+
+        const briefing = await briefingByKey("quote:" + familyOf(fixture) + ":review");
+        expect(briefing.items).toContainEqual(
+          expect.objectContaining({
+            approval_id: receipt.approvalId,
+            approval_request_receipt: receipt.receiptId,
+            reviewer_name: receipt.reviewerName,
+          }),
+        );
+        expect(await readGuidedApprovalReview(salesId, prepared.reviewId)).toMatchObject({
+          state: "confirmed",
+          receipt: { receiptId: receipt.receiptId, approvalId: receipt.approvalId },
+        });
+      });
+
       it("keeps the advertised OAuth read-only tool surface and object schema", async () => {
+        vi.stubEnv("CLIENTOPS_GOVERNED_REPLY_SANDBOX", "true");
+        const lookupName = "get_quotation_approval_status";
         const tools = (await rpc(sales)) as Array<{
           name: string;
           description: string;
@@ -10521,11 +11373,44 @@ describe.runIf(hasDatabase)("guided sales", () => {
             "get_daily_sales_briefing",
             "prepare_quotation_draft",
             "list_my_renewal_drafts",
+            lookupName,
           ]),
         );
         expect(
           names.filter((name) => /(submit|approve|approval|decid|issue|send)/i.test(name)),
-        ).toEqual([]);
+        ).toEqual([lookupName]);
+        expect(tools.find((tool) => tool.name === lookupName)).toMatchObject({
+          annotations: { readOnlyHint: true },
+          inputSchema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["quote_number"],
+            properties: { quote_number: { type: "string" } },
+          },
+        });
+        expect(names).not.toContain("propose_agent_dispatch");
+        for (const [tool, args] of [
+          [
+            "propose_manual_message_sent",
+            {
+              approval_id: randomUUID(),
+              reference: "Disposable scope test",
+              idempotency_key: randomUUID(),
+            },
+          ],
+          [
+            "propose_touchpoint_note",
+            {
+              client_id: randomUUID(),
+              note: "Disposable scope test",
+              occurred_at: "2026-12-17",
+              idempotency_key: randomUUID(),
+            },
+          ],
+        ] as const) {
+          expect(await rpc(sales, tool, args)).toEqual({ error: true });
+          expect(receipts.at(-1)).toMatchObject({ tool, errorCode: "forbidden" });
+        }
         const prepareTool = tools.find((tool) => tool.name === "prepare_quotation_draft")!;
         expect(prepareTool.annotations?.readOnlyHint).toBe(false);
         expect(prepareTool.inputSchema.type).toBe("object");
@@ -10549,7 +11434,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
         const personal = (await rpc(sales, undefined, undefined, "personal")) as Array<{
           name: string;
         }>;
-        expect(personal.map((tool) => tool.name)).not.toContain("prepare_quotation_draft");
+        const personalNames = personal.map((tool) => tool.name);
+        expect(personalNames).not.toContain("prepare_quotation_draft");
+        expect(personalNames).not.toContain(lookupName);
         const who = await rpc(sales, "whoami");
         expect(who.token).toMatchObject({ kind: "oauth", scopes: ["read"] });
 
@@ -10569,13 +11456,18 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(otherConnection.items[0].approval_review_url).toBeUndefined();
         expect(otherConnection.items[0].approval_summary).toBeUndefined();
         expect(JSON.stringify(otherConnection)).not.toContain(review.reviewId);
-        expect(
-          (
-            (await rpc(sales, undefined, undefined, "oauth", "other-client")) as Array<{
-              name: string;
-            }>
-          ).map((tool) => tool.name),
-        ).not.toContain("prepare_quotation_draft");
+        const otherTools = (await rpc(sales, undefined, undefined, "oauth", "other-client")) as {
+          name: string;
+        }[];
+        expect(otherTools.map((tool) => tool.name)).not.toContain("prepare_quotation_draft");
+        expect(otherTools.map((tool) => tool.name)).not.toContain(lookupName);
+
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+        const disabledTools = (await rpc(sales)) as { name: string }[];
+        expect(disabledTools.map((tool) => tool.name)).not.toContain(lookupName);
+        expect(await rpc(sales, lookupName, { quote_number: reviewFixture.q.number })).toEqual({
+          error: true,
+        });
       }, 30000);
     });
   });

@@ -6,8 +6,10 @@ import { leadConfig } from "./lead-draft-access.server";
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const tokenPattern = /^[a-f0-9]{64}$/;
 
+export class GuidedApprovalRequestRefusal extends Error {}
+
 function unavailable(): never {
-  throw new Error("Guided approval unavailable");
+  throw new GuidedApprovalRequestRefusal("Guided approval unavailable");
 }
 
 export async function guidedQuoteApprovalRequest(request: Request) {
