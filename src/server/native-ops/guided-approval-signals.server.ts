@@ -208,9 +208,19 @@ export async function attachGuidedRevisionEvidence(
   const briefIds = [
     ...new Set(revisionRows.map((row) => row.key.slice("quote:".length, -":revision".length))),
   ];
-  const latest = await db.query<{ brief_id: string; quote_id: string; status: string }>(
-    `select distinct on (sales_brief_id) sales_brief_id brief_id,id quote_id,status
-       from quotes
+  const latest = await db.query<{
+    brief_id: string;
+    quote_id: string;
+    status: string;
+    approval_id: string | null;
+  }>(
+    `select distinct on (sales_brief_id) sales_brief_id brief_id,id quote_id,status,
+        case when status='rejected' then (
+          select a.id from human_approvals a where a.approval_type='quote_send'
+            and a.context_data->>'quote_id'=q.id::text
+          order by a.created_at desc,a.id desc limit 1
+        ) end approval_id
+       from quotes q
       where created_by=$1 and sales_brief_id=any($2::uuid[])
       order by sales_brief_id,created_at desc,id desc`,
     [owner, briefIds],
@@ -250,6 +260,7 @@ export async function attachGuidedRevisionEvidence(
       if (batch?.deniedRequests.has(quote.quote_id)) {
         enriched.push({
           ...row,
+          sales_action: row.sales_action && { ...row.sales_action, stage: "blocked_review" },
           next: "Review the saved changes and check your access with an administrator.",
         });
         continue;
@@ -257,12 +268,19 @@ export async function attachGuidedRevisionEvidence(
       const fields = pendingApprovalReviewFields(batch?.reviews.get(quote.quote_id));
       const prepared = !!fields.approval_review_url;
       if (!prepared && !batch?.ready.has(quote.quote_id)) {
-        enriched.push(row);
+        enriched.push({
+          ...row,
+          sales_action: row.sales_action && { family, stage: "blocked_review" },
+        });
         continue;
       }
       enriched.push({
         ...row,
         ...fields,
+        sales_action:
+          prepared && row.sales_action
+            ? { ...row.sales_action, stage: "submission_review" }
+            : row.sales_action,
         next: prepared
           ? "Open the exact approval_review_url as Review and submit for approval after checking the total, validity, reviewer and any pricing exception reason. Only the signed-in salesperson can submit it in their browser."
           : "Ask Sasha to prepare the approval review, then open the exact returned approval_review_url as Review and submit for approval. Only the signed-in salesperson can submit it in their browser.",
@@ -270,6 +288,12 @@ export async function attachGuidedRevisionEvidence(
       continue;
     }
     if (quote.status === "rejected" && tablePresent) {
+      // Keep the detailed workspace intact, but do not promote a denied
+      // decision or an unverified stale receipt into a revision action.
+      if (quote.approval_id && batch?.deniedApprovals.has(quote.approval_id)) {
+        enriched.push({ ...row, sales_action: undefined });
+        continue;
+      }
       const view = batch?.reviews.get(quote.quote_id);
       if (view?.state === "confirmed" && view.receipt) {
         enriched.push({

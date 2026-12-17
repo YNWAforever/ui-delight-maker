@@ -1,3 +1,4 @@
+import type { SalesActionStage, SalesActionAmount } from "./sales-actions";
 import { z } from "zod";
 import type { GuidedApprovalSummary } from "@/server/commands/guided-quote-approval.server";
 
@@ -13,6 +14,10 @@ export const briefingInput = z.strictObject({
     .optional(),
 });
 export type Signal = {
+  /** Internal evidence for the action catalogue only. */
+  sales_action?: { family?: string; stage: SalesActionStage; amount?: SalesActionAmount };
+  /** Recorded action timestamp when created is only the legacy briefing sort key. */
+  action_evidence_at?: string;
   key: string;
   priority: 1 | 2 | 3 | 4;
   created: string;
@@ -118,4 +123,17 @@ export function rankBriefing(input: Signal[]) {
       seen.add(row.key);
       return true;
     });
+}
+
+/** Keep the legacy response shape even when a reader supplies action evidence. */
+export function serializeBriefingSignal(signal: Signal, reference: string) {
+  const {
+    key: _key,
+    created: _created,
+    subject,
+    sales_action: _action,
+    action_evidence_at: _evidenceAt,
+    ...item
+  } = signal;
+  return { ...item, has_client: !!subject, reference };
 }

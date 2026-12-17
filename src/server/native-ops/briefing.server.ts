@@ -1,6 +1,12 @@
 import { AdminError } from "@/lib/admin/errors";
 import { nativeCutover } from "@/lib/native-cutover";
-import { briefingDay, briefingInput, rankBriefing, type Signal } from "@/lib/sales-briefing";
+import {
+  briefingDay,
+  briefingInput,
+  rankBriefing,
+  serializeBriefingSignal,
+  type Signal,
+} from "@/lib/sales-briefing";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { queryOne, transaction } from "@/server/db/neon.server";
 import { guard } from "./repository.server";
@@ -75,11 +81,9 @@ export async function getBriefing(
       total: rows.length,
       page: input.page,
       next_page: start + 5 < rows.length ? input.page + 1 : null,
-      items: rows.slice(start, start + 5).map(({ key, created, subject, ...item }) => ({
-        ...item,
-        has_client: !!subject,
-        reference: refFor(actor, key),
-      })),
+      items: rows
+        .slice(start, start + 5)
+        .map((row) => serializeBriefingSignal(row, refFor(actor, row.key))),
       ...(input.reference && !rows.length
         ? {
             notice: unavailable.length

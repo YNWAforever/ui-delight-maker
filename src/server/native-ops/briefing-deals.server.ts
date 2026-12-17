@@ -22,6 +22,8 @@ import {
   guidedIssueEnabled,
   visibleGuidedIssue,
 } from "@/server/commands/guided-quotation-issue.server";
+import { renewalDraftEnabled } from "@/server/commands/renewal-pricing.server";
+import { renewalFollowthroughEnabled } from "@/server/commands/guided-quote-subject.server";
 import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
 import {
   briefingRevisionStates,
@@ -34,6 +36,7 @@ import { query, type Queryable } from "@/server/db/neon.server";
 import { can } from "./access.server";
 import { displayName } from "./client-360-access.server";
 import { type Reader, visible, eligibleLeadIds, stamp, displayRef } from "./briefing-access.server";
+import { quotationAction } from "./sales-action-catalog.server";
 import { ownedQuotes } from "./handoff.server";
 const uat = "https://clientops-uat-20260930.vercel.app";
 export const dealFollowUp = () => salesEnabled() && process.env.CLIENTOPS_DEAL_FOLLOW_UP === "true";
@@ -154,6 +157,10 @@ export const draftSignals: Reader = async (ctx, _day, db) => {
       return [
         {
           key: "quote:" + row.id + ":scope",
+          sales_action: quotationAction(
+            blockers.length ? "blocked_review" : "draft_review",
+            row.id,
+          ),
           kind: "quote",
           group: "my_actions",
           priority: 2,
@@ -179,9 +186,12 @@ export const draftSignals: Reader = async (ctx, _day, db) => {
     created: string;
     reviewer_id: string;
     company: string;
+    total_value: number | null;
+    currency: string | null;
   }>(
     `with briefs as (${verifiedBriefSql}), drafts as (${saved})
-     select q.id,q.review_id,b.draft_id,q.brief_id,q.status,coalesce(q.decision_at,q.submitted_at) created,q.reviewer_id,b.company_name company
+     select q.id,q.review_id,b.draft_id,q.brief_id,q.status,coalesce(q.decision_at,q.submitted_at) created,q.reviewer_id,b.company_name company,
+        q.offer->'total' total_value,q.offer->>'currency' currency
      from drafts q join briefs b on b.id=q.brief_id and b.receipt_id::text=q.offer->>'campaign_receipt'
      and b.hash=q.offer->>'source_hash' and b.company_name=q.offer->>'company'
      where q.offer->>'brief_id'=q.brief_id::text and q.offer->>'reviewer_id'=q.reviewer_id
@@ -200,6 +210,11 @@ export const draftSignals: Reader = async (ctx, _day, db) => {
         pending && (await privateReviewer(db, owner, row.brief_id, row.id))?.id === row.reviewer_id;
     items.push({
       key: "private-quote:" + row.brief_id,
+      sales_action: quotationAction(
+        waiting ? "manager_waiting" : pending ? "blocked_review" : "draft_review",
+        row.brief_id,
+        row,
+      ),
       kind: "review",
       priority: 2,
       due: null,
@@ -297,6 +312,9 @@ export const guidedDecisions: Reader = async (
     reviewer_notes: string | null;
     decided_at: string;
     receipt_id: string;
+    conversion_current: boolean;
+    followup_task_id: string | null;
+    renewal_current: boolean;
     conversion_receipt: string | null;
     approval_id: string;
     lead_id: string | null;
@@ -305,11 +323,34 @@ export const guidedDecisions: Reader = async (
     issued_quote_id: string | null;
   }>(
     `select q.id,q.sales_brief_id brief_id,q.number,q.status,a.id approval_id,a.reviewer_notes,a.decided_at,r.id receipt_id,
-       q.lead_id,q.client_id,q.parent_quote_id,b.issued_quote_id
+       q.lead_id,q.client_id,q.parent_quote_id,b.issued_quote_id,
+       (q.status='approved' and q.approved_by=a.assigned_to and a.requested_by=q.created_by
+         and a.assigned_to<>q.created_by and a.superseded_by is null and q.issued_version_id is null
+         and q.valid_until >= (clock_timestamp() at time zone 'Asia/Singapore')::date
+         and exists(
+           select 1 from sales_quote_reviews r
+           join sales_brief_versions v on v.brief_id=r.brief_id and v.version=r.brief_version
+           join quote_templates t on t.id=q.quote_template_id and t.business_unit=q.business_unit and t.active
+           left join leads l on l.id=q.lead_id left join clients c on c.id=q.client_id
+           where r.quote_id=q.id and r.brief_id=b.id and r.brief_version=b.version
+             and r.replaces_id is not distinct from b.issued_quote_id
+             and coalesce(l.company_name,c.company_name)=v.scope->>'customer_name'
+             and r.digest=a.context_data->>'sales_digest' and r.digest=${salesDigestSql}
+         )) conversion_current,
+       (select f.task_id from guided_quotation_followups f join tasks task on task.id=f.task_id
+         where f.version_id=q.issued_version_id and f.quote_id=q.id and f.owner_id=q.created_by
+           and f.state='active' and task.assigned_to=q.created_by and task.status<>'done' limit 1) followup_task_id,
+       exists(select 1 from sales_renewal_drafts d
+         join engagements e on e.id=d.engagement_id and e.owner=d.owner_id and e.client_id=d.client_id
+         join deals deal on deal.id=d.deal_id and deal.renewal_engagement_id=d.engagement_id
+         where d.brief_id=b.id and d.owner_id=q.created_by and d.client_id=q.client_id
+           and q.deal_id=d.deal_id and q.account_id=d.account_id and deal.owner=d.owner_id
+           and deal.status='open' and deal.stage='proposal' and deal.account_id=d.account_id
+           and deal.quote_id=q.id and deal.currency=q.currency and deal.value=q.total_value) renewal_current
      ${pdfEnabled ? ",pdf.conversion_receipt" : ",null::uuid conversion_receipt"}
      from quotes q
      join sales_briefs b on b.id=q.sales_brief_id
-     join lateral(select id,assigned_to,reviewer_notes,decided_at,status from human_approvals
+     join lateral(select id,assigned_to,reviewer_notes,decided_at,status,requested_by,context_data,superseded_by from human_approvals
        where approval_type='quote_send' and context_data->>'quote_id'=q.id::text
        and status in ('approved','rejected') order by decided_at desc,id desc limit 1) a on true
      join lateral(select id from command_receipts
@@ -324,6 +365,7 @@ export const guidedDecisions: Reader = async (
     [candidates.map((q) => q.id), GUIDED_DECISION_SCOPE],
     db,
   );
+  const byId = new Map(candidates.map((q) => [q.id, q]));
   const signals: Signal[] = [];
   const revisions =
     revisionEnabled() && rows.some((row) => row.issued_quote_id)
@@ -343,6 +385,8 @@ export const guidedDecisions: Reader = async (
       !visible(ctx, "sales_brief", row.brief_id)
     )
       continue;
+    const action = (stage: NonNullable<Signal["sales_action"]>["stage"]) =>
+      quotationAction(stage, row.brief_id, byId.get(row.id));
     const base = {
       key: "quote:" + row.brief_id + ":decision",
       kind: "quote",
@@ -362,6 +406,7 @@ export const guidedDecisions: Reader = async (
         signals.push({
           ...base,
           decision: "approved",
+          sales_action: action("issuance_review"),
           decision_receipt: verified.decision,
           pdf_receipt: verified.internal,
           conversion_receipt: verified.internal,
@@ -379,6 +424,7 @@ export const guidedDecisions: Reader = async (
           decision: "approved" as const,
           ...receiptFields(verified),
           created: verified.at,
+          action_evidence_at: followed?.latest?.created_at ?? followed?.send?.created_at,
           send_receipt: followed?.send?.receipt_id,
           follow_up_task: followed?.followup?.task_id,
           follow_up_due: followed?.followup?.due_date,
@@ -389,6 +435,7 @@ export const guidedDecisions: Reader = async (
         if (!followed || followed.stage === "send_required") {
           signals.push({
             ...issued,
+            sales_action: action(followed ? "manual_send" : "blocked_review"),
             reason: issuedLabel,
             next: "Download the issued PDF and copy the email or WhatsApp text. Record the manual send after it is sent.",
             send_url: followed?.sendUrl,
@@ -398,14 +445,30 @@ export const guidedDecisions: Reader = async (
           signals.push({
             ...issued,
             group: "waiting_on_others",
+            sales_action: action("client_waiting"),
             owner: "Client",
             reason: "Sent recorded by Sales · awaiting client response",
             next: `Follow up on ${followed.followup?.due_date ?? "the agreed date"}.`,
             outcome_url: followed.outcomeUrl,
           });
         } else if (followed.stage === "follow_up_due") {
+          const canRecord =
+            row.followup_task_id &&
+            row.followup_task_id === followed.followup?.task_id &&
+            evaluateAuthorization({
+              actor: ctx.actor,
+              overrides: ctx.overrides,
+              now: ctx.now,
+              capability: "tasks.update",
+              target: {
+                resourceType: "task",
+                resourceId: row.followup_task_id,
+                ownerProfileId: ctx.actor.profileId,
+              },
+            }).allowed;
           signals.push({
             ...issued,
+            sales_action: action(canRecord ? "outcome_review" : "blocked_review"),
             due: followed.followup?.due_date ?? null,
             reason: "Quotation follow-up due",
             next: "Record the client outcome from the follow-up conversation.",
@@ -415,6 +478,7 @@ export const guidedDecisions: Reader = async (
         } else if (followed.stage === "changes_requested") {
           signals.push({
             ...issued,
+            sales_action: action("revision_review"),
             reason: "Client requested changes",
             next: "Review the client's factual note and prepare a replacement through the existing revision flow.",
             action_url: quoteLink(row.id),
@@ -423,6 +487,14 @@ export const guidedDecisions: Reader = async (
           signals.push({
             ...issued,
             group: "waiting_on_others",
+            sales_action: action(
+              verified.renewal &&
+                row.renewal_current &&
+                renewalDraftEnabled() &&
+                renewalFollowthroughEnabled()
+                ? "accounting_waiting"
+                : "blocked_review",
+            ),
             owner: "Accounting",
             reason: "Client indicated acceptance · Accounting verification required",
             next: "Share the authorized Accounting review with the person who verifies signed evidence.",
@@ -434,6 +506,7 @@ export const guidedDecisions: Reader = async (
         } else if (followed.stage === "wrong_contact") {
           signals.push({
             ...issued,
+            sales_action: action("outcome_review"),
             reason: "Contact needs review",
             next: "Check the recipient and evidence. A fresh outcome review can restart follow-up after correction.",
             outcome_url: followed.outcomeUrl,
@@ -442,6 +515,7 @@ export const guidedDecisions: Reader = async (
         } else {
           signals.push({
             ...issued,
+            sales_action: action("blocked_review"),
             reason: "Quotation send needs reconciliation",
             next: "Check the recorded send, task and receipt with the quotation owner.",
           });
@@ -449,6 +523,10 @@ export const guidedDecisions: Reader = async (
       } else {
         signals.push({
           ...base,
+          // Historical versions remain visible only in the detailed reader.
+          ...(verified?.status === "issued"
+            ? {}
+            : { sales_action: quotationAction("blocked_review", row.brief_id) }),
           reason: verified?.status === "issued" ? "Historical quotation" : "Issuance needs review",
           next: "Check the current quotation, validity and issuer permission before proceeding.",
         });
@@ -483,6 +561,14 @@ export const guidedDecisions: Reader = async (
             : conversionReady
               ? "Open the Review official quotation link and confirm creation of one unissued PDF in your signed-in Sales browser."
               : "Prepare the official quotation for internal review. No client delivery yet.",
+      sales_action:
+        row.status === "rejected"
+          ? action("revision_review")
+          : conversionReady && row.conversion_current
+            ? action("pdf_review")
+            : pdfReady
+              ? action("issuance_review")
+              : quotationAction("blocked_review", row.brief_id),
       action_url: row.status === "rejected" ? rejectedActionUrl : quoteLink(row.id),
       decision: row.status,
       decision_receipt: row.receipt_id,
@@ -518,7 +604,9 @@ export const guidedRevisions: Reader = async (
   const signals: Signal[] = [];
   const states = await snapshot.revisions();
   const families = new Map<string, Awaited<ReturnType<typeof ownedQuotes>>[number]>();
-  for (const quote of await snapshot.owned())
+  const owned = await snapshot.owned();
+  const byId = new Map(owned.map((q) => [q.id, q]));
+  for (const quote of owned)
     if (quote.guided && quote.issued_quote_id && quote.brief_id && !families.has(quote.brief_id))
       families.set(quote.brief_id, quote);
   for (const [briefId, quote] of families) {
@@ -564,12 +652,19 @@ export const guidedRevisions: Reader = async (
       state.status === "editable_new" || state.status === "change_order_required"
         ? original.number
         : replacement?.number;
+    const current = byId.get(replacement?.quoteId ?? original.quoteId);
+    const familyVisible = current?.brief_id === briefId && visible(ctx, "sales_brief", briefId);
+    const recordedAt =
+      state.savedReceipt?.createdAt ??
+      (replacement ? current?.updated_at : state.originalOutcome?.createdAt);
     if (state.status === "change_order_required") {
       signals.push({
+        ...(familyVisible && { sales_action: quotationAction("blocked_review", briefId) }),
         key: "quote:" + briefId + ":revision",
         kind: "quote",
         priority: 2,
         created: stamp(created),
+        action_evidence_at: recordedAt && stamp(recordedAt),
         due: null,
         group: "my_actions",
         owner: "Authorized reviewer",
@@ -585,11 +680,37 @@ export const guidedRevisions: Reader = async (
       continue;
     }
     const draft = state.status === "editable_draft" || state.status === "rejected";
+    const canRevise =
+      state.canSave &&
+      state.seed &&
+      byId.has(original.quoteId) &&
+      (["quotes.view", "quotes.update", "quotes.create", "quotes.request_approval"] as const).every(
+        (capability) =>
+          evaluateAuthorization({
+            actor: ctx.actor,
+            overrides: ctx.overrides,
+            now: ctx.now,
+            capability,
+            target: {
+              resourceType: "quote",
+              resourceId: original.quoteId,
+              ownerProfileId: ctx.actor.profileId,
+            },
+          }).allowed,
+      );
     signals.push({
+      ...(familyVisible && {
+        sales_action: quotationAction(
+          canRevise ? "revision_review" : "blocked_review",
+          briefId,
+          current,
+        ),
+      }),
       key: "quote:" + briefId + ":revision",
       kind: "quote",
       priority: 2,
       created: stamp(created),
+      action_evidence_at: recordedAt && stamp(recordedAt),
       due: null,
       group: "my_actions",
       owner: "You",
