@@ -744,7 +744,7 @@ it("records stale confirmation as blocked even if the initial read was confirmed
   ]);
 });
 
-it("records denied requests without identifiers or authentication material", async () => {
+it("records actual session and CSRF refusals without identifiers or authentication material", async () => {
   const info = vi.spyOn(console, "info").mockImplementation(() => {});
   f.session.mockResolvedValueOnce(null);
   expect((await guidedQuoteApprovalPage(new Request(route))).status).toBe(403);
@@ -756,21 +756,55 @@ it("records denied requests without identifiers or authentication material", asy
   expect(f.confirm).not.toHaveBeenCalled();
 });
 
-it("records backend failures without raw errors or confirmation claims", async () => {
+it("distinguishes a backend exception with the original validator refusal message", async () => {
   const info = vi.spyOn(console, "info").mockImplementation(() => {});
-  f.read.mockRejectedValueOnce(new Error("Private lookup failure"));
-  f.confirm.mockRejectedValueOnce(new Error("Private confirmation failure"));
+  f.read.mockRejectedValueOnce(new Error("Guided approval unavailable"));
 
-  expect((await guidedQuoteApprovalPage(new Request(route))).status).toBe(403);
-  expect((await guidedQuoteApprovalPage(post())).status).toBe(403);
+  const response = await guidedQuoteApprovalPage(new Request(route));
+  expect(response.status).toBe(403);
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
   expect(info.mock.calls).toEqual([
     [
       "[guided-approval]",
       { method: "GET", httpStatus: 403, outcome: "internal_error", state: null },
     ],
+  ]);
+});
+
+it("correlates an uncertain POST with a later verified receipt by review ID", async () => {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  f.confirm.mockRejectedValueOnce(new Error("Private confirmation failure"));
+
+  const response = await guidedQuoteApprovalPage(post());
+  expect(response.status).toBe(403);
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
+  expect(response.headers.get("location")).toBeNull();
+  const html = await response.text();
+  expect(html).toContain("Guided approval request unavailable");
+  expect(html).not.toContain("Private confirmation failure");
+  expect(html).not.toContain(receipt.receiptId);
+
+  f.read.mockResolvedValueOnce(confirmed);
+  const recovered = await guidedQuoteApprovalPage(new Request(route));
+  expect(recovered.status).toBe(200);
+  expect(await recovered.text()).toContain(receipt.receiptId);
+  expect(info.mock.calls).toEqual([
     [
       "[guided-approval]",
-      { method: "POST", httpStatus: 403, outcome: "internal_error", state: null },
+      { method: "POST", httpStatus: 403, outcome: "internal_error", state: null, reviewId: id },
+    ],
+    [
+      "[guided-approval]",
+      {
+        method: "GET",
+        httpStatus: 200,
+        outcome: "confirmed",
+        state: "confirmed",
+        reviewId: id,
+        quoteNumber: receipt.quoteNumber,
+        approvalId: receipt.approvalId,
+        receiptId: receipt.receiptId,
+      },
     ],
   ]);
 });

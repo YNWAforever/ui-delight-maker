@@ -1,6 +1,9 @@
 import { escape as esc, reviewPage } from "./browser-review-html.server";
 import { receiptRedirect } from "./sales-review-request.server";
-import { guidedQuoteApprovalRequest } from "./guided-quote-approval-request.server";
+import {
+  GuidedApprovalRequestRefusal,
+  guidedQuoteApprovalRequest,
+} from "./guided-quote-approval-request.server";
 import {
   confirmGuidedApprovalReview,
   readGuidedApprovalReviewBinding,
@@ -217,6 +220,7 @@ function browserOutcomeLogger(method: string) {
 export async function guidedQuoteApprovalPage(request: Request) {
   const finish = browserOutcomeLogger(request.method);
   const refuse = () => finish(denied(), "denied");
+  let verifiedPostReviewId: string | undefined;
 
   try {
     const { id, actor, enabled, form, proof, verify } = await guidedQuoteApprovalRequest(request);
@@ -230,6 +234,7 @@ export async function guidedQuoteApprovalPage(request: Request) {
       if (!binding || binding.reviewId !== id) return refuse();
       const csrf = proof(binding.digest, binding.reviewerId);
       verify(csrf);
+      verifiedPostReviewId = binding.reviewId;
       const result = await confirmGuidedApprovalReview(actor, id);
       if (result.state === "blocked") {
         if (result.reason === "review_unavailable") {
@@ -275,7 +280,11 @@ export async function guidedQuoteApprovalPage(request: Request) {
       view,
     );
   } catch (error) {
-    if (error instanceof Error && error.message === "Guided approval unavailable") return refuse();
-    return finish(denied(), "internal_error");
+    if (error instanceof GuidedApprovalRequestRefusal) return refuse();
+    return finish(
+      denied(),
+      "internal_error",
+      verifiedPostReviewId ? { reviewId: verifiedPostReviewId } : undefined,
+    );
   }
 }
