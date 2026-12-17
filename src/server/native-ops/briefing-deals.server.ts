@@ -26,6 +26,7 @@ import {
   guidedIssueEnabled,
   visibleGuidedIssue,
 } from "@/server/commands/guided-quotation-issue.server";
+import { quoteRequestAllowed } from "@/server/commands/guided-quote-approval.server";
 import { renewalDraftEnabled } from "@/server/commands/renewal-pricing.server";
 import { renewalFollowthroughEnabled } from "@/server/commands/guided-quote-subject.server";
 import { followthroughStatus } from "@/server/commands/guided-quotation-followthrough.server";
@@ -696,6 +697,15 @@ export const guidedRevisions: Reader = async (
       continue;
     }
     const draft = state.status === "editable_draft" || state.status === "rejected";
+    // Editing targets the issued original. A saved draft can independently
+    // qualify for submission against the replacement's own permissions.
+    const canSubmitReplacement =
+      canOpenWorkspace &&
+      state.status === "editable_draft" &&
+      state.canRequestApproval &&
+      current &&
+      current.id === replacement?.quoteId &&
+      quoteRequestAllowed(ctx, ctx.actor.profileId, current);
     const canRevise =
       canOpenWorkspace &&
       state.canSave &&
@@ -715,20 +725,16 @@ export const guidedRevisions: Reader = async (
             },
           }).allowed,
       );
+    // Only a verified pending review can turn a submission-only draft into
+    // a button. Rejected drafts still require their own decision evidence.
+    let stage: NonNullable<Signal["sales_action"]>["stage"] = "blocked_review";
+    if (state.status === "editable_draft") {
+      if (canSubmitReplacement) stage = canRevise ? "revision_review" : "draft_review";
+    } else if (canRevise) {
+      stage = state.status === "rejected" ? "draft_review" : "revision_review";
+    }
     signals.push({
-      ...(familyVisible && {
-        sales_action: quotationAction(
-          // An editable rejected draft still needs the exact decision receipt
-          // before the enrichment step can promote a revision link.
-          !canRevise
-            ? "blocked_review"
-            : state.status === "rejected"
-              ? "draft_review"
-              : "revision_review",
-          briefId,
-          current,
-        ),
-      }),
+      ...(familyVisible && { sales_action: quotationAction(stage, briefId, current) }),
       key: "quote:" + briefId + ":revision",
       kind: "quote",
       priority: 2,

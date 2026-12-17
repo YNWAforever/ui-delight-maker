@@ -2183,6 +2183,27 @@ describe.runIf(hasDatabase)("guided sales", () => {
         replacement_reference: saved.number,
         client_outcome_receipt: changed.receiptId,
       });
+      const { guidedRevisions } = await import("@/server/native-ops/briefing-deals.server");
+      const { attachGuidedRevisionEvidence } =
+        await import("@/server/native-ops/guided-approval-signals.server");
+      const { catalogActionCandidates } =
+        await import("@/server/native-ops/sales-action-catalog.server");
+      const { briefingDay } = await import("@/lib/sales-briefing");
+      const restricted = await transaction(async (tx) => {
+        await tx.query("set transaction isolation level repeatable read, read only");
+        const now = new Date().toISOString(),
+          day = { now, ...briefingDay(now, "Asia/Singapore") };
+        const rows = await attachGuidedRevisionEvidence(
+          tx,
+          owner,
+          await guidedRevisions(f.solo, day, tx),
+        );
+        return catalogActionCandidates(f.solo, day, rows, refFor).find(
+          (item) => item.family === blocked.briefId,
+        );
+      });
+      expect(restricted).toMatchObject({ owner: "Authorized reviewer", urgency: "waiting" });
+      expect(restricted).not.toHaveProperty("link");
       const blockedHandoff = await rpc(f.solo, "check_job_sheet_status", {
         quote_number: f.q.number,
       });
@@ -8159,6 +8180,30 @@ describe.runIf(hasDatabase)("guided sales", () => {
         },
       });
       expect(beforePrepare.items[0]).not.toHaveProperty("sales_action");
+      const denyQuote = (
+        capability: "quotes.update" | "quotes.view" | "quotes.request_approval",
+        resourceId: string,
+      ): RequestAuthorization => ({
+        ...owner,
+        overrides: [
+          ...owner.overrides,
+          {
+            profileId: ownerId,
+            capability,
+            resourceType: "quote",
+            resourceId,
+            effect: "deny",
+            departmentId: null,
+            teamId: null,
+            revokedAt: null,
+            expiresAt: null,
+          },
+        ],
+      });
+      // Without a prepared review, losing edit rights cannot produce a button.
+      expect(
+        (await actionForReplacement(denyQuote("quotes.update", originalId)))?.link,
+      ).toBeUndefined();
 
       await db().query(
         "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
@@ -8238,10 +8283,55 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect((await briefingAt(revisionReference)).items[0].approval_review_url).toBe(
         afterPrepare.items[0].approval_review_url,
       );
-      const confirmed = reviewResult(
+      // The original workspace and the prepared replacement have distinct
+      // permission targets. Keep the original denial in force through confirmation.
+      const { loadProfileAuthorizations } = await import("@/server/auth/authorization.server");
+      const denyOriginal = await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+         values($1,'quotes.update','deny','quote',$2,'Original edit denial only',$3) returning id`,
+        [ownerId, originalId, actorId],
+      );
+      let confirmed: ReturnType<typeof reviewResult>;
+      try {
+        const restricted = (await loadProfileAuthorizations(db(), [ownerId])).get(ownerId)!;
+        await expect(
+          rev.previewGuidedRevision(ownerId, originalId, preview.preview.draft),
+        ).rejects.toMatchObject({ code: "FORBIDDEN" });
+        const submission = await actionForReplacement(restricted);
+        expect.soft(submission).toMatchObject({
+          owner: "You",
+          urgency: "ready_now",
+          link: {
+            label: "Review and submit for approval",
+            audience: "you",
+            url: origin + submissionPath + preparedReview.reviewId,
+          },
+        });
+        expect(
+          (
+            await actionForReplacement({
+              ...restricted,
+              session: { ...restricted.session, user: { ...restricted.session.user, id: salesId } },
+            })
+          )?.link,
+        ).toBeUndefined();
+        expect(
+          (await actionForReplacement(denyQuote("quotes.view", replacement.quoteId)))?.link,
+        ).toBeUndefined();
+        expect
+          .soft(
+            (await actionForReplacement(denyQuote("quotes.request_approval", replacement.quoteId)))
+              ?.link,
+          )
+          .toBeUndefined();
+        confirmed = reviewResult(
           await confirmGuidedApprovalReview(ownerId, preparedReview.reviewId),
-        ),
-        receipt = confirmed.receipt!,
+        );
+        expect(confirmed.receipt?.quoteId).toBe(replacement.quoteId);
+      } finally {
+        await db().query("delete from permission_overrides where id=$1", [denyOriginal.rows[0].id]);
+      }
+      const receipt = confirmed.receipt!,
         afterConfirm = await briefingAt(revisionReference);
       expect(afterConfirm.items).toHaveLength(1);
       expect(afterConfirm.items[0]).toMatchObject({

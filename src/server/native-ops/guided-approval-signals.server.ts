@@ -300,7 +300,13 @@ export async function attachGuidedRevisionEvidence(
         ...row,
         ...fields,
         sales_action:
-          prepared && row.sales_action?.stage === "revision_review"
+          prepared &&
+          row.replacement_status === "draft" &&
+          row.sales_action?.family === family &&
+          (row.sales_action.stage === "draft_review" ||
+            row.sales_action.stage === "revision_review") &&
+          fields.approval_summary?.quoteId === quote.quote_id &&
+          fields.approval_summary.quoteNumber === row.replacement_reference
             ? { ...row.sales_action, stage: "submission_review" }
             : row.sales_action,
         next: prepared
