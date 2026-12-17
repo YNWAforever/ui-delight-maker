@@ -381,13 +381,23 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
      ${pdfEnabled ? ",pdf.conversion_receipt" : ",null::uuid conversion_receipt"}
      from quotes q
      join sales_briefs b on b.id=q.sales_brief_id
+     ${
+       issuance
+         ? `left join guided_quotation_issues recorded on recorded.quote_id=q.id and recorded.version_id=q.issued_version_id
+          left join guided_quotation_issue_grants issue_grant on issue_grant.id=recorded.grant_id and issue_grant.quote_id=q.id
+          left join command_receipts issue_decision on issue_decision.id=issue_grant.decision_receipt`
+         : ""
+     }
      join lateral(select id,assigned_to,reviewer_notes,decided_at,status,superseded_by from human_approvals
        where approval_type='quote_send' and context_data->>'quote_id'=q.id::text
-       and status in ('approved','rejected') order by decided_at desc,id desc limit 1) a on true
+       and status in ('approved','rejected')
+       ${issuance ? "and (recorded.quote_id is null or id::text=issue_decision.idempotency_key)" : ""}
+       order by decided_at desc,id desc limit 1) a on true
      join lateral(select id from command_receipts
        where scope=$2 and actor_id=a.assigned_to and idempotency_key=a.id::text
        and result is not null and result->>'quoteId'=q.id::text and result->>'approvalId'=a.id::text and result->>'decision'=a.status
        and a.status=case when q.status in ('sent','viewed') then 'approved' else q.status end
+       ${issuance ? "and (recorded.quote_id is null or id=issue_decision.id)" : ""}
        order by created_at desc limit 1) r on true
      ${pdfEnabled ? "left join guided_quotation_pdfs pdf on pdf.quote_id=q.id" : ""}
      where q.id=any($1::uuid[]) and not exists(
@@ -461,7 +471,12 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
       const verified = lifecycle
         ? lifecycle.issues.get(row.id)
         : await visibleGuidedIssue(db, ctx.actor.profileId, row.id);
-      if (verified?.status === "ready") {
+      const matchesDecision =
+        verified &&
+        verified.status !== "reconcile" &&
+        verified.approvalId === row.approval_id &&
+        verified.decision === row.receipt_id;
+      if (matchesDecision && verified.status === "ready") {
         signals.push({
           ...base,
           decision: "approved",
@@ -476,7 +491,7 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
           issue_url: verified.reviewUrl,
           action_url: verified.reviewUrl,
         });
-      } else if (verified?.status === "issued" && verified.current) {
+      } else if (matchesDecision && verified.status === "issued" && verified.current) {
         const followed = lifecycle
           ? lifecycle.followthrough?.get(row.id)
           : await followthroughStatus(db, ctx.actor.profileId, row.id);
@@ -597,10 +612,13 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
         signals.push({
           ...base,
           // Historical versions remain visible only in the detailed reader.
-          ...(verified?.status === "issued"
+          ...(matchesDecision && verified.status === "issued"
             ? {}
             : { sales_action: quotationAction("blocked_review", row.brief_id) }),
-          reason: verified?.status === "issued" ? "Historical quotation" : "Issuance needs review",
+          reason:
+            matchesDecision && verified.status === "issued"
+              ? "Historical quotation"
+              : "Issuance needs review",
           next: "Check the current quotation, validity and issuer permission before proceeding.",
         });
       }

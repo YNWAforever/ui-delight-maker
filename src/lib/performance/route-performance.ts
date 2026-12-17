@@ -73,7 +73,7 @@ export const APP_ROUTE_FAMILIES: ReadonlyArray<RoutePerformanceRoute> = [
   { id: "reports", paths: ["/reports"] },
   { id: "settings", paths: ["/settings"] },
   { id: "account", paths: ["/account"] },
-  { id: "agents", paths: ["/agents", "/agents/$name"] },
+  { id: "agents", paths: ["/agents", "/agents/$name", "/sales-actions"] },
   { id: "ai-review", paths: ["/ai-review"] },
   {
     id: "admin",

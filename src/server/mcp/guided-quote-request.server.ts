@@ -46,18 +46,22 @@ async function managerIdentity(reviewer: string, signer: string) {
   return { actor: reviewer, session: identity.session.id };
 }
 
+export function guidedDecisionBrowserConfig() {
+  const c = leadConfig();
+  const reviewer = process.env.CLIENTOPS_GUIDED_QUOTE_REVIEWER;
+  const signer = process.env.CLIENTOPS_GUIDED_QUOTE_SIGNER;
+  return c && guidedQuoteDecisionEnabled() && reviewer && signer && /^[a-f0-9]{64}$/.test(signer)
+    ? { c, reviewer, signer }
+    : null;
+}
+
 export async function guidedDecisionRequest(request: Request) {
-  const c = leadConfig(),
-    reviewer = process.env.CLIENTOPS_GUIDED_QUOTE_REVIEWER,
-    signer = process.env.CLIENTOPS_GUIDED_QUOTE_SIGNER,
-    url = new URL(request.url),
-    id = url.searchParams.get("id");
+  const config = guidedDecisionBrowserConfig();
+  if (!config) return unavailable();
+  const { c, reviewer, signer } = config;
+  const url = new URL(request.url);
+  const id = url.searchParams.get("id");
   if (
-    !c ||
-    !guidedQuoteDecisionEnabled() ||
-    !reviewer ||
-    !signer ||
-    !/^[a-f0-9]{64}$/.test(signer) ||
     url.origin !== c.origin ||
     url.pathname !== "/api/guided-quote-approval" ||
     !id ||

@@ -21,6 +21,7 @@ import {
   salesActionCentreEnabled,
 } from "@/server/native-ops/briefing.server";
 import { guidedApprovalSubmissionEnabled } from "@/server/commands/guided-quote-approval.server";
+import { quotationEnabled } from "@/server/commands/quotation-draft.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Choice } from "@/lib/native-workforce";
 import { z } from "zod";
@@ -322,8 +323,9 @@ const briefingIntro = "Read-only personal briefing for today. ";
 const legacyBriefingDefault = "No arguments for the five highest priorities. ";
 const briefingDescription =
   "Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. For deal follow-up use view=deals, recheck the reference and show the returned action_url. For issuance show issue_url as Review and issue quotation. Only the signed-in owner can confirm. Recheck for issue_receipt, issued_version and issued_pdf_url. Label seeded_approval as test data. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. ";
+const briefingApprovalPreparationDescription =
+  "An ordinary briefing creates no approval review. For an eligible guided draft, prepare one private review with prepare_quotation_draft using only approval_quote_number. Show the exact returned approval_review_url as Review and submit for approval, repeat the exact quotation total, validity, reviewer and any pricing exception reason from approval_summary, and explain that only the signed-in salesperson can submit it in their browser. ";
 const briefingApprovalDescription =
-  "An ordinary briefing creates no approval review. For an eligible guided draft, prepare one private review with prepare_quotation_draft using only approval_quote_number. Show the exact returned approval_review_url as Review and submit for approval, repeat the exact quotation total, validity, reviewer and any pricing exception reason from approval_summary, and explain that only the signed-in salesperson can submit it in their browser. " +
   "After a browser submission or a claimed manager decision, use get_quotation_approval_status with the exact owned quotation number. " +
   "Report Pending manager approval only for pending_manager with matching persisted approval_id and approval_request_receipt, the assigned reviewer_name, and the returned manager_url. " +
   "For later verified stages (approved_internally, changes_requested, issued, accepted), report the original approval_request_receipt when returned and report the current lifecycle separately. " +
@@ -331,7 +333,7 @@ const briefingApprovalDescription =
   "An error or timeout leaves the outcome unverified. Recheck the exact quotation before reporting a save outcome. " +
   "Never open review links, submit or decide approval. Keep approval separate from issuance and sending. ";
 const briefingActionsDescription =
-  "Use view=actions by default for general what next questions and top priorities. A priority request uses this read alone. Prepare a quotation review only when Sales requests it. " +
+  "Use view=actions by default for general what next questions and top priorities. A priority request uses this read alone. " +
   "Show My next actions (my_actions) before Waiting on others (waiting_on_others). Number items within each section in exact returned order. " +
   "Report the title, reason and next step, and show why_now, owner, due date or age_days, and amount in its returned currency only when returned. " +
   "Show one primary button only for my_actions with link audience you, using the exact returned label and URL. Show manager and Accounting links as labelled handoffs for the assigned manager or Accounting to use in their own signed-in browser. " +
@@ -348,6 +350,8 @@ const briefingActionApprovalDescription =
 function briefingTool(context?: McpToolContext): McpTool {
   const showActions = !!context && salesActionCentreEnabled() && leadReader(context);
   const showApprovalGuidance = context && guidedApprovalSubmissionEnabled() && leadReader(context);
+  const showPreparationGuidance =
+    context && showApprovalGuidance && quotationEnabled(context.authorization);
   return {
     oauthReadOnly: "briefing",
     definition: {
@@ -361,6 +365,7 @@ function briefingTool(context?: McpToolContext): McpTool {
             (showApprovalGuidance ? briefingActionApprovalDescription : "")
           : legacyBriefingDefault) +
         briefingDescription +
+        (showPreparationGuidance ? briefingApprovalPreparationDescription : "") +
         (showApprovalGuidance ? briefingApprovalDescription : "") +
         instructions,
     },

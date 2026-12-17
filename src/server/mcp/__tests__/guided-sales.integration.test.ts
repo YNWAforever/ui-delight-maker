@@ -1048,6 +1048,27 @@ describe.runIf(hasDatabase)("guided sales", () => {
     vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
     vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
     const f = await pilotPendingQuote();
+    const browserConfig = {
+      CLIENTOPS_LEAD_DRAFTS: "true",
+      CLIENTOPS_LEAD_DRAFT_OWNER: f.soloId,
+      CLIENTOPS_LEAD_DRAFT_CLIENT: createHash("sha256").update("grok-uat").digest("hex"),
+      CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+      NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+      CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+      CLIENTOPS_GUIDED_QUOTE_SIGNER: createHash("sha256")
+        .update("uat-guided-quote-v1:" + managerId + ":" + managerId)
+        .digest("hex"),
+    };
+    const previousConfig = Object.entries(browserConfig).map(([key, value]) => {
+      const previous = process.env[key];
+      vi.stubEnv(key, value);
+      return [key, previous] as const;
+    });
+    const consent = vi
+      .spyOn(await import("../lead-draft-access.server"), "leadConsent")
+      .mockResolvedValue("a".repeat(64));
     try {
       const pending = await getBriefing(f.solo, { page: 1 });
       expect(pending.partial).toBe(false);
@@ -1166,6 +1187,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "false");
       vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", "");
       vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "false");
+      consent.mockRestore();
+      for (const [key, previous] of previousConfig) vi.stubEnv(key, previous);
       await cleanupPilot(f);
     }
   }, 30000);
@@ -12070,6 +12093,46 @@ describe.runIf(hasDatabase)("guided sales", () => {
           expect
             .soft(briefing.description)
             .toMatch(/required verification tool[^.]*current tool list[^.]*outcome as unverified/i);
+        },
+      );
+
+      it.each([
+        { submission: true, quotation: true },
+        { submission: true, quotation: false },
+        { submission: false, quotation: true },
+      ])(
+        "sales action centre follows independent preparation availability ($submission/$quotation)",
+        async ({ submission, quotation }) => {
+          vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+          vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", String(submission));
+          vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", String(quotation));
+          const tools: {
+            name: string;
+            description: string;
+            inputSchema: { properties: Record<string, unknown> };
+          }[] = await rpc(sales);
+          const briefing = tools.find(({ name }) => name === "get_daily_sales_briefing")!;
+          expect(briefing.inputSchema.properties.view).toMatchObject({
+            enum: ["deals", "actions"],
+          });
+          const preparation = tools.find(({ name }) => name === "prepare_quotation_draft");
+          expect(!!preparation).toBe(quotation);
+          if (submission && quotation) {
+            expect(preparation!.inputSchema.properties).toHaveProperty("approval_quote_number");
+            expect(briefing.description).toMatch(
+              /prepare_quotation_draft[^.]*approval_quote_number/,
+            );
+          } else {
+            expect(preparation?.inputSchema.properties ?? {}).not.toHaveProperty(
+              "approval_quote_number",
+            );
+            expect(briefing.description).not.toMatch(
+              /prepare a quotation review|prepare_quotation_draft|approval_quote_number|approval_review_url/i,
+            );
+          }
+          expect(!!tools.find(({ name }) => name === "get_quotation_approval_status")).toBe(
+            submission,
+          );
         },
       );
 

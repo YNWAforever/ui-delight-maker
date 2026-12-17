@@ -199,7 +199,8 @@ export async function getSalesActionCentre(
           return family !== undefined && matchesBriefingReference(owner, family, reference);
         })
       : ranked;
-    const start = (input.page - 1) * 5;
+    const page = reference ? 1 : input.page;
+    const start = (page - 1) * 5;
     return {
       read_only: true,
       as_of: day.now,
@@ -208,8 +209,8 @@ export async function getSalesActionCentre(
       partial: unavailable.length > 0,
       unavailable_sources: unavailable,
       total: rows.length,
-      page: input.page,
-      next_page: start + 5 < rows.length ? input.page + 1 : null,
+      page,
+      next_page: start + 5 < rows.length ? page + 1 : null,
       items: rows.slice(start, start + 5),
       ...referenceNotice(reference, rows.length, unavailable),
     };

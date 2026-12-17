@@ -6,6 +6,7 @@ import { query } from "@/server/db/neon.server";
 import { loadProfileAuthorizations } from "@/server/auth/authorization.server";
 import { approvalViewAllowed } from "@/server/commands/guided-quote-approval.server";
 import { salesEnabled } from "@/server/commands/sales-brief.server";
+import { guidedDecisionBrowserConfig } from "@/server/mcp/guided-quote-request.server";
 import {
   guidedManagerLinks,
   guidedManagerReviewUrl,
@@ -208,6 +209,7 @@ async function commercialReader(
         ),
       )
     : null;
+  const managerBrowser = guidedDecisionBrowserConfig();
   const results: Signal[] = [];
   const families = new Set<string>();
   for (const a of visibleApprovals) {
@@ -259,6 +261,8 @@ async function commercialReader(
         status?: string;
       } | null;
       const ready = pilotReview.ready && a.status === "pending" && q!.status === "pending_approval";
+      const canOpenManagerReview =
+        ready && managerBrowser?.c.owner === id && managerBrowser.reviewer === a.reviewer;
       const deadline = Date.parse(a.created) + SLA_HOURS * 3600000;
       results.push({
         key: family ? "quote:" + family + ":review" : "review:" + a.id,
@@ -281,10 +285,12 @@ async function commercialReader(
         due: ready ? localDay(new Date(deadline), day.zone) : null,
         owner: ready ? roleName(a.role) : "You",
         next: ready
-          ? "Share the Manager review link with the assigned manager. They sign in separately to decide."
+          ? canOpenManagerReview
+            ? "Share the Manager review link with the assigned manager. They sign in separately to decide."
+            : "Wait for the assigned manager to review the quotation."
           : "Ask an administrator to check the reviewer assignment before a decision.",
         ...(dealFollowUp() ? { action_url: quoteLink(q!.id) } : {}),
-        ...(ready ? { manager_url: guidedManagerReviewUrl(a.id) } : {}),
+        ...(canOpenManagerReview ? { manager_url: guidedManagerReviewUrl(a.id) } : {}),
         ...(revision?.status === "pending_review"
           ? {
               revision_url: revision.revisionUrl,

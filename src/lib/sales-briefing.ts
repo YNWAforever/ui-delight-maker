@@ -21,6 +21,9 @@ export const briefingInput = z.strictObject({
 export const salesActionBriefingInput = z.strictObject({
   view: z.literal("actions"),
   ...briefingPagination,
+  page: briefingPagination.page.describe(
+    "Queue page. With reference, the recheck returns page one.",
+  ),
 });
 export type SalesActionBriefingRequest = z.input<typeof salesActionBriefingInput>;
 

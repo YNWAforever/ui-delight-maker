@@ -70,7 +70,7 @@ describe("route performance review regressions", () => {
       ["reports", ["/reports"], []],
       ["settings", ["/settings"], []],
       ["account", ["/account"], []],
-      ["agents", ["/agents", "/agents/$name"], []],
+      ["agents", ["/agents", "/agents/$name", "/sales-actions"], []],
       ["ai-review", ["/ai-review"], []],
       [
         "admin",

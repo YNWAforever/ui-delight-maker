@@ -52,8 +52,8 @@ type RecordedIssueRow = {
   number: string;
   version_id: string;
   version_number: number;
-  approval_id: string;
-  reviewer: string;
+  approval_id: string | null;
+  reviewer: string | null;
   receipt_id: string | null;
   document: OfficialDocument | null;
   decision_receipt: string;
@@ -75,7 +75,9 @@ async function recordedIssueRows(
   if (!ids.length) return [];
   return query<RecordedIssueRow>(
     `select q.id,to_jsonb(u) as profile,q.number,q.lead_id,q.client_id,b.id brief_id,q.valid_until::text valid_until,
-      ver.id version_id,ver.version_number,ver.created_at,e.*,a.id approval_id,a.assigned_to reviewer,
+      ver.id version_id,ver.version_number,ver.created_at,
+      e.receipt_id,e.document,e.seeded_approval,e.decision_receipt,e.pdf_receipt${download ? ",e.bytes" : ""},
+      coalesce(e.approval_id,ordinary.approval_id) approval_id,coalesce(e.reviewer,ordinary.reviewer) reviewer,
       exists(select 1 from sales_renewal_drafts d where d.brief_id=b.id) renewal,
       coalesce(b.issued_quote_id=q.id and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
         and q.status in ('sent','viewed'),false) current_version
@@ -83,10 +85,26 @@ async function recordedIssueRows(
     join sales_briefs b on b.id=q.sales_brief_id and b.lead_id is not distinct from q.lead_id
       and b.client_id is not distinct from q.client_id and b.created_by=u.id
     join quote_versions ver on ver.id=q.issued_version_id and ver.quote_id=q.id and ver.reason='issued'
-    join human_approvals a on a.context_data->>'quote_id'=q.id::text and a.assigned_to=q.approved_by
-      and a.approval_type='quote_send' and a.status='approved' and a.requested_by=u.id
-    left join lateral(select i.receipt_id,i.document,g.seeded_approval,g.decision_receipt,g.pdf_receipt
+    left join lateral(select i.receipt_id,i.document,g.seeded_approval,g.decision_receipt,g.pdf_receipt,a.id approval_id,a.assigned_to reviewer
        ${download ? ",i.pdf bytes" : ""} ${issuedEvidence}) e on true
+    -- Ordinary issuance has no guided issue receipt. Preserve the reconciliation view
+    -- only when the grant identifies a unique approval the owner may actually read.
+    left join lateral (
+      select (array_agg(eligible.approval_id))[1] approval_id,(array_agg(eligible.reviewer))[1] reviewer
+      from (
+        select distinct a.id approval_id,a.assigned_to reviewer
+        from guided_quotation_issue_grants g
+        join command_receipts d on d.id=g.decision_receipt and d.scope='quote.guided_decision'
+          and d.result->>'quoteId'=q.id::text and d.result->>'decision'='approved'
+        join human_approvals a on a.id::text=d.idempotency_key and a.assigned_to=d.actor_id
+          and d.result->>'approvalId'=a.id::text and a.context_data->>'quote_id'=q.id::text
+          and a.approval_type='quote_send' and a.status='approved' and a.requested_by=u.id
+          and a.assigned_to=q.approved_by and a.assigned_to<>u.id
+        where g.quote_id=q.id and g.owner_id=u.id
+          and not exists(select 1 from guided_quotation_issues existing where existing.quote_id=q.id)
+      ) eligible
+      having count(*)=1
+    ) ordinary on e.approval_id is null
     where q.id=any($1::uuid[]) and u.id=$2 and exists(select 1 from guided_quotation_issue_grants grant_row
       where grant_row.quote_id=q.id and grant_row.owner_id=u.id)`,
     [ids, owner],
@@ -122,7 +140,7 @@ function projectRecordedIssue(
   origin: string,
   consent: string,
 ) {
-  if (!subject) return denied();
+  if (!subject || !row.approval_id || !row.reviewer) return denied();
   const id = row.id;
   const owner = auth.actor.profileId;
   row.current_version = row.current_version && row.document?.company === subject.name;
@@ -152,6 +170,7 @@ function projectRecordedIssue(
     briefId: row.brief_id,
     number: row.number,
     document: row.document,
+    approvalId: row.approval_id,
     decision: row.decision_receipt,
     internal: row.pdf_receipt,
     seeded: row.seeded_approval,
@@ -259,6 +278,7 @@ function projectReadyIssue(
     document,
     validUntil,
     seeded: grant.seeded_approval,
+    approvalId: source.approvalId,
     decision: source.decisionReceipt,
     internal: stored.receipt,
     reviewUrl: origin + issuePath(id),
