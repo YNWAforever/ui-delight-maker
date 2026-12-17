@@ -10912,6 +10912,74 @@ describe.runIf(hasDatabase)("guided sales", () => {
         }
       }, 90000);
 
+      it("guided approval tool guidance advertises exact verification", async () => {
+        const tools: {
+          name: string;
+          description: string;
+          annotations?: { readOnlyHint?: boolean };
+        }[] = await rpc(sales);
+        const lookup = tools.find((tool) => tool.name === "get_quotation_approval_status");
+        expect(lookup?.annotations?.readOnlyHint).toBe(true);
+        const description = lookup!.description;
+
+        expect
+          .soft(description)
+          .toMatch(/get_quotation_approval_status[^.]*exact quotation number/i);
+        expect.soft(description).toMatch(/after (?:a |the )?browser submission/i);
+        expect
+          .soft(description)
+          .toMatch(
+            /pending_manager[^.]*matching[^.]*approval_id[^.]*approval_request_receipt[^.]*reviewer_name[^.]*manager_url/i,
+          );
+        expect.soft(description).toMatch(/separate decision_receipt/i);
+        expect.soft(description).toMatch(/approved_internally[^.]*issuance/i);
+        expect.soft(description).toMatch(/changes_requested[^.]*reviewer_notes/i);
+        expect.soft(description).toMatch(/timeout[^.]*unverified/i);
+        expect.soft(description).toMatch(/withhold[^.]*save failed/i);
+      });
+
+      it("guided approval tool guidance follows the submission flag", async () => {
+        const lookupName = "get_quotation_approval_status";
+        const toolsOn: { name: string }[] = await rpc(sales);
+        expect(toolsOn.map((tool) => tool.name)).toContain(lookupName);
+        const fixture = await approvalFixture({ company: "Disposable Task 4 guidance" });
+        const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, fixture.q.id));
+        const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+        expect(confirmed.state).toBe("confirmed");
+        const receipt = confirmed.receipt!;
+
+        vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+        const toolsOff: { name: string; description: string }[] = await rpc(sales);
+        expect(toolsOff.map((tool) => tool.name)).not.toContain(lookupName);
+        for (const name of [
+          "get_daily_sales_briefing",
+          "list_my_renewal_drafts",
+          "prepare_quotation_draft",
+        ]) {
+          const reader = toolsOff.find((tool) => tool.name === name);
+          expect(reader).toBeDefined();
+          expect(reader!.description).not.toMatch(
+            /approval_review_url|approval_quote_number|review and submit for approval/i,
+          );
+        }
+        expect(await rpc(sales, lookupName, { quote_number: fixture.q.number })).toEqual({
+          error: true,
+        });
+
+        const briefing = await briefingByKey("quote:" + familyOf(fixture) + ":review");
+        expect(briefing.items).toContainEqual(
+          expect.objectContaining({
+            approval_id: receipt.approvalId,
+            approval_request_receipt: receipt.receiptId,
+            reviewer_name: receipt.reviewerName,
+          }),
+        );
+        expect(await readGuidedApprovalReview(salesId, prepared.reviewId)).toMatchObject({
+          state: "confirmed",
+          receipt: { receiptId: receipt.receiptId, approvalId: receipt.approvalId },
+        });
+      });
+
       it("keeps the advertised OAuth read-only tool surface and object schema", async () => {
         vi.stubEnv("CLIENTOPS_GOVERNED_REPLY_SANDBOX", "true");
         const lookupName = "get_quotation_approval_status";

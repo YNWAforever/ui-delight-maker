@@ -15,7 +15,13 @@ export function registerQuotationApprovalStatus(server: McpServer, ctx: McpToolC
     {
       title: "Verify one quotation's approval status",
       description:
-        "Verify the submission, manager decision and next status for one owned quotation using its exact quotation number. Use the deals briefing for discovery. This lookup performs no action.",
+        "Use the read-only get_quotation_approval_status lookup with the exact quotation number after a browser submission or a claimed manager decision. " +
+        "Use the deals briefing or list_my_renewal_drafts for discovery. " +
+        "Before reporting submission, require pending_manager with matching approval_id and approval_request_receipt, the assigned UAT manager in reviewer_name, and the returned manager_url. " +
+        "For a verified manager decision, report the separate decision_receipt. " +
+        "Report approved_internally as internal approval, with issuance and sending tracked separately. " +
+        "For changes_requested, share the saved reviewer_notes privately with the owner and look up the revise action in the deals briefing. " +
+        "An error or timeout leaves the attempted save unverified. Withhold any claim that the save failed and use a fresh exact read to verify the outcome.",
       inputSchema: z.strictObject({
         quote_number: z
           .string()
