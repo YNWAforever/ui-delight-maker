@@ -10936,6 +10936,22 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect.soft(description).toMatch(/changes_requested[^.]*reviewer_notes/i);
         expect.soft(description).toMatch(/timeout[^.]*unverified/i);
         expect.soft(description).toMatch(/withhold[^.]*save failed/i);
+        for (const toolName of ["prepare_quotation_draft", "list_my_renewal_drafts"]) {
+          const guidance = tools.find((tool) => tool.name === toolName)?.description ?? "";
+          expect
+            .soft(guidance, toolName)
+            .toMatch(
+              /after a browser submission or a claimed manager decision[^.]*get_quotation_approval_status[^.]*exact owned quotation number/i,
+            );
+          expect
+            .soft(guidance, toolName)
+            .toMatch(
+              /pending_manager[^.]*matching persisted[^.]*approval_id[^.]*approval_request_receipt[^.]*reviewer_name[^.]*manager_url/i,
+            );
+          expect.soft(guidance, toolName).toMatch(/separate decision_receipt/i);
+          expect.soft(guidance, toolName).toMatch(/timeout[^.]*unverified/i);
+          expect.soft(guidance, toolName).not.toMatch(/after submission, recheck/i);
+        }
       });
 
       it("guided approval tool guidance follows the submission flag", async () => {
@@ -10951,6 +10967,10 @@ describe.runIf(hasDatabase)("guided sales", () => {
         vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
         const toolsOff: { name: string; description: string }[] = await rpc(sales);
         expect(toolsOff.map((tool) => tool.name)).not.toContain(lookupName);
+        expect(toolsOff.find((tool) => tool.name === "prepare_quotation_draft")?.description).toBe(
+          "Use the exact campaign_receipt from list_my_campaign_briefs. Confirm pricing with Sales. Use get_sales_catalog for a matching business unit and standard rates. For standard lines pass rate_id and its current unit_price. For custom prices omit rate_id. Give a reason on every custom rate and discount. Quantities are positive integers. Discount is a percentage. Show the exact returned review_url for the salesperson. Never submit or approve. No client issuance or contact.",
+        );
+
         for (const name of [
           "get_daily_sales_briefing",
           "list_my_renewal_drafts",
@@ -10959,7 +10979,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           const reader = toolsOff.find((tool) => tool.name === name);
           expect(reader).toBeDefined();
           expect(reader!.description).not.toMatch(
-            /approval_review_url|approval_quote_number|review and submit for approval/i,
+            /get_quotation_approval_status|approval_review_url|approval_quote_number|review and submit for approval/i,
           );
         }
         expect(await rpc(sales, lookupName, { quote_number: fixture.q.number })).toEqual({
