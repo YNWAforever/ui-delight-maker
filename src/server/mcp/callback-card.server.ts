@@ -1,5 +1,11 @@
 import { browserSaveKey } from "./callback-browser-mode.server";
-import { CALLBACK_RESOURCE, currentGrant, canSave, testReader } from "./callback-oauth.server";
+import {
+  CALLBACK_RESOURCE,
+  currentGrant,
+  canSave,
+  isSalesCallbackClient,
+  testReader,
+} from "./callback-oauth.server";
 import { issueReview, decideReview } from "@/server/commands/callback-review.server";
 import { createHmac, createHash, timingSafeEqual, randomBytes } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -48,8 +54,12 @@ const probe = z.strictObject({
 });
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 
+function hasRehearsalKey() {
+  return /^[0-9a-f]{64}$/i.test(process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY ?? "");
+}
+
 export function cardMode(ctx: McpToolContext) {
-  if (!/^[0-9a-f]{64}$/i.test(process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY ?? "")) return null;
+  if (!hasRehearsalKey()) return null;
   if (ctx.callbackGrant)
     return !currentGrant(ctx) ? null : canSave(ctx, "card") ? ("save" as const) : ("test" as const);
   return testReader(ctx) ? ("test" as const) : null;
@@ -281,13 +291,15 @@ async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
 }
 
 export function registerCallbackCard(server: McpServer, ctx: McpToolContext, testFrame = false) {
-  if (!cardMode(ctx)) return;
-  if (!ctx.callbackGrant && process.env.CLIENTOPS_CALLBACK_SAVES === "true") {
+  const mode = cardMode(ctx);
+  if (!mode) {
+    if (!hasRehearsalKey() || !isSalesCallbackClient(ctx)) return;
     server.registerTool(
       openCard,
       {
         title: "Review one callback using the callback connection",
-        description: "Direct the salesperson to the ClientOps callback connection for browser review.",
+        description:
+          "Direct the salesperson to the ClientOps callback connection for browser review.",
         inputSchema: selection,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
       },
@@ -336,12 +348,12 @@ export function registerCallbackCard(server: McpServer, ctx: McpToolContext, tes
     {
       title: "Review one callback in Grok",
       description:
-        cardMode(ctx) === "save"
+        mode === "save"
           ? "Display one exact callback for explicit confirmation. Never call a card action through chat. Wait for a verified receipt."
           : "Display a no-save test card in private Grok for one selected consultation. Use only the reference returned by preview_consultation_callback and its explicit due_date. Wait for the user to click. Never simulate confirmation.",
       inputSchema: selection,
       annotations: {
-        readOnlyHint: cardMode(ctx) !== "save",
+        readOnlyHint: mode !== "save",
         destructiveHint: false,
         openWorldHint: false,
       },

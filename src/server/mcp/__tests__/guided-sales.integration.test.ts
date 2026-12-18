@@ -3928,7 +3928,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
     const { session, members } = await seed(owner, ["Ada Guest", "Bea Guest"]);
     await seed(other, ["Cara Guest"]);
     const preview = (ctx: RequestAuthorization) =>
-      rpc(ctx, "preview_consultation_callback", { campaign_name: "Call test" }, "oauth", salesClient);
+      rpc(
+        ctx,
+        "preview_consultation_callback",
+        { campaign_name: "Call test" },
+        "oauth",
+        salesClient,
+      );
     const choices = (await preview(auth)).choices;
     expect(choices).toHaveLength(2);
     const code = callbackCode(owner, session, members[0]);
@@ -3939,19 +3945,24 @@ describe.runIf(hasDatabase)("guided sales", () => {
     expect(foreign[0].reference).toMatch(/^[a-f0-9]{24}$/);
 
     const due_date = "2099-12-22";
-    const review = async (reference: string, connection: "callback" | "sales") => {
+    const requestMcp = async (
+      connection: "callback" | "sales",
+      method: string,
+      params: unknown,
+      sessionId?: string,
+    ) => {
       const callback = connection === "callback";
       const clientId = callback ? grant.clientId : salesClient;
       const url = callback ? grant.resource : "https://clientops-uat-20260930.vercel.app/api/mcp";
       const request = new Request(url, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: "Bearer test-" + connection },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: { name: "review_consultation_callback", arguments: { reference, due_date } },
-        }),
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-" + connection,
+          accept: "application/json, text/event-stream",
+          ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       });
       const response = await handleMcpRequest(request, {
         resolveToken: async () => null,
@@ -3970,6 +3981,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
         },
       });
       expect(response.status).toBe(200);
+      return response;
+    };
+    const review = async (reference: string, connection: "callback" | "sales") => {
+      const response = await requestMcp(connection, "tools/call", {
+        name: "review_consultation_callback",
+        arguments: { reference, due_date },
+      });
       const { result } = await response.json();
       return result;
     };
@@ -4033,6 +4051,33 @@ describe.runIf(hasDatabase)("guided sales", () => {
     });
     expect(salesReview._meta).toBeUndefined();
     expect(await reviews()).toEqual(pending);
+
+    // A Sales host can retain a negotiated form session across a flag change.
+    const formCapabilities = {
+      protocolVersion: "2025-06-18",
+      capabilities: { elicitation: { form: {} } },
+    };
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
+    const init = await requestMcp("sales", "initialize", formCapabilities);
+    const sessionId = init.headers.get("mcp-session-id");
+    expect(sessionId).toBeTruthy();
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+    const blocked = await requestMcp("sales", "initialize", formCapabilities);
+    expect.soft(blocked.headers.has("mcp-session-id")).toBe(false);
+    const form = await requestMcp(
+      "sales",
+      "tools/call",
+      {
+        name: "request_callback_confirmation",
+        arguments: { reference: choice.reference, due_date },
+      },
+      sessionId!,
+    );
+    if (form.headers.get("content-type")?.includes("text/event-stream")) await form.body?.cancel();
+    expect(await reviews()).toEqual(pending);
+    expect(form.headers.get("content-type")).toContain("application/json");
+    const denied = await form.json();
+    expect(denied.error ?? denied.result?.isError).toBeTruthy();
     expect(await effects()).toEqual({ tasks: 0, receipts: 0, links: 0 });
 
     const saved = await browserReview(owner, id, "create");

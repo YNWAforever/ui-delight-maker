@@ -78,8 +78,7 @@ export function currentGrant(ctx: McpToolContext) {
   return grant;
 }
 
-// The existing connector may exercise the private UI but can never reach a business command.
-export function testReader(ctx: McpToolContext) {
+export function isSalesCallbackClient(ctx: McpToolContext) {
   return (
     !ctx.callbackGrant &&
     ctx.credential.kind === "oauth" &&
@@ -93,6 +92,12 @@ export function testReader(ctx: McpToolContext) {
     canUseWorkforce(ctx.authorization, "callback")
   );
 }
+
+// Both MCP discovery and review reauthorization require explicit no-save mode.
+export function testReader(ctx: McpToolContext) {
+  return process.env.CLIENTOPS_CALLBACK_SAVES === "false" && isSalesCallbackClient(ctx);
+}
+
 export function callbackProvider() {
   const config = readOAuthMcpConfig();
   if (
