@@ -18,6 +18,7 @@ import {
   pilotAssignments,
   reviewerCandidates,
   quoteReviewerPilotEnabled,
+  promotionOpportunityChangedSql,
   salesDigestSql,
   type GuidedQuote,
 } from "./sales-guard.server";
@@ -234,6 +235,7 @@ type ReviewRow = {
   assignment_id: string;
   assignment_reviewer: string;
   assignment_revoked_at: string | null;
+  promotion_changed: boolean;
   owner_role: string;
   owner_status: string;
   quote_id: string;
@@ -317,6 +319,7 @@ async function guidedQuoteReviews(db: Queryable, approvalIds: readonly string[])
  q.id quote_id,q.number,q.status quote_status,q.currency,q.total_value,q.valid_until::text valid_until,q.business_unit,q.approved_by,q.issued_version_id,q.payment_terms,
  r.pricing,r.digest,r.brief_version,b.version current_brief_version,r.replaces_id,b.issued_quote_id,v.scope-'customer_name' scope,v.scope->>'customer_name' customer_name,
  coalesce(l.company_name,c.company_name) company,a.created_at,a.decided_at,a.reviewer_notes notes,
+ ${promotionOpportunityChangedSql()} promotion_changed,
  receipt.id decision_receipt_id, ${salesDigestSql} current_digest
  from human_approvals a
  join quotes q on q.id::text=a.context_data->>'quote_id'
@@ -341,6 +344,7 @@ async function guidedQuoteReviews(db: Queryable, approvalIds: readonly string[])
 export function managerReadiness(
   row: Pick<
     ReviewRow,
+    | "promotion_changed"
     | "current_brief_version"
     | "brief_version"
     | "digest"
@@ -362,6 +366,7 @@ export function managerReadiness(
   assignmentActive: boolean,
 ) {
   const stale =
+    row.promotion_changed ||
     row.current_brief_version !== row.brief_version ||
     row.digest !== row.current_digest ||
     row.replaces_id !== row.issued_quote_id ||

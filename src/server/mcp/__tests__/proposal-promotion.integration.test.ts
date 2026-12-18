@@ -12,6 +12,27 @@ import {
   prepareProposalOptionPromotion,
   reviewProposalOptionPromotion,
 } from "@/server/commands/proposal-option-promotion.server";
+import type { Profile } from "@/lib/types";
+import { loadAuthorizationForProfile } from "@/server/auth/authorization.server";
+import { updateDeal } from "@/server/repositories/deals";
+import {
+  listProposalOptions,
+  listProposalOpportunities,
+} from "@/server/commands/proposal-alternatives.server";
+import {
+  issueQuoteCommand,
+  issueQuoteInTransaction,
+} from "@/server/commands/quote-lifecycle.server";
+import {
+  decideGuidedQuote,
+  getGuidedQuoteReview,
+} from "@/server/commands/guided-quote-decision.server";
+import {
+  guidedApprovalBatch,
+  confirmGuidedApprovalReview,
+  readGuidedApprovalReview,
+  prepareGuidedApprovalReview,
+} from "@/server/commands/guided-quote-approval.server";
 import { saveBrief } from "@/server/commands/sales-brief.server";
 import { salesDigest } from "@/server/commands/sales-guard.server";
 import { saveSalesQuote } from "@/server/commands/sales-quote.server";
@@ -54,6 +75,27 @@ async function comparison(kind: "lead" | "client" = "lead", budget: number | nul
 
 type Comparison = Awaited<ReturnType<typeof comparison>>;
 
+async function enableGuided({ db }: Comparison) {
+  const managerId = randomUUID();
+  await db.query(
+    "insert into profiles(id,email,name,role,status,timezone) values($1,$2,'Proposal manager','manager','active','Asia/Singapore')",
+    [managerId, managerId + "@example.invalid"],
+  );
+  vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "true");
+  vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
+  vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "true");
+  vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_SIGNER", "ab".repeat(32));
+  vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+  vi.stubEnv("CLIENTOPS_RENEWAL_FOLLOWTHROUGH", "true");
+  return managerId;
+}
+
+async function prepareApproval({ ownerId }: Comparison, quoteId: string) {
+  const prepared = await prepareGuidedApprovalReview(ownerId, quoteId);
+  if (prepared.state !== "review") throw new Error(prepared.reason);
+  return prepared.review;
+}
+
 async function prepare(fixture: Comparison, index = 1) {
   const preview = await prepareProposalOptionPromotion(fixture.ownerId, fixture.choices[index]);
   expect(preview.status).toBe("preview");
@@ -72,6 +114,27 @@ async function promote(fixture: Comparison, index = 1) {
   expect(result.status).toBe("saved");
   if (result.status !== "saved") throw new Error("Expected a saved quotation");
   return { id, result };
+}
+
+async function submittedPromotion(fixture: Comparison) {
+  const actor = await enableGuided(fixture);
+  const {
+    result: { quote_id },
+  } = await promote(fixture);
+  const review = await prepareApproval(fixture, quote_id);
+  const confirmed = await confirmGuidedApprovalReview(fixture.ownerId, review.reviewId);
+  if (confirmed.state !== "review" || !confirmed.review.receipt)
+    throw new Error("Expected pending approval");
+  const { approvalId, digest } = confirmed.review.receipt;
+  const decision = {
+    approvalId,
+    actor,
+    decision: "approve" as const,
+    expectedVersion: 0,
+    expectedDigest: digest,
+  };
+  expect(await getGuidedQuoteReview(approvalId)).toMatchObject({ pendingReady: true });
+  return { decision, quote_id, review };
 }
 
 async function commercialState({ db, dealId, ownerId }: ProposalFixture) {
@@ -342,15 +405,36 @@ describe.runIf(hasProposalDatabase)("proposal promotion", () => {
   it("updates one draft, supersedes a pending approval review and keeps the earlier receipt exact", async () => {
     const fixture = await comparison();
     const { db, ownerId, otherId, leadId, dealId, choices } = fixture;
+    const managerId = await enableGuided(fixture);
     const first = await promote(fixture);
     const { quote_id, quote_number, brief_id } = first.result;
-    await db.query(
-      `insert into guided_quote_approval_reviews
-       (id,owner_id,quote_id,reviewer_id,brief_version,snapshot_digest,expires_at)
-       select $1,$2,quote_id,$3,brief_version,digest,clock_timestamp()+interval '20 minutes'
-       from sales_quote_reviews where quote_id=$4`,
-      [randomUUID(), ownerId, otherId, quote_id],
-    );
+    const approval = await prepareApproval(fixture, quote_id);
+    expect(approval).toMatchObject({ state: "pending", reviewerId: managerId, receipt: null });
+    expect(
+      (
+        await db.query(
+          "select quote_id, reviewer_id from guided_quote_approval_reviews where owner_id=$1",
+          [ownerId],
+        )
+      ).rows,
+    ).toEqual([{ quote_id, reviewer_id: managerId }]);
+    const assignments = async () =>
+      (
+        await db.query(
+          "select id,quote_id,reviewer_id,revoked_at from sales_quote_reviewer_assignments where owner_id=$1",
+          [ownerId],
+        )
+      ).rows;
+    const assigned = await assignments();
+    expect(assigned).toEqual([
+      { id: expect.any(String), quote_id, reviewer_id: managerId, revoked_at: null },
+    ]);
+    expect(await commercialState(fixture)).toMatchObject({
+      approvals: 0,
+      quotes: [{ status: "draft" }],
+    });
+    // A new configured manager must not displace the active assignment.
+    await enableGuided(fixture);
     const superseded = await prepare(fixture);
     const current = await prepare(fixture, 0);
     expect(current.summary.destination).toEqual({ mode: "update", quote_number });
@@ -408,12 +492,159 @@ describe.runIf(hasProposalDatabase)("proposal promotion", () => {
         ])
       ).rows,
     ).toEqual([{ state: "superseded" }]);
+    expect(await assignments()).toEqual(assigned);
+    expect(await prepareGuidedApprovalReview(ownerId, quote_id)).toMatchObject({
+      state: "blocked",
+      reason: "no_reviewer",
+    });
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
+    await prepareApproval(fixture, quote_id);
     await checkDigest(fixture, quote_id);
     expect(await reviewProposalOptionPromotion(ownerId, current.id, "save")).toEqual(updated);
     vi.stubEnv("CLIENTOPS_PROPOSAL_ALTERNATIVES", "false");
     expect(await reviewProposalOptionPromotion(ownerId, first.id)).toEqual(first.result);
     expect(await reviewProposalOptionPromotion(ownerId, first.id, "save")).toEqual(first.result);
     expect(await reviewProposalOptionPromotion(otherId, first.id)).toEqual(stale);
+  });
+
+  it("does not assign a fallback reviewer or grant access with the pilot disabled", async () => {
+    const fixture = await comparison();
+    const manager = await enableGuided(fixture);
+    vi.stubEnv("CLIENTOPS_QUOTATION_REVIEWER", manager);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", "");
+    await promote(fixture);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", manager);
+    vi.stubEnv("CLIENTOPS_QUOTATION_QUOTE_PILOT", "false");
+    await promote(fixture, 0);
+    expect(
+      (
+        await fixture.db.query(
+          "select id from sales_quote_reviewer_assignments where owner_id=$1",
+          [fixture.ownerId],
+        )
+      ).rows,
+    ).toEqual([]);
+  });
+
+  it.each(["lost", "reassigned"])(
+    "blocks confirmation when the promoted opportunity is %s",
+    async (change) => {
+      const fixture = await comparison();
+      const { ownerId, dealId, otherId } = fixture;
+      await enableGuided(fixture);
+      const {
+        result: { quote_id },
+      } = await promote(fixture);
+      const { reviewId } = await prepareApproval(fixture, quote_id);
+      await updateDeal(
+        dealId,
+        change === "lost" ? { status: "lost", stage: "lost" } : { owner: otherId },
+      );
+      const before = await commercialState(fixture);
+      expect(await confirmGuidedApprovalReview(ownerId, reviewId)).toMatchObject({
+        state: "blocked",
+        reason: "quote_changed",
+      });
+      expect(await prepareGuidedApprovalReview(ownerId, quote_id)).toMatchObject({
+        state: "blocked",
+        reason: "quote_changed",
+      });
+      expect(await readGuidedApprovalReview(ownerId, reviewId)).toBeNull();
+      expect(before).toMatchObject({ approvals: 0, quotes: [{ status: "draft" }] });
+      expect(await commercialState(fixture)).toEqual(before);
+    },
+  );
+
+  it.each(["won", "lost", "reassigned"])(
+    "blocks manager approval when the promoted opportunity is %s",
+    async (change) => {
+      const fixture = await comparison();
+      const { ownerId, dealId, otherId, db } = fixture;
+      const { decision, review, quote_id } = await submittedPromotion(fixture);
+      await updateDeal(
+        dealId,
+        change === "reassigned"
+          ? { owner: otherId }
+          : change === "won"
+            ? { status: "won", stage: "won" }
+            : { status: "lost", stage: "lost" },
+      );
+      await expect(decideGuidedQuote(decision)).rejects.toMatchObject({ code: "INVALID_STATE" });
+      expect(await getGuidedQuoteReview(decision.approvalId)).toMatchObject({
+        pendingReady: false,
+        approvalStatus: "pending",
+        quoteStatus: "pending_approval",
+        rowVersion: 0,
+        decisionReceiptId: null,
+        issuedVersionId: null,
+        approvedBy: null,
+      });
+      const read = await readGuidedApprovalReview(ownerId, review.reviewId);
+      expect(read?.current.approvalStatus).toBe("pending");
+      expect(read?.current.managerUrl).toBeUndefined();
+      const batch = await database.transaction((conn) => guidedApprovalBatch(conn, [quote_id]));
+      expect(batch.reviews.get(quote_id)?.current).toEqual(read?.current);
+      expect(
+        (
+          await db.query("select id from quote_versions where quote_id=$1 and reason='issued'", [
+            quote_id,
+          ])
+        ).rows,
+      ).toEqual([]);
+    },
+  );
+
+  it("blocks issuance after approval when the promoted opportunity is lost", async () => {
+    const fixture = await comparison();
+    const { dealId, db } = fixture;
+    const { decision, quote_id } = await submittedPromotion(fixture);
+    await decideGuidedQuote(decision);
+    const adminId = randomUUID();
+    const {
+      rows: [admin],
+    } = await db.query<Profile>(
+      "insert into profiles(id,email,name,role,status,timezone) values($1,$2,'Issuer','admin','active','Asia/Singapore') returning *",
+      [adminId, adminId + "@example.invalid"],
+    );
+    const issuer = await loadAuthorizationForProfile(admin, db);
+    await updateDeal(dealId, { status: "lost", stage: "lost" });
+    await expect(issueQuoteCommand(issuer, { id: quote_id })).rejects.toThrow(/opportunity/i);
+    expect(await commercialState(fixture)).toMatchObject({
+      quotes: [{ status: "approved", issued_version_id: null }],
+      briefs: [{ issued_quote_id: null }],
+    });
+    await updateDeal(dealId, { status: "open", stage: "qualified" });
+    await database.transaction(async (connection) => {
+      const issued = await issueQuoteInTransaction(connection, issuer, { id: quote_id });
+      expect(issued.version.version_number).toBe(1);
+      await expect(
+        db.query("select id from deals where id=$1 for no key update nowait", [dealId]),
+      ).rejects.toMatchObject({ code: "55P03" });
+    });
+  });
+
+  it("checks promotion evidence for a twice-promoted quote against the live deal", async () => {
+    const fixture = await comparison();
+    const { ownerId, dealId, accountId } = fixture;
+    await enableGuided(fixture);
+    await promote(fixture);
+    const {
+      result: { quote_id },
+    } = await promote(fixture, 0);
+    await prepareApproval(fixture, quote_id);
+    for (const updates of [
+      { value: 1 },
+      { value: 199.98, currency: "USD" },
+      { currency: "HKD", quote_id: null },
+      { quote_id, account_id: accountId },
+      { account_id: null, lead_id: null },
+    ]) {
+      await updateDeal(dealId, updates);
+      expect(await prepareGuidedApprovalReview(ownerId, quote_id)).toMatchObject({
+        state: "blocked",
+        reason: "quote_changed",
+      });
+    }
   });
 
   it("preserves a null planned budget through both saves and leaves a fresh digest", async () => {
@@ -487,6 +718,32 @@ describe.runIf(hasProposalDatabase)("proposal promotion", () => {
       versions: 0,
       quotes: null,
     });
+  });
+
+  it("blocks direct update and receipt readback after a quote-scoped agents.run denial", async () => {
+    const fixture = await comparison();
+    const { db, ownerId, otherId } = fixture;
+    const first = await promote(fixture);
+    const pending = await prepare(fixture, 0);
+    const {
+      rows: [deny],
+    } = await db.query(
+      "insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by) values($1,'agents.run','deny','quote',$2,'Hidden quotation',$3) returning id",
+      [ownerId, first.result.quote_id, otherId],
+    );
+    try {
+      expect((await listProposalOpportunities(ownerId)).items).toMatchObject([
+        { promotion_blocker: expect.any(String) },
+      ]);
+      expect((await listProposalOptions(ownerId)).items).toMatchObject([{ promotions: [] }]);
+      expect(await reviewProposalOptionPromotion(ownerId, first.id)).toEqual(stale);
+      await expectRefused(fixture, pending.id);
+    } finally {
+      await db.query("delete from permission_overrides where id=$1 and profile_id=$2", [
+        deny.id,
+        ownerId,
+      ]);
+    }
   });
 
   it("denies saved receipt access when quotation visibility is revoked", async () => {
@@ -593,7 +850,9 @@ describe.runIf(hasProposalDatabase)("proposal promotion", () => {
     const before = await commercialState(fixture);
     expect(await reviewProposalOptionPromotion(ownerId, id, "save")).toEqual(stale);
     expect(await commercialState(fixture)).toEqual(before);
+    await enableGuided(fixture);
     const { result } = await promote(fixture);
+    await prepareApproval(fixture, quote.id);
     expect(result).toMatchObject({ quote_id: quote.id, brief_id: brief.id, total: 270.15 });
     expect(await commercialState(fixture)).toMatchObject({
       quotes: [{ id: quote.id, deal_id: dealId, account_id: accountId }],
@@ -795,6 +1054,7 @@ describe.runIf(hasProposalDatabase)("proposal promotion", () => {
   it.each(["create", "update"])("rolls back a late %s failure and permits retry", async (mode) => {
     const fixture = await comparison();
     if (mode === "update") await promote(fixture);
+    await enableGuided(fixture);
     const { id } = await prepare(fixture, 0);
     const before = await commercialState(fixture);
     const complete = receipts.completeCommandReceipt;
@@ -813,6 +1073,14 @@ describe.runIf(hasProposalDatabase)("proposal promotion", () => {
       failure.mockRestore();
     }
     expect(await commercialState(fixture)).toEqual(before);
+    expect(
+      (
+        await fixture.db.query(
+          "select id from sales_quote_reviewer_assignments where owner_id=$1",
+          [fixture.ownerId],
+        )
+      ).rows,
+    ).toEqual([]);
     expect(await reviewProposalOptionPromotion(fixture.ownerId, id, "save")).toMatchObject({
       status: "saved",
       total: 199.98,

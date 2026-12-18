@@ -27,7 +27,11 @@ import { guidedIssueEnabled, visibleGuidedIssue } from "./guided-quotation-issue
 import { followthroughEnabled, followthroughStatus } from "./guided-quotation-followthrough.server";
 import { requestQuoteApprovalInTransaction } from "./quote-lifecycle.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
-import { salesDigestSql } from "./sales-guard.server";
+import {
+  promotionOpportunityChangedSql,
+  promotionOpportunityCurrent,
+  salesDigestSql,
+} from "./sales-guard.server";
 
 export const GUIDED_APPROVAL_REQUEST_SCOPE = "quote.guided_approval_request";
 
@@ -498,6 +502,7 @@ type ApprovalSnapshot = SnapshotRow &
     current_digest: string | null;
     existing_approval: string | null;
     opportunity_changed: boolean;
+    promotion_changed: boolean;
     has_review?: boolean;
     exact_review?: ReviewRow | null;
   };
@@ -506,6 +511,7 @@ async function approvalSnapshots(
   db: Queryable,
   owner: string,
   selector: readonly string[] | string,
+  lockPromotion = false,
 ) {
   const exact = typeof selector === "string";
   const exactColumns = exact
@@ -519,6 +525,7 @@ async function approvalSnapshots(
     : "";
   const { rows } = await db.query<ApprovalSnapshot>(
     `select ${QUOTE_COLUMNS},${exactColumns} q.status quote_status,q.number quote_number,
+       ${promotionOpportunityChangedSql(lockPromotion)} promotion_changed,
        case when v.brief_id is not null then ${salesDigestSql} end current_digest,
        (select id from human_approvals where approval_type='quote_send' and context_data->>'quote_id'=q.id::text
           order by created_at desc,id desc limit 1) existing_approval,
@@ -771,10 +778,11 @@ async function evaluateReadyEvidence(
   quote: QuoteRow,
   brief: BriefRow | null,
   existingReview?: ReviewRow,
+  lockPromotion = false,
 ): Promise<EvidenceResult> {
   if (!brief || brief.created_by !== owner || quote.created_by !== owner)
     return { ok: false, ...unavailable() };
-  const [row] = await approvalSnapshots(db, owner, [quote.id]);
+  const [row] = await approvalSnapshots(db, owner, [quote.id], lockPromotion);
   if (!row)
     return { ok: false, ...blocked("not_ready", "The quotation is not ready for approval.") };
   return readyEvidence(row, await guidedApprovalReviewer(db, owner, quote.id), existingReview);
@@ -838,7 +846,7 @@ function readyEvidence(
       ok: false,
       ...blocked("not_ready", "The quotation is not a current draft ready for approval."),
     };
-  if (row.opportunity_changed) return { ok: false, ...quoteChanged() };
+  if (row.opportunity_changed || row.promotion_changed) return { ok: false, ...quoteChanged() };
   return {
     ok: true,
     digest,
@@ -1173,7 +1181,11 @@ async function currentApprovalState(
     const reviewer = loaded
       ? loaded.reviewer
       : await guidedApprovalReviewer(db, review.owner_id, review.quote_id);
-    if (reviewer?.id === approval.assigned_to) managerUrl = guidedManagerReviewUrl(approval.id);
+    if (
+      reviewer?.id === approval.assigned_to &&
+      (loaded || (await promotionOpportunityCurrent(db, review.quote_id)))
+    )
+      managerUrl = guidedManagerReviewUrl(approval.id);
   }
   return {
     quoteStatus,
@@ -1522,7 +1534,7 @@ export async function confirmGuidedApprovalReview(
       const evidence = await evidencePermission(
         db,
         access.auth,
-        await evaluateReadyEvidence(db, owner, quote, brief, review),
+        await evaluateReadyEvidence(db, owner, quote, brief, review, true),
       );
       if (!evidence.ok) return evidence;
       await db.query("select id from profiles where id=$1 for share", [evidence.reviewer.id]);
@@ -1870,9 +1882,11 @@ async function loadApprovalBatch(
         reviewer?.id === review.reviewer_id &&
         reviewerCanAccessDecision(access.authorizations.get(review.reviewer_id), link.approval_id);
       if (status && !authorized) continue;
-      const includeReviewer = history
-        ? authorized && !link.superseded_by
-        : pendingManagerReady(quote, link, confirmation.receipt, authorized);
+      const includeReviewer =
+        !quote.promotion_changed &&
+        (history
+          ? authorized && !link.superseded_by
+          : pendingManagerReady(quote, link, confirmation.receipt, authorized));
       if (status) status.evidence = statusEvidence;
       inputs?.approvals.set(link.approval_id, {
         id: link.approval_id,

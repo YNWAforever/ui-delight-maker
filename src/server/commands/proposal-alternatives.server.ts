@@ -65,7 +65,7 @@ function reference(owner: string, id: string) {
   return refFor(owner, "proposal-opportunity:" + id);
 }
 
-function canEdit(
+export function canEdit(
   access: ProposalAccess,
   type: "lead" | "account" | "client" | "quote" | "deal",
   id: string,

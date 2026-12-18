@@ -5,11 +5,11 @@ import { AdminError } from "@/lib/admin/errors";
 import { OperationError } from "@/lib/operations/errors";
 import type { PricedProposalOption } from "@/lib/proposal-alternatives";
 import type { Scope } from "@/lib/sales-scope";
-import { requireResolvedCapability } from "@/server/auth/authorization.server";
 import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { visible } from "@/server/native-ops/briefing-access.server";
 import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
 import {
+  canEdit,
   proposalAccess,
   proposalAlternativesEnabled,
   proposalDraftEligibleSql,
@@ -23,6 +23,7 @@ import {
 } from "./proposal-alternatives.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { resolveSubject, saveBrief } from "./sales-brief.server";
+import { quoteReviewerPilotEnabled } from "./sales-guard.server";
 import { saveSalesQuote } from "./sales-quote.server";
 
 const promotionInput = z.strictObject({
@@ -116,13 +117,7 @@ async function destinationFor(
   if (candidates.length !== 1) return null;
   const quoteId = candidates[0].id;
   if (deal.quote_id && deal.quote_id !== quoteId) return null;
-  for (const capability of ["quotes.view", "quotes.update"] as const) {
-    requireResolvedCapability(access.auth, capability, {
-      resourceType: "quote",
-      resourceId: quoteId,
-      ownerProfileId: deal.owner,
-    });
-  }
+  if (!canEdit(access, "quote", quoteId)) return null;
   const draft = await queryOne<Draft>(
     `select q.id quote_id,q.number quote_number,q.status,b.id brief_id,b.version,r.digest
      from quotes q
@@ -373,6 +368,18 @@ async function savePromotion(
     db,
   );
   if (!linked) throw new OperationError("CONFLICT", "The opportunity changed.");
+  const reviewer = process.env.CLIENTOPS_GUIDED_QUOTE_REVIEWER;
+  if (quoteReviewerPilotEnabled() && reviewer && reviewer !== owner) {
+    await db.query(
+      `insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason)
+       select $1,s.id,m.id,'Proposal option promotion UAT pilot'
+       from profiles s join profiles m on m.id=$3 and m.role='manager' and m.status='active'
+       where s.id=$2 and s.role='sales' and s.status='active' and s.manager_profile_id is null
+         and current_database()='clientops_uat'
+       on conflict (quote_id) where revoked_at is null do nothing`,
+      [quote.id, owner, reviewer],
+    );
+  }
   const result = promotionResult(snapshot, option, {
     receipt: ticket.id,
     quote_id: quote.id,
