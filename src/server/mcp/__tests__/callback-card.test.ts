@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as reviewCommands from "@/server/commands/callback-review.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { handleMcpRequest, type McpToolCallRecord } from "../protocol.server";
 
@@ -99,6 +100,33 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 describe("Grok callback card", () => {
+  it("sales review is refused while callback saves are enabled", async () => {
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "browser");
+    vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "cd".repeat(32));
+    const issueReview = vi
+      .spyOn(reviewCommands, "issueReview")
+      .mockRejectedValue(new Error("Unexpected review write"));
+
+    const result = (await invoke(modelTool, selection)).result;
+    const payload = JSON.parse(result.content[0].text);
+    expect(payload).toEqual({
+      status: "use_callback_connection",
+      saved: false,
+      message:
+        "Use the ClientOps callback connection at https://clientops-uat-20260930.vercel.app/api/mcp-callbacks. Nothing was created.",
+    });
+    expect(payload).not.toHaveProperty("review_url");
+    expect(result._meta).toBeUndefined();
+    expect(result.content).toEqual([{ type: "text", text: JSON.stringify(payload) }]);
+    expect(issueReview).not.toHaveBeenCalled();
+  });
+  it("sales review still rehearses while saves are off", async () => {
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
+    const result = (await invoke(modelTool, selection)).result;
+    expect(result.structuredContent).toMatchObject({ status: "rehearsal", saved: false });
+  });
   it("serves the updated rehearsal to a verified host using the previous catalog URI only in no-save mode", async () => {
     const old = "ui://clientops/callback-review-v4.html";
     vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");

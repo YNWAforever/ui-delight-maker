@@ -282,6 +282,25 @@ async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
 
 export function registerCallbackCard(server: McpServer, ctx: McpToolContext, testFrame = false) {
   if (!cardMode(ctx)) return;
+  if (!ctx.callbackGrant && browserSaveKey()) {
+    server.registerTool(
+      openCard,
+      {
+        title: "Review one callback using the callback connection",
+        description: "Direct the salesperson to the ClientOps callback connection for browser review.",
+        inputSchema: selection,
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      },
+      async () =>
+        response({
+          status: "use_callback_connection",
+          saved: false,
+          message:
+            "Use the ClientOps callback connection at https://clientops-uat-20260930.vercel.app/api/mcp-callbacks. Nothing was created.",
+        }),
+    );
+    return;
+  }
   if (ctx.callbackGrant && browserSaveKey()) {
     server.registerTool(
       openCard,
