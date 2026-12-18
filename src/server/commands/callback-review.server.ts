@@ -13,6 +13,7 @@ import {
   type ReviewChannel,
   type CallbackGrant,
 } from "@/server/mcp/callback-oauth.server";
+import { callbackCode } from "@/server/native-ops/callback-code.server";
 import { readCallback, type CallbackTarget } from "@/server/native-ops/callback-preview.server";
 import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import { visible } from "@/server/native-ops/briefing-access.server";
@@ -304,6 +305,45 @@ async function completeReview(
   );
   if (!saved || !enabled()) return unavailable();
   return { status: "saved", saved: true, receipt };
+}
+
+export async function readCallbackReceipt(owner: string, reviewId: string) {
+  const client = process.env.CLIENTOPS_CALLBACK_WRITE_CLIENT;
+  if (!client) return unavailable();
+  const row = await queryOne<{
+    receipt: string;
+    session_id: string;
+    member_id: string;
+    campaign: string;
+    session: string;
+    due_date: string | null;
+    task_status: string;
+  }>(
+    `select cr.id as receipt, r.session_id, r.member_id, c.name as campaign, s.title as session,
+            t.due_date::text as due_date, t.status as task_status
+     from callback_reviews r
+     join command_receipts cr on cr.id=r.receipt_id and cr.actor_id=r.actor_id
+       and cr.scope='campaign.selected.callbacks' and cr.idempotency_key=r.id::text
+       and (cr.result->>'created')='1'
+     join callback_task_links l on l.callback_review_id=r.id and l.creation_receipt_id=cr.id
+       and l.actor_id=r.actor_id and l.campaign_id=r.campaign_id
+       and l.session_id=r.session_id and l.member_id=r.member_id
+     join tasks t on t.id=l.task_id and t.assigned_to=r.actor_id
+     join campaigns c on c.id=l.campaign_id and c.owner=r.actor_id
+     join campaign_sessions s on s.id=l.session_id and s.campaign_id=c.id
+     where r.id=$1 and r.actor_id=$2 and r.client_digest=$3 and r.channel='card'
+       and r.mode='save' and r.state='saved' and r.receipt_id is not null`,
+    [reviewId, owner, digest(client)],
+  );
+  if (!row) return unavailable();
+  return {
+    receipt: row.receipt,
+    code: callbackCode(owner, row.session_id, row.member_id),
+    campaign: row.campaign,
+    session: row.session,
+    due_date: row.due_date,
+    task_status: row.task_status,
+  };
 }
 
 // GET only displays the request or its existing receipt. The route checks the

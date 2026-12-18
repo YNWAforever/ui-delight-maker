@@ -3843,7 +3843,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
     await checkLifetime("card", "save", 9 * 60, 11 * 60);
   });
 
-  it("callback connection rechecks one salesperson reference", async () => {
+  async function callbackConnectionFixture() {
     useNativeOAuth();
     const owner = randomUUID();
     const other = randomUUID();
@@ -3950,6 +3950,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       method: string,
       params: unknown,
       sessionId?: string,
+      actor = owner,
     ) => {
       const callback = connection === "callback";
       const clientId = callback ? grant.clientId : salesClient;
@@ -3968,13 +3969,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
         resolveToken: async () => null,
         resolveOAuthToken: async () => ({
           token: {
-            profileId: owner,
+            profileId: actor,
             tokenName: connection,
             credential: { kind: "oauth", clientId },
             scopes: ["read"],
           },
-          authorization: auth,
-          ...(callback ? { callbackGrant: grant } : {}),
+          authorization: context(actor, "sales"),
+          ...(callback ? { callbackGrant: { ...grant, owner: actor } } : {}),
         }),
         recordToolCall: async (row) => {
           receipts.push(row);
@@ -4008,6 +4009,115 @@ describe.runIf(hasDatabase)("guided sales", () => {
         )
       ).rows[0];
 
+    return {
+      owner,
+      other,
+      members,
+      sql,
+      choice,
+      foreign,
+      code,
+      due_date,
+      requestMcp,
+      review,
+      reviews,
+      effects,
+      browserReview,
+    };
+  }
+
+  it("callback connection reads one saved receipt", async () => {
+    const {
+      owner,
+      other,
+      sql,
+      choice,
+      code,
+      due_date,
+      requestMcp,
+      review,
+      reviews,
+      effects,
+      browserReview,
+    } = await callbackConnectionFixture();
+    const opened = await review(choice.reference, "callback");
+    const review_id = new URL(opened.structuredContent.review_url).searchParams.get("id")!;
+    const { receipt } = await browserReview(owner, review_id, "create");
+    expect(receipt).toEqual(expect.any(String));
+    const saved = await reviews();
+    expect(saved).toHaveLength(1);
+    expect(await effects()).toEqual({ tasks: 1, receipts: 1, links: 1 });
+
+    const name = "get_callback_task_receipt";
+    const read = async (actor = owner, args: Record<string, unknown> = { review_id }) => {
+      const response = await requestMcp(
+        "callback",
+        "tools/call",
+        { name, arguments: args },
+        undefined,
+        actor,
+      );
+      return (await response.json()).result;
+    };
+    const expected = { receipt, code, campaign: "Call test", session: "June session" };
+    const first = await read();
+    expect(first.isError, first.content[0].text).not.toBe(true);
+    expect(JSON.parse(first.content[0].text)).toEqual({
+      ...expected,
+      due_date,
+      task_status: "open",
+    });
+    for (const value of ["Ada Guest", "Bea Guest", "@example.invalid", "+85290000000"])
+      expect(JSON.stringify(first)).not.toContain(value);
+
+    await sql(
+      "update tasks set due_date='2099-12-23',status='done' where id=(select task_id from callback_task_links where callback_review_id=$1)",
+      [review_id],
+    );
+    await sql("update callback_reviews set consent_digest=$1 where id=$2", [
+      "d".repeat(64),
+      review_id,
+    ]);
+    const second = await read();
+    expect(JSON.parse(second.content[0].text)).toEqual({
+      ...expected,
+      due_date: "2099-12-23",
+      task_status: "done",
+    });
+
+    const sales = context(owner, "sales");
+    expect((await rpc(sales)).map((tool: { name: string }) => tool.name)).not.toContain(name);
+    expect(await rpc(sales, name, { review_id })).toEqual({ error: true });
+    expect((await read(owner, { review_id: receipt })).isError).toBe(true);
+    expect((await read(owner, { review_id, receipt_id: receipt })).isError).toBe(true);
+
+    // Give the other salesperson a valid callback connection so ownership is checked at read time.
+    vi.stubEnv("CLIENTOPS_CALLBACK_PILOT_OWNER", other);
+    const denied = await read(other);
+    expect(denied.isError).toBe(true);
+    expect(JSON.parse(denied.content[0].text)).toMatchObject({
+      status: "unavailable",
+      saved: false,
+    });
+    expect(await reviews()).toEqual(saved);
+    expect(await effects()).toEqual({ tasks: 1, receipts: 1, links: 1 });
+  }, 60000);
+
+  it("callback connection rechecks one salesperson reference", async () => {
+    const {
+      owner,
+      members,
+      sql,
+      choice,
+      foreign,
+      code,
+      due_date,
+      requestMcp,
+      review,
+      reviews,
+      effects,
+      browserReview,
+    } = await callbackConnectionFixture();
     const result = await review(choice.reference, "callback");
     expect(result.isError, result.content[0].text).not.toBe(true);
     const message = JSON.parse(result.content[0].text);
