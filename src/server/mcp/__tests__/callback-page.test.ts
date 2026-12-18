@@ -48,6 +48,9 @@ beforeEach(() => {
       owner: "You",
       due_date: "2026-12-31",
       code: "CB-0000000000",
+      person: "Ada <Guest>",
+      email: "ada@example.com",
+      phone: "+85290000000",
       timezone: "Asia/Hong_Kong",
     },
     expires: Date.now() + 290000,
@@ -118,13 +121,17 @@ it("withholds details and success when permission or evidence changes", async ()
   expect(r.ok).toBe(false);
   expect(await r.text()).not.toMatch(/internal detail|Test confirmed/);
 });
-it("shows the real decision only for the signed browser path and reports only a committed receipt", async () => {
+it("shows Create one task only for the signed browser path and reports only a committed receipt", async () => {
   const testToken = await token();
   vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
   vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "browser");
   vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "cc".repeat(32));
   const html = await (await get()).text();
   expect(html).toContain("Create one task");
+  expect(html).toContain("Person");
+  expect(html).toContain("Ada &lt;Guest&gt;");
+  expect(html).not.toContain("ada@example.com");
+  expect(html).not.toContain("+85290000000");
   expect(html).not.toContain("Test only");
   const key = await token();
   expect(key).not.toBe(testToken);

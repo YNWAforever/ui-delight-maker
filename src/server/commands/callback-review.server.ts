@@ -84,6 +84,39 @@ async function evidence(db: Queryable, auth: McpToolContext["authorization"], in
   };
   return { fields, target: targets[0], hash: digest(JSON.stringify([fields, input.reference])) };
 }
+export async function reviewDisplayName(
+  db: Queryable,
+  owner: string,
+  campaignId: string,
+  memberId: string,
+): Promise<string | null> {
+  const row = await queryOne<{ display_name: string }>(
+    `select trim(pp.display_name) as display_name
+     from campaign_private_people pp
+     join campaign_members m on m.id=pp.member_id and m.campaign_id=pp.campaign_id
+     join campaigns c on c.id=m.campaign_id
+     join lateral (
+       select s.title from campaign_participation p
+       join campaign_sessions s on s.id=p.session_id and s.campaign_id=p.campaign_id
+       where p.member_id=m.id and p.campaign_id=c.id
+       order by s.starts_at desc,s.id limit 1
+     ) s on true
+     where c.owner=$1 and c.id=$2 and m.id=$3 and coalesce(m.follow_up_owner,c.owner)=$1
+       and (nullif(trim(pp.display_name),'') is not null and trim(pp.display_name) not like '%@%' and nullif(trim(pp.email),'') is not null
+   and not exists (
+     select 1 from campaign_private_people other
+     where other.campaign_id=c.id and nullif(trim(other.display_name),'') is not null
+     and ((other.member_id<>m.id and lower(regexp_replace(trim(other.display_name),'[[:space:]]+',' ','g'))
+       =lower(regexp_replace(trim(pp.display_name),'[[:space:]]+',' ','g')))
+       or position(lower(regexp_replace(trim(other.display_name),'[[:space:]]+','','g'))
+         in lower(regexp_replace(c.name||' '||s.title,'[[:space:]]+','','g')))>0)
+   ))`,
+    [owner, campaignId, memberId],
+    db,
+  );
+  return row?.display_name ?? null;
+}
+
 export function issueReview(
   ctx: McpToolContext,
   input: Selection,
@@ -261,7 +294,8 @@ async function completeReview(
     if (!tested) return unavailable();
     return { status: "tested", saved: false };
   }
-  if (!enabled()) return unavailable();
+  if (!enabled() || !(await reviewDisplayName(db, owner, row.campaign_id, row.member_id)))
+    return unavailable();
   const receipt = await saveOneCallback(authorization, db, {
     campaignId: row.campaign_id,
     sessionId: row.session_id,
@@ -366,6 +400,8 @@ export async function browserReview(
       expires <= Date.now()
     )
       return unavailable();
-    return { fields: checked.fields, expires };
+    const person = await reviewDisplayName(db, owner, row.campaign_id, row.member_id);
+    if (person === null) return unavailable();
+    return { fields: { ...checked.fields, person }, expires };
   });
 }
