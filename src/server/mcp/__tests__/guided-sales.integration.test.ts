@@ -4094,7 +4094,10 @@ describe.runIf(hasDatabase)("guided sales", () => {
     ).toEqual([{ member_id: members[0], creation_receipt_id: saved.receipt }]);
   }, 60000);
 
-  it("browser callback review shows one person and replays one task", async () => {
+  it.each([
+    "browser callback review shows one person and replays one task",
+    "saved callback receipt survives a callback reconnect",
+  ])("%s", async (name) => {
     const previousEnv = new Map([
       ["CLIENTOPS_CALLBACK_CARD", process.env.CLIENTOPS_CALLBACK_CARD],
       ["CLIENTOPS_CALLBACK_PREVIEW", process.env.CLIENTOPS_CALLBACK_PREVIEW],
@@ -4310,6 +4313,29 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(
         (await sql("select member_id from callback_task_links where actor_id=$1", [actor])).rows,
       ).toEqual([{ member_id: member }]);
+      if (name === "saved callback receipt survives a callback reconnect") {
+        const changedBinding = "b".repeat(64);
+        await sql("update callback_reviews set consent_digest=$1 where id=$2", [
+          changedBinding,
+          first,
+        ]);
+        expect((await runBrowserReview(first)).receipt).toBe(saved.receipt);
+        expect(await effects()).toEqual(after);
+        expect((await runBrowserReview(first)).receipt).toBe(saved.receipt);
+        expect(await effects()).toEqual(after);
+        expect(
+          (await sql("select consent_digest from callback_reviews where id=$1", [first])).rows,
+        ).toEqual([{ consent_digest: changedBinding }]);
+
+        const pending = await open(second, "Bea Guest", "bea@example.com");
+        await sql("update callback_reviews set consent_digest=$1 where id=$2", [
+          changedBinding,
+          pending,
+        ]);
+        await expect(runBrowserReview(pending, "create")).rejects.toThrow();
+        expect(await effects()).toEqual(after);
+        return;
+      }
       expect(await consultations(auth, day, db() as unknown as Queryable)).toMatchObject([
         { reason: "1 consultation request awaiting follow-up" },
       ]);
@@ -4966,7 +4992,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
         );
         await expect(browser.browserReview(other, target, "receipt")).rejects.toThrow();
         consentMock.mockResolvedValueOnce("b".repeat(64));
-        await expect(use(target, "create")).rejects.toThrow();
+        expect((await use(target, "create")).receipt).toBe(created.receipt);
+        expect(await effects()).toEqual({ tasks: 3, receipts: 3 });
         consentMock.mockResolvedValueOnce(null);
         await expect(use(target)).rejects.toThrow();
         await sql("update campaign_members set follow_up_owner=$2 where id=$1", [third, other]);

@@ -340,17 +340,17 @@ export async function browserReview(
     if (!canUseWorkforce(authorization, "callback")) return unavailable();
     const row = await queryOne<Row & { expires_at: string; handle_digest: string }>(
       `select id,selection_ref,campaign_id,session_id,member_id,due_date::text,preview_digest,expires_at,handle_digest,state,receipt_id
-       from callback_reviews where id=$1 and actor_id=$2 and client_digest=$3 and consent_digest=$4
+       from callback_reviews where id=$1 and actor_id=$2 and client_digest=$3
        and channel='card' and mode=$5
-       and ((state='pending' and expires_at>clock_timestamp()) or (state='saved' and mode='save' and receipt_id is not null)) for update`,
+       and ((state='pending' and consent_digest=$4 and expires_at>clock_timestamp()) or (state='saved' and mode='save' and receipt_id is not null)) for update`,
       [id, owner, digest(client), binding, mode],
       db,
     );
     if (!row) return unavailable();
     const expires = new Date(row.expires_at).getTime();
-    // The deadline and deployment signature authorize a pending decision. A
-    // committed receipt belongs to the current actor and consent, and survives
-    // key rotation. Only the locked, matching command result is returned.
+    // A pending decision requires its stored consent, deadline and browser
+    // signature. A committed receipt survives a changed consent and key rotation.
+    // Only the locked, matching command result is returned.
     if (row.state === "saved") {
       const saved = await completeReview(db, authorization, row, owner, mode, () => false);
       if (!saved.saved || !saved.receipt) return unavailable();
