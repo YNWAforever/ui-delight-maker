@@ -408,7 +408,7 @@ const callback: McpTool = {
     name: "preview_consultation_callback",
     title: "Preview a consultation callback",
     description:
-      "Read-only, unsaved preview of one internal callback for you. List eligible request codes with no input or one of campaign_name, briefing_reference for a consultation group, client_reference from Client 360. Ask which request and date, then pass only its latest reference and due_date (YYYY-MM-DD). Recheck on edits. Show the code, owner, date and manual handoff. No save, confirmation, scheduling or contacting anyone. " +
+      "Read-only, unsaved preview of one internal callback for you. List eligible request codes with no input or one of campaign_name, briefing_reference for a consultation group, client_reference from Client 360. Ask which request and date, then pass only its latest reference and due_date (YYYY-MM-DD). Recheck on edits. Show the code, campaign, session and due date. Do not show a person's name, email or phone. Share the exact review URL returned by review_consultation_callback. Never open it or create the task. No save, confirmation, scheduling or contacting anyone. " +
       instructions,
   },
   inputSchema: callbackInput,

@@ -264,7 +264,7 @@ export const consultations: Reader = async (ctx, _day, db) => {
       " consultation request" +
       (items.length === 1 ? "" : "s") +
       " awaiting follow-up",
-    next: "Check the selected requests and permission before arranging callbacks.",
+    next: "Ask Sasha to list the request codes for this consultation group. Choose one code and a due date, then confirm one task in your signed-in browser.",
     owner: "You",
   }));
 };

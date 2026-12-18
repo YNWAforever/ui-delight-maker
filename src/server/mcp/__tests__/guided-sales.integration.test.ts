@@ -3098,6 +3098,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
         [another, campaignId, memberId],
       );
       expect(await get()).toMatchObject([{ reason: "1 consultation request awaiting follow-up" }]);
+      expect((await get())[0].next).toBe(
+        "Ask Sasha to list the request codes for this consultation group. Choose one code and a due date, then confirm one task in your signed-in browser.",
+      );
       expect.soft(JSON.stringify(await get())).not.toMatch(/Pilot guest|@example|Launch/);
       await conn.query("update campaign_participation set consultation=false where session_id=$1", [
         another,
@@ -3480,7 +3483,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect.arrayContaining(["get_daily_sales_briefing", "get_client_360"]),
     );
   });
-  it("callback preview rechecks the consultation, keeps one request per member and never creates a task or receipt", async () => {
+  it("preview_consultation_callback rechecks the consultation, keeps one request per member and never creates a task or receipt", async () => {
     useNativeOAuth();
     vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
     const owner = "callback-" + randomUUID(),
@@ -3571,6 +3574,10 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(await run({ ...ref, due_date: "2000-01-01" })).toEqual({ error: true });
       expect(await run({ ...ref, due_date: "2099-02-29" })).toEqual({ error: true });
       const ready = await run(preview);
+      expect.soft(ready.next_action).toBe(
+        "Preview only. No task was created. Return this code and ask the salesperson for the due date. After they choose, call review_consultation_callback with this reference and that date, then share the exact review URL. Do not open the link or create the task.",
+      );
+      expect.soft(JSON.stringify(ready)).not.toMatch(/open Campaigns|display_name|@example|\+852/i);
       expect(ready).toMatchObject({
         status: "preview",
         read_only: true,

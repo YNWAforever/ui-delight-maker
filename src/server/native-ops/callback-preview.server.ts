@@ -192,6 +192,6 @@ export async function readCallback(
     priority: "medium",
     title: "Consultation · " + request.session,
     next_action:
-      "Preview only. No task was created. In ClientOps, open Campaigns, choose this campaign and session, expand Consultation requests, match the code and verify the person. Select only that row and enter the due date for manual review. Stop if anything differs.",
+      "Preview only. No task was created. Return this code and ask the salesperson for the due date. After they choose, call review_consultation_callback with this reference and that date, then share the exact review URL. Do not open the link or create the task.",
   };
 }
