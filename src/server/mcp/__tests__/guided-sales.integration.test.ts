@@ -5847,7 +5847,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
       member = randomUUID(),
       task = randomUUID();
     const campaignName = "Historical callback " + member.slice(0, 8);
-    const sql = (statement: string, args: unknown[] = []) => db().query<any>(statement, args);
+    const sql = (statement: string, args: unknown[] = []) =>
+      db().query<Record<string, unknown>>(statement, args);
     const auth = context(actor, "sales");
     const { createHash } = await import("node:crypto");
     const linkAccess = await import("../lead-draft-access.server");

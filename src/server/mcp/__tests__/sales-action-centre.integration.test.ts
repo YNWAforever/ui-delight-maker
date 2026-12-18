@@ -272,7 +272,8 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       session = randomUUID(),
       member = randomUUID(),
       task = randomUUID();
-    const sql = (text: string, params: unknown[] = []) => pool().query<any>(text, params);
+    const sql = (text: string, params: unknown[] = []) =>
+      pool().query<Record<string, unknown>>(text, params);
     const reference = refFor(owner, "task:" + task);
     const read = (auth = sales) => getSalesActionCentre(auth, { ...actions, reference });
     try {
