@@ -4087,6 +4087,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         "Bea bea@example.com",
         "Bea 91234567",
         "Bea +852 9123-4567",
+        "Bea +852 ٩١٢٣-٤٥٦٧",
         "Bea +1 (415) 555.0123",
         "Bea ９１２３－４５６７",
       ]) {
