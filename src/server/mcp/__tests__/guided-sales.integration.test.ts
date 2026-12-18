@@ -3844,7 +3844,6 @@ describe.runIf(hasDatabase)("guided sales", () => {
   });
 
   async function callbackConnectionFixture() {
-    useNativeOAuth();
     const owner = randomUUID();
     const other = randomUUID();
     const auth = context(owner, "sales");
@@ -4027,6 +4026,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
   }
 
   it("callback connection reads one saved receipt", async () => {
+    useNativeOAuth();
     const {
       owner,
       other,
@@ -4104,6 +4104,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
   }, 60000);
 
   it("callback connection rechecks one salesperson reference", async () => {
+    useNativeOAuth();
     const {
       owner,
       members,
@@ -4207,333 +4208,345 @@ describe.runIf(hasDatabase)("guided sales", () => {
   it.each([
     "browser callback review shows one person and replays one task",
     "saved callback receipt survives a callback reconnect",
-  ])("%s", async (name) => {
-    const previousEnv = new Map([
-      ["CLIENTOPS_CALLBACK_CARD", process.env.CLIENTOPS_CALLBACK_CARD],
-      ["CLIENTOPS_CALLBACK_PREVIEW", process.env.CLIENTOPS_CALLBACK_PREVIEW],
-      ["CLIENTOPS_CALLBACK_PILOT_OWNER", process.env.CLIENTOPS_CALLBACK_PILOT_OWNER],
-      ["CLIENTOPS_CALLBACK_SAVES", process.env.CLIENTOPS_CALLBACK_SAVES],
-      ["CLIENTOPS_CALLBACK_WRITE_CLIENT", process.env.CLIENTOPS_CALLBACK_WRITE_CLIENT],
-      ["CLIENTOPS_CALLBACK_REHEARSAL_CLIENT", process.env.CLIENTOPS_CALLBACK_REHEARSAL_CLIENT],
-      ["CLIENTOPS_CALLBACK_CONNECT", process.env.CLIENTOPS_CALLBACK_CONNECT],
-      ["CLIENTOPS_CALLBACK_REHEARSAL_KEY", process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY],
-      ["CLIENTOPS_CALLBACK_SAVE_KEY", process.env.CLIENTOPS_CALLBACK_SAVE_KEY],
-      ["CLIENTOPS_CALLBACK_CLICK_VERIFIED", process.env.CLIENTOPS_CALLBACK_CLICK_VERIFIED],
-      ["CLIENTOPS_CALLBACK_HOST_PROMPT", process.env.CLIENTOPS_CALLBACK_HOST_PROMPT],
-      ["CLIENTOPS_CALLBACK_OUTCOMES", process.env.CLIENTOPS_CALLBACK_OUTCOMES],
-      ["CLIENTOPS_SALES_ACTIONS", process.env.CLIENTOPS_SALES_ACTIONS],
-      ["CLIENTOPS_LEAD_DRAFTS", process.env.CLIENTOPS_LEAD_DRAFTS],
-      ["CLIENTOPS_LEAD_DRAFT_OWNER", process.env.CLIENTOPS_LEAD_DRAFT_OWNER],
-      ["CLIENTOPS_LEAD_DRAFT_CLIENT", process.env.CLIENTOPS_LEAD_DRAFT_CLIENT],
-      ["CLIENTOPS_LEAD_DRAFT_KEY", process.env.CLIENTOPS_LEAD_DRAFT_KEY],
-      ["NEON_AUTH_URL", process.env.NEON_AUTH_URL],
-      ["CLIENTOPS_CALLBACK_ISSUER_PIN", process.env.CLIENTOPS_CALLBACK_ISSUER_PIN],
-      ["CLIENTOPS_CALLBACK_BRANCH_PIN", process.env.CLIENTOPS_CALLBACK_BRANCH_PIN],
-      ["CLIENTOPS_CALLBACK_ENDPOINT_PIN", process.env.CLIENTOPS_CALLBACK_ENDPOINT_PIN],
-    ] as const);
-    useNativeOAuth();
-    const actor = randomUUID(),
-      second = randomUUID(),
-      duplicate = randomUUID(),
-      campaign = randomUUID(),
-      member = randomUUID(),
-      session = randomUUID();
-    const auth = context(actor, "sales");
-    const client = "callback-client-uat";
-    vi.stubEnv("CLIENTOPS_CALLBACK_CARD", "true");
-    vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
-    vi.stubEnv("CLIENTOPS_CALLBACK_PILOT_OWNER", actor);
-    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
-    vi.stubEnv("CLIENTOPS_CALLBACK_WRITE_CLIENT", client);
-    vi.stubEnv("CLIENTOPS_CALLBACK_REHEARSAL_CLIENT", "ab".repeat(32));
-    vi.stubEnv("CLIENTOPS_CALLBACK_CONNECT", "true");
-    vi.stubEnv("CLIENTOPS_CALLBACK_REHEARSAL_KEY", "bc".repeat(32));
-    vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "dd".repeat(32));
-    vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "browser");
-    const resource = "https://clientops-uat-20260930.vercel.app/api/mcp-callbacks";
-    const grant = {
-      clientId: client,
-      owner: actor,
-      resource,
-      expiresAt: Math.floor(Date.now() / 1000) + 3600,
-      binding: "c".repeat(64),
-      check: async () => true,
-    };
-    const { McpRateLimiter } = await import("../protocol.server");
-    const rateLimiter = new McpRateLimiter({ max: 100 });
-    const call = async (name: string, args: Record<string, unknown> = {}) => {
-      const req = new Request(resource, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: "Bearer test-grant",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: name ? "tools/call" : "tools/list",
-          params: name ? { name, arguments: args } : {},
-        }),
-      });
-      const res = await handleMcpRequest(req, {
-        rateLimiter,
-        resolveToken: async () => null,
-        resolveOAuthToken: async () => ({
-          token: {
-            profileId: actor,
-            tokenName: "callback",
-            credential: { kind: "oauth", clientId: client },
-            scopes: ["read"],
+  ])(
+    "%s",
+    async (name) => {
+      const previousEnv = new Map([
+        ["CLIENTOPS_CALLBACK_CARD", process.env.CLIENTOPS_CALLBACK_CARD],
+        ["CLIENTOPS_CALLBACK_PREVIEW", process.env.CLIENTOPS_CALLBACK_PREVIEW],
+        ["CLIENTOPS_CALLBACK_PILOT_OWNER", process.env.CLIENTOPS_CALLBACK_PILOT_OWNER],
+        ["CLIENTOPS_CALLBACK_SAVES", process.env.CLIENTOPS_CALLBACK_SAVES],
+        ["CLIENTOPS_CALLBACK_WRITE_CLIENT", process.env.CLIENTOPS_CALLBACK_WRITE_CLIENT],
+        ["CLIENTOPS_CALLBACK_REHEARSAL_CLIENT", process.env.CLIENTOPS_CALLBACK_REHEARSAL_CLIENT],
+        ["CLIENTOPS_CALLBACK_CONNECT", process.env.CLIENTOPS_CALLBACK_CONNECT],
+        ["CLIENTOPS_CALLBACK_REHEARSAL_KEY", process.env.CLIENTOPS_CALLBACK_REHEARSAL_KEY],
+        ["CLIENTOPS_CALLBACK_SAVE_KEY", process.env.CLIENTOPS_CALLBACK_SAVE_KEY],
+        ["CLIENTOPS_CALLBACK_CLICK_VERIFIED", process.env.CLIENTOPS_CALLBACK_CLICK_VERIFIED],
+        ["CLIENTOPS_CALLBACK_HOST_PROMPT", process.env.CLIENTOPS_CALLBACK_HOST_PROMPT],
+        ["CLIENTOPS_CALLBACK_OUTCOMES", process.env.CLIENTOPS_CALLBACK_OUTCOMES],
+        ["CLIENTOPS_SALES_ACTIONS", process.env.CLIENTOPS_SALES_ACTIONS],
+        ["CLIENTOPS_LEAD_DRAFTS", process.env.CLIENTOPS_LEAD_DRAFTS],
+        ["CLIENTOPS_LEAD_DRAFT_OWNER", process.env.CLIENTOPS_LEAD_DRAFT_OWNER],
+        ["CLIENTOPS_LEAD_DRAFT_CLIENT", process.env.CLIENTOPS_LEAD_DRAFT_CLIENT],
+        ["CLIENTOPS_LEAD_DRAFT_KEY", process.env.CLIENTOPS_LEAD_DRAFT_KEY],
+        ["NEON_AUTH_URL", process.env.NEON_AUTH_URL],
+        ["CLIENTOPS_CALLBACK_ISSUER_PIN", process.env.CLIENTOPS_CALLBACK_ISSUER_PIN],
+        ["CLIENTOPS_CALLBACK_BRANCH_PIN", process.env.CLIENTOPS_CALLBACK_BRANCH_PIN],
+        ["CLIENTOPS_CALLBACK_ENDPOINT_PIN", process.env.CLIENTOPS_CALLBACK_ENDPOINT_PIN],
+      ] as const);
+      useNativeOAuth();
+      const actor = randomUUID(),
+        second = randomUUID(),
+        duplicate = randomUUID(),
+        campaign = randomUUID(),
+        member = randomUUID(),
+        session = randomUUID();
+      const auth = context(actor, "sales");
+      const client = "callback-client-uat";
+      vi.stubEnv("CLIENTOPS_CALLBACK_CARD", "true");
+      vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
+      vi.stubEnv("CLIENTOPS_CALLBACK_PILOT_OWNER", actor);
+      vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+      vi.stubEnv("CLIENTOPS_CALLBACK_WRITE_CLIENT", client);
+      vi.stubEnv("CLIENTOPS_CALLBACK_REHEARSAL_CLIENT", "ab".repeat(32));
+      vi.stubEnv("CLIENTOPS_CALLBACK_CONNECT", "true");
+      vi.stubEnv("CLIENTOPS_CALLBACK_REHEARSAL_KEY", "bc".repeat(32));
+      vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "dd".repeat(32));
+      vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "browser");
+      const resource = "https://clientops-uat-20260930.vercel.app/api/mcp-callbacks";
+      const grant = {
+        clientId: client,
+        owner: actor,
+        resource,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        binding: "c".repeat(64),
+        check: async () => true,
+      };
+      const { McpRateLimiter } = await import("../protocol.server");
+      const rateLimiter = new McpRateLimiter({ max: 100 });
+      const call = async (name: string, args: Record<string, unknown> = {}) => {
+        const req = new Request(resource, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer test-grant",
           },
-          authorization: auth,
-          callbackGrant: grant,
-        }),
-        recordToolCall: async (row) => {
-          receipts.push(row);
-        },
-      });
-      expect(res.status).not.toBe(429);
-      const data = await res.json();
-      return data.result ?? { isError: true };
-    };
-    vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
-    vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "true");
-    vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
-    vi.stubEnv("CLIENTOPS_LEAD_DRAFTS", "true");
-    vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", actor);
-    vi.stubEnv(
-      "CLIENTOPS_LEAD_DRAFT_CLIENT",
-      createHash("sha256").update("grok-uat").digest("hex"),
-    );
-    vi.stubEnv("CLIENTOPS_LEAD_DRAFT_KEY", "cd".repeat(32));
-    vi.stubEnv("NEON_AUTH_URL", "https://uat.neon.tech/clientops_uat/auth");
-    vi.stubEnv("CLIENTOPS_CALLBACK_ISSUER_PIN", "https://uat.neon.tech/clientops_uat/auth");
-    vi.stubEnv("CLIENTOPS_CALLBACK_BRANCH_PIN", "br-local");
-    vi.stubEnv("CLIENTOPS_CALLBACK_ENDPOINT_PIN", "ep-local");
-    const sql = (s: string, values: unknown[] = []) => db().query(s, values);
-    const { browserReview } = await import("@/server/commands/callback-review.server");
-    const grants = await import("../callback-oauth.server");
-    const consent = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
-    const { callbackCode } = await import("../../native-ops/callback-code.server");
-    const { consultations } = await import("../../native-ops/briefing-inbox.server");
-    const day = {
-      date: "2026-12-18",
-      since: "2026-12-17",
-      zone: "Asia/Hong_Kong",
-      now: "2026-12-18T06:00:00Z",
-    };
-    const effects = async () =>
-      (
-        await sql(
-          "select (select count(*)::int from tasks where assigned_to=$1) tasks, (select count(*)::int from command_receipts where actor_id=$1 and scope='campaign.selected.callbacks') receipts, (select count(*)::int from callback_task_links where actor_id=$1) links, (select count(*)::int from callback_outcomes) outcomes, (select count(*)::int from leads) leads, (select count(*)::int from quotes) quotes, (select count(*)::int from human_approvals) approvals, (select count(*)::int from native_ops_jobs) jobs",
-          [actor],
-        )
-      ).rows[0];
-    const addMember = async (id: string, name: string, email: string, eligible = true) => {
-      await sql(
-        "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner,raw_phone) values($1,$2,'unknown',$3,'+85290000000')",
-        [id, campaign, actor],
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: name ? "tools/call" : "tools/list",
+            params: name ? { name, arguments: args } : {},
+          }),
+        });
+        const res = await handleMcpRequest(req, {
+          rateLimiter,
+          resolveToken: async () => null,
+          resolveOAuthToken: async () => ({
+            token: {
+              profileId: actor,
+              tokenName: "callback",
+              credential: { kind: "oauth", clientId: client },
+              scopes: ["read"],
+            },
+            authorization: auth,
+            callbackGrant: grant,
+          }),
+          recordToolCall: async (row) => {
+            receipts.push(row);
+          },
+        });
+        expect(res.status).not.toBe(429);
+        const data = await res.json();
+        return data.result ?? { isError: true };
+      };
+      vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
+      vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "true");
+      vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFTS", "true");
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", actor);
+      vi.stubEnv(
+        "CLIENTOPS_LEAD_DRAFT_CLIENT",
+        createHash("sha256").update("grok-uat").digest("hex"),
       );
-      await sql(
-        "insert into campaign_private_people(member_id,campaign_id,email,display_name) values($1,$2,$3,$4)",
-        [id, campaign, email, name],
-      );
-      if (eligible)
+      vi.stubEnv("CLIENTOPS_LEAD_DRAFT_KEY", "cd".repeat(32));
+      vi.stubEnv("NEON_AUTH_URL", "https://uat.neon.tech/clientops_uat/auth");
+      vi.stubEnv("CLIENTOPS_CALLBACK_ISSUER_PIN", "https://uat.neon.tech/clientops_uat/auth");
+      vi.stubEnv("CLIENTOPS_CALLBACK_BRANCH_PIN", "br-local");
+      vi.stubEnv("CLIENTOPS_CALLBACK_ENDPOINT_PIN", "ep-local");
+      const sql = (s: string, values: unknown[] = []) => db().query(s, values);
+      const { browserReview } = await import("@/server/commands/callback-review.server");
+      const grants = await import("../callback-oauth.server");
+      const consent = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
+      const { callbackCode } = await import("../../native-ops/callback-code.server");
+      const { consultations } = await import("../../native-ops/briefing-inbox.server");
+      const day = {
+        date: "2026-12-18",
+        since: "2026-12-17",
+        zone: "Asia/Hong_Kong",
+        now: "2026-12-18T06:00:00Z",
+      };
+      const effects = async () =>
+        (
+          await sql(
+            "select (select count(*)::int from tasks where assigned_to=$1) tasks, (select count(*)::int from command_receipts where actor_id=$1 and scope='campaign.selected.callbacks') receipts, (select count(*)::int from callback_task_links where actor_id=$1) links, (select count(*)::int from callback_outcomes) outcomes, (select count(*)::int from leads) leads, (select count(*)::int from quotes) quotes, (select count(*)::int from human_approvals) approvals, (select count(*)::int from native_ops_jobs) jobs",
+            [actor],
+          )
+        ).rows[0];
+      const addMember = async (id: string, name: string, email: string, eligible = true) => {
         await sql(
-          "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
-          [session, campaign, id],
+          "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner,raw_phone) values($1,$2,'unknown',$3,'+85290000000')",
+          [id, campaign, actor],
         );
-    };
-    const today = localDay(new Date(), "Asia/Hong_Kong");
-    const future = addLocalDays(today, 7);
-    const open = async (id: string, name: string, email: string, due = today) => {
-      const briefing = await rpc(auth, "get_daily_sales_briefing", { view: "actions" });
-      const action = briefing.items.find(
-        (item: { reference: string }) =>
-          item.reference === refFor(actor, "consultation:" + campaign),
-      );
-      expect(action).toBeDefined();
-      const preview = await call("preview_consultation_callback", {
-        briefing_reference: action.reference,
-      });
-      const choices = JSON.parse(preview.content[0].text).choices;
-      const choice = choices.find(
-        (item: { code: string }) => item.code === callbackCode(actor, session, id),
-      );
-      expect(choice).toBeDefined();
-      const review = await call("review_consultation_callback", {
-        reference: choice.reference,
-        due_date: due,
-      });
-      const message = JSON.parse(review.content[0].text);
-      expect(message).toMatchObject({ status: "awaiting_browser", saved: false });
-      for (const response of [preview, review]) {
-        expect(JSON.stringify(response)).not.toContain(name);
-        expect(JSON.stringify(response)).not.toContain(email);
-        expect(JSON.stringify(response)).not.toContain("+85290000000");
-      }
-      const reviewId = new URL(message.review_url).searchParams.get("id")!;
-      const { rows } = await sql("select expires_at from callback_reviews where id=$1", [reviewId]);
-      const expires = new Date(rows[0].expires_at).getTime();
-      const remaining = expires - Date.now();
-      if (grant.expiresAt * 1000 > Date.now() + 60 * 60_000) {
-        expect(remaining).toBeGreaterThan(59 * 60_000);
-        expect(remaining).toBeLessThanOrEqual(61 * 60_000);
-      } else {
-        expect(expires).toBe(grant.expiresAt * 1000);
-      }
-      expect.soft(message.expires).toBe(expires);
-      expect.soft(review.structuredContent.expires).toBe(expires);
-      expect.soft(message.message).toContain(new Date(expires).toISOString());
-      expect.soft(message.message).not.toMatch(/five minutes/i);
-      return reviewId;
-    };
-    const runBrowserReview = (id: string, action?: "create") => browserReview(actor, id, action);
-    try {
-      await sql(
-        "insert into profiles(id,name,email,status,role,timezone) values($1,'Callback Sales',$2,'active','sales','Asia/Hong_Kong')",
-        [actor, actor + "@example.invalid"],
-      );
-      await sql("insert into campaign_pilot_access values($1,true,true,now()+interval '2 days')", [
-        actor,
-      ]);
-      await sql("insert into campaigns(id,name,type,owner) values($1,'Call test','webinar',$2)", [
-        campaign,
-        actor,
-      ]);
-      await sql(
-        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'June session',now()-interval '3 hours',now()-interval '2 hours','Asia/Hong_Kong')",
-        [session, campaign],
-      );
-      await addMember(member, "  Ada <Guest>  ", "ada@example.com");
-      await addMember(second, "Bea Guest", "bea@example.com");
-      expect(await consultations(auth, day, db() as unknown as Queryable)).toMatchObject([
-        { reason: "2 consultation requests awaiting follow-up" },
-      ]);
-      const before = await effects();
-      grant.expiresAt = Math.floor(Date.now() / 1000) + 2 * 60 * 60;
-      const first = await open(member, "Ada <Guest>", "ada@example.com", future);
-      grant.expiresAt = Math.floor(Date.now() / 1000) + 10 * 60;
-      expect.soft((await runBrowserReview(first)).fields).toMatchObject({ person: "Ada <Guest>" });
-      const saved = await runBrowserReview(first, "create");
-      expect(saved.receipt).toEqual(expect.any(String));
-      expect((await runBrowserReview(first, "create")).receipt).toBe(saved.receipt);
-      const after = { ...before, tasks: 1, receipts: 1, links: 1 };
-      expect(await effects()).toEqual(after);
-      expect(
-        (await sql("select member_id from callback_task_links where actor_id=$1", [actor])).rows,
-      ).toEqual([{ member_id: member }]);
-      if (name === "saved callback receipt survives a callback reconnect") {
-        const changedBinding = "b".repeat(64);
-        await sql("update callback_reviews set consent_digest=$1 where id=$2", [
-          changedBinding,
-          first,
+        await sql(
+          "insert into campaign_private_people(member_id,campaign_id,email,display_name) values($1,$2,$3,$4)",
+          [id, campaign, email, name],
+        );
+        if (eligible)
+          await sql(
+            "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
+            [session, campaign, id],
+          );
+      };
+      const today = localDay(new Date(), "Asia/Hong_Kong");
+      const future = addLocalDays(today, 7);
+      const open = async (id: string, name: string, email: string, due = today) => {
+        const briefing = await rpc(auth, "get_daily_sales_briefing", { view: "actions" });
+        const action = briefing.items.find(
+          (item: { reference: string }) =>
+            item.reference === refFor(actor, "consultation:" + campaign),
+        );
+        expect(action).toBeDefined();
+        const preview = await call("preview_consultation_callback", {
+          briefing_reference: action.reference,
+        });
+        const choices = JSON.parse(preview.content[0].text).choices;
+        const choice = choices.find(
+          (item: { code: string }) => item.code === callbackCode(actor, session, id),
+        );
+        expect(choice).toBeDefined();
+        const review = await call("review_consultation_callback", {
+          reference: choice.reference,
+          due_date: due,
+        });
+        const message = JSON.parse(review.content[0].text);
+        expect(message).toMatchObject({ status: "awaiting_browser", saved: false });
+        for (const response of [preview, review]) {
+          expect(JSON.stringify(response)).not.toContain(name);
+          expect(JSON.stringify(response)).not.toContain(email);
+          expect(JSON.stringify(response)).not.toContain("+85290000000");
+        }
+        const reviewId = new URL(message.review_url).searchParams.get("id")!;
+        const { rows } = await sql("select expires_at from callback_reviews where id=$1", [
+          reviewId,
         ]);
-        expect((await runBrowserReview(first)).receipt).toBe(saved.receipt);
-        expect(await effects()).toEqual(after);
-        expect((await runBrowserReview(first)).receipt).toBe(saved.receipt);
+        const expires = new Date(rows[0].expires_at).getTime();
+        const remaining = expires - Date.now();
+        if (grant.expiresAt * 1000 > Date.now() + 60 * 60_000) {
+          expect(remaining).toBeGreaterThan(59 * 60_000);
+          expect(remaining).toBeLessThanOrEqual(61 * 60_000);
+        } else {
+          expect(expires).toBe(grant.expiresAt * 1000);
+        }
+        expect.soft(message.expires).toBe(expires);
+        expect.soft(review.structuredContent.expires).toBe(expires);
+        expect.soft(message.message).toContain(new Date(expires).toISOString());
+        expect.soft(message.message).not.toMatch(/five minutes/i);
+        return reviewId;
+      };
+      const runBrowserReview = (id: string, action?: "create") => browserReview(actor, id, action);
+      try {
+        await sql(
+          "insert into profiles(id,name,email,status,role,timezone) values($1,'Callback Sales',$2,'active','sales','Asia/Hong_Kong')",
+          [actor, actor + "@example.invalid"],
+        );
+        await sql(
+          "insert into campaign_pilot_access values($1,true,true,now()+interval '2 days')",
+          [actor],
+        );
+        await sql("insert into campaigns(id,name,type,owner) values($1,'Call test','webinar',$2)", [
+          campaign,
+          actor,
+        ]);
+        await sql(
+          "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'June session',now()-interval '3 hours',now()-interval '2 hours','Asia/Hong_Kong')",
+          [session, campaign],
+        );
+        await addMember(member, "  Ada <Guest>  ", "ada@example.com");
+        await addMember(second, "Bea Guest", "bea@example.com");
+        expect(await consultations(auth, day, db() as unknown as Queryable)).toMatchObject([
+          { reason: "2 consultation requests awaiting follow-up" },
+        ]);
+        const before = await effects();
+        grant.expiresAt = Math.floor(Date.now() / 1000) + 2 * 60 * 60;
+        const first = await open(member, "Ada <Guest>", "ada@example.com", future);
+        grant.expiresAt = Math.floor(Date.now() / 1000) + 10 * 60;
+        expect
+          .soft((await runBrowserReview(first)).fields)
+          .toMatchObject({ person: "Ada <Guest>" });
+        const saved = await runBrowserReview(first, "create");
+        expect(saved.receipt).toEqual(expect.any(String));
+        expect((await runBrowserReview(first, "create")).receipt).toBe(saved.receipt);
+        const after = { ...before, tasks: 1, receipts: 1, links: 1 };
         expect(await effects()).toEqual(after);
         expect(
-          (await sql("select consent_digest from callback_reviews where id=$1", [first])).rows,
-        ).toEqual([{ consent_digest: changedBinding }]);
+          (await sql("select member_id from callback_task_links where actor_id=$1", [actor])).rows,
+        ).toEqual([{ member_id: member }]);
+        if (name === "saved callback receipt survives a callback reconnect") {
+          const changedBinding = "b".repeat(64);
+          await sql("update callback_reviews set consent_digest=$1 where id=$2", [
+            changedBinding,
+            first,
+          ]);
+          expect((await runBrowserReview(first)).receipt).toBe(saved.receipt);
+          expect(await effects()).toEqual(after);
+          expect((await runBrowserReview(first)).receipt).toBe(saved.receipt);
+          expect(await effects()).toEqual(after);
+          expect(
+            (await sql("select consent_digest from callback_reviews where id=$1", [first])).rows,
+          ).toEqual([{ consent_digest: changedBinding }]);
 
-        const pending = await open(second, "Bea Guest", "bea@example.com");
-        await sql("update callback_reviews set consent_digest=$1 where id=$2", [
-          changedBinding,
-          pending,
+          const pending = await open(second, "Bea Guest", "bea@example.com");
+          await sql("update callback_reviews set consent_digest=$1 where id=$2", [
+            changedBinding,
+            pending,
+          ]);
+          await expect(runBrowserReview(pending, "create")).rejects.toThrow();
+          expect(await effects()).toEqual(after);
+          return;
+        }
+        expect(await consultations(auth, day, db() as unknown as Queryable)).toMatchObject([
+          { reason: "1 consultation request awaiting follow-up" },
         ]);
-        await expect(runBrowserReview(pending, "create")).rejects.toThrow();
-        expect(await effects()).toEqual(after);
-        return;
-      }
-      expect(await consultations(auth, day, db() as unknown as Queryable)).toMatchObject([
-        { reason: "1 consultation request awaiting follow-up" },
-      ]);
-      const actions = async () =>
-        (await rpc(auth, "get_daily_sales_briefing", { view: "actions" })).items;
-      const futureAction = {
-        kind: "task",
-        title: expect.stringMatching(/^Consultation callback/),
-        due: future,
-        urgency: "upcoming",
-        why_now: "Upcoming on " + future,
-        reason: expect.not.stringMatching(/today|overdue/i),
-      };
-      expect
-        .soft(await actions())
-        .toEqual(expect.arrayContaining([expect.objectContaining(futureAction)]));
-      const refused = async (id: string) => {
-        await expect(runBrowserReview(id)).rejects.toThrow();
-        await expect(runBrowserReview(id, "create")).rejects.toThrow();
-        expect(await effects()).toEqual(after);
-      };
-      const { reviewDisplayName } = await import("@/server/commands/callback-review.server");
-      const privateReview = await open(second, "Bea Guest", "bea@example.com");
-      for (const name of [
-        " ",
-        "Bea bea@example.com",
-        "Bea 91234567",
-        "Bea +852 9123-4567",
-        "Bea +852 ٩١٢٣-٤٥٦٧",
-        "Bea +1 (415) 555.0123",
-        "Bea ９１２３－４５６７",
-      ]) {
-        await sql("update campaign_private_people set display_name=$1 where member_id=$2", [
-          name,
-          second,
-        ]);
-        const fresh = await call("preview_consultation_callback", { campaign_name: "Call test" });
-        expect.soft(JSON.parse(fresh.content[0].text).status, name).toBe("unavailable");
-        expect
-          .soft(await reviewDisplayName(db() as unknown as Queryable, actor, campaign, second))
-          .toBeNull();
-        await refused(privateReview);
-      }
-      await sql("update campaign_private_people set display_name='Bea Guest' where member_id=$1", [
-        second,
-      ]);
-      const ambiguous = await open(second, "Bea Guest", "bea@example.com");
-      await addMember(duplicate, "  BEA   GUEST ", "duplicate@example.com", false);
-      await refused(ambiguous);
-      await sql("delete from campaign_members where id=$1", [duplicate]);
-      const unresolved = await open(second, "Bea Guest", "bea@example.com");
-      expect
-        .soft((await runBrowserReview(unresolved)).fields)
-        .toMatchObject({ person: "Bea Guest" });
-      await sql("update campaign_participation set unresolved=true where member_id=$1", [second]);
-      await expect(runBrowserReview(unresolved, "create")).rejects.toThrow();
-      expect(await effects()).toEqual(after);
-
-      await sql("update campaign_participation set unresolved=false where member_id=$1", [second]);
-      const current = await open(second, "Bea Guest", "bea@example.com");
-      await runBrowserReview(current, "create");
-      expect(await effects()).toEqual({ ...after, tasks: 2, receipts: 2, links: 2 });
-      await sql(
-        "insert into tasks(title,assigned_to,due_date,status) values('Other task',$1,$2,'open')",
-        [actor, future],
-      );
-      expect(await actions()).toMatchObject([
-        {
+        const actions = async () =>
+          (await rpc(auth, "get_daily_sales_briefing", { view: "actions" })).items;
+        const futureAction = {
           kind: "task",
           title: expect.stringMatching(/^Consultation callback/),
-          due: today,
-          urgency: "due_now",
-          why_now: "Due today",
-        },
-        futureAction,
-      ]);
-    } finally {
-      consent.mockRestore();
-      await sql("delete from callback_task_links where actor_id=$1", [actor]);
-      await sql("delete from callback_reviews where actor_id=$1", [actor]);
-      await sql("delete from command_receipts where actor_id=$1", [actor]);
-      await sql("delete from tasks where assigned_to=$1", [actor]);
-      await sql("delete from campaign_members where campaign_id=$1", [campaign]);
-      await sql("delete from campaigns where id=$1", [campaign]);
-      await sql("delete from profiles where id=$1", [actor]);
-      for (const [key, value] of previousEnv) vi.stubEnv(key, value);
-    }
-  }, 60000);
+          due: future,
+          urgency: "upcoming",
+          why_now: "Upcoming on " + future,
+          reason: expect.not.stringMatching(/today|overdue/i),
+        };
+        expect
+          .soft(await actions())
+          .toEqual(expect.arrayContaining([expect.objectContaining(futureAction)]));
+        const refused = async (id: string) => {
+          await expect(runBrowserReview(id)).rejects.toThrow();
+          await expect(runBrowserReview(id, "create")).rejects.toThrow();
+          expect(await effects()).toEqual(after);
+        };
+        const { reviewDisplayName } = await import("@/server/commands/callback-review.server");
+        const privateReview = await open(second, "Bea Guest", "bea@example.com");
+        for (const name of [
+          " ",
+          "Bea bea@example.com",
+          "Bea 91234567",
+          "Bea +852 9123-4567",
+          "Bea +852 ٩١٢٣-٤٥٦٧",
+          "Bea +1 (415) 555.0123",
+          "Bea ９１２３－４５６７",
+        ]) {
+          await sql("update campaign_private_people set display_name=$1 where member_id=$2", [
+            name,
+            second,
+          ]);
+          const fresh = await call("preview_consultation_callback", { campaign_name: "Call test" });
+          expect.soft(JSON.parse(fresh.content[0].text).status, name).toBe("unavailable");
+          expect
+            .soft(await reviewDisplayName(db() as unknown as Queryable, actor, campaign, second))
+            .toBeNull();
+          await refused(privateReview);
+        }
+        await sql(
+          "update campaign_private_people set display_name='Bea Guest' where member_id=$1",
+          [second],
+        );
+        const ambiguous = await open(second, "Bea Guest", "bea@example.com");
+        await addMember(duplicate, "  BEA   GUEST ", "duplicate@example.com", false);
+        await refused(ambiguous);
+        await sql("delete from campaign_members where id=$1", [duplicate]);
+        const unresolved = await open(second, "Bea Guest", "bea@example.com");
+        expect
+          .soft((await runBrowserReview(unresolved)).fields)
+          .toMatchObject({ person: "Bea Guest" });
+        await sql("update campaign_participation set unresolved=true where member_id=$1", [second]);
+        await expect(runBrowserReview(unresolved, "create")).rejects.toThrow();
+        expect(await effects()).toEqual(after);
+
+        await sql("update campaign_participation set unresolved=false where member_id=$1", [
+          second,
+        ]);
+        const current = await open(second, "Bea Guest", "bea@example.com");
+        await runBrowserReview(current, "create");
+        expect(await effects()).toEqual({ ...after, tasks: 2, receipts: 2, links: 2 });
+        await sql(
+          "insert into tasks(title,assigned_to,due_date,status) values('Other task',$1,$2,'open')",
+          [actor, future],
+        );
+        expect(await actions()).toMatchObject([
+          {
+            kind: "task",
+            title: expect.stringMatching(/^Consultation callback/),
+            due: today,
+            urgency: "due_now",
+            why_now: "Due today",
+          },
+          futureAction,
+        ]);
+      } finally {
+        consent.mockRestore();
+        await sql("delete from callback_task_links where actor_id=$1", [actor]);
+        await sql("delete from callback_reviews where actor_id=$1", [actor]);
+        await sql("delete from command_receipts where actor_id=$1", [actor]);
+        await sql("delete from tasks where assigned_to=$1", [actor]);
+        await sql("delete from campaign_members where campaign_id=$1", [campaign]);
+        await sql("delete from campaigns where id=$1", [campaign]);
+        await sql("delete from profiles where id=$1", [actor]);
+        for (const [key, value] of previousEnv) vi.stubEnv(key, value);
+      }
+    },
+    60000,
+  );
   it("confirmed callback requires the separate grant, one current card and one transaction receipt", async () => {
     useNativeOAuth();
     const actor = randomUUID(),
