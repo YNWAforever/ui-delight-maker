@@ -282,7 +282,7 @@ async function act(ctx: McpToolContext, raw: z.infer<typeof decision>) {
 
 export function registerCallbackCard(server: McpServer, ctx: McpToolContext, testFrame = false) {
   if (!cardMode(ctx)) return;
-  if (!ctx.callbackGrant && browserSaveKey()) {
+  if (!ctx.callbackGrant && process.env.CLIENTOPS_CALLBACK_SAVES === "true") {
     server.registerTool(
       openCard,
       {

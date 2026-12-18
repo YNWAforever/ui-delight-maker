@@ -100,11 +100,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 describe("Grok callback card", () => {
-  it("sales review is refused while callback saves are enabled", async () => {
+  it.each([
+    { condition: "with a browser save key", saveKey: "cd".repeat(32) },
+    { condition: "without a browser save key", saveKey: "" },
+  ])("sales review is refused while callback saves are enabled $condition", async ({ saveKey }) => {
     vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
     vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "browser");
     vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
-    vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", "cd".repeat(32));
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", saveKey);
     const issueReview = vi
       .spyOn(reviewCommands, "issueReview")
       .mockRejectedValue(new Error("Unexpected review write"));
