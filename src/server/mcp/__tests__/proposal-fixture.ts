@@ -39,8 +39,14 @@ export const hasProposalDatabase = Boolean(connectionString);
 export function useProposalDatabase() {
   beforeAll(async () => {
     const target = new URL(connectionString!);
-    if (target.host !== "127.0.0.1:55481" || target.pathname !== "/clientops_uat" || target.search)
-      throw new Error("Proposal tests require the disposable clientops-p41-tests database");
+    if (
+      !/^postgres(?:ql)?:$/.test(target.protocol) ||
+      !["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) ||
+      target.pathname !== "/clientops_uat" ||
+      target.search ||
+      target.hash
+    )
+      throw new Error("Proposal tests require a disposable loopback clientops_uat database");
     local.pool = new Pool({
       connectionString,
       types: {

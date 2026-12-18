@@ -11,8 +11,14 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("proposal persistence", (
 
   beforeAll(async () => {
     const target = new URL(process.env.DATABASE_TEST_URL!);
-    if (target.host !== "127.0.0.1:55481" || target.search)
-      throw new Error("Proposal schema tests require the disposable clientops-p41-tests database");
+    if (
+      !/^postgres(?:ql)?:$/.test(target.protocol) ||
+      !["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) ||
+      target.pathname !== "/clientops_uat" ||
+      target.search ||
+      target.hash
+    )
+      throw new Error("Proposal schema tests require a disposable loopback clientops_uat database");
     await runClientOpsMigrations(
       pool,
       await Promise.all(
