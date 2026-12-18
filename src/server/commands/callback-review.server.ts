@@ -138,7 +138,7 @@ export function issueReview(
     const row = await queryOne<{ id: string; expires: string }>(
       `insert into callback_reviews(id,actor_id,client_digest,consent_digest,handle_digest,preview_digest,
      selection_ref,campaign_id,session_id,member_id,due_date,expires_at,mode,channel)
-     values(coalesce($14::uuid,gen_random_uuid()),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(clock_timestamp()+case when $13='form' then interval '45 seconds' else interval '5 minutes' end,to_timestamp($11)),$12,$13)
+     values(coalesce($14::uuid,gen_random_uuid()),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(clock_timestamp()+case when $13='form' then interval '45 seconds' when $12='save' then interval '1 hour' else interval '5 minutes' end,to_timestamp($11)),$12,$13)
      returning id,expires_at as expires`,
       [
         grant.owner,

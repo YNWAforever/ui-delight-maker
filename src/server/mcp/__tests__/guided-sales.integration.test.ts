@@ -3760,6 +3760,86 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "false");
     }
   }, 45000);
+  it("callback review lifetime follows its channel", async () => {
+    useNativeOAuth();
+    const client = "callback-client-uat";
+    const settings = {
+      CLIENTOPS_CALLBACK_CARD: "true",
+      CLIENTOPS_CALLBACK_PREVIEW: "true",
+      CLIENTOPS_CALLBACK_PILOT_OWNER: salesId,
+      CLIENTOPS_CALLBACK_SAVES: "true",
+      CLIENTOPS_CALLBACK_WRITE_CLIENT: client,
+      CLIENTOPS_CALLBACK_REHEARSAL_CLIENT: "ab".repeat(32),
+      CLIENTOPS_CALLBACK_CONNECT: "true",
+      CLIENTOPS_CALLBACK_REHEARSAL_KEY: "bc".repeat(32),
+      CLIENTOPS_CALLBACK_SAVE_KEY: "dd".repeat(32),
+      CLIENTOPS_CALLBACK_CLICK_VERIFIED: "card",
+    };
+    const previous = Object.keys(settings).map((key) => [key, process.env[key]] as const);
+    for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
+    onTestFinished(() => {
+      for (const [key, value] of previous) vi.stubEnv(key, value);
+    });
+
+    const { issueReview } = await import("@/server/commands/callback-review.server");
+    const { readCallback } = await import("../../native-ops/callback-preview.server");
+    const { callbackCode } = await import("../../native-ops/callback-code.server");
+    const preview = await readCallback(
+      sales,
+      { briefing_reference: refFor(salesId, "consultation:" + campaignId) },
+      db() as unknown as Queryable,
+    );
+    expect(preview.status).toBe("choose");
+    if (preview.status !== "choose") throw new Error("Callback selection unavailable");
+    const choice = preview.choices.find(
+      (item) => item.code === callbackCode(salesId, sessionId, memberId),
+    );
+    expect(choice).toBeDefined();
+    const selection = { reference: choice!.reference, due_date: "2099-04-20" };
+    const grant = {
+      clientId: client,
+      owner: salesId,
+      resource: "https://clientops-uat-20260930.vercel.app/api/mcp-callbacks",
+      expiresAt: Math.floor(Date.now() / 1000) + 2 * 60 * 60,
+      binding: "c".repeat(64),
+      check: async () => true,
+    };
+    const ctx: import("@/lib/mcp/tools.server").McpToolContext = {
+      authorization: sales,
+      session: sales.session,
+      credential: { kind: "oauth", clientId: client },
+      tokenName: "callback",
+      scopes: ["read"],
+      callbackGrant: grant,
+      callbackUiVerified: true,
+    };
+    const checkLifetime = async (
+      channel: "card" | "form",
+      mode: "save" | "test",
+      minSeconds: number,
+      maxSeconds: number,
+    ) => {
+      const review = await issueReview(ctx, selection, channel);
+      const { rows } = await db().query(
+        "select state, mode, channel, extract(epoch from expires_at-clock_timestamp())::float8 as remaining from callback_reviews where id=$1",
+        [review.id],
+      );
+      expect(rows[0]).toMatchObject({ state: "pending", mode, channel });
+      expect.soft(rows[0].remaining).toBeGreaterThanOrEqual(minSeconds);
+      expect.soft(rows[0].remaining).toBeLessThanOrEqual(maxSeconds);
+    };
+
+    await checkLifetime("card", "save", 59 * 60, 61 * 60);
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
+    await checkLifetime("card", "test", 4 * 60, 6 * 60);
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "form");
+    await checkLifetime("form", "save", 40, 50);
+    vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "card");
+    grant.expiresAt = Math.floor(Date.now() / 1000) + 10 * 60;
+    await checkLifetime("card", "save", 9 * 60, 11 * 60);
+  });
+
   it("browser callback review shows one person and replays one task", async () => {
     const previousEnv = new Map([
       ["CLIENTOPS_CALLBACK_CARD", process.env.CLIENTOPS_CALLBACK_CARD],
