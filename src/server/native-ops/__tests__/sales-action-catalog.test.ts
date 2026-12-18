@@ -20,6 +20,7 @@ const day = { now, ...briefingDay(now, "Asia/Singapore") };
 const id = "25119bfa-f2df-4071-8e0e-ab84de3716f6";
 const base = "https://clientops-uat-20260930.vercel.app/api/";
 const url = (route: string) => base + route + "?id=" + id;
+const callbackOutcomeUrl = url("callback-outcome-review");
 const amount = { value: 750, currency: "HKD" };
 const fields = {
   approval_review_url: url("guided-quote-submission"),
@@ -71,6 +72,15 @@ type Case = [
 ];
 const cases: Record<SalesActionStage, Case> = {
   task_due: ["task", "You", "due_now", day.date],
+  callback_outcome_review: [
+    "task",
+    "You",
+    "due_now",
+    day.date,
+    "outcome_url",
+    "Record callback outcome",
+    "you",
+  ],
   lead_review: ["lead", "You", "needs_review", null],
   consultation_followup: ["consultation", "You", "needs_review", null],
   reply_review: ["reply", "You", "needs_review", null],
@@ -165,6 +175,7 @@ describe("sales action catalogue", () => {
         due: stage === "client_waiting" ? null : due,
         follow_up_due: stage === "client_waiting" ? due! : undefined,
         sales_action: commercial ? { stage, family: "private-family", amount } : { stage },
+        ...(stage === "callback_outcome_review" ? { outcome_url: callbackOutcomeUrl } : {}),
       });
       const [action] = project([raw]);
       expect(action).toMatchObject({
@@ -180,7 +191,12 @@ describe("sales action catalogue", () => {
       });
       if (commercial) expect(action.amount).toEqual(amount);
       else expect(action).not.toHaveProperty("amount");
-      if (field) expect(action.link).toEqual({ url: fields[field], label, audience });
+      if (field)
+        expect(action.link).toEqual({
+          url: stage === "callback_outcome_review" ? callbackOutcomeUrl : fields[field],
+          label,
+          audience,
+        });
       else expect(action).not.toHaveProperty("link");
       expect(JSON.stringify(action)).not.toMatch(
         /secret|private-family|private-source|private-lead|reviewer_notes|approval_summary|sales_action|stage_order/,
@@ -334,6 +350,46 @@ describe("sales action catalogue", () => {
     expect(item.age_days).toBe(1);
     expect(item).not.toHaveProperty("action_evidence_at");
     expect(project([{ ...raw, action_evidence_at: undefined }])).toEqual([]);
+  });
+
+  it("exposes exactly one callback outcome link only for the verified callback stage", () => {
+    const unlinked = fixture("task_due", {
+      kind: "task",
+      due: day.date,
+      sales_action: { stage: "task_due" },
+      outcome_url: callbackOutcomeUrl,
+    });
+    expect(project([unlinked])[0].link).toBeUndefined();
+    const linked = fixture("callback_outcome_review", {
+      kind: "task",
+      due: day.date,
+      sales_action: { stage: "callback_outcome_review" },
+      outcome_url: callbackOutcomeUrl,
+    });
+    const [action] = project([linked]);
+    expect(action).toMatchObject({
+      kind: "task",
+      owner: "You",
+      group: "my_actions",
+      urgency: "due_now",
+      title: linked.label,
+    });
+    expect(action.link).toEqual({
+      url: callbackOutcomeUrl,
+      label: "Record callback outcome",
+      audience: "you",
+    });
+    expect(
+      project([linked], { ...ctx, actor: { ...ctx.actor, profileId: "other-sales" } }),
+    ).toEqual([]);
+    expect(project([{ ...linked, outcome_url: undefined } as Signal])[0].link).toBeUndefined();
+    const withoutFlagStage = fixture("task_due", {
+      kind: "task",
+      due: day.date,
+      sales_action: { stage: "task_due" },
+      outcome_url: callbackOutcomeUrl,
+    });
+    expect(project([withoutFlagStage])[0].link).toBeUndefined();
   });
 
   it("projects a locally due authorized outcome without rewriting the Singapore briefing", () => {

@@ -74,12 +74,17 @@ async function linked(current: Access, db: Queryable, taskId: string | null, loc
        and permission.permitted and permission.withdrawn_at is null
        and campaign_endpoint('whatsapp',permission.endpoint)=campaign_endpoint('whatsapp',m.raw_phone)) can_hold_whatsapp
      from callback_task_links l join tasks t on t.id=l.task_id
-     join callback_reviews r on r.id=l.callback_review_id and r.receipt_id=l.creation_receipt_id and r.state='saved'
+     left join callback_reviews r on r.id=l.callback_review_id and r.receipt_id=l.creation_receipt_id and r.state='saved'
+     left join command_receipts hr on hr.id=l.historical_link_receipt_id
+       and hr.scope='campaign.callback.historical-link' and hr.actor_id=l.actor_id
+       and hr.idempotency_key=l.task_id::text and hr.result->>'status'='linked'
      join campaigns c on c.id=l.campaign_id join campaign_sessions s on s.id=l.session_id
      join campaign_members m on m.id=l.member_id and m.campaign_id=l.campaign_id
      join campaign_participation p on p.member_id=m.id and p.session_id=s.id
      left join campaign_private_people person on person.member_id=m.id
      where l.actor_id=$1 and t.assigned_to=$1 and m.follow_up_owner=$1 and c.owner=$1
+     and ((l.callback_review_id is not null and l.creation_receipt_id is not null and r.id is not null)
+       or (l.callback_review_id is null and l.creation_receipt_id is null and hr.id is not null))
      and p.consultation and not p.unresolved and p.registration<>'cancelled'
      and not exists(select 1 from campaign_report_issues issue where issue.session_id=s.id and issue.resolved_at is null)
      and ($2::uuid is null or t.id=$2)

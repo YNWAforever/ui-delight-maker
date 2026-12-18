@@ -54,6 +54,7 @@ export type SalesActionPage = {
 /** Internal evidence stages shared with the server catalogue. */
 export type SalesActionStage =
   | "task_due"
+  | "callback_outcome_review"
   | "lead_review"
   | "consultation_followup"
   | "reply_review"
