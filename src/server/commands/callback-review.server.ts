@@ -16,6 +16,7 @@ import {
 import { readCallback, type CallbackTarget } from "@/server/native-ops/callback-preview.server";
 import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import { visible } from "@/server/native-ops/briefing-access.server";
+import { distinguishableConsultationPerson } from "@/server/native-ops/consultation-person.server";
 import { saveOneCallback } from "./campaign-callbacks.server";
 import { lockContactHolds } from "./callback-holds.server";
 import { unavailable } from "@/server/repositories/campaign-sessions";
@@ -102,15 +103,7 @@ export async function reviewDisplayName(
        order by s.starts_at desc,s.id limit 1
      ) s on true
      where c.owner=$1 and c.id=$2 and m.id=$3 and coalesce(m.follow_up_owner,c.owner)=$1
-       and (nullif(trim(pp.display_name),'') is not null and trim(pp.display_name) not like '%@%' and nullif(trim(pp.email),'') is not null
-   and not exists (
-     select 1 from campaign_private_people other
-     where other.campaign_id=c.id and nullif(trim(other.display_name),'') is not null
-     and ((other.member_id<>m.id and lower(regexp_replace(trim(other.display_name),'[[:space:]]+',' ','g'))
-       =lower(regexp_replace(trim(pp.display_name),'[[:space:]]+',' ','g')))
-       or position(lower(regexp_replace(trim(other.display_name),'[[:space:]]+','','g'))
-         in lower(regexp_replace(c.name||' '||s.title,'[[:space:]]+','','g')))>0)
-   ))`,
+       and ${distinguishableConsultationPerson}`,
     [owner, campaignId, memberId],
     db,
   );

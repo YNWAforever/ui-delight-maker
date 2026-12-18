@@ -1,5 +1,6 @@
 import { query } from "@/server/db/neon.server";
 import { callbackNotHeld } from "@/server/commands/callback-holds.server";
+import { distinguishableConsultationPerson } from "./consultation-person.server";
 import type { Signal } from "@/lib/sales-briefing";
 import { can, canPreview } from "./access.server";
 import { campaignPilotEnabled } from "@/server/repositories/campaign-sessions";
@@ -195,15 +196,7 @@ export async function consultationRequests(ctx: Parameters<Reader>[0], db: Param
  c.name campaign_name,s.title session_title,s.starts_at,
  (p.consultation and not p.unresolved and (p.registration='registered' or (p.registration='unknown' and p.attendance='attended'))
  and count(*) over (partition by m.id,s.starts_at)=1) eligible,
- (nullif(trim(pp.display_name),'') is not null and trim(pp.display_name) not like '%@%' and nullif(trim(pp.email),'') is not null
-   and not exists (
-     select 1 from campaign_private_people other
-     where other.campaign_id=c.id and nullif(trim(other.display_name),'') is not null
-     and ((other.member_id<>m.id and lower(regexp_replace(trim(other.display_name),'[[:space:]]+',' ','g'))
-       =lower(regexp_replace(trim(pp.display_name),'[[:space:]]+',' ','g')))
-       or position(lower(regexp_replace(trim(other.display_name),'[[:space:]]+','','g'))
-         in lower(regexp_replace(c.name||' '||s.title,'[[:space:]]+','','g')))>0)
-   )) distinguishable,
+ ${distinguishableConsultationPerson} distinguishable,
  (exists(select 1 from campaign_report_issues issue where issue.session_id=s.id and issue.resolved_at is null)
    or exists(select 1 from import_sessions i where i.state in ('running','paused')
      and i.source_namespace in ('webinar:'||s.id::text||':registration','webinar:'||s.id::text||':attendance'))) pending,
