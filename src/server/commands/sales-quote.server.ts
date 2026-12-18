@@ -50,9 +50,14 @@ export async function saveSalesQuote(
   ctx: RequestAuthorization,
   raw: SalesDraft,
   connection?: Queryable,
-  reviewedRevision?: { scope: Scope; offer: ReturnType<typeof calculateSalesOffer> },
+  reviewed?: {
+    scope: Scope;
+    offer: ReturnType<typeof calculateSalesOffer>;
+    proposal?: { dealId: string; accountId: string | null };
+  },
 ) {
   const input = draftInput.parse(raw);
+  const proposal = reviewed?.proposal;
   const actor = ctx.actor.profileId;
   const save = async (db: Queryable) => {
     const subject = await resolveSubject(ctx, { briefId: input.briefId }, db, true);
@@ -61,7 +66,7 @@ export async function saveSalesQuote(
       actorId: actor,
       scope: "sales.quote",
       idempotencyKey: input.receiptId,
-      payload: input,
+      payload: proposal ? { input, proposal } : input,
     });
     if (ticket.kind === "replay") {
       const current = await lockQuoteAndAuthorize(db, ctx, ticket.result.id, ["quotes.view"]);
@@ -114,7 +119,8 @@ export async function saveSalesQuote(
     const { scope } = family;
     if ((scope as Scope & { customer_name: string }).customer_name !== subject.name)
       pilotError("Customer name changed. Save a new brief before pricing.");
-    if (missingScope(scope).length) pilotError("Complete the brief first");
+    if (missingScope(scope, { requireBudget: !proposal }).length)
+      pilotError("Complete the brief first");
     if (previous && subject.clientId) {
       const rateIds = input.prices.flatMap((price) => (price.rateId ? [price.rateId] : []));
       await db.query(
@@ -128,14 +134,15 @@ export async function saveSalesQuote(
       previous && subject.clientId
         ? await checkRenewalEdit(db, input.briefId, actor, previous.id, offer)
         : null;
-    if (renewal && family.issued_quote_id && !reviewedRevision)
+    if (renewal && proposal) return denied();
+    if (renewal && family.issued_quote_id && !reviewed)
       pilotError("Use the signed revision review to replace an issued renewal.");
     if (
-      reviewedRevision &&
-      (!isDeepStrictEqual(storedScope(scope), reviewedRevision.scope) ||
-        !isDeepStrictEqual(offer, reviewedRevision.offer))
+      reviewed &&
+      (!isDeepStrictEqual(storedScope(scope), reviewed.scope) ||
+        !isDeepStrictEqual(offer, reviewed.offer))
     )
-      pilotError("The brief or pricing changed. Review the replacement again.");
+      pilotError("The brief or pricing changed. Review the draft again.");
     if (offer.aboveBudget && !input.overBudget)
       pilotError("Acknowledge the budget overrun before saving");
     const template = await getBusinessUnitQuoteTemplate(input.templateId, db);
@@ -168,12 +175,18 @@ export async function saveSalesQuote(
       terms_and_conditions: template.default_terms_and_conditions,
     });
     const edit = previous && ["draft", "revised"].includes(previous.status);
+    // Bind the reviewed opportunity before calculating the commercial digest.
+    const opportunity = proposal
+      ? { account_id: proposal.accountId, deal_id: proposal.dealId }
+      : renewal
+        ? { account_id: renewal.account_id, deal_id: renewal.deal_id }
+        : {};
     let quote: Quote;
     if (edit && previous) {
       quote = await updateQuote(
         previous.id,
         {
-          ...(renewal ? { account_id: renewal.account_id, deal_id: renewal.deal_id } : {}),
+          ...opportunity,
           quote_template_id: template.id,
           business_unit: template.business_unit,
           currency: fields.currency,
@@ -192,7 +205,7 @@ export async function saveSalesQuote(
         {
           ...fields,
           created_by: actor,
-          ...(renewal ? { account_id: renewal.account_id, deal_id: renewal.deal_id } : {}),
+          ...opportunity,
         },
         db,
       );
