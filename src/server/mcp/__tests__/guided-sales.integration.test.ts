@@ -3545,6 +3545,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const list = await run({ campaign_name: "Summit" });
       expect(list).toMatchObject({ status: "choose", read_only: true, saved: false, more: false });
       expect(list.choices).toHaveLength(1);
+      expect.soft(list.next_action).not.toMatch(/due|date/i);
       const choice = list.choices[0];
       expect(choice).toMatchObject({
         campaign: "Summit",
@@ -3574,9 +3575,11 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(await run({ ...ref, due_date: "2000-01-01" })).toEqual({ error: true });
       expect(await run({ ...ref, due_date: "2099-02-29" })).toEqual({ error: true });
       const ready = await run(preview);
-      expect.soft(ready.next_action).toBe(
-        "Preview only. No task was created. Return this code and ask the salesperson for the due date. After they choose, call review_consultation_callback with this reference and that date, then share the exact review URL. Do not open the link or create the task.",
-      );
+      expect.soft(selected.next_action).toMatch(/ask .*due date/i);
+      expect.soft(ready.next_action).not.toMatch(/\bask\b/i);
+      expect.soft(ready.next_action).toContain("review_consultation_callback");
+      expect.soft(ready.next_action).toContain(preview.due_date);
+      expect.soft(ready.next_action).toContain("exact review URL");
       expect.soft(JSON.stringify(ready)).not.toMatch(/open Campaigns|display_name|@example|\+852/i);
       expect(ready).toMatchObject({
         status: "preview",
@@ -3977,7 +3980,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
           [session, campaign, id],
         );
     };
-    const open = async (id: string, name: string, email: string) => {
+    const today = localDay(new Date(), "Asia/Hong_Kong");
+    const future = addLocalDays(today, 7);
+    const open = async (id: string, name: string, email: string, due = today) => {
       const briefing = await rpc(auth, "get_daily_sales_briefing", { view: "actions" });
       const action = briefing.items.find(
         (item: { reference: string }) =>
@@ -3994,7 +3999,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(choice).toBeDefined();
       const review = await call("review_consultation_callback", {
         reference: choice.reference,
-        due_date: "2099-04-20",
+        due_date: due,
       });
       const message = JSON.parse(review.content[0].text);
       expect(message).toMatchObject({ status: "awaiting_browser", saved: false });
@@ -4003,9 +4008,23 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(JSON.stringify(response)).not.toContain(email);
         expect(JSON.stringify(response)).not.toContain("+85290000000");
       }
-      return new URL(message.review_url).searchParams.get("id")!;
+      const reviewId = new URL(message.review_url).searchParams.get("id")!;
+      const { rows } = await sql("select expires_at from callback_reviews where id=$1", [reviewId]);
+      const expires = new Date(rows[0].expires_at).getTime();
+      const remaining = expires - Date.now();
+      if (grant.expiresAt * 1000 > Date.now() + 60 * 60_000) {
+        expect(remaining).toBeGreaterThan(59 * 60_000);
+        expect(remaining).toBeLessThanOrEqual(61 * 60_000);
+      } else {
+        expect(expires).toBe(grant.expiresAt * 1000);
+      }
+      expect.soft(message.expires).toBe(expires);
+      expect.soft(review.structuredContent.expires).toBe(expires);
+      expect.soft(message.message).toContain(new Date(expires).toISOString());
+      expect.soft(message.message).not.toMatch(/five minutes/i);
+      return reviewId;
     };
-    const use = (id: string, action?: "create") => browserReview(actor, id, action);
+    const runBrowserReview = (id: string, action?: "create") => browserReview(actor, id, action);
     try {
       await sql(
         "insert into profiles(id,name,email,status,role,timezone) values($1,'Callback Sales',$2,'active','sales','Asia/Hong_Kong')",
@@ -4028,11 +4047,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
         { reason: "2 consultation requests awaiting follow-up" },
       ]);
       const before = await effects();
-      const first = await open(member, "Ada <Guest>", "ada@example.com");
-      expect.soft((await use(first)).fields).toMatchObject({ person: "Ada <Guest>" });
-      const saved = await use(first, "create");
+      grant.expiresAt = Math.floor(Date.now() / 1000) + 2 * 60 * 60;
+      const first = await open(member, "Ada <Guest>", "ada@example.com", future);
+      grant.expiresAt = Math.floor(Date.now() / 1000) + 10 * 60;
+      expect.soft((await runBrowserReview(first)).fields).toMatchObject({ person: "Ada <Guest>" });
+      const saved = await runBrowserReview(first, "create");
       expect(saved.receipt).toEqual(expect.any(String));
-      expect((await use(first, "create")).receipt).toBe(saved.receipt);
+      expect((await runBrowserReview(first, "create")).receipt).toBe(saved.receipt);
       const after = { ...before, tasks: 1, receipts: 1, links: 1 };
       expect(await effects()).toEqual(after);
       expect(
@@ -4041,14 +4062,45 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect(await consultations(auth, day, db() as unknown as Queryable)).toMatchObject([
         { reason: "1 consultation request awaiting follow-up" },
       ]);
+      const actions = async () =>
+        (await rpc(auth, "get_daily_sales_briefing", { view: "actions" })).items;
+      const futureAction = {
+        kind: "task",
+        title: expect.stringMatching(/^Consultation callback/),
+        due: future,
+        urgency: "upcoming",
+        why_now: "Upcoming on " + future,
+        reason: expect.not.stringMatching(/today|overdue/i),
+      };
+      expect
+        .soft(await actions())
+        .toEqual(expect.arrayContaining([expect.objectContaining(futureAction)]));
       const refused = async (id: string) => {
-        await expect(use(id)).rejects.toThrow();
-        await expect(use(id, "create")).rejects.toThrow();
+        await expect(runBrowserReview(id)).rejects.toThrow();
+        await expect(runBrowserReview(id, "create")).rejects.toThrow();
         expect(await effects()).toEqual(after);
       };
-      const blank = await open(second, "Bea Guest", "bea@example.com");
-      await sql("update campaign_private_people set display_name=' ' where member_id=$1", [second]);
-      await refused(blank);
+      const { reviewDisplayName } = await import("@/server/commands/callback-review.server");
+      const privateReview = await open(second, "Bea Guest", "bea@example.com");
+      for (const name of [
+        " ",
+        "Bea bea@example.com",
+        "Bea 91234567",
+        "Bea +852 9123-4567",
+        "Bea +1 (415) 555.0123",
+        "Bea ９１２３－４５６７",
+      ]) {
+        await sql("update campaign_private_people set display_name=$1 where member_id=$2", [
+          name,
+          second,
+        ]);
+        const fresh = await call("preview_consultation_callback", { campaign_name: "Call test" });
+        expect.soft(JSON.parse(fresh.content[0].text).status, name).toBe("unavailable");
+        expect
+          .soft(await reviewDisplayName(db() as unknown as Queryable, actor, campaign, second))
+          .toBeNull();
+        await refused(privateReview);
+      }
       await sql("update campaign_private_people set display_name='Bea Guest' where member_id=$1", [
         second,
       ]);
@@ -4057,10 +4109,31 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await refused(ambiguous);
       await sql("delete from campaign_members where id=$1", [duplicate]);
       const unresolved = await open(second, "Bea Guest", "bea@example.com");
-      expect.soft((await use(unresolved)).fields).toMatchObject({ person: "Bea Guest" });
+      expect
+        .soft((await runBrowserReview(unresolved)).fields)
+        .toMatchObject({ person: "Bea Guest" });
       await sql("update campaign_participation set unresolved=true where member_id=$1", [second]);
-      await expect(use(unresolved, "create")).rejects.toThrow();
+      await expect(runBrowserReview(unresolved, "create")).rejects.toThrow();
       expect(await effects()).toEqual(after);
+
+      await sql("update campaign_participation set unresolved=false where member_id=$1", [second]);
+      const current = await open(second, "Bea Guest", "bea@example.com");
+      await runBrowserReview(current, "create");
+      expect(await effects()).toEqual({ ...after, tasks: 2, receipts: 2, links: 2 });
+      await sql(
+        "insert into tasks(title,assigned_to,due_date,status) values('Other task',$1,$2,'open')",
+        [actor, future],
+      );
+      expect(await actions()).toMatchObject([
+        {
+          kind: "task",
+          title: expect.stringMatching(/^Consultation callback/),
+          due: today,
+          urgency: "due_now",
+          why_now: "Due today",
+        },
+        futureAction,
+      ]);
     } finally {
       consent.mockRestore();
       await sql("delete from callback_task_links where actor_id=$1", [actor]);

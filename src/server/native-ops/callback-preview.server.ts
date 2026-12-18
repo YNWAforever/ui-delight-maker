@@ -167,7 +167,7 @@ export async function readCallback(
       page,
       more: available.length > start + 5,
       next_action:
-        "Ask which request code to preview and when it should be due. Never choose by position without the salesperson’s selection. No task was created.",
+        "Ask which request code to preview. Never choose by position without the salesperson’s selection. No task was created.",
     };
   }
   const request = available.find((c) => c.reference === reference);
@@ -191,7 +191,6 @@ export async function readCallback(
     due_date,
     priority: "medium",
     title: "Consultation · " + request.session,
-    next_action:
-      "Preview only. No task was created. Return this code and ask the salesperson for the due date. After they choose, call review_consultation_callback with this reference and that date, then share the exact review URL. Do not open the link or create the task.",
+    next_action: `Preview only. No task was created. Return this code and call review_consultation_callback with this reference and due_date ${due_date}, then share the exact review URL. Do not open the link or create the task.`,
   };
 }
