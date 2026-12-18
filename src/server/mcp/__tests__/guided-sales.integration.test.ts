@@ -5839,6 +5839,203 @@ describe.runIf(hasDatabase)("guided sales", () => {
     },
     90000,
   );
+  it("replays a historical callback outcome once, rejects a stale review and completes without creating a lead", async () => {
+    useNativeOAuth();
+    const actor = randomUUID(),
+      campaign = randomUUID(),
+      session = randomUUID(),
+      member = randomUUID(),
+      task = randomUUID();
+    const campaignName = "Historical callback " + member.slice(0, 8);
+    const sql = (statement: string, args: unknown[] = []) => db().query<any>(statement, args);
+    const auth = context(actor, "sales");
+    const { createHash } = await import("node:crypto");
+    const linkAccess = await import("../lead-draft-access.server");
+    const consent = vi.spyOn(linkAccess, "leadConsent").mockResolvedValue("a".repeat(64));
+    const { linkHistoricalCallback } = await import("@/server/commands/campaign-callbacks.server");
+    const { reviewOutcome } = await import("@/server/commands/callback-outcomes.server");
+    const issuer = "https://uat.neon.tech/clientops_uat/auth";
+    const choices = async () => {
+      const result = await rpc(auth, "list_my_callback_outcomes");
+      const choice = result.items.find(
+        (item: { campaign: string }) => item.campaign === campaignName,
+      );
+      if (!choice) throw Error("Missing historical callback choice");
+      return choice.reference as string;
+    };
+    try {
+      await sql(
+        "insert into profiles(id,name,email,status,role,timezone) values($1,'Historical outcome fixture',$2,'active','sales','Asia/Singapore')",
+        [actor, actor + "@example.invalid"],
+      );
+      await sql(
+        "insert into campaign_pilot_access(profile_id,can_prepare,can_reconcile,expires_at) values($1,true,true,now()+interval '1 day')",
+        [actor],
+      );
+      await sql(
+        "insert into campaigns(id,name,type,status,owner) values($1,$2,'webinar','active',$3)",
+        [campaign, campaignName, actor],
+      );
+      await sql(
+        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'Operator check · 12 Dec 2026 [synthetic]',now()-interval '3 hours',now()-interval '2 hours','Asia/Singapore')",
+        [session, campaign],
+      );
+      await sql(
+        "insert into campaign_members(id,campaign_id,follow_up_owner,follow_up_status) values($1,$2,$3,'task_created')",
+        [member, campaign, actor],
+      );
+      await sql(
+        "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
+        [session, campaign, member],
+      );
+      await sql(
+        "insert into tasks(id,title,description,assigned_to,due_date,status) values($1,'Consultation · Operator check · 12 Dec 2026','Pilot guest 1\\nCampaign member: '||$2::text,$3,'2026-12-14','open')",
+        [task, member, actor],
+      );
+      for (const [name, value] of Object.entries({
+        CLIENTOPS_CAMPAIGN_PILOT: "true",
+        CLIENTOPS_SALES_PILOT: "true",
+        CLIENTOPS_LEAD_DRAFTS: "true",
+        CLIENTOPS_LEAD_DRAFT_OWNER: actor,
+        CLIENTOPS_LEAD_DRAFT_CLIENT: createHash("sha256").update("grok-uat").digest("hex"),
+        CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+        CLIENTOPS_CALLBACK_OUTCOMES: "true",
+        CLIENTOPS_CALLBACK_PREVIEW: "true",
+        NEON_AUTH_URL: issuer,
+        CLIENTOPS_CALLBACK_ISSUER_PIN: issuer,
+        CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+        CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+      }))
+        vi.stubEnv(name, value);
+      expect(await linkHistoricalCallback(actor, task)).toMatchObject({ status: "linked" });
+      const callLater = await rpc(auth, "prepare_callback_outcome", {
+        reference: await choices(),
+        details: {
+          outcome: "call_later",
+          summary: "Requested a follow-up after the consultation.",
+          next_date: "2099-12-20",
+        },
+      });
+      expect(callLater.status).toBe("awaiting_browser");
+      const callLaterId = new URL(callLater.review_url).searchParams.get("id")!;
+      const firstSave = await reviewOutcome(actor, callLaterId, "save");
+      const replaySave = await reviewOutcome(actor, callLaterId, "save");
+      expect(replaySave).toEqual(firstSave);
+      expect(firstSave.kind).toBe("saved");
+      if (firstSave.kind !== "saved") return;
+      expect(
+        (await sql("select status,due_date::text due from tasks where id=$1", [task])).rows[0],
+      ).toEqual({ status: "in_progress", due: "2099-12-20" });
+      expect(
+        (await sql("select count(*)::int count from callback_outcomes where task_id=$1", [task]))
+          .rows[0].count,
+      ).toBe(1);
+      expect(
+        (
+          await sql(
+            "select count(*)::int count from command_receipts where actor_id=$1 and scope='campaign.callback.outcome' and idempotency_key=$2",
+            [actor, callLaterId],
+          )
+        ).rows[0].count,
+      ).toBe(1);
+      expect(
+        (
+          await sql("select state,receipt_id from callback_outcome_reviews where id=$1", [
+            callLaterId,
+          ])
+        ).rows[0],
+      ).toEqual({ state: "saved", receipt_id: firstSave.receipt });
+
+      const stale = await rpc(auth, "prepare_callback_outcome", {
+        reference: await choices(),
+        details: {
+          outcome: "call_later",
+          summary: "Requested another follow-up.",
+          next_date: "2099-12-21",
+        },
+      });
+      expect(stale.status).toBe("awaiting_browser");
+      const staleId = new URL(stale.review_url).searchParams.get("id")!;
+      await sql("update tasks set due_date='2099-12-25' where id=$1", [task]);
+      await expect(reviewOutcome(actor, staleId, "save")).rejects.toThrow();
+      expect(
+        (await sql("select count(*)::int count from callback_outcomes where task_id=$1", [task]))
+          .rows[0].count,
+      ).toBe(1);
+      await sql("update tasks set due_date='2099-12-20' where id=$1", [task]);
+
+      const interested = await rpc(auth, "prepare_callback_outcome", {
+        reference: await choices(),
+        details: {
+          outcome: "interested",
+          summary: "Asked about a campaign",
+          budget: "50000",
+          currency: "HKD",
+        },
+      });
+      expect(interested.status).toBe("awaiting_browser");
+      const interestedId = new URL(interested.review_url).searchParams.get("id")!;
+      const interestedSave = await reviewOutcome(actor, interestedId, "save");
+      expect(interestedSave.kind).toBe("saved");
+      expect(
+        (await sql("select status,due_date::text due from tasks where id=$1", [task])).rows[0],
+      ).toEqual({ status: "done", due: null });
+      expect(
+        (
+          await sql("select outcome from callback_outcomes where task_id=$1 order by version", [
+            task,
+          ])
+        ).rows,
+      ).toEqual([{ outcome: "call_later" }, { outcome: "interested" }]);
+      expect(
+        (
+          await sql(
+            "select count(*)::int count from leads where campaign_member_id=$1 or source_campaign_id=$2",
+            [member, campaign],
+          )
+        ).rows[0].count,
+      ).toBe(0);
+      expect(
+        (
+          await sql("select count(*)::int count from sales_consultation_leads where member_id=$1", [
+            member,
+          ])
+        ).rows[0].count,
+      ).toBe(0);
+      expect(
+        (
+          await sql(
+            "select count(*)::int count from campaign_outreach_drafts where campaign_id=$1",
+            [campaign],
+          )
+        ).rows[0].count,
+      ).toBe(0);
+      expect(
+        (
+          await sql(
+            "select count(*)::int count from campaign_delivery_events where campaign_id=$1",
+            [campaign],
+          )
+        ).rows[0].count,
+      ).toBe(0);
+    } finally {
+      await sql("delete from callback_contact_holds where member_id=$1", [member]);
+      await sql("delete from callback_outcomes where actor_id=$1", [actor]);
+      await sql("delete from callback_outcome_reviews where actor_id=$1", [actor]);
+      await sql("delete from callback_task_links where actor_id=$1", [actor]);
+      await sql("delete from command_receipts where actor_id=$1", [actor]);
+      await sql("delete from tasks where assigned_to=$1", [actor]);
+      await sql("delete from campaign_participation where campaign_id=$1", [campaign]);
+      await sql("delete from campaign_members where id=$1", [member]);
+      await sql("delete from campaign_sessions where id=$1", [session]);
+      await sql("delete from campaigns where id=$1", [campaign]);
+      await sql("delete from campaign_pilot_access where profile_id=$1", [actor]);
+      await sql("delete from profiles where id=$1", [actor]);
+      consent.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  }, 90000);
+
   it("campaign operations bind reports to the owner, suppress premature follow-ups and remove personal details", async () => {
     useNativeOAuth();
     const actor = randomUUID(),
