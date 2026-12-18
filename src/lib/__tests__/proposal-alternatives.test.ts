@@ -259,6 +259,25 @@ describe("priceProposalOptions", () => {
     expect(() => priceProposalOptions(parsed, rates, optionIds)).toThrow();
   });
 
+  it("compares an exception and the budget at the same cent precision as the quote", () => {
+    const pricing = {
+      mode: "custom_unit_price",
+      unit_price: 10.010000000000002,
+      reason: "Match offer",
+    };
+    const fixed = proposalAlternativesInput.parse(withLines({ ...line, pricing }));
+    expect(() => priceProposalOptions(fixed, [copy], optionIds)).toThrow(/differ/);
+    const planned = proposalAlternativesInput.parse({
+      ...input,
+      planned_budget: 10.009999999999998,
+      preference: "within_budget",
+    });
+    expect(planned.planned_budget).toBe(10.01);
+    const result = priceProposalOptions(planned, [copy], optionIds);
+    expect(result.options[1]).toMatchObject({ budget_variance: 0, over_budget: false });
+    expect(result.suggestion?.option_id).toBe("basic-id");
+  });
+
   it("rejects a fixed price equal to the current standard or without a standard", () => {
     const pricing = { mode: "custom_unit_price", unit_price: 10.01, reason: "Match offer" };
     const parsed = proposalAlternativesInput.parse(withLines({ ...line, pricing }));

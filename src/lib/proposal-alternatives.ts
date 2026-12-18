@@ -13,12 +13,27 @@ export type ProposalPreference = z.output<typeof proposalPreference>;
 
 const text = (max: number) => z.string().trim().min(1).max(max);
 const serviceName = text(200);
+// multipleOf accepts floating-point noise close to a cent. Keep reviewed
+// prices and budgets at the same precision used by the quotation calculator.
+const hundredths = (value: number) => Math.round(value * 100) / 100;
+const proposalPricing = renewalLinePricing
+  .overwrite((price) => {
+    if (price.mode === "custom_unit_price")
+      return { ...price, unit_price: hundredths(price.unit_price) };
+    if (price.mode === "discount") return { ...price, discount: hundredths(price.discount) };
+    return price;
+  })
+  .refine((price) => {
+    if (price.mode === "custom_unit_price") return price.unit_price > 0;
+    return price.mode === "standard" || (price.discount > 0 && price.discount < 100);
+  });
+
 const proposalDeliverable = z.strictObject({
   rate_id: z.uuid().toLowerCase(),
   quantity: z.int().min(1).max(10000),
   description: text(500),
   rights: text(200),
-  pricing: renewalLinePricing.default({ mode: "standard" }),
+  pricing: proposalPricing.default({ mode: "standard" }),
 });
 
 const proposalOption = z.strictObject({
@@ -44,7 +59,7 @@ export const proposalAlternativesInput = z.strictObject({
   kpi: text(1500),
   template_id: z.uuid(),
   currency: z.string().regex(/^[A-Z]{3}$/),
-  planned_budget: money.nullable().default(null),
+  planned_budget: money.overwrite(hundredths).nullable().default(null),
   payment_terms: text(800),
   valid_until: z.iso.date(),
   preference: proposalPreference.optional(),
