@@ -3,11 +3,15 @@ import {
   reviewProposalOptions,
   type ProposalAlternativesSnapshot,
 } from "@/server/commands/proposal-alternatives.server";
+import { reviewProposalOptionPromotion } from "@/server/commands/proposal-option-promotion.server";
 import { escape as esc, reviewPage } from "./browser-review-html.server";
 import { proposalReviewRequest } from "./proposal-alternatives-request.server";
 
 type Option = ProposalAlternativesSnapshot["options"][number];
 type Context = Omit<ProposalAlternativesSnapshot, "options" | "suggestion">;
+type ReviewResult = Awaited<
+  ReturnType<typeof reviewProposalOptions | typeof reviewProposalOptionPromotion>
+>;
 
 const page = (status: number, title: string, body: string) =>
   reviewPage(status, title, body, "Sales proposals");
@@ -20,7 +24,7 @@ const denied = () =>
   );
 
 const disabled = () =>
-  page(403, "Proposal reviews disabled", "<p>Saving proposal options is currently disabled.</p>");
+  page(403, "Proposal reviews disabled", "<p>Proposal confirmations are currently disabled.</p>");
 
 const stale = () =>
   page(
@@ -33,6 +37,7 @@ const styles = `<style>
 main{max-width:64rem;font-variant-numeric:tabular-nums}
 main:has(.option:nth-child(3)){max-width:88rem}
 main:has(.option:nth-child(4)){max-width:104rem}
+main:has(.destination,.receipt){max-width:46rem}
 h2,h3,h4,.summary,.reason{white-space:pre-wrap}
 h2{font-size:1.3rem}
 dl{font-size:.92rem;margin:0;padding:0;border:0;gap:12px}
@@ -53,6 +58,7 @@ h3{font-size:1.2rem}
 .balance{color:#126456;margin:0;font-weight:600;font-size:.92rem}
 .over{color:#92400e}
 .scope{grid-template-columns:1fr;gap:10px}
+.destination~.option .scope{grid-template-columns:repeat(auto-fit,minmax(min(100%,11rem),1fr))}
 .line{border-top:1px solid #dee6e5}
 .prices{grid-template-columns:1fr;gap:6px;margin-top:14px}
 .prices div{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
@@ -179,12 +185,68 @@ function confirmation(expires: number, csrf: string, label: string) {
 </form>`;
 }
 
-export async function proposalOptionsPage(request: Request): Promise<Response> {
-  try {
-    const { actor, id, form, proof, verify } = await proposalReviewRequest(
-      request,
-      "/api/proposal-options",
+function receipt(result: Extract<ReviewResult, { status: "saved" }>) {
+  if ("option_set_id" in result)
+    return page(
+      200,
+      "Proposal options saved",
+      `${styles}<p>No quotation or approval was created.</p>${details(
+        [
+          ["Receipt", result.receipt],
+          ["Option set ID", result.option_set_id],
+        ],
+        "context",
+      )}${comparison(result.snapshot)}`,
     );
+  return page(
+    200,
+    "Option saved as quotation draft",
+    `${styles}${details(
+      [
+        ["Draft quotation", result.quote_number || "Number unavailable"],
+        ["Draft total", amount(result.currency, result.total)],
+        ["Option", result.option_name],
+        ["Opportunity reference", result.opportunity_reference],
+        ["Promotion receipt", result.receipt],
+      ],
+      "context receipt",
+    )}<p>No approval was requested.</p>`,
+  );
+}
+
+function pendingReview(result: Extract<ReviewResult, { status: "pending" }>, csrf: string) {
+  const expires = Date.parse(result.expires);
+  if (!Number.isFinite(expires) || expires <= Date.now()) return stale();
+  if ("snapshot" in result)
+    return page(
+      200,
+      "Compare proposal options",
+      `${styles}${comparison(result.snapshot)}
+<footer><p>Saving creates a permanent option set and a receipt. Creating a quotation draft and requesting approval are separate steps.</p>
+${confirmation(expires, csrf, "Save proposal options")}</footer>`,
+    );
+
+  const { summary } = result;
+  const { destination, option, currency } = summary;
+  const target =
+    destination.mode === "create"
+      ? "<strong>Create new draft quotation</strong><p>Saving creates a sales brief for this option.</p>"
+      : `<strong>Update existing draft quotation · ${esc(destination.quote_number || "Number unavailable")}</strong>
+<p>Saving creates a new brief version and replaces the draft’s scope and prices. Any unconfirmed approval review for the previous version will expire.</p>`;
+  return page(
+    200,
+    "Review quotation draft",
+    `${styles}${context(summary)}
+<aside class="advice destination">${target}</aside>
+${optionCard(option, currency)}${terms(summary)}
+<footer><p>Saving links this draft to the opportunity and sets the opportunity value to <strong>${esc(amount(currency, option.total))}</strong>. Requesting approval is a separate step.</p>
+${confirmation(expires, csrf, "Save option as quotation draft")}</footer>`,
+  );
+}
+
+async function review(request: Request, path: Parameters<typeof proposalReviewRequest>[1]) {
+  try {
+    const { actor, id, form, proof, verify } = await proposalReviewRequest(request, path);
     const csrf = proof("sales");
     let action: "save" | "cancel" | undefined;
     if (form) {
@@ -194,34 +256,32 @@ export async function proposalOptionsPage(request: Request): Promise<Response> {
       if (!proposalAlternativesEnabled()) return disabled();
       action = choice;
     }
-    const result = await reviewProposalOptions(actor, id, action);
-    if (result.status === "saved")
+    const promotion = path === "/api/proposal-option-promotion";
+    const command = promotion ? reviewProposalOptionPromotion : reviewProposalOptions;
+    const result = await command(actor, id, action).catch(() => null);
+    if (result?.status === "saved") return receipt(result);
+    if (!proposalAlternativesEnabled()) return disabled();
+    if (!result) return denied();
+    if (result.status === "cancelled")
       return page(
         200,
-        "Proposal options saved",
-        `${styles}<p>No quotation or approval was created.</p>${details(
-          [
-            ["Receipt", result.receipt],
-            ["Option set ID", result.option_set_id],
-          ],
-          "context",
-        )}${comparison(result.snapshot)}`,
+        "Review cancelled",
+        promotion
+          ? "<p>No quotation draft was created or updated.</p>"
+          : "<p>No proposal option set was saved.</p>",
       );
-    if (!proposalAlternativesEnabled()) return disabled();
-    if (result.status === "cancelled")
-      return page(200, "Review cancelled", "<p>No proposal option set was saved.</p>");
     if (result.status === "stale") return stale();
     if (result.status !== "pending" || form) return denied();
-    const expires = Date.parse(result.expires);
-    if (!Number.isFinite(expires) || expires <= Date.now()) return stale();
-    return page(
-      200,
-      "Compare proposal options",
-      `${styles}${comparison(result.snapshot)}
-<footer><p>Saving creates a permanent option set and a receipt. Creating a quotation draft and requesting approval are separate steps.</p>
-${confirmation(expires, csrf, "Save proposal options")}</footer>`,
-    );
+    return pendingReview(result, csrf);
   } catch {
     return denied();
   }
+}
+
+export function proposalOptionsPage(request: Request): Promise<Response> {
+  return review(request, "/api/proposal-options");
+}
+
+export function proposalOptionPromotionPage(request: Request): Promise<Response> {
+  return review(request, "/api/proposal-option-promotion");
 }

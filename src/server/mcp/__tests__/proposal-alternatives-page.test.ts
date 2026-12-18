@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import { proposalOptionsPage } from "../proposal-alternatives-page.server";
+import {
+  proposalOptionPromotionPage,
+  proposalOptionsPage,
+} from "../proposal-alternatives-page.server";
 import * as requests from "../proposal-alternatives-request.server";
 
 const mocks = vi.hoisted(() => ({
@@ -7,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   session: vi.fn(),
   enabled: vi.fn(),
   options: vi.fn(),
+  promotion: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/neon-auth.server", () => ({ getNeonAuthSession: mocks.session }));
@@ -14,6 +18,9 @@ vi.mock("../lead-draft-access.server", () => ({ leadConfig: mocks.config }));
 vi.mock("@/server/commands/proposal-alternatives.server", () => ({
   proposalAlternativesEnabled: mocks.enabled,
   reviewProposalOptions: mocks.options,
+}));
+vi.mock("@/server/commands/proposal-option-promotion.server", () => ({
+  reviewProposalOptionPromotion: mocks.promotion,
 }));
 
 const origin = "https://clientops-uat-20260930.vercel.app";
@@ -34,6 +41,7 @@ const session = {
 const id = "26c458fa-e454-4e14-a905-8c191b5c6195";
 const optionsPath = "/api/proposal-options";
 const optionsUrl = `${origin}${optionsPath}?id=${id}`;
+const promotionUrl = `${origin}/api/proposal-option-promotion?id=${id}`;
 const expires = "2099-01-12T08:30:00Z";
 const shared = {
   title: "Launch <campaign>",
@@ -130,12 +138,31 @@ const saved = {
   option_set_id: "7ae0aa1d-73fa-4230-bc51-3a64896281af",
   snapshot,
 };
+const promotion = {
+  status: "pending",
+  expires,
+  summary: { ...shared, option: focused, destination: { mode: "create", quote_number: null } },
+};
+const promoted = {
+  status: "saved",
+  saved: true,
+  receipt: "a93b52de-cead-4e9a-8b50-7850303ea687",
+  quote_id: "98fc18ea-3d5b-4f0d-a894-4263bf31563d",
+  quote_number: "Q6DUAT42",
+  brief_id: "683c1a67-a60d-4dde-8535-8f219685dfea",
+  opportunity_reference: shared.opportunity_reference,
+  option_id: focused.option_id,
+  option_name: focused.name,
+  total: 1999.99,
+  currency: "HKD",
+};
 
 beforeEach(() => {
   mocks.session.mockResolvedValue(session);
   mocks.config.mockReturnValue(config);
   mocks.enabled.mockReturnValue(true);
   mocks.options.mockResolvedValue(pending);
+  mocks.promotion.mockResolvedValue(promotion);
 });
 
 afterEach(() => {
@@ -211,14 +238,19 @@ function expectScope(html: string) {
 
 type ReviewPage = (request: Request) => Promise<Response>;
 
+async function readToken(page: ReviewPage, url: string) {
+  const html = await (await page(new Request(url))).text();
+  const token = html.match(/name="csrf" value="([a-f0-9]{64})"/);
+  if (!token) throw new Error("Expected a signed review form");
+  return token[1];
+}
+
 function guardTests(page: ReviewPage, url: string, review: Mock, preview: object) {
   describe("with the real request guard", () => {
-    async function readToken() {
-      const html = await (await page(new Request(url))).text();
-      const token = html.match(/name="csrf" value="([a-f0-9]{64})"/);
-      if (!token) throw new Error("Expected a signed review form");
+    async function issueToken() {
+      const token = await readToken(page, url);
       review.mockClear();
-      return token[1];
+      return token;
     }
 
     it("accepts only the configured URL, one v4 id and GET or POST", async () => {
@@ -255,7 +287,7 @@ function guardTests(page: ReviewPage, url: string, review: Mock, preview: object
     });
 
     it("binds confirmation to the review, origin, owner and original session", async () => {
-      const token = await readToken();
+      const token = await issueToken();
       mocks.session.mockResolvedValueOnce({ ...session, session: { id: "another-session" } });
       expect((await page(post(url, token))).status).toBe(403);
       mocks.config.mockReturnValueOnce({ ...config, owner: "other" });
@@ -273,7 +305,7 @@ function guardTests(page: ReviewPage, url: string, review: Mock, preview: object
     });
 
     it("rejects ambiguous, edited and oversized forms before review", async () => {
-      const token = await readToken();
+      const token = await issueToken();
       const body = `action=save&csrf=${token}`;
       const headers = { origin, "content-type": "application/x-www-form-urlencoded" };
       for (const invalid of [
@@ -301,7 +333,7 @@ function guardTests(page: ReviewPage, url: string, review: Mock, preview: object
     });
 
     it("blocks a disabled pending view and any confirmation while disabled", async () => {
-      const token = await readToken();
+      const token = await issueToken();
       mocks.enabled.mockReturnValue(false);
       const response = await page(new Request(url));
       expect(response.status).toBe(403);
@@ -312,6 +344,9 @@ function guardTests(page: ReviewPage, url: string, review: Mock, preview: object
       review.mockResolvedValueOnce({ status: "stale", saved: false });
       const refused = await page(new Request(url));
       expect(await refused.text()).toContain("disabled");
+      review.mockRejectedValueOnce(new Error("Pending review denied"));
+      const denied = await page(new Request(url));
+      expect(await denied.text()).toContain("disabled");
       review.mockClear();
       expect((await page(post(url, token))).status).toBe(403);
       expect((await page(post(url, token, "cancel"))).status).toBe(403);
@@ -319,7 +354,7 @@ function guardTests(page: ReviewPage, url: string, review: Mock, preview: object
     });
 
     it("refuses stale or expired reviews without another form", async () => {
-      const token = await readToken();
+      const token = await issueToken();
       review.mockResolvedValueOnce({ status: "stale", saved: false });
       const response = await page(post(url, token));
       expect(response.status).toBe(409);
@@ -424,4 +459,105 @@ describe("proposal options", () => {
   });
 
   guardTests(proposalOptionsPage, optionsUrl, mocks.options, pending);
+});
+
+describe("proposal option promotion", () => {
+  it("shows the chosen scope and the effect of creating a new draft", async () => {
+    mockRequest();
+    const request = new Request(promotionUrl);
+    const response = await proposalOptionPromotionPage(request);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("private, no-store");
+    expect(requests.proposalReviewRequest).toHaveBeenCalledWith(
+      request,
+      "/api/proposal-option-promotion",
+    );
+    expect(mocks.promotion).toHaveBeenCalledWith("sales", id, undefined);
+    expect(mocks.options).not.toHaveBeenCalled();
+    const html = await response.text();
+    expectScope(html);
+    expect(html).toContain("Create new draft quotation");
+    expect(html).toContain("opportunity value");
+    expect(html).toContain(">Save option as quotation draft</button>");
+    expect(html).not.toContain("Save proposal options");
+    expect(html).not.toContain(extended.name);
+    expect(html).not.toContain(standard.rate_id);
+  });
+
+  it("identifies the exact existing draft, escaped number and updated brief", async () => {
+    mocks.promotion.mockResolvedValueOnce({
+      ...promotion,
+      summary: {
+        ...promotion.summary,
+        destination: { mode: "update", quote_number: "Q6D<42>" },
+      },
+    });
+    const html = await (await proposalOptionPromotionPage(new Request(promotionUrl))).text();
+    expectScope(html);
+    expect(html).toContain("Update existing draft quotation");
+    expect(html).toContain("Q6D&lt;42&gt;");
+    expect(html).toContain("new brief version");
+    expect(html).not.toContain("Create new draft");
+  });
+
+  it("returns the promotion receipt on save, repeat confirmation and disabled GET", async () => {
+    const token = await readToken(proposalOptionPromotionPage, promotionUrl);
+    mocks.promotion.mockResolvedValue(promoted);
+    const response = await proposalOptionPromotionPage(post(promotionUrl, token));
+    expect(response.status).toBe(200);
+    expect(mocks.promotion).toHaveBeenLastCalledWith("sales", id, "save");
+    const html = await response.text();
+    expect(html).toContain("Option saved as quotation draft");
+    expect(html).toContain(promoted.receipt);
+    expect(html).toContain("Focus &lt;A&gt;");
+    expect(html).toContain("Q6DUAT42");
+    expect(html).toContain("HKD 1,999.99");
+    expect(html).toContain(promoted.opportunity_reference);
+    expect(html).toContain("No approval was requested");
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain(promoted.quote_id);
+    expect(html).not.toContain(promoted.brief_id);
+    const repeated = await proposalOptionPromotionPage(post(promotionUrl, token));
+    expect(await repeated.text()).toBe(html);
+    mocks.enabled.mockReturnValue(false);
+    const replay = await proposalOptionPromotionPage(new Request(promotionUrl));
+    expect(replay.status).toBe(200);
+    expect(await replay.text()).toBe(html);
+    expect(mocks.promotion).toHaveBeenLastCalledWith("sales", id, undefined);
+    expect(mocks.options).not.toHaveBeenCalled();
+  });
+
+  it("shows a receipt even if the saved draft has no number yet", async () => {
+    mocks.promotion.mockResolvedValueOnce({ ...promoted, quote_number: null });
+    const response = await proposalOptionPromotionPage(new Request(promotionUrl));
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain(promoted.receipt);
+    expect(html).not.toContain("null");
+    expect(html).not.toContain(promoted.quote_id);
+  });
+
+  it("cancels without creating or updating a quotation draft", async () => {
+    const { csrf, verify } = mockRequest("cancel");
+    mocks.promotion.mockResolvedValueOnce({ status: "cancelled", saved: false });
+    const response = await proposalOptionPromotionPage(post(promotionUrl, csrf, "cancel"));
+    expect(verify).toHaveBeenCalledWith(csrf);
+    expect(mocks.promotion).toHaveBeenCalledWith("sales", id, "cancel");
+    const html = await response.text();
+    expect(html).toContain("No quotation draft was created or updated");
+    expect(html).not.toContain("<form");
+  });
+
+  it("rejects a proof issued for the other page even for the same review ID", async () => {
+    const optionsProof = await readToken(proposalOptionsPage, optionsUrl);
+    const promotionProof = await readToken(proposalOptionPromotionPage, promotionUrl);
+    mocks.options.mockClear();
+    mocks.promotion.mockClear();
+    expect((await proposalOptionPromotionPage(post(promotionUrl, optionsProof))).status).toBe(403);
+    expect((await proposalOptionsPage(post(optionsUrl, promotionProof))).status).toBe(403);
+    expect(mocks.options).not.toHaveBeenCalled();
+    expect(mocks.promotion).not.toHaveBeenCalled();
+  });
+
+  guardTests(proposalOptionPromotionPage, promotionUrl, mocks.promotion, promotion);
 });
