@@ -5241,6 +5241,157 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.unstubAllEnvs();
     }
   }, 90000);
+  it("links one verified historical consultation callback", async () => {
+    useNativeOAuth();
+    const actor = randomUUID(),
+      other = randomUUID(),
+      campaign = randomUUID(),
+      session = randomUUID(),
+      member = randomUUID(),
+      task = randomUUID(),
+      conflicting = randomUUID();
+    const description = "Pilot guest 1\nCampaign member: " + member;
+    const sql = (statement: string, args: unknown[] = []) => db().query(statement, args);
+    const { linkHistoricalCallback } = await import("@/server/commands/campaign-callbacks.server");
+    const links = async () =>
+      (await sql("select count(*)::int count from callback_task_links where actor_id=$1", [actor]))
+        .rows[0].count as number;
+    const clearLink = async () => {
+      await sql("delete from callback_task_links where actor_id=$1", [actor]);
+      await sql(
+        "delete from command_receipts where actor_id=$1 and scope='campaign.callback.historical-link'",
+        [actor],
+      );
+    };
+    const refuse = async (change: () => Promise<unknown>, restore: () => Promise<unknown>) => {
+      await clearLink();
+      await change();
+      try {
+        expect(await linkHistoricalCallback(actor, task)).toEqual({ status: "unavailable" });
+        expect(await links()).toBe(0);
+      } finally {
+        await restore();
+      }
+    };
+    try {
+      for (const [id, name] of [
+        [actor, "Historical fixture"],
+        [other, "Other owner"],
+      ] as const)
+        await sql(
+          "insert into profiles(id,name,email,status,role,timezone) values($1,$2,$3,'active','sales','Asia/Singapore')",
+          [id, name, id + "@example.invalid"],
+        );
+      await sql("insert into campaign_pilot_access values($1,true,true,now()+interval '1 day')", [
+        actor,
+      ]);
+      await sql(
+        "insert into campaigns(id,name,type,status,owner) values($1,'Lantern June Webinar [Sasha UAT]','webinar','active',$2)",
+        [campaign, actor],
+      );
+      await sql(
+        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'Private rehearsal',now()-interval '3 hours',now()-interval '2 hours','Asia/Singapore')",
+        [session, campaign],
+      );
+      await sql(
+        "insert into campaign_members(id,campaign_id,follow_up_owner,follow_up_status) values($1,$2,$3,'task_created')",
+        [member, campaign, actor],
+      );
+      await sql(
+        "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
+        [session, campaign, member],
+      );
+      await sql(
+        "insert into tasks(id,title,description,assigned_to,due_date,status) values($1,'Consultation · Operator check · 12 Dec 2026',$2,$3,'2026-12-14','open'),($4,'Consultation callback · FD6D6C',$2,$3,'2026-12-14','open')",
+        [task, description, actor, conflicting],
+      );
+      const linked = await linkHistoricalCallback(actor, task);
+      expect(linked.status).toBe("linked");
+      if (linked.status !== "linked") return;
+      expect(
+        (
+          await sql(
+            "select campaign_id,session_id,member_id,creation_receipt_id from callback_task_links where task_id=$1",
+            [task],
+          )
+        ).rows,
+      ).toEqual([
+        {
+          campaign_id: campaign,
+          session_id: session,
+          member_id: member,
+          creation_receipt_id: null,
+        },
+      ]);
+      expect(
+        (
+          await sql("select scope from command_receipts where id=$1 and actor_id=$2", [
+            linked.receipt,
+            actor,
+          ])
+        ).rows,
+      ).toEqual([{ scope: "campaign.callback.historical-link" }]);
+      expect(
+        (
+          await sql(
+            "select count(*)::int count from command_receipts where actor_id=$1 and scope='campaign.selected.callbacks'",
+            [actor],
+          )
+        ).rows[0].count,
+      ).toBe(0);
+      expect(await linkHistoricalCallback(actor, task)).toEqual(linked);
+      expect(await linkHistoricalCallback(actor, conflicting)).toEqual({ status: "unavailable" });
+      expect(await links()).toBe(1);
+      expect(await linkHistoricalCallback(actor, task)).toEqual(linked);
+      await refuse(
+        () =>
+          sql(
+            "update tasks set description='Campaign member: '||$2::text||'\nCampaign member: '||$3::text where id=$1",
+            [task, member, randomUUID()],
+          ),
+        () => sql("update tasks set description=$2 where id=$1", [task, description]),
+      );
+      await refuse(
+        () => sql("update campaign_members set follow_up_owner=$2 where id=$1", [member, other]),
+        () => sql("update campaign_members set follow_up_owner=$2 where id=$1", [member, actor]),
+      );
+      await refuse(
+        () =>
+          sql("update campaign_participation set registration='cancelled' where member_id=$1", [
+            member,
+          ]),
+        () =>
+          sql("update campaign_participation set registration='registered' where member_id=$1", [
+            member,
+          ]),
+      );
+      await refuse(
+        () => sql("update campaign_participation set unresolved=true where member_id=$1", [member]),
+        () =>
+          sql("update campaign_participation set unresolved=false where member_id=$1", [member]),
+      );
+      const issue = randomUUID();
+      await refuse(
+        () =>
+          sql(
+            "insert into campaign_report_issues(import_id,session_id,mode) values($1,$2,'attendance')",
+            [issue, session],
+          ),
+        () => sql("delete from campaign_report_issues where import_id=$1", [issue]),
+      );
+    } finally {
+      await sql("delete from callback_task_links where actor_id=$1", [actor]);
+      await sql("delete from campaign_report_issues where session_id=$1", [session]);
+      await sql("delete from tasks where assigned_to=$1", [actor]);
+      await sql("delete from campaign_participation where campaign_id=$1", [campaign]);
+      await sql("delete from campaign_members where campaign_id=$1", [campaign]);
+      await sql("delete from campaign_sessions where campaign_id=$1", [campaign]);
+      await sql("delete from campaigns where id=$1", [campaign]);
+      await sql("delete from campaign_pilot_access where profile_id=$1", [actor]);
+      await sql("delete from command_receipts where actor_id=$1", [actor]);
+      await sql("delete from profiles where id=any($1::text[])", [[actor, other]]);
+    }
+  }, 90000);
   it.each(["create", "link"] as const)(
     "records callback outcomes and confirms consultation conversion (%s)",
     async (decision) => {

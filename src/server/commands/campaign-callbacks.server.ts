@@ -1,7 +1,7 @@
 import { callbackCode, callbackPreviewEnabled } from "@/server/native-ops/callback-code.server";
 import { z } from "zod";
 import { createHash } from "node:crypto";
-import { query, transaction, type Queryable } from "@/server/db/neon.server";
+import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import {
   requireResolvedCapability,
   type RequestAuthorization,
@@ -24,6 +24,141 @@ export const callbackRequest = z.strictObject({
   dueDate: z.iso.date(),
   receiptId: z.uuid(),
 });
+
+const historicalLinkScope = "campaign.callback.historical-link";
+export type HistoricalCallbackLinkResult =
+  | { status: "linked"; receipt: string }
+  | { status: "unavailable" };
+
+function historicalMemberId(description: string | null) {
+  if (!description) return null;
+  const matches = [...description.matchAll(/Campaign member:\s*([^\s]+)/g)];
+  if (matches.length !== 1) return null;
+  const parsed = z.uuid().safeParse(matches[0][1]);
+  return parsed.success ? parsed.data.toLowerCase() : null;
+}
+
+/**
+ * Links one pre-existing consultation task to the verified campaign member.
+ * Historical links use their own receipt and never claim a saved callback review.
+ */
+export async function linkHistoricalCallback(
+  owner: string,
+  taskId: string,
+): Promise<HistoricalCallbackLinkResult> {
+  if (!z.string().trim().min(1).safeParse(owner).success || !z.uuid().safeParse(taskId).success)
+    return { status: "unavailable" };
+  return transaction(async (db) => {
+    const profile = await queryOne<{ role: string; status: string }>(
+      "select role,status from profiles where id=$1",
+      [owner],
+      db,
+    );
+    if (!profile || profile.role !== "sales" || profile.status !== "active")
+      return { status: "unavailable" };
+    const task = await queryOne<{
+      id: string;
+      description: string | null;
+      assigned_to: string | null;
+    }>("select id,description,assigned_to from tasks where id=$1 for update", [taskId], db);
+    if (!task || task.assigned_to !== owner) return { status: "unavailable" };
+    const memberId = historicalMemberId(task.description);
+    if (!memberId) return { status: "unavailable" };
+    const member = await queryOne<{
+      campaign_id: string;
+      follow_up_owner: string | null;
+      follow_up_status: string;
+      campaign_owner: string | null;
+    }>(
+      `select m.campaign_id,m.follow_up_owner,m.follow_up_status,c.owner campaign_owner
+       from campaign_members m join campaigns c on c.id=m.campaign_id
+       where m.id=$1 for update of m`,
+      [memberId],
+      db,
+    );
+    if (
+      !member ||
+      member.follow_up_owner !== owner ||
+      member.follow_up_status !== "task_created" ||
+      member.campaign_owner !== owner
+    )
+      return { status: "unavailable" };
+    const participation = await query<{ session_id: string; campaign_id: string }>(
+      `select p.session_id,p.campaign_id
+       from campaign_participation p
+       join campaign_sessions s on s.id=p.session_id and s.campaign_id=p.campaign_id
+       where p.member_id=$1 and p.campaign_id=$2
+         and p.consultation and not p.unresolved and p.registration<>'cancelled'
+         and not exists(select 1 from campaign_report_issues issue
+           where issue.session_id=s.id and issue.resolved_at is null)`,
+      [memberId, member.campaign_id],
+      db,
+    );
+    if (participation.length !== 1) return { status: "unavailable" };
+    const { session_id: sessionId, campaign_id: campaignId } = participation[0];
+    const existing = await query<{
+      task_id: string;
+      actor_id: string;
+      campaign_id: string;
+      session_id: string;
+      member_id: string;
+      callback_review_id: string | null;
+      creation_receipt_id: string | null;
+      historical_link_receipt_id: string | null;
+    }>(
+      `select task_id,actor_id,campaign_id,session_id,member_id,
+        callback_review_id,creation_receipt_id,historical_link_receipt_id
+       from callback_task_links where task_id=$1 or member_id=$2 for update`,
+      [taskId, memberId],
+      db,
+    );
+    const existingTaskLink = existing.find((link) => link.task_id === taskId);
+    if (existingTaskLink) {
+      if (
+        existingTaskLink.historical_link_receipt_id &&
+        existingTaskLink.actor_id === owner &&
+        existingTaskLink.member_id === memberId &&
+        existingTaskLink.campaign_id === campaignId &&
+        existingTaskLink.session_id === sessionId &&
+        existingTaskLink.callback_review_id === null &&
+        existingTaskLink.creation_receipt_id === null
+      ) {
+        const saved = await queryOne<{ id: string }>(
+          `select id from command_receipts
+           where id=$1 and scope=$2 and actor_id=$3 and idempotency_key=$4
+             and result->>'status'='linked'`,
+          [existingTaskLink.historical_link_receipt_id, historicalLinkScope, owner, taskId],
+          db,
+        );
+        if (saved) return { status: "linked", receipt: saved.id };
+      }
+      return { status: "unavailable" };
+    }
+    if (existing.some((link) => link.member_id === memberId)) return { status: "unavailable" };
+    const claim = await claimCommandReceipt<{ status: "linked" }>(db, {
+      scope: historicalLinkScope,
+      actorId: owner,
+      idempotencyKey: taskId,
+      payload: { taskId, memberId, campaignId, sessionId },
+    });
+    if (claim.kind !== "new") return { status: "unavailable" };
+    await db.query(
+      `insert into callback_task_links
+        (task_id,callback_review_id,creation_receipt_id,historical_link_receipt_id,actor_id,campaign_id,session_id,member_id)
+       values($1,null,null,$2,$3,$4,$5,$6)`,
+      [taskId, claim.id, owner, campaignId, sessionId, memberId],
+    );
+    await completeCommandReceipt(db, claim.id, {
+      status: "linked",
+      taskId,
+      memberId,
+      campaignId,
+      sessionId,
+    });
+    return { status: "linked", receipt: claim.id };
+  });
+}
+
 async function candidates(ctx: RequestAuthorization, sessionId: string, db?: Queryable) {
   if (!campaignPilotEnabled()) return unavailable();
   if (db) await lockContactHolds(db);
