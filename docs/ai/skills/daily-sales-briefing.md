@@ -1,6 +1,6 @@
 # ClientOps Daily Sales Briefing
 
-For a linked callback, use [callback outcome review](../callback-outcomes-uat.md) after the salesperson reports the outcome. If the briefing shows a contact restriction, direct the salesperson to authorized review without suggesting contact.
+For a linked callback with stage `callback_outcome_review`, use [callback outcome review](../callback-outcomes-uat.md) after the salesperson reports the outcome. If the action already has `Record callback outcome`, show its exact returned link; otherwise ask the salesperson for the factual outcome and prepare the private review first. If the briefing shows a contact restriction, direct the salesperson to authorized review without suggesting contact.
 
 Use privately when the salesperson asks what needs attention today, asks for top priorities or asks to check one of those items. No schedule. No automated follow-up.
 
