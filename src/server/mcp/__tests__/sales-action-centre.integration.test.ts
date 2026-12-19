@@ -1633,6 +1633,31 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     const owner = sales.actor.profileId;
     const quote = await draft(randomUUID());
     await identifySales();
+    // A campaign-only preparation tool cannot accept an approval request.
+    const approvalTools = async () => {
+      const { tools } = await requestMcp("tools/list", {});
+      const find = (key: string) => tools.find((tool: { name: string }) => tool.name === key);
+      return { briefing: find(name), prepare: find("prepare_quotation_draft") };
+    };
+    vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "false");
+    const campaign = await approvalTools();
+    expect(campaign.prepare.inputSchema.properties).not.toHaveProperty("approval_quote_number");
+    expect(campaign.briefing.description).not.toContain("approval_quote_number");
+    vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
+    const enabled = await approvalTools();
+    expect(enabled.prepare.inputSchema.properties).toHaveProperty("approval_quote_number");
+    for (const tool of [enabled.briefing, enabled.prepare]) {
+      for (const term of [
+        "approval_quote_number",
+        "approval_review_url",
+        "approval_summary",
+        "total",
+        "validity",
+        "reviewer",
+        "pricing exception reason",
+      ])
+        expect(tool.description).toContain(term);
+    }
     const start = await call(guide);
     expect(start).toMatchObject({
       focus: 1,
@@ -1644,7 +1669,14 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     expect(pending).toMatchObject({
       status: "awaiting_browser",
       saved: false,
-      approval_summary: { quoteNumber: quote.number },
+      approval_summary: {
+        quoteNumber: quote.number,
+        total: 1980,
+        currency: "HKD",
+        validUntil: "2099-10-01",
+        reviewer: { name: manager },
+        pricing: [{ reason: "Task 3 private exception" }],
+      },
     });
     const verify = () => call({ quote_number: quote.number }, "get_quotation_approval_status");
     const premature = await verify();

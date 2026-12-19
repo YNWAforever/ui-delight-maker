@@ -95,6 +95,43 @@ describe("Sasha Daily Guide operating guidance", () => {
     expect(full).toMatch(/Review and submit for approval[^\n]*\*\*Submit for approval\*\*/);
   });
 
+  it.each(guides)("%s separates priority privacy from private approval disclosures", (path) => {
+    const guide = readFileSync(path, "utf8")
+      .split("## Daily Guide conversation")[1]
+      .split(/^## /m)[0];
+    const paragraphs = guide.split(/\r?\n\r?\n/);
+    const preparation = paragraphs.find((p) => p.includes("prepare_quotation_draft")) ?? "";
+    expect(preparation).toMatch(/only if|only when/i);
+    expect(preparation).toMatch(/advertis/i);
+    expect(preparation).toContain("approval_quote_number");
+    expect(preparation).toContain("approval_review_url");
+    expect(guide).toMatch(/ordinary priorit[^.]*internal pricing reasons/i);
+    expect(guide).not.toMatch(/internal reasons out of replies/i);
+    expect(guide).toMatch(/never[^.]*reasons[^.]*client[- ]facing/i);
+    const disclosure = paragraphs.find((p) => p.includes("approval_summary")) ?? "";
+    expect(disclosure).toMatch(/privat/i);
+    expect(disclosure).toMatch(/exact/i);
+    for (const field of [/total/i, /validity/i, /reviewer/i, /pricing exception reason/i])
+      expect(disclosure).toMatch(field);
+  });
+
+  it("limits callback review recovery to guided preparation and warns about standalone replacement", () => {
+    const sections = readFileSync(callbacks, "utf8").split(/^## /m);
+    const guided =
+      sections.find((s) => /^guided/i.test(s) && s.includes("prepare_callback_outcome")) ?? "";
+    const standalone = sections.find((s) => /^standalone/i.test(s)) ?? "";
+    expect(guided).toContain("{action_reference, reference, details}");
+    expect(guided).toMatch(/reuse/i);
+    expect(guided).toMatch(/conflict[^.]*preserve/i);
+    expect(guided).toMatch(/timeout[^.]*recheck/i);
+    expect(standalone).toMatch(/without .?action_reference/i);
+    expect(standalone).toMatch(/no (?:pending )?review (?:link|URL)/i);
+    expect(standalone).toMatch(/(?:replace|supersede)s? [^.]*pending review/i);
+    expect(standalone).toMatch(/(?:never|do not)[^.]*blind/i);
+    expect(standalone).toMatch(/check[^.]*status/i);
+    expect(standalone).toMatch(/fresh (?:selection|reference)/i);
+  });
+
   it.each([...guides, callbacks])("%s checks exact callback access and proof", (path) => {
     const full = readFileSync(path, "utf8");
     expect(full).toMatch(/list_my_callback_outcomes[^\n]*\{action_reference\}/);
