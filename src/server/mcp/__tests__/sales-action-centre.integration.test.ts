@@ -1441,6 +1441,332 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     return ids;
   }
 
+  async function identifySales() {
+    expect(await call({}, "whoami")).toMatchObject({
+      profile: { id: sales.actor.profileId, role: "sales", status: "active" },
+      token: { kind: "oauth", scopes: ["read"] },
+    });
+  }
+
+  it("rehearses the published guide and callback forms on the original Sales reader", async () => {
+    await callbackFixture();
+    await identifySales();
+    const { tools } = await requestMcp("tools/list", {});
+    const find = (key: string) => tools.find((tool: { name: string }) => tool.name === key);
+    const briefing = find(name);
+    const list = find("list_my_callback_outcomes");
+    const prepare = find("prepare_callback_outcome");
+    expect(briefing.description).toContain("Use view=guide by default");
+    expect(briefing.description).toMatch(
+      /after every move=advance, discard.*move=refresh without position/i,
+    );
+    expect(briefing.inputSchema.properties.position.description).toContain(
+      "fresh move=refresh list",
+    );
+    expect(list.description).toMatch(
+      /full action_reference before collecting facts.*review_id and browser receipt/,
+    );
+    expect(prepare.description).toMatch(/full action_reference with the fresh reference/);
+    expect(prepare.inputSchema.required).toEqual(expect.arrayContaining(["reference", "details"]));
+    expect(prepare.inputSchema.required).not.toContain("action_reference");
+
+    for (const path of [
+      "docs/ai/skills/daily-sales-briefing.md",
+      "docs/ai/sales-action-centre-uat.md",
+      "docs/ai/callback-outcomes-uat.md",
+    ]) {
+      const text = await readFile(path, "utf8");
+      if (!path.endsWith("callback-outcomes-uat.md")) {
+        const guideText = text.split("## Daily Guide conversation")[1].split(/^## /m)[0];
+        const moves = [...guideText.matchAll(/move=(\w+)/g)].map(([, move]) => move);
+        expect(new Set(moves)).toEqual(new Set(briefing.inputSchema.properties.move.enum));
+        expect(guideText).toContain("view=guide");
+      }
+      // Check every guided form in the notes against the actual advertised input keys.
+      const forms = [...text.matchAll(/\{(action_reference[^}]*)\}/g)].map(([, keys]) =>
+        keys.split(", "),
+      );
+      expect(forms).toEqual([
+        ["action_reference"],
+        ["action_reference", "reference", "details"],
+        ["action_reference", "review_id", "receipt"],
+      ]);
+      for (const fields of forms) {
+        const tool = fields.includes("details") ? prepare : list;
+        for (const field of fields) expect(tool.inputSchema.properties).toHaveProperty(field);
+      }
+    }
+  });
+
+  it("rehearses a lost preparation response, browser replay and exact second callback save before advance", async () => {
+    const { owner, task, reviewId, addCallback, sql } = await callbackFixture();
+    const { reviewOutcome } = await import("@/server/commands/callback-outcomes.server");
+    const earlier = await reviewOutcome(owner, reviewId, "save");
+    if (earlier.kind !== "saved") throw Error("Missing first receipt");
+    const other = randomUUID();
+    await addCallback(other, randomUUID());
+    await sql("update tasks set due_date='2099-12-21' where id=$1", [other]);
+    const otherAction = refFor(owner, "task:" + other);
+    await identifySales();
+    const start = await call(guide);
+    expect(start).toMatchObject({
+      status: "ok",
+      focus: 1,
+      items: [
+        { reference: refFor(owner, "task:" + task), due: "2099-12-18" },
+        { reference: otherAction },
+      ],
+    });
+    const action_reference = start.items[0].reference;
+    const list = "list_my_callback_outcomes";
+    const availability = () => call({ action_reference }, list);
+    const ready = await availability();
+    expect(ready.status).toBe("ready");
+    const reviews = async () =>
+      (
+        await sql("select state from callback_outcome_reviews where task_id=$1 order by state", [
+          task,
+        ])
+      ).rows;
+    const outcome = "call_later";
+    const summary = "Rehearsal retry requested";
+    expect(await reviews()).toEqual([{ state: "saved" }]);
+    const details = { outcome, summary, next_date: "2099-12-20" };
+    const fresh = await availability();
+    expect(fresh).toEqual(ready);
+    const args = { action_reference, reference: fresh.reference, details };
+
+    // Lose the response after the real MCP call commits. Recover via the exact lookup.
+    await call(args, "prepare_callback_outcome");
+    const recovered = await availability();
+    expect(recovered).toMatchObject({ status: "review", expires_at: expect.any(String) });
+    expect(recovered).not.toHaveProperty("reference");
+    const review_id = new URL(recovered.review_url).searchParams.get("id")!;
+    expect(review_id).not.toBe(reviewId);
+    const prepared = await call({ ...actions, reference: action_reference });
+    expect(prepared.items[0].link).toEqual({
+      label: "Record callback outcome",
+      audience: "you",
+      url: recovered.review_url,
+    });
+    // A transport replay of the original payload reuses the one pending review.
+    expect(await call(args, "prepare_callback_outcome")).toMatchObject({
+      status: "awaiting_browser",
+      saved: false,
+      review_url: recovered.review_url,
+      expires_at: recovered.expires_at,
+    });
+    expect(await reviews()).toEqual([{ state: "pending" }, { state: "saved" }]);
+
+    // A changed step needs a fresh choice. A premature "saved" cannot move on.
+    const changed = await call({ ...guide, move: "recheck", continuation: start.continuation });
+    expect(changed.focus).toBeNull();
+    expect(changed.items).toMatchObject([{ reference: otherAction }]);
+    const refreshed = await call({ ...guide, move: "refresh", continuation: changed.continuation });
+    expect(refreshed.items[0].reference).toBe(action_reference);
+    const selected = await call({
+      ...guide,
+      move: "select",
+      position: 1,
+      continuation: refreshed.continuation,
+    });
+    const verify = (receipt: string) => call({ action_reference, review_id, receipt }, list);
+    expect((await verify(randomUUID())).status).toBe("unavailable");
+    const stillPending = await call({
+      ...guide,
+      move: "recheck",
+      continuation: selected.continuation,
+    });
+    expect(stillPending).toMatchObject({
+      focus: 1,
+      items: [{ reference: action_reference, link: { url: recovered.review_url } }],
+    });
+    expect(await availability()).toEqual(recovered);
+
+    // A missing verifier leaves the same focus in place until access returns.
+    vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "false");
+    const discovery = await requestMcp("tools/list", {});
+    expect(discovery.tools.map((tool: { name: string }) => tool.name)).not.toContain(list);
+    vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "true");
+    const focus = await call({
+      ...guide,
+      move: "recheck",
+      continuation: stillPending.continuation,
+    });
+    expect(focus.items).toEqual(stillPending.items);
+    expect(await reviewOutcome(owner, review_id)).toMatchObject({ kind: "preview", details });
+    const saved = await reviewOutcome(owner, review_id, "save");
+    if (saved.kind !== "saved") throw Error("Missing second receipt");
+    expect(await reviewOutcome(owner, review_id, "save")).toEqual(saved);
+    expect(await reviews()).toEqual([{ state: "saved" }, { state: "saved" }]);
+    expect(await call({ receipt: earlier.receipt }, list)).toMatchObject({
+      status: "saved",
+      version: 1,
+      due: "2099-12-18",
+    });
+    expect((await verify(earlier.receipt)).status).toBe("unavailable");
+    expect((await verify(randomUUID())).status).toBe("unavailable");
+    // Keep the original reviewed selection for the matching proof, even though its due date changed.
+    expect(await verify(saved.receipt)).toMatchObject({
+      status: "saved",
+      action_reference,
+      review_id,
+      receipt: saved.receipt,
+      version: 2,
+      outcome,
+      task_status: "in_progress",
+      due: "2099-12-20",
+      qualification_review: false,
+    });
+    const freshTask = (await call({ ...actions, reference: action_reference })).items[0];
+    expect(freshTask.reference).toBe(action_reference);
+    expect(freshTask.due).toBe("2099-12-20");
+    expect(freshTask.link).toBeUndefined();
+    const advanced = await call({ ...guide, move: "advance", continuation: focus.continuation });
+    expect(advanced.items.map((i: SalesAction) => i.reference)).toEqual([otherAction]);
+    expect(advanced).toMatchObject({ focus: 1, sales_total: 2, set_aside: 0 });
+  });
+
+  it("rehearses exact quote submission, automatic next enquiry and read-only Next", async () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_BRIEFS", "true");
+    vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "true");
+    const owner = sales.actor.profileId;
+    const quote = await draft(randomUUID());
+    await identifySales();
+    const start = await call(guide);
+    expect(start).toMatchObject({
+      focus: 1,
+      items: [{ reference: quote.reference, title: quote.number }],
+    });
+    const deals = await call({ view: "deals", reference: start.items[0].reference });
+    expect(deals.items[0].approval_review_url).toBeUndefined();
+    const pending = await call({ approval_quote_number: quote.number }, "prepare_quotation_draft");
+    expect(pending).toMatchObject({
+      status: "awaiting_browser",
+      saved: false,
+      approval_summary: { quoteNumber: quote.number },
+    });
+    const verify = () => call({ quote_number: quote.number }, "get_quotation_approval_status");
+    const premature = await verify();
+    expect(premature.stage).toBe("awaiting_browser");
+    expect(premature.approval_request_receipt).toBeUndefined();
+    const reviewed = await call({ ...guide, move: "refresh", continuation: start.continuation });
+    expect(reviewed).toMatchObject({
+      focus: 1,
+      items: [
+        {
+          reference: quote.reference,
+          link: { label: "Review and submit for approval", url: pending.approval_review_url },
+        },
+      ],
+    });
+    const id = new URL(pending.approval_review_url).searchParams.get("id")!;
+    const { receipt } = review(await confirmGuidedApprovalReview(owner, id));
+    if (!receipt) throw Error("Missing browser submission receipt");
+    const exact = await verify();
+    expect(exact).toMatchObject({
+      stage: "pending_manager",
+      quote_number: quote.number,
+      quotation_status: "pending_approval",
+      approval_id: receipt.approvalId,
+      approval_request_receipt: receipt.receiptId,
+      reviewer_name: manager,
+      manager_url: origin + "/api/guided-quote-approval?id=" + receipt.approvalId,
+    });
+    expect(exact.decision_receipt).toBeUndefined();
+    const handoff = await call({ ...actions, reference: quote.reference });
+    expect(handoff.items).toMatchObject([
+      { group: "waiting_on_others", link: { audience: "manager", url: exact.manager_url } },
+    ]);
+
+    const lead = randomUUID();
+    await pool().query("insert into leads(id,company_name,assigned_to) values($1,$2,$3)", [
+      lead,
+      "Rehearsal " + lead,
+      owner,
+    ]);
+    const afterQuote = await call({
+      ...guide,
+      move: "advance",
+      continuation: reviewed.continuation,
+    });
+    expect(afterQuote.waiting).toBe(1);
+    const reference = refFor(owner, "lead:" + lead);
+    expect(afterQuote).toMatchObject({ focus: 1, items: [{ kind: "lead", reference }] });
+    const advice = await call({ ...actions, reference });
+    expect(advice.items).toEqual(afterQuote.items);
+    expect(advice.read_only).toBe(true);
+    // Only the user's explicit Next sets this aside. It is still open on return.
+    const next = await call({ ...guide, move: "skip", continuation: afterQuote.continuation });
+    expect(next).toMatchObject({
+      items: [],
+      focus: null,
+      sales_total: 1,
+      set_aside: 1,
+      waiting: 1,
+    });
+    const back = await call({ ...guide, move: "back", continuation: next.continuation });
+    expect(back.items).toEqual(advice.items);
+    expect((await verify()).approval_request_receipt).toBe(receipt.receiptId);
+  });
+
+  it("rehearses copying an approved reply and explicit Next without recording delivery", async () => {
+    const owner = sales.actor.profileId;
+    const lead = randomUUID(),
+      run = randomUUID(),
+      approval = randomUUID();
+    const message = "Thank you for your rehearsal enquiry.";
+    await pool().query(
+      "insert into leads(id,company_name,assigned_to,qualification_data) values($1,$2,$3,$4)",
+      [lead, "Reply " + lead, owner, { next_action: "Review reply" }],
+    );
+    await pool().query(
+      `insert into agent_runs(id,agent_name,workflow_type,subject_type,subject_id,created_by,trigger_type,
+        status,attempt_id,input_data,output_data,outcome_code)
+       values ($1,'Reply','draft_reply','lead',$2,$3,'manual','completed',$4,$5,$6,'awaiting_manual_send')`,
+      [
+        run,
+        lead,
+        owner,
+        randomUUID(),
+        { lead_id: lead },
+        { draft_message: message, approval_id: approval, handoff_status: "awaiting_manual_send" },
+      ],
+    );
+    await pool().query(
+      `insert into human_approvals(id,agent_run_id,approval_type,status,context_data,decided_at)
+        values ($1,$2,'message_send','approved',$3,now())`,
+      [approval, run, { lead_id: lead, draft_message: message }],
+    );
+    await pool().query(
+      "insert into approval_message_handoffs(approval_id,handoff_status) values ($1,'awaiting_manual_send')",
+      [approval],
+    );
+    await identifySales();
+    const start = await call(guide);
+    expect(start).toMatchObject({ focus: 1, items: [{ kind: "reply" }] });
+    const { reference } = start.items[0];
+    expect((await call({ ...actions, reference })).items).toEqual(start.items);
+    const item = (await call({ reference })).items[0];
+    expect(item.reply_run_id).toBe(run);
+    const copy = await call(
+      { view: "reply_drafts", run_id: item.reply_run_id },
+      "list_my_proposals",
+    );
+    expect(copy.items).toMatchObject([{ runId: run, finalDraftMessage: message }]);
+    const next = await call({ ...guide, move: "skip", continuation: start.continuation });
+    expect(next).toMatchObject({ items: [], sales_total: 1, set_aside: 1 });
+    expect((await call(guide)).items).toEqual(start.items);
+    expect(
+      (
+        await pool().query(
+          "select handoff_status, recorded_at from approval_message_handoffs where approval_id=$1",
+          [approval],
+        )
+      ).rows,
+    ).toEqual([{ handoff_status: "awaiting_manual_send", recorded_at: null }]);
+  });
+
   it("serves 3, 3, 1 guide rows from the same ranked snapshot as two detailed pages", async () => {
     const ids = await guideTasks(7);
     const quote = await draft("guide waiting");
