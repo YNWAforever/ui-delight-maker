@@ -162,7 +162,10 @@ export function selectGuideTurn(
           offer(current.get(focus));
         } else if (previous.focus) {
           notices.push("Please choose again before continuing.");
-          offerFromBatch();
+          list(
+            available.filter((row) => batch.includes(reference(row))),
+            false,
+          );
         }
         break;
       case "advance":

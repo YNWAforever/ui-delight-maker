@@ -182,7 +182,10 @@ describe("selectGuideTurn", () => {
     expect(changed.turn.waiting).toBe(1);
     expect(refs(changed)).not.toContain(X);
     expect(refs(changed)).not.toContain(A);
-    expect(changed.turn.items.every((item) => item.reference !== B)).toBe(true);
+    expect(refs(changed)).toEqual([C]);
+    expect(changed.turn.focus).toBeNull();
+    expect(changed.state.focus).toBeNull();
+    expect(changed.turn.items.every((item) => !item.link)).toBe(true);
     expect(move(current, changed, { move: "refresh" }).turn.items[0].reference).toBe(X);
   });
 
@@ -232,17 +235,46 @@ describe("selectGuideTurn", () => {
     expect(refs(move(rows, checked, { move: "back" }))).toEqual([D, hex(5), hex(6)]);
   });
 
-  it("keeps a changed focus unseen when offering an unchanged batch member", () => {
+  it("requires an explicit choice after rechecking a changed focus", () => {
     const rows = queue(4);
     const original = start(rows);
     const changed = [row(9), row(1, { reason: "New evidence" }, 201), ...rows.slice(1)];
     const checked = move(changed, original, { move: "recheck" });
-    expect(refs(checked)).toEqual([B]);
+    expect(refs(checked)).toEqual([B, C]);
     expect(checked.turn.notice).toMatch(/changed.*choose again/is);
+    expect(checked.turn.focus).toBeNull();
+    expect(checked.state.focus).toBeNull();
+    expect(checked.turn.items.every((item) => !item.link)).toBe(true);
+    expect(checked.turn.moves).toContain("select");
+    expect(checked.turn.moves).not.toContain("advance");
     expect(checked.turn.unseen).toBe(3);
-    expect(checked.state.batch).toEqual([null, B, C]);
+    expect(checked.state.batch).toEqual([B, C]);
+    const selected = move(changed, checked, { move: "select", position: 2 });
+    expect(refs(selected)).toEqual([C]);
+    expect(selected.turn.focus).toBe(1);
+    expect(selected.turn.items[0].link?.audience).toBe("you");
     expect(refs(move(changed, checked, { move: "more" }))).toEqual([X, A, D]);
   });
+
+  it("requires an explicit choice after rechecking a vanished focus", () => {
+    const rows = queue(4);
+    const skipped = move(rows, start(rows), { move: "skip" });
+    const current = [row(9), ...rows.filter((r) => r.action.reference !== B)];
+    const checked = move(current, skipped, { move: "recheck" });
+    expect(refs(checked)).toEqual([C]);
+    expect(checked.turn.notice).toMatch(/no longer available.*choose again/is);
+    expect(checked.turn.focus).toBeNull();
+    expect(checked.state.focus).toBeNull();
+    expect(checked.turn.items.every((item) => !item.link)).toBe(true);
+    expect(checked.turn.set_aside).toBe(1);
+    expect(checked.state.batch).toEqual([C]);
+    expect(checked.turn.moves).toContain("select");
+    const selected = move(current, checked, { move: "select", position: 1 });
+    expect(refs(selected)).toEqual([C]);
+    expect(selected.turn.focus).toBe(1);
+    expect(selected.turn.items[0].link?.audience).toBe("you");
+  });
+
   it("advances past the verified step and resets the batch for an outside offer", () => {
     const rows = queue(4);
     const initial = start(rows);
