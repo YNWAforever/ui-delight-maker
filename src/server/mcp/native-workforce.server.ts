@@ -333,8 +333,13 @@ const briefingApprovalDescription =
   "An error or timeout leaves the outcome unverified. Recheck the exact quotation before reporting a save outcome. " +
   "Never open review links, submit or decide approval. Keep approval separate from issuance and sending. ";
 const briefingActionsDescription =
-  "Use view=actions by default for general what next questions and top priorities. A priority request uses this read alone. " +
-  "Show My next actions (my_actions) before Waiting on others (waiting_on_others). Number items within each section in exact returned order. " +
+  "Use view=actions by default for general what next questions and top priorities. A priority request uses this read alone. Follow the Daily Guide. " +
+  "In the Daily Guide, show at most three my_actions in exact returned order. Work one item at a time. Use the returned title, reason and next step, with the returned due date or age and amount only when present. Omit references, tool names, urgency codes and internal pricing reasons unless the salesperson asks for details. Mention waiting_on_others only as a short count, a requested handoff or when no Sales action is presented and handoffs remain. " +
+  "When an item already has a verified owner link, show that one link once using the exact returned label and URL and wait. When preparation needs facts, ask for one missing fact at a time. Use only the existing preparation tool after every required fact is supplied, then show the returned review link once. Never choose a commercial option or invent a fact. " +
+  "Treat done, saved or submitted as a request to check. Use the workflow verification read and require the matching persisted stage and receipts before reporting success. A click, timeout or missing item leaves the outcome unverified. Report that honestly, show the current next step and do not offer the next item as success. " +
+  "After a verified step, make a fresh action read and automatically offer the next current my_actions item that was not skipped in this conversation. Next or skip for now changes only the conversation. After the last presented item, offer Show me the rest without loading it unasked. Never describe skipped current items as clear. " +
+  "If actions mode is unavailable, use the existing briefing fallback without calling it the Daily Guide. " +
+  "For an explicit full queue or details request, show My next actions (my_actions) before Waiting on others (waiting_on_others). Number items within each section in exact returned order. " +
   "Report the title, reason and next step, and show why_now, owner, due date or age_days, and amount in its returned currency only when returned. " +
   "Show one primary button only for my_actions with link audience you, using the exact returned label and URL. Show manager and Accounting links as labelled handoffs for the assigned manager or Accounting to use in their own signed-in browser. " +
   "Report the returned proposal title, reason and next step. The baseline has no button. " +
