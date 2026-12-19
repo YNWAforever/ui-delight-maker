@@ -68,17 +68,6 @@ vi.mock("@/server/db/neon.server", () => ({
               "select * from disposable_task_source_missing",
             );
           }
-          // The two quotation pilots pin the hosted database name in SQL.
-          // Use this suite's disposable database for those fixtures only.
-          if (
-            sql.includes("from sales_quote_reviewer_assignments a") ||
-            sql.includes("join guided_quotation_issue_grants g")
-          ) {
-            sql = sql.replace(
-              "current_database()='clientops_uat'",
-              "current_database() in ('clientops_uat','clientops_guide')",
-            );
-          }
           return (client as unknown as Queryable).query<T>(sql, params);
         },
       };

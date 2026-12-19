@@ -4353,6 +4353,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const { browserReview } = await import("@/server/commands/callback-review.server");
       const grants = await import("../callback-oauth.server");
       const consent = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
+      const leadAccess = await import("../lead-draft-access.server");
+      const salesConsent = vi.spyOn(leadAccess, "leadConsent").mockResolvedValue("a".repeat(64));
       const { callbackCode } = await import("../../native-ops/callback-code.server");
       const { consultations } = await import("../../native-ops/briefing-inbox.server");
       const day = {
@@ -4570,6 +4572,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           futureAction,
         ]);
       } finally {
+        salesConsent.mockRestore();
         consent.mockRestore();
         await sql("delete from callback_task_links where actor_id=$1", [actor]);
         await sql("delete from callback_reviews where actor_id=$1", [actor]);
