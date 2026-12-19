@@ -88,6 +88,10 @@ async function pendingChoices(db: Queryable, owner: string, ids: string[]) {
   return result;
 }
 
+function redactDisplayUuids(text: string): string {
+  return text.replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, "[identifier hidden]");
+}
+
 export const proposalChoices: Reader = async (ctx, _day, db) => {
   if (!proposalAlternativesEnabled()) return [];
   const { actor, overrides, now } = ctx;
@@ -144,7 +148,7 @@ export const proposalChoices: Reader = async (ctx, _day, db) => {
     signals.push({
       key,
       kind: "proposal",
-      label: "Proposal options · " + title,
+      label: "Proposal options · " + redactDisplayUuids(title),
       priority: 3,
       owner: "You",
       group: "my_actions",
@@ -158,7 +162,7 @@ export const proposalChoices: Reader = async (ctx, _day, db) => {
       ...(review
         ? {
             reason: "Option confirmation awaiting your browser review",
-            next: `Finish the browser review Sasha prepared for "${review.option_name}" to save this option as a quotation draft.`,
+            next: `Finish the browser review Sasha prepared for "${redactDisplayUuids(review.option_name)}" to save this option as a quotation draft.`,
             proposal_promotion_url: review.url,
             proposal_promotion_expires_at: review.expires_at,
           }

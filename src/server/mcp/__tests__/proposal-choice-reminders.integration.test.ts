@@ -9,6 +9,7 @@ import {
   type ProposalFixture,
 } from "./proposal-fixture";
 import { AdminError } from "@/lib/admin/errors";
+import { projectAndRankSalesActions } from "@/lib/sales-actions";
 import { briefingDay } from "@/lib/sales-briefing";
 import type { Profile } from "@/lib/types";
 import { loadAuthorizationForProfile } from "@/server/auth/authorization.server";
@@ -21,6 +22,7 @@ import {
 import type { Queryable } from "@/server/db/neon.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { proposalChoices } from "@/server/native-ops/briefing-proposals.server";
+import { catalogActionCandidates } from "@/server/native-ops/sales-action-catalog.server";
 import { leadConfig } from "../lead-draft-access.server";
 
 type Saved = Awaited<ReturnType<typeof saveProposalSet>>;
@@ -146,6 +148,33 @@ describe.runIf(hasProposalDatabase)("proposal choice reminders", () => {
       if (mode === "create") family = (await promote(f, saved)).brief_id;
     }
   });
+
+  it.each(["baseline", "pending"])(
+    "hides embedded UUIDs in the %s signal and public proposal action",
+    async (state) => {
+      const f = await proposalFixture();
+      f.input.title = `Winter_${f.ownerId}_campaign for ${f.ownerId.toUpperCase()}`;
+      f.input.options[1].name = `Launch${f.leadId.toUpperCase()}Plus`;
+      const saved = await saveProposalSet(f);
+      if (state === "pending") await prepare(f, saved);
+
+      const { signals } = await read(f);
+      const now = f.owner.now.toISOString();
+      const day = { now, ...briefingDay(now, f.owner.session.profile.timezone) };
+      const [action] = projectAndRankSalesActions(catalogActionCandidates(f.owner, day, signals));
+      const [signal] = signals;
+      for (const item of [signal, action]) {
+        const text = JSON.stringify(item).toLowerCase();
+        expect(text).not.toContain(f.ownerId);
+        expect(text).not.toContain(f.leadId);
+        if (state === "pending") expect(item.next).toContain("Launch[identifier hidden]Plus");
+      }
+      const title =
+        "Proposal options · Winter_[identifier hidden]_campaign for [identifier hidden]";
+      expect(signal.label).toBe(title);
+      expect(action.title).toBe(title);
+    },
+  );
 
   it.each(["older", "newer"])(
     "confirmed promotion after the latest save retires an older or newer reminder and a later set can create another (%s)",
