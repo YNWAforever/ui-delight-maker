@@ -66,6 +66,18 @@ type Rule = {
 // Lower order wins within a family. Urgency is evaluated separately.
 const rules: Record<SalesActionStage, Rule> = {
   task_due: { kind: "task", owner: "You", order: 0 },
+  callback_outcome_review: {
+    kind: "task",
+    owner: "You",
+    order: 0,
+    link: {
+      field: "outcome_url",
+      route: "callback-outcome-review",
+      label: "Record callback outcome",
+      audience: "you",
+      unavailable: "Ask Sasha to prepare the callback outcome for browser review.",
+    },
+  },
   lead_review: { kind: "lead", owner: "You", order: 0 },
   consultation_followup: { kind: "consultation", owner: "You", order: 0 },
   reply_review: { kind: "reply", owner: "You", order: 0 },

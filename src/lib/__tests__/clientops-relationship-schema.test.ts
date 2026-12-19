@@ -91,6 +91,7 @@ describe("getClientOpsSchemaMigrationDecision", () => {
       "neon/migrations/057_renewal_guided_quotations.sql",
       "neon/migrations/058_renewal_acceptances.sql",
       "neon/migrations/059_guided_quote_approval_reviews.sql",
+      "neon/migrations/060_historical_callback_links.sql",
     ]);
   });
 

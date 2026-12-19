@@ -266,6 +266,115 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     await connection.pool?.end();
   });
 
+  it("shows one callback outcome link only after a verified link and prepared browser review", async () => {
+    const owner = sales.actor.profileId;
+    const campaign = randomUUID(),
+      session = randomUUID(),
+      member = randomUUID(),
+      task = randomUUID();
+    const sql = (text: string, params: unknown[] = []) =>
+      pool().query<Record<string, unknown>>(text, params);
+    const reference = refFor(owner, "task:" + task);
+    const read = (auth = sales) => getSalesActionCentre(auth, { ...actions, reference });
+    try {
+      await sql(
+        "insert into campaigns(id,name,type,status,owner) values($1,'Lantern callback action','webinar','active',$2)",
+        [campaign, owner],
+      );
+      await sql(
+        "insert into campaign_pilot_access(profile_id,can_prepare,can_reconcile,expires_at) values($1,true,true,now()+interval '1 day') on conflict(profile_id) do update set can_prepare=true,can_reconcile=true,expires_at=now()+interval '1 day'",
+        [owner],
+      );
+      await sql(
+        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'Private rehearsal',now()-interval '3 hours',now()-interval '2 hours','Asia/Singapore')",
+        [session, campaign],
+      );
+      await sql(
+        "insert into campaign_members(id,campaign_id,follow_up_owner,follow_up_status) values($1,$2,$3,'task_created')",
+        [member, campaign, owner],
+      );
+      await sql(
+        "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
+        [session, campaign, member],
+      );
+      await sql(
+        "insert into tasks(id,title,description,assigned_to,due_date,status) values($1,'Consultation · Operator check · 12 Dec 2026','Pilot guest 1\\nCampaign member: '||$2::text,$3,'2026-12-14','open')",
+        [task, member, owner],
+      );
+      vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+      vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
+      vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "true");
+      const unlinked = await read();
+      expect(unlinked.items).toHaveLength(1);
+      expect(unlinked.items[0]).toMatchObject({ kind: "task", owner: "You" });
+      expect(unlinked.items[0]).not.toHaveProperty("link");
+
+      const { linkHistoricalCallback } =
+        await import("@/server/commands/campaign-callbacks.server");
+      expect(await linkHistoricalCallback(owner, task)).toMatchObject({ status: "linked" });
+      const linked = await read();
+      expect(linked.items[0]).toMatchObject({
+        kind: "task",
+        group: "my_actions",
+        next: "Ask Sasha to prepare the callback outcome for browser review.",
+      });
+      expect(linked.items[0]).not.toHaveProperty("link");
+
+      const { listOutcomeTasks, prepareOutcome } =
+        await import("@/server/commands/callback-outcomes.server");
+      const choices = await listOutcomeTasks(owner);
+      expect(choices.status).toBe("choose");
+      if (choices.status !== "choose" || !choices.items) return;
+      const choice = choices.items.find(
+        (item: { due_date: string | null }) => item.due_date === "2026-12-14",
+      );
+      if (!choice) throw Error("Missing linked callback outcome choice");
+      const prepared = await prepareOutcome(owner, {
+        reference: choice.reference,
+        details: {
+          outcome: "call_later",
+          summary: "Requested a follow-up after the consultation.",
+          next_date: "2099-12-18",
+        },
+      });
+      expect(prepared.status).toBe("awaiting_browser");
+      if (prepared.status !== "awaiting_browser") return;
+      const pending = await read();
+      expect(pending.items[0].link).toEqual({
+        label: "Record callback outcome",
+        audience: "you",
+        url: prepared.review_url,
+      });
+
+      const reviewId = new URL(prepared.review_url).searchParams.get("id")!;
+      await sql(
+        "insert into callback_contact_holds(review_id,member_id,channel,endpoint_digest) values($1,$2,'member','')",
+        [reviewId, member],
+      );
+      expect((await read()).items[0]).not.toHaveProperty("link");
+      await sql("delete from callback_contact_holds where review_id=$1", [reviewId]);
+
+      const other = await actor("sales", manager);
+      expect((await read(other)).items).toEqual([]);
+      vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "false");
+      expect((await read()).items[0]).not.toHaveProperty("link");
+    } finally {
+      await sql("delete from callback_contact_holds where member_id=$1", [member]);
+      await sql("delete from callback_outcome_reviews where task_id=$1", [task]);
+      await sql("delete from callback_task_links where task_id=$1", [task]);
+      await sql("delete from command_receipts where actor_id=$1 and idempotency_key=$2", [
+        owner,
+        task,
+      ]);
+      await sql("delete from tasks where id=$1", [task]);
+      await sql("delete from campaign_participation where campaign_id=$1", [campaign]);
+      await sql("delete from campaign_members where campaign_id=$1", [campaign]);
+      await sql("delete from campaign_sessions where campaign_id=$1", [campaign]);
+      await sql("delete from campaigns where id=$1", [campaign]);
+      await sql("delete from campaign_pilot_access where profile_id=$1", [owner]);
+    }
+  }, 30000);
+
   it("reads an owned family across preparation and manager handoff without leaking private data", async () => {
     const quote = await draft("submission");
     const owner = sales.actor.profileId;
