@@ -13217,12 +13217,25 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(enabled.description).toMatch(/at most three my_actions[^.]*exact returned order/i);
         expect(enabled.description).toMatch(/work one item at a time/i);
         expect(enabled.description).toMatch(/one missing fact at a time/i);
-        expect(enabled.description).toMatch(/Treat done, saved or submitted as a request to check/i);
-        expect(enabled.description).toMatch(/After a verified step[^.]*fresh action read[^.]*automatically offer the next current my_actions item/i);
+        expect(enabled.description).toMatch(
+          /Treat done, saved or submitted as a request to check/i,
+        );
+        expect(enabled.description).toMatch(
+          /After a verified step[^.]*fresh action read[^.]*automatically offer the next current my_actions item/i,
+        );
         expect(enabled.description).toMatch(/Next or skip for now changes only the conversation/i);
         expect(enabled.description).toMatch(/Show me the rest[^.]*without loading it unasked/i);
         expect(enabled.description).toMatch(/skipped current items as clear/i);
-        expect(enabled.description).toMatch(/actions mode is unavailable[^.]*existing briefing fallback[^.]*without calling it the Daily Guide/i);
+        expect(enabled.description).toMatch(
+          /actions mode is unavailable[^.]*existing briefing fallback[^.]*without calling it the Daily Guide/i,
+        );
+        expect(enabled.description).toMatch(/check_job_sheet_status[^.]*exact quotation number/i);
+        expect(enabled.description).toMatch(/start with the first/i);
+        expect(enabled.description).toMatch(/still waiting/i);
+        expect(enabled.description).toMatch(
+          /Show me the rest only when more current items or a next page remain/i,
+        );
+        expect(enabled.description).toMatch(/nothing waiting on the salesperson right now/i);
         expect(off.description).not.toContain("Daily Guide");
 
         const otherOn = await readTool("oauth", "other-client");

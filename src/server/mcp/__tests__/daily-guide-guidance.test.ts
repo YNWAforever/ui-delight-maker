@@ -17,6 +17,12 @@ const required = [
   "Show me the rest",
   "without loading it unasked",
   "existing briefing fallback",
+  "check_job_sheet_status",
+  "exact quotation number",
+  "start with the first",
+  "still waiting",
+  "only when more current items or a next page remain",
+  "nothing waiting on the salesperson right now",
 ];
 
 describe("Sasha Daily Guide operating guidance", () => {
