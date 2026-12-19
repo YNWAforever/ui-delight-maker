@@ -13,7 +13,8 @@ import {
   vi,
 } from "vitest";
 import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
-import type { SalesActionPage } from "@/lib/sales-actions";
+import type { SalesAction } from "@/lib/sales-actions";
+import { AdminError } from "@/lib/admin/errors";
 import type { Profile } from "@/lib/types";
 import {
   loadAuthorizationForProfile,
@@ -29,7 +30,11 @@ import { saveSalesQuote } from "@/server/commands/sales-quote.server";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import type { Queryable } from "@/server/db/neon.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
-import { canUseSalesActionCentre, getSalesActionCentre } from "@/server/native-ops/briefing.server";
+import {
+  canUseSalesActionCentre,
+  getSalesActionCentre,
+  getSalesGuide,
+} from "@/server/native-ops/briefing.server";
 import * as leadAccess from "../lead-draft-access.server";
 import { handleMcpRequest, resetMcpRateLimitForTests } from "../protocol.server";
 
@@ -37,7 +42,9 @@ const connection = vi.hoisted(() => ({
   pool: null as Pool | null,
   count: undefined as { queries: number; transactions: number; approvals: number } | undefined,
   failTasks: false,
+  snapshotAt: undefined as string | undefined,
   failEligibility: false,
+  failExpiry: false,
   beforeLinkLock: undefined as ((db: Queryable) => Promise<void>) | undefined,
   charge: undefined as (() => void) | undefined,
 }));
@@ -62,6 +69,11 @@ vi.mock("@/server/db/neon.server", () => ({
             connection.beforeLinkLock = undefined;
             return before(db).then(() => (client as unknown as Queryable).query<T>(sql, params));
           }
+          if (connection.snapshotAt && sql.includes("select timezone,now() as at from profiles"))
+            return (client as unknown as Queryable).query<T>(
+              sql.replace("now()", "$3::timestamptz"),
+              [...(params ?? []), connection.snapshotAt],
+            );
           if (connection.count) {
             connection.count.queries++;
             if (sql.includes("current_digest") && sql.includes("stored_digest")) {
@@ -71,6 +83,7 @@ vi.mock("@/server/db/neon.server", () => ({
           }
           if (
             (connection.failTasks && sql.includes("select t.id,t.status,t.created_at created")) ||
+            (connection.failExpiry && sql.includes("grant_row.expires_at<=now()")) ||
             (connection.failEligibility && sql.includes("from callback_task_links l"))
           ) {
             return (client as unknown as Queryable).query<T>(
@@ -95,6 +108,7 @@ vi.mock("@/server/db/neon.server", () => ({
 const origin = "https://clientops-uat-20260930.vercel.app";
 const clientId = "task3-actions-reader";
 const actions = { view: "actions" } as const;
+const guide = { view: "guide" } as const;
 const name = "get_daily_sales_briefing";
 let sales: RequestAuthorization;
 let manager: string;
@@ -235,7 +249,7 @@ async function prepare(id: string) {
   return review(await prepareGuidedApprovalReview(sales.actor.profileId, id));
 }
 
-async function measure(read: () => Promise<SalesActionPage>) {
+async function measure<T extends { partial: boolean }>(read: () => Promise<T>) {
   const count = { queries: 0, transactions: 0, approvals: 0 };
   connection.count = count;
   try {
@@ -280,7 +294,9 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
 
   afterEach(() => {
     connection.failTasks = false;
+    connection.snapshotAt = undefined;
     connection.failEligibility = false;
+    connection.failExpiry = false;
     connection.beforeLinkLock = undefined;
     connection.charge = undefined;
     vi.useRealTimers();
@@ -435,6 +451,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       task,
       member,
       session,
+      campaign,
       reviewId,
       expire,
       addCallback,
@@ -1407,6 +1424,283 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     });
   }, 30000);
 
+  async function guideTasks(count: number) {
+    const owner = sales.actor.profileId;
+    const ids = Array.from({ length: count }, () => randomUUID());
+    await pool().query(
+      `insert into tasks(id,title,description,assigned_to,due_date,status)
+       select id,'Private task title','Private task notes',$1,date '2020-01-01' + n::int,'open'
+       from unnest($2::uuid[]) with ordinality t(id,n)`,
+      [owner, ids],
+    );
+    return ids;
+  }
+
+  it("serves 3, 3, 1 guide rows from the same ranked snapshot as two detailed pages", async () => {
+    const ids = await guideTasks(7);
+    const quote = await draft("guide waiting");
+    const pending = await prepare(quote.id);
+    expect(
+      review(await confirmGuidedApprovalReview(sales.actor.profileId, pending.reviewId)).receipt,
+    ).toBeDefined();
+    const first = await getSalesActionCentre(sales, actions);
+    const second = await getSalesActionCentre(sales, { ...actions, page: 2 });
+    expect([first.items.length, second.items.length]).toEqual([5, 3]);
+    const native = [...first.items, ...second.items].filter((row) => row.group === "my_actions");
+    expect(native.map((row) => row.reference)).toEqual(
+      ids.map((id) => refFor(sales.actor.profileId, "task:" + id)),
+    );
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const measured = await measure(() => call(guide));
+    expect(timers.mock.calls.map(([, timeout]) => timeout)).toContain(20_000);
+    timers.mockRestore();
+    expect(measured.transactions).toBe(1);
+    const turns = [measured.page];
+    for (let i = 0; i < 2; i++)
+      turns.push(await call({ ...guide, move: "more", continuation: turns.at(-1).continuation }));
+    expect(turns.map((t) => t.items.length)).toEqual([3, 3, 1]);
+    expect(turns.map((t) => t.unseen)).toEqual([4, 1, 0]);
+    expect(turns.flatMap((t) => t.items)).toEqual(native);
+    for (const turn of turns) {
+      expect(turn).toMatchObject({
+        status: "ok",
+        read_only: true,
+        partial: false,
+        unavailable_sources: [],
+        timezone: "Asia/Singapore",
+        local_date: first.local_date,
+        as_of: expect.any(String),
+        waiting: 1,
+        sales_total: 7,
+        set_aside: 0,
+        focus: 1,
+        continuation: expect.any(String),
+      });
+      const response = JSON.stringify(turn);
+      expect(response).not.toMatch(
+        /Private task|Task 3 private|"(?:source_key|action_evidence_at|approval_id|approval_summary|reviewer_notes|manager_url|family|skipped|batch|backThrough|step|seen|state)":/,
+      );
+      for (const hidden of [
+        ...ids,
+        sales.actor.profileId,
+        quote.number,
+        pending.reviewId,
+        "cd".repeat(32),
+        "a".repeat(64),
+      ])
+        expect(response).not.toContain(hidden);
+    }
+  });
+
+  it("retries a failed guide skip from the previous good turn without consuming it twice", async () => {
+    await guideTasks(3);
+    const first = await call(guide);
+    const args = { ...guide, move: "skip", continuation: first.continuation };
+    connection.failTasks = true;
+    const interrupted = await call(args);
+    expect(interrupted).toEqual({
+      status: "incomplete",
+      read_only: true,
+      as_of: expect.any(String),
+      local_date: first.local_date,
+      timezone: first.timezone,
+      partial: true,
+      unavailable_sources: ["tasks"],
+      items: [],
+      focus: null,
+      notice: expect.any(String),
+      moves: ["retry"],
+    });
+    expect(interrupted).not.toHaveProperty("sales_total");
+    expect((await call({ ...args, continuation: "invalid" })).status).toBe("incomplete");
+    connection.failTasks = false;
+    const retry = await call(args);
+    expect(retry.set_aside).toBe(1);
+    expect(retry.items[0].reference).toBe(first.items[1].reference);
+    expect((await call(args)).items).toEqual(retry.items);
+  });
+
+  it("retains a guide skip when only age changes and restores the item on explicit selection", async () => {
+    const [id] = await guideTasks(2);
+    const first = await call(guide);
+    const skipped = await call({ ...guide, move: "skip", continuation: first.continuation });
+    await pool().query("update tasks set created_at=created_at-interval '2 days' where id=$1", [
+      id,
+    ]);
+    const refreshed = await call({ ...guide, move: "refresh", continuation: skipped.continuation });
+    expect(refreshed.set_aside).toBe(1);
+    expect(refreshed.notice).toBeUndefined();
+    const back = await call({ ...guide, move: "back", continuation: refreshed.continuation });
+    expect(back.items[0]).toEqual({ ...first.items[0], age_days: first.items[0].age_days + 2 });
+    const selected = await call({
+      ...guide,
+      move: "select",
+      position: 1,
+      continuation: back.continuation,
+    });
+    expect(selected.set_aside).toBe(0);
+    expect(selected.items).toEqual([back.items[0]]);
+    const advanced = await call({ ...guide, move: "advance", continuation: selected.continuation });
+    expect(advanced.items).toEqual([first.items[1]]);
+    expect(advanced.sales_total).toBe(2);
+  });
+
+  it("rechecks the guide identity across reordering and invalidates a changed step", async () => {
+    const ids = await guideTasks(3);
+    const first = await call(guide);
+    await pool().query("update tasks set due_date='2019-12-31' where id=$1", [ids[2]]);
+    const selected = await call({
+      ...guide,
+      move: "select",
+      position: 2,
+      continuation: first.continuation,
+    });
+    expect(selected.items).toEqual([first.items[1]]);
+    await pool().query("update tasks set due_date='2020-02-01' where id=$1", [ids[1]]);
+    const changed = await call({ ...guide, move: "recheck", continuation: selected.continuation });
+    expect(changed.focus).toBeNull();
+    expect(changed.notice).toMatch(/choose again/i);
+    expect(changed.items).toEqual([first.items[0]]);
+  });
+
+  it("restarts the guide safely on missing, invalid or oversized progress, consent change and local midnight", async () => {
+    await guideTasks(2);
+    connection.snapshotAt = "2026-12-20T15:59:59Z";
+    const first = await call({ ...guide, move: "start" });
+    expect(first.local_date).toBe("2026-12-20");
+    expect(leadAccess.leadConsent).toHaveBeenCalledWith(
+      sales.actor.profileId,
+      expect.anything(),
+      false,
+    );
+    const restart = {
+      status: "restart",
+      read_only: true,
+      partial: false,
+      unavailable_sources: [],
+      timezone: "Asia/Singapore",
+      local_date: first.local_date,
+      as_of: expect.any(String),
+      items: [],
+      focus: null,
+      notice: expect.any(String),
+      moves: ["start"],
+    };
+    for (const move of ["refresh", "skip", "more", "back", "recheck", "advance", "select"])
+      expect(await call({ ...guide, move, ...(move === "select" && { position: 2 }) })).toEqual(
+        restart,
+      );
+    const args = { ...guide, move: "select", position: 2, continuation: first.continuation };
+    for (const continuation of ["", "bad", "x".repeat(16_385)])
+      expect(await call({ ...args, continuation })).toEqual(restart);
+    vi.mocked(leadAccess.leadConsent).mockResolvedValueOnce("b".repeat(64));
+    expect(await call(args)).toEqual(restart);
+    vi.mocked(leadAccess.leadConsent).mockRejectedValueOnce(
+      new AdminError("FORBIDDEN", "Private reason"),
+    );
+    expect(await call(args)).toEqual(restart);
+    vi.mocked(leadAccess.leadConsent).mockRejectedValueOnce(new Error("Private query error"));
+    expect(await call(args)).toMatchObject({
+      status: "incomplete",
+      partial: true,
+      items: [],
+      focus: null,
+      moves: ["retry"],
+    });
+    expect((await call(args)).items).toEqual([first.items[1]]);
+    connection.snapshotAt = "2026-12-20T16:00:00Z";
+    expect(await call(args)).toEqual({ ...restart, local_date: "2026-12-21" });
+  });
+
+  it("explains guide consultation expiry once and never skips the newly blocked callback", async () => {
+    const { owner, campaign, session, sql, task, reviewId, expire, addCallback } =
+      await callbackFixture();
+    const other = randomUUID(),
+      request = randomUUID();
+    await addCallback(other, randomUUID());
+    await sql(
+      "insert into campaign_members(id,campaign_id,follow_up_owner,follow_up_status) values($1,$2,$3,'not_started')",
+      [request, campaign, owner],
+    );
+    await sql(
+      "insert into campaign_private_people(member_id,campaign_id,email,display_name) values($1,$2,'test@example.invalid','Private Guest')",
+      [request, campaign],
+    );
+    await sql(
+      "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
+      [session, campaign, request],
+    );
+    const first = await call(guide);
+    const refs = [task, other].map((id) => refFor(owner, "task:" + id));
+    expect(first.items.map((row: SalesAction) => row.reference).sort()).toEqual(
+      [...refs, refFor(owner, "consultation:" + campaign)].sort(),
+    );
+    expect(JSON.stringify(first)).not.toMatch(
+      /example.invalid|Private Guest|Private rehearsal|Lantern callback|Pilot guest/,
+    );
+    expect(JSON.stringify(first)).not.toContain(reviewId);
+    const position = first.items.findIndex((row: SalesAction) => row.reference === refs[0]) + 1;
+    const selected = await call({
+      ...guide,
+      move: "select",
+      position,
+      continuation: first.continuation,
+    });
+    expect(selected.items[0].link).toMatchObject({
+      audience: "you",
+      label: "Record callback outcome",
+    });
+    await expire();
+    const args = { ...guide, move: "refresh", continuation: selected.continuation };
+    connection.failExpiry = true;
+    expect(await call(args)).toMatchObject({
+      status: "incomplete",
+      unavailable_sources: ["consultations"],
+      items: [],
+      focus: null,
+      moves: ["retry"],
+    });
+    connection.failExpiry = false;
+    const changed = await call(args);
+    expect(changed.notice).toMatch(/campaign access expired/i);
+    const next = await call({ ...args, continuation: changed.continuation });
+    expect(next.notice).toBeUndefined();
+    for (const turn of [changed, next]) {
+      expect(turn.items.map((row: SalesAction) => row.reference).sort()).toEqual([...refs].sort());
+      for (const row of turn.items) {
+        expect(row.next).toMatch(/renew/i);
+        expect(row.link).toBeUndefined();
+      }
+      for (const hidden of [task, other, request, campaign, session, reviewId])
+        expect(JSON.stringify(turn)).not.toContain(hidden);
+    }
+    const skipped = await call({ ...args, move: "skip" });
+    expect(skipped.set_aside).toBe(0);
+    expect(skipped.notice).toMatch(/selected action has changed/i);
+    const hidden = await getSalesGuide(
+      {
+        ...sales,
+        overrides: [
+          {
+            profileId: owner,
+            capability: "campaigns.view",
+            effect: "deny",
+            resourceType: "campaign",
+            resourceId: campaign,
+            departmentId: null,
+            teamId: null,
+            expiresAt: null,
+            revokedAt: null,
+          },
+        ],
+      },
+      { ...guide, move: "refresh", continuation: first.continuation },
+    );
+    expect(hidden.items).toEqual([]);
+    expect(hidden.notice).toMatch(/no longer available/i);
+    expect(hidden.notice).not.toMatch(/campaign|expired/i);
+  });
+
   it("paginates the same public order natively and over MCP with a bounded snapshot", async () => {
     const read = () => getSalesActionCentre(sales, actions);
     const first = await draft("volume 1");
@@ -1784,6 +2078,9 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
   it("gates the native read by cutover, active Sales identity and capability", async () => {
     const owner = sales.actor.profileId;
     expect(canUseSalesActionCentre(sales)).toBe(true);
+    await expect(getSalesGuide(await actor("sales"), guide)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
     const denied: RequestAuthorization = {
       ...sales,
       overrides: [
@@ -1804,12 +2101,15 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     for (const ctx of [denied, wrongProfile, await actor("manager")]) {
       expect(canUseSalesActionCentre(ctx)).toBe(false);
       await expect(getSalesActionCentre(ctx, actions)).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(getSalesGuide(ctx, guide)).rejects.toMatchObject({ code: "FORBIDDEN" });
     }
     vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
     expect(canUseSalesActionCentre(sales)).toBe(false);
     await expect(getSalesActionCentre(sales, actions)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(getSalesGuide(sales, guide)).rejects.toMatchObject({ code: "FORBIDDEN" });
     vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
     await pool().query("update profiles set status='deactivated' where id=$1", [owner]);
     await expect(getSalesActionCentre(sales, actions)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(getSalesGuide(sales, guide)).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 });

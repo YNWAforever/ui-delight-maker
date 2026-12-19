@@ -1,14 +1,7 @@
 import type { SalesAction } from "@/lib/sales-actions";
+import type { GuideMove } from "@/lib/sales-guide";
 
-export type GuideMove =
-  | "start"
-  | "refresh"
-  | "select"
-  | "skip"
-  | "more"
-  | "back"
-  | "recheck"
-  | "advance";
+export type { GuideMove } from "@/lib/sales-guide";
 export type GuideIntent = { move: GuideMove; position?: number };
 export type GuideRow = { action: SalesAction; step: string };
 export type GuideState = {

@@ -1,6 +1,39 @@
 import { describe, expect, it } from "vitest";
 import { projectAndRankSalesActions, type ActionCandidate } from "../sales-actions";
-import { salesActionBriefingInput } from "../sales-briefing";
+import {
+  salesActionBriefingInput,
+  salesEnabledBriefingInput,
+  salesGuideInput,
+} from "../sales-briefing";
+
+it("keeps guide moves separate from detailed briefing pagination", () => {
+  const guide = { view: "guide" };
+  expect(salesEnabledBriefingInput.parse({})).toEqual({});
+  expect(salesEnabledBriefingInput.parse(guide)).toEqual(guide);
+  expect(salesGuideInput.parse(guide)).toEqual({ ...guide, move: "start" });
+  for (const move of ["refresh", "skip", "back", "more", "recheck", "advance"]) {
+    const input = { ...guide, move, continuation: "opaque" };
+    expect(salesGuideInput.parse(input)).toEqual(input);
+    expect(salesGuideInput.parse({ ...guide, move })).toEqual({ ...guide, move });
+  }
+  for (const position of [1, 2, 3]) {
+    const input = { ...guide, move: "select", position, continuation: "opaque" };
+    expect(salesGuideInput.parse(input)).toEqual(input);
+  }
+  for (const invalid of [
+    {},
+    { view: "actions" },
+    { ...guide, page: 1 },
+    { ...guide, reference: "a".repeat(24) },
+    { ...guide, continuation: "opaque" },
+    { ...guide, move: "start", continuation: "opaque" },
+    { ...guide, move: "retry" },
+    { ...guide, move: "advance", position: 1 },
+    { ...guide, move: "select" },
+    ...[0, 4, 1.5, "2"].map((position) => ({ ...guide, move: "select", position })),
+  ])
+    expect(salesGuideInput.safeParse(invalid).success).toBe(false);
+});
 
 it("parses only the exact actions view and the briefing pagination bounds", () => {
   const reference = "0".repeat(24);

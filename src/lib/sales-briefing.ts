@@ -1,9 +1,11 @@
 import type { SalesActionStage, SalesActionAmount } from "./sales-actions";
 import { z } from "zod";
+import { guideMoves } from "./sales-guide";
 import type { GuidedApprovalSummary } from "@/server/commands/guided-quote-approval.server";
 
+const page = z.int().min(1).max(10000);
 const briefingPagination = {
-  page: z.int().min(1).max(10000).default(1),
+  page: page.default(1),
   reference: z
     .string()
     .regex(/^[a-f0-9]{24}$/)
@@ -27,11 +29,44 @@ export const salesActionBriefingInput = z.strictObject({
 });
 export type SalesActionBriefingRequest = z.input<typeof salesActionBriefingInput>;
 
+const guideFields = {
+  move: z.enum(guideMoves).optional().describe("Guide only. Omit for a fresh start."),
+  continuation: z
+    .string()
+    .optional()
+    .describe("Private progress from the last complete guide turn. Omit for start."),
+  position: z
+    .int()
+    .min(1)
+    .max(3)
+    .optional()
+    .describe("Required only for select, within the last displayed batch."),
+};
+
+export const salesGuideInput = z
+  .strictObject({
+    view: z.literal("guide"),
+    ...guideFields,
+    move: guideFields.move.default("start"),
+  })
+  .refine(({ move, position }) => (move === "select") === (position !== undefined), {
+    message: "Select requires a position. Omit it for all other moves.",
+  })
+  .refine(({ move, continuation }) => move !== "start" || continuation === undefined, {
+    message: "Omit continuation for a fresh start.",
+  });
+export type SalesGuideRequest = z.input<typeof salesGuideInput>;
+
+// The registry requires a strict object. Leave defaults and cross-field checks to each view.
 export const salesEnabledBriefingInput = briefingInput.extend({
   view: z
-    .enum(["deals", "actions"])
+    .enum(["deals", "actions", "guide"])
     .optional()
-    .describe("Use actions for the verified next-action queue, or deals for commercial detail."),
+    .describe(
+      "Use guide for priorities, actions for the detailed queue and rechecks, or deals for commercial detail.",
+    ),
+  page: page.optional(),
+  ...guideFields,
 });
 
 export type Signal = {
