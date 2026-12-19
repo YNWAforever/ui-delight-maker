@@ -48,6 +48,7 @@ type Rule = {
     field: keyof Pick<
       Signal,
       | "approval_review_url"
+      | "proposal_promotion_url"
       | "manager_url"
       | "conversion_url"
       | "issue_url"
@@ -94,6 +95,18 @@ const rules: Record<SalesActionStage, Rule> = {
       label: "Review and submit for approval",
       audience: "you",
       unavailable: "Check the current review and your submission access.",
+    },
+  },
+  proposal_choice_review: {
+    kind: "proposal",
+    owner: "You",
+    order: 85,
+    link: {
+      field: "proposal_promotion_url",
+      route: "proposal-option-promotion",
+      label: "Continue option confirmation",
+      audience: "you",
+      unavailable: "Check the prepared option confirmation with Sasha.",
     },
   },
   manager_waiting: {
@@ -208,6 +221,14 @@ function allowedLink(signal: Signal, rule: Rule, now: string): SalesActionLink |
     !(Date.parse(signal.approval_review_expires_at) > Date.parse(now))
   )
     return;
+  if (
+    field === "proposal_promotion_url" &&
+    !(
+      signal.proposal_promotion_expires_at &&
+      Date.parse(signal.proposal_promotion_expires_at) > Date.parse(now)
+    )
+  )
+    return;
   if (audience === "accounting") {
     if (params.size !== 2 || !uuid.test(params.get("version") ?? "")) return;
   } else if (params.size !== 1) return;
@@ -247,7 +268,7 @@ export function catalogActionCandidates(
     const { stage } = evidence;
     // Independent work cannot inherit a quotation amount or participate in
     // family selection, even if a malformed signal happens to carry both.
-    const commercial = ["quote", "review", "handoff"].includes(rules[stage].kind);
+    const commercial = ["quote", "review", "handoff", "proposal"].includes(rules[stage].kind);
     const family = commercial ? evidence.family : undefined;
     const followUp = signal.follow_up_due ?? signal.due;
     const early =
@@ -290,7 +311,10 @@ export function catalogActionCandidates(
             ? "Follow up on " + due + "."
             : blocked && !restriction && signal.kind === "quote"
               ? "Check the current quotation and resolve the blocker before proceeding."
-              : rule.link && !link
+              : rule.link &&
+                  !link &&
+                  (stage !== "proposal_choice_review" ||
+                    signal.proposal_promotion_url !== undefined)
                 ? rule.link.unavailable
                 : signal.next;
     result.push({

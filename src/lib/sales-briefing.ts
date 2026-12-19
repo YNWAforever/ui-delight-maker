@@ -50,6 +50,7 @@ export type Signal = {
     | "inactivity"
     | "review"
     | "quote"
+    | "proposal"
     | "handoff"
     | "reply"
     | "consultation"
@@ -91,6 +92,8 @@ export type Signal = {
   approval_request_receipt?: string;
   approval_review_url?: string;
   approval_review_expires_at?: string;
+  proposal_promotion_url?: string;
+  proposal_promotion_expires_at?: string;
   approval_summary?: GuidedApprovalSummary;
   approval_id?: string;
   reviewer_name?: string;

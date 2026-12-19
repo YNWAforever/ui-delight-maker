@@ -12,7 +12,10 @@ import {
 } from "@/lib/proposal-alternatives";
 import { localDay } from "@/lib/sales-briefing";
 import type { Rate } from "@/lib/sales-scope";
-import { requireResolvedCapability } from "@/server/auth/authorization.server";
+import {
+  requireResolvedCapability,
+  type RequestAuthorization,
+} from "@/server/auth/authorization.server";
 import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { refFor, visible } from "@/server/native-ops/briefing-access.server";
 import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
@@ -29,10 +32,22 @@ export function proposalAlternativesEnabled(): boolean {
   return process.env.CLIENTOPS_PROPOSAL_ALTERNATIVES === "true";
 }
 
-export async function proposalAccess(owner: string, db: Queryable) {
-  const access = await draftAccess(owner, db, "no key update");
-  for (const capability of ["accounts.view", "quotes.view", "quotes.create"] as const)
-    requireResolvedCapability(access.auth, capability, { ownerProfileId: owner });
+// Native reminders need the same owner capabilities as Sasha, independent of MCP consent.
+export function requireProposalCapabilities(auth: RequestAuthorization) {
+  const target = { ownerProfileId: auth.actor.profileId };
+  for (const capability of [
+    "leads.view",
+    "leads.create",
+    "accounts.view",
+    "quotes.view",
+    "quotes.create",
+  ] as const)
+    requireResolvedCapability(auth, capability, target);
+}
+
+export async function proposalAccess(owner: string, db: Queryable, lock = true) {
+  const access = await draftAccess(owner, db, lock ? "no key update" : "none");
+  requireProposalCapabilities(access.auth);
   return access;
 }
 
@@ -66,7 +81,7 @@ function reference(owner: string, id: string) {
 }
 
 export function canEdit(
-  access: ProposalAccess,
+  access: Pick<ProposalAccess, "auth">,
   type: "lead" | "account" | "client" | "quote" | "deal",
   id: string,
 ) {
@@ -88,10 +103,18 @@ const openDeal = `d.status='open' and d.stage not in ('won','lost')
   and d.renewal_engagement_id is null
   and not exists (select 1 from sales_renewal_drafts renewal where renewal.deal_id=d.id)`;
 
+export function readProposalOpportunities(
+  db: Queryable,
+  auth: RequestAuthorization,
+  ids: readonly string[] | null,
+): Promise<ProposalOpportunity[]> {
+  return ownedOpportunities(db, { auth }, ids);
+}
+
 async function ownedOpportunities(
   db: Queryable,
-  access: ProposalAccess,
-  ids: string[] | null,
+  access: Pick<ProposalAccess, "auth">,
+  ids: readonly string[] | null,
   history = false,
 ) {
   const rows = await query<ProposalOpportunity>(
@@ -112,7 +135,7 @@ async function ownedOpportunities(
          select 1 from clients other where other.account_id=a.id and other.account_owner=d.owner and other.id<>c.id
        )))
      order by d.updated_at desc,d.id`,
-    [access.c.owner, ids],
+    [access.auth.actor.profileId, ids],
     db,
   );
   return rows.filter((row) => {
@@ -300,39 +323,73 @@ export function publicProposalSnapshot(
   };
 }
 
-async function buildSnapshot(
+type ProposalTemplate = {
+  id: string;
+  business_unit: string;
+  default_terms_and_conditions: string | null;
+  digest: string;
+};
+
+function rateIds(input: ProposalAlternativesInput) {
+  return input.options.flatMap((option) => option.deliverables.map((line) => line.rate_id));
+}
+
+function matchesOpportunity(
+  auth: RequestAuthorization,
+  opportunity: ProposalOpportunity,
+  input: ProposalAlternativesInput,
+) {
+  const owner = auth.actor.profileId;
+  return (
+    opportunity.owner === owner &&
+    input.opportunity_reference === reference(owner, opportunity.id) &&
+    input.currency === opportunity.currency
+  );
+}
+
+async function snapshotEvidence(
   db: Queryable,
-  access: ProposalAccess,
+  auth: RequestAuthorization,
+  inputs: ProposalAlternativesInput[],
+  lock = true,
+) {
+  const share = lock ? " for share" : "";
+  const rates = await query<Rate>(
+    `select id,service,unit_price,currency from pricing_templates
+     where active and id=any($1::uuid[]) order by id${share}`,
+    [[...new Set(inputs.flatMap(rateIds))]],
+    db,
+  );
+  const templates = await query<ProposalTemplate>(
+    `select id,business_unit,default_terms_and_conditions,
+       encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') digest
+     from quote_templates t where id=any($1::uuid[]) and active and business_unit is not null
+     order by id${share}`,
+    [[...new Set(inputs.map((input) => input.template_id))]],
+    db,
+  );
+  return {
+    today: localDay(new Date(), auth.session.profile.timezone || "Asia/Singapore"),
+    rates: new Map(rates.map((rate) => [rate.id, rate])),
+    templates: new Map(templates.map((template) => [template.id, template])),
+  };
+}
+
+function buildSnapshot(
+  evidence: Awaited<ReturnType<typeof snapshotEvidence>>,
   opportunity: ProposalOpportunity,
   input: ProposalAlternativesInput,
   optionIds: string[],
-): Promise<StoredProposalSnapshot | null> {
-  if (
-    input.opportunity_reference !== reference(access.c.owner, opportunity.id) ||
-    input.currency !== opportunity.currency
-  )
-    return null;
-  const ids = input.options.flatMap((option) => option.deliverables.map((line) => line.rate_id));
-  const rates = await query<Rate>(
-    `select id,service,unit_price,currency from pricing_templates
-     where active and id=any($1::uuid[]) order by id for share`,
-    [ids],
-    db,
-  );
-  const template = await queryOne<{
-    id: string;
-    business_unit: string;
-    default_terms_and_conditions: string | null;
-    digest: string;
-  }>(
-    `select id,business_unit,default_terms_and_conditions,
-       encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') digest
-     from quote_templates t where id=$1 and active and business_unit is not null for share`,
-    [input.template_id],
-    db,
-  );
-  const timezone = access.auth.session.profile.timezone || "Asia/Singapore";
-  if (!template || input.valid_until < localDay(new Date(), timezone)) return null;
+): StoredProposalSnapshot | null {
+  const template = evidence.templates.get(input.template_id.toLowerCase());
+  if (!template || input.valid_until < evidence.today) return null;
+  // Keep the original PostgreSQL UUID order and only this comparison's rates.
+  const rates: Rate[] = [];
+  for (const id of [...new Set(rateIds(input))].sort()) {
+    const rate = evidence.rates.get(id);
+    if (!rate) return null;
+    rates.push(rate);
+  }
   let priced: ReturnType<typeof priceProposalOptions>;
   try {
     priced = priceProposalOptions(input, rates, optionIds);
@@ -372,28 +429,62 @@ const snapshotSource = z.object({
     .max(4),
 });
 
+export type ProposalSnapshotCandidate = {
+  key: string;
+  opportunity: ProposalOpportunity;
+  stored: StoredProposalSnapshot;
+};
+
+export async function rebuildProposalSnapshots(
+  db: Queryable,
+  auth: RequestAuthorization,
+  candidates: readonly ProposalSnapshotCandidate[],
+  lock = true,
+): Promise<Map<string, StoredProposalSnapshot>> {
+  const result = new Map<string, StoredProposalSnapshot>();
+  const valid = candidates.flatMap((candidate) => {
+    const source = snapshotSource.safeParse(candidate.stored);
+    return source.success &&
+      candidate.stored.opportunity &&
+      matchesOpportunity(auth, candidate.opportunity, source.data.input)
+      ? [{ ...candidate, ...source.data }]
+      : [];
+  });
+  if (!valid.length) return result;
+  const evidence = await snapshotEvidence(
+    db,
+    auth,
+    valid.map(({ input }) => input),
+    lock,
+  );
+  for (const { key, opportunity, stored, input, options } of valid) {
+    const rebuilt = buildSnapshot(
+      evidence,
+      opportunity,
+      input,
+      options.map((option) => option.option_id),
+    );
+    if (!rebuilt) continue;
+    const { quote_id, value, updated_at } = opportunity;
+    const current = {
+      ...stored,
+      opportunity: { ...stored.opportunity, quote_id, value, updated_at },
+    };
+    if (isDeepStrictEqual(rebuilt, current)) result.set(key, rebuilt);
+  }
+  return result;
+}
+
 export async function rebuildProposalSnapshot(
   db: Queryable,
   access: ProposalAccess,
   opportunity: ProposalOpportunity,
   stored: StoredProposalSnapshot,
 ) {
-  const source = snapshotSource.safeParse(stored);
-  if (!source.success || !stored.opportunity) return null;
-  const rebuilt = await buildSnapshot(
-    db,
-    access,
-    opportunity,
-    source.data.input,
-    source.data.options.map((option) => option.option_id),
-  );
-  if (!rebuilt) return null;
-  const { quote_id, value, updated_at } = opportunity;
-  const current = {
-    ...stored,
-    opportunity: { ...stored.opportunity, quote_id, value, updated_at },
-  };
-  return isDeepStrictEqual(rebuilt, current) ? rebuilt : null;
+  const snapshots = await rebuildProposalSnapshots(db, access.auth, [
+    { key: opportunity.id, opportunity, stored },
+  ]);
+  return snapshots.get(opportunity.id) ?? null;
 }
 
 function reviewKey(access: ProposalAccess, id: string, dealId: string) {
@@ -422,9 +513,10 @@ export async function prepareProposalAlternatives(owner: string, raw: unknown) {
     );
     if (matches.length !== 1) return denied();
     const opportunity = await proposalOpportunity(db, access, matches[0].id);
-    if (!opportunity) return denied();
+    if (!opportunity || !matchesOpportunity(access.auth, opportunity, input)) return denied();
     const optionIds = input.options.map(() => randomUUID());
-    const snapshot = await buildSnapshot(db, access, opportunity, input, optionIds);
+    const evidence = await snapshotEvidence(db, access.auth, [input]);
+    const snapshot = buildSnapshot(evidence, opportunity, input, optionIds);
     if (!snapshot) return denied();
     const id = randomUUID();
     const sealed = sealPreview(reviewKey(access, id, opportunity.id), snapshot);
@@ -475,15 +567,44 @@ export async function proposalOptionSet(
   access: ProposalAccess,
   id: string,
   by: "set" | "review" = "set",
+  lock = true,
 ) {
   const row = await queryOne<SavedSet>(
-    savedSelect + (by === "review" ? " and r.id=$4" : " and s.id=$4") + " for share of receipt",
+    savedSelect +
+      (by === "review" ? " and r.id=$4" : " and s.id=$4") +
+      (lock ? " for share of receipt" : ""),
     [access.c.owner, access.c.client, access.binding, id],
     db,
   );
   if (!row) return null;
   const [current] = await ownedOpportunities(db, access, [row.opportunity_id], true);
   return sameSubject(row, current) ? row : null;
+}
+
+export async function readProposalSnapshotCandidates(
+  db: Queryable,
+  access: ProposalAccess,
+  setIds: readonly string[],
+): Promise<ProposalSnapshotCandidate[]> {
+  if (!setIds.length) return [];
+  const sets = await query<SavedSet>(
+    savedSelect + " and s.id=any($4::uuid[])",
+    [access.c.owner, access.c.client, access.binding, setIds],
+    db,
+  );
+  if (!sets.length) return [];
+  const deals = await readProposalOpportunities(
+    db,
+    access.auth,
+    sets.map((set) => set.opportunity_id),
+  );
+  const byId = new Map(deals.map((deal) => [deal.id, deal]));
+  return sets.flatMap((set) => {
+    const opportunity = byId.get(set.opportunity_id);
+    return opportunity && sameSubject(set, opportunity)
+      ? [{ key: set.id, opportunity, stored: set.snapshot }]
+      : [];
+  });
 }
 
 function sameSubject(row: SavedSet, current: ProposalOpportunity | undefined) {
@@ -644,7 +765,7 @@ export async function listProposalOptions(owner: string, opportunityReference?: 
     const rows = await query<SavedSet>(
       savedSelect +
         ` and ($4::text is null or s.snapshot->>'opportunity_reference'=$4)
-        order by s.created_at desc,s.id`,
+        order by s.created_at desc,s.id desc`,
       [owner, access.c.client, access.binding, opportunityReference ?? null],
       db,
     );

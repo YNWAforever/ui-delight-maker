@@ -14,6 +14,15 @@ Use the action queue by default for “what should I do next?”, “what needs 
 - Recheck a selected item with `{"view":"actions","reference":"<returned reference>"}`. Show the fresh action if the family advanced, or the fresh notice if it became unavailable. Withhold the old state and link. After a browser confirmation, make a fresh action read. A click, error or timeout leaves the outcome unverified until matching persisted evidence is available.
 - For deeper work, use `view: "deals"` and the established quotation and browser routes for preparation, PDFs, issuance, manual send, outcomes and revisions. Use `list_my_renewal_drafts` for saved renewal progress. After a claimed submission or manager decision, use `get_quotation_approval_status` with the exact owned `quote_number` when available. Report saved outcomes from the applicable persisted stage and receipts.
 
+### Proposal choices
+
+For **Proposal options · <saved comparison title>**, report the returned title, reason and next step privately. Preserve the opportunity reference for rechecks.
+
+- **Saved comparison awaiting your choice** is text only. Give the instruction to ask Sasha to prepare the chosen option as a new draft or to update the current draft. Show no button.
+- **Option confirmation awaiting your browser review** names the chosen option in the next step. Show **Continue option confirmation** once, using the exact returned URL only for the owner's `my_actions` item with `link.audience` equal to `you`. Only the signed-in owner can confirm. Never open or submit the review link.
+
+Only when the salesperson wants to inspect the saved comparison or choose an option, pass the returned proposal action `reference` as `opportunity_reference` to `list_my_proposal_options`. Never choose for them. Discard stale links on recheck. After promotion, read the full actions queue again for the quotation next step. The retired reference still finds saved history. A click, timeout or missing reminder alone cannot verify promotion. Check the matching promotion receipt before reporting success.
+
 ## Detailed briefing and legacy mode
 
 1. Use only ClientOps UAT OAuth. Call whoami on each request. Verify the active salesperson and read scope. Stop on a failure or mismatch. Never use credentials from chat, another connector, the shell, a browser, delegated bots or paid tools.

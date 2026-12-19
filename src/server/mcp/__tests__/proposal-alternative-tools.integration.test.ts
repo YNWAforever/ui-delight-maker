@@ -108,6 +108,24 @@ describe.runIf(hasProposalDatabase)("proposal alternative tools", () => {
 
   afterEach(resetMcpRateLimitForTests);
 
+  it("guides Sasha through owner-only proposal actions and read-only history", async () => {
+    vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+    const listed: Tool[] = (await rpc(sales)).tools;
+    const description = listed.find(
+      (tool) => tool.name === "get_daily_sales_briefing",
+    )?.description;
+    expect(description).toMatch(/proposal title, reason and next step/i);
+    expect(description).toMatch(/baseline has no button/i);
+    expect(description).toMatch(/Continue option confirmation.*my_actions.*audience you/);
+    expect(description).toMatch(/never open or submit the review link/i);
+    expect(description).toMatch(/list_my_proposal_options.*only when.*inspect.*choose/i);
+    expect(description).toMatch(/after promotion.*fresh action read/i);
+    expect(description).toMatch(/click or timeout leaves the outcome unverified/i);
+    expect(listed.find((tool) => tool.name === history)?.description).toMatch(
+      /opportunity_reference.*returned proposal action reference/i,
+    );
+  });
+
   it("advertises four strict tools when enabled and only saved history when disabled", async () => {
     const listed = await proposalTools(sales);
     expect(listed.map((tool) => tool.name).sort()).toEqual([...tools].sort());

@@ -55,7 +55,7 @@ export function registerProposalAlternativeTools(server: McpServer, ctx: McpTool
     {
       title: "Check my saved proposal options and promotion receipts",
       description:
-        "List my saved option sets, comparisons and promotion receipts, optionally filtered by opportunity_reference. Verify the receipt after browser confirmation. Use the exact option_set_id and option_id for the salesperson's choice.",
+        "List my saved option sets, comparisons and promotion receipts, optionally filtered by opportunity_reference. This can be the returned proposal action reference. Verify the receipt after browser confirmation. Use the exact option_set_id and option_id for the salesperson's choice.",
       inputSchema: z.strictObject({
         opportunity_reference: proposalAlternativesInput.shape.opportunity_reference.optional(),
       }),

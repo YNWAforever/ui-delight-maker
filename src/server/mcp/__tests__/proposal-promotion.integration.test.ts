@@ -10,14 +10,21 @@ import {
 } from "./proposal-fixture";
 import {
   prepareProposalOptionPromotion,
+  readConfirmableProposalPromotions,
+  resolveProposalDestinations,
   reviewProposalOptionPromotion,
 } from "@/server/commands/proposal-option-promotion.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
 import type { Profile } from "@/lib/types";
 import { loadAuthorizationForProfile } from "@/server/auth/authorization.server";
 import { updateDeal } from "@/server/repositories/deals";
 import {
   listProposalOptions,
   listProposalOpportunities,
+  proposalAccess,
+  proposalOptionSet,
+  readProposalOpportunities,
+  rebuildProposalSnapshots,
 } from "@/server/commands/proposal-alternatives.server";
 import {
   issueQuoteCommand,
@@ -74,6 +81,17 @@ async function comparison(kind: "lead" | "client" = "lead", budget: number | nul
 }
 
 type Comparison = Awaited<ReturnType<typeof comparison>>;
+
+async function readOnly<T>({ db }: Comparison, read: (client: database.Queryable) => Promise<T>) {
+  const client = await db.connect();
+  try {
+    await client.query("begin transaction read only");
+    return await read(client as unknown as database.Queryable);
+  } finally {
+    await client.query("rollback");
+    client.release();
+  }
+}
 
 async function enableGuided({ db }: Comparison) {
   const managerId = randomUUID();
@@ -1085,5 +1103,128 @@ describe.runIf(hasProposalDatabase)("proposal promotion", () => {
       status: "saved",
       total: 199.98,
     });
+  });
+
+  it("reads eligible proposal choices inside a read-only transaction without locks", async () => {
+    const fixture = await comparison();
+    const { db, ownerId, rateId, dealId, saved, choices, input } = fixture;
+    await readOnly(fixture, async (client) => {
+      const access = await proposalAccess(ownerId, client, false);
+      expect(fixture.consent).toHaveBeenLastCalledWith(ownerId, client, false);
+      const set = await proposalOptionSet(client, access, saved.option_set_id, "set", false);
+      if (!set) throw new Error("Missing saved comparison");
+      expect(set.id).toBe(saved.option_set_id);
+      const deals = await readProposalOpportunities(client, access.auth, [dealId]);
+      expect(deals.map((deal) => deal.id)).toEqual([dealId]);
+      const candidate = { key: set.id, opportunity: deals[0], stored: set.snapshot };
+      const current = await rebuildProposalSnapshots(client, access.auth, [candidate], false);
+      expect(current.get(set.id)).toEqual(set.snapshot);
+      const destinations = await resolveProposalDestinations(client, access, deals, false);
+      expect(destinations.get(dealId)).toEqual({ mode: "create" });
+    });
+
+    const { id, expires } = await prepare(fixture);
+    const prepared = await db.query(
+      "select created_at from proposal_option_promotion_reviews where id=$1",
+      [id],
+    );
+    const inspect = () =>
+      readOnly(fixture, async (client) => {
+        const access = await proposalAccess(ownerId, client, false);
+        return readConfirmableProposalPromotions(client, access, [id]);
+      });
+    expect((await inspect()).get(id)).toEqual({
+      review_id: id,
+      opportunity_id: dealId,
+      ...choices[1],
+      title: input.title,
+      option_name: "Launch and follow-up",
+      prepared_at: prepared.rows[0].created_at.toISOString(),
+      expires_at: expires,
+    });
+    await db.query("update pricing_templates set unit_price=101 where id=$1", [rateId]);
+    expect((await inspect()).size).toBe(0);
+  });
+
+  it("rejects mismatched deal currency before taking command catalogue locks", async () => {
+    const fixture = await comparison();
+    const { ownerId, saved, dealId } = fixture;
+    await readOnly(fixture, async (client) => {
+      const access = await proposalAccess(ownerId, client, false);
+      const set = await proposalOptionSet(client, access, saved.option_set_id, "set", false);
+      if (!set) throw new Error("Missing saved comparison");
+      const [deal] = await readProposalOpportunities(client, access.auth, [dealId]);
+      // Default locking would fail in this transaction if the mismatch reached the catalogue.
+      const result = await rebuildProposalSnapshots(client, access.auth, [
+        { key: set.id, opportunity: { ...deal, currency: "USD" }, stored: set.snapshot },
+      ]);
+      expect(result.size).toBe(0);
+    });
+  });
+
+  it("batches distinct destinations and checks each chosen set and sealed review independently", async () => {
+    const fixture = await comparison();
+    const { db, ownerId, leadId, dealId, input } = fixture;
+    const { result } = await promote(fixture);
+    const update = await prepare(fixture);
+    const other = randomUUID();
+    await db.query("insert into deals(id,owner,lead_id,name) values($1,$2,$3,'Spring')", [
+      other,
+      ownerId,
+      leadId,
+    ]);
+    const second = {
+      ...fixture,
+      input: {
+        ...input,
+        title: "Spring campaign",
+        opportunity_reference: refFor(ownerId, "proposal-opportunity:" + other),
+      },
+    };
+    const saved = await saveProposalSet(second);
+    const selection = {
+      option_set_id: saved.option_set_id,
+      option_id: saved.snapshot.options[0].option_id,
+    };
+    await saveProposalSet({
+      ...second,
+      input: { ...second.input, title: input.title.toUpperCase() },
+    });
+    const create = await prepareProposalOptionPromotion(ownerId, selection);
+    if (create.status !== "preview") throw new Error("Expected earlier comparison to be eligible");
+    const createId = proposalReviewId(create.review_url);
+    const inspect = () =>
+      readOnly(fixture, async (client) => {
+        const access = await proposalAccess(ownerId, client, false);
+        const deals = await readProposalOpportunities(client, access.auth, null);
+        const destinations = await resolveProposalDestinations(client, access, deals, false);
+        expect(destinations.get(dealId)).toMatchObject({
+          mode: "update",
+          quote_id: result.quote_id,
+          brief_id: result.brief_id,
+        });
+        expect(destinations.get(other)).toBeNull();
+        const statements = vi.spyOn(client, "query");
+        try {
+          const reviews = await readConfirmableProposalPromotions(client, access, [
+            update.id,
+            createId,
+            "bad-id",
+          ]);
+          expect(statements.mock.calls.length).toBeLessThanOrEqual(8);
+          return reviews;
+        } finally {
+          statements.mockRestore();
+        }
+      });
+    const both = await inspect();
+    expect(both.get(createId)?.title).toBe("Spring campaign");
+    expect(both.get(update.id)?.option_name).toBe("Launch and follow-up");
+    await db.query("update deals set value=value+1 where id=$1", [dealId]);
+    expect([...(await inspect()).keys()]).toEqual([createId]);
+    await db.query("update command_receipts set result=result-'digest' where id=$1", [
+      saved.receipt,
+    ]);
+    expect((await inspect()).size).toBe(0);
   });
 });
