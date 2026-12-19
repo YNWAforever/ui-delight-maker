@@ -705,6 +705,21 @@ describe.runIf(hasProposalDatabase)("proposal choice reminders", () => {
     expect((await read(f)).signals).toEqual([]);
   });
 
+  it.each(["leads.create", "leads.view"] as const)(
+    "withholds the native baseline when the owner loses %s",
+    async (capability) => {
+      const f = await proposalFixture("client");
+      await saveProposalSet(f);
+      expect((await read(f)).signals).toHaveLength(1);
+
+      const { signals } = await read(f, {
+        ...f.owner,
+        overrides: [{ profileId: f.ownerId, capability, effect: "deny" }],
+      });
+      expect(signals).toEqual([]);
+    },
+  );
+
   it("keeps the native baseline on denied or changed consent and propagates database failures", async () => {
     const f = await proposalFixture();
     const saved = await saveProposalSet(f);

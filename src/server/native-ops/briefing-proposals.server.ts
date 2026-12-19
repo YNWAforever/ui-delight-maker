@@ -1,5 +1,4 @@
 import { AdminError } from "@/lib/admin/errors";
-import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Signal } from "@/lib/sales-briefing";
 import { query, type Queryable } from "@/server/db/neon.server";
 // Initialize the access module before the command modules. Importing lead-draft
@@ -10,6 +9,7 @@ import {
   proposalAlternativesEnabled,
   readProposalOpportunities,
   rebuildProposalSnapshots,
+  requireProposalCapabilities,
   type StoredProposalSnapshot,
 } from "@/server/commands/proposal-alternatives.server";
 import {
@@ -62,6 +62,12 @@ function latestChoices(db: Queryable, owner: string) {
   );
 }
 
+function isAccessDenial(error: unknown) {
+  return (
+    error instanceof AdminError && (error.code === "FORBIDDEN" || error.code === "OUTSIDE_SCOPE")
+  );
+}
+
 async function pendingChoices(db: Queryable, owner: string, ids: string[]) {
   const result = new Map<string, ConfirmableProposalPromotion & { url: string }>();
   if (!ids.length) return result;
@@ -70,11 +76,7 @@ async function pendingChoices(db: Queryable, owner: string, ids: string[]) {
   // Only an explicit access denial can degrade to a native baseline. Query
   // failures must reach the action centre's source savepoint.
   const access = await proposalAccess(owner, db, false).catch((error: unknown) => {
-    if (
-      error instanceof AdminError &&
-      (error.code === "FORBIDDEN" || error.code === "OUTSIDE_SCOPE")
-    )
-      return null;
+    if (isAccessDenial(error)) return null;
     throw error;
   });
   if (!access) return result;
@@ -94,17 +96,16 @@ function redactDisplayUuids(text: string): string {
 
 export const proposalChoices: Reader = async (ctx, _day, db) => {
   if (!proposalAlternativesEnabled()) return [];
-  const { actor, overrides, now } = ctx;
+  const { actor } = ctx;
   const owner = actor.profileId;
   if (actor.role !== "sales" || actor.status !== "active" || ctx.session.profile.id !== owner)
     return [];
-  const target = { ownerProfileId: owner };
-  if (
-    !(["accounts.view", "quotes.view", "quotes.create"] as const).every(
-      (capability) => evaluateAuthorization({ actor, overrides, now, target, capability }).allowed,
-    )
-  )
-    return [];
+  try {
+    requireProposalCapabilities(ctx);
+  } catch (error) {
+    if (isAccessDenial(error)) return [];
+    throw error;
+  }
 
   const latest = await latestChoices(db, owner);
   if (!latest.length) return [];

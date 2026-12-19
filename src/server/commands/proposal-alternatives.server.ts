@@ -32,10 +32,22 @@ export function proposalAlternativesEnabled(): boolean {
   return process.env.CLIENTOPS_PROPOSAL_ALTERNATIVES === "true";
 }
 
+// Native reminders need the same owner capabilities as Sasha, independent of MCP consent.
+export function requireProposalCapabilities(auth: RequestAuthorization) {
+  const target = { ownerProfileId: auth.actor.profileId };
+  for (const capability of [
+    "leads.view",
+    "leads.create",
+    "accounts.view",
+    "quotes.view",
+    "quotes.create",
+  ] as const)
+    requireResolvedCapability(auth, capability, target);
+}
+
 export async function proposalAccess(owner: string, db: Queryable, lock = true) {
   const access = await draftAccess(owner, db, lock ? "no key update" : "none");
-  for (const capability of ["accounts.view", "quotes.view", "quotes.create"] as const)
-    requireResolvedCapability(access.auth, capability, { ownerProfileId: owner });
+  requireProposalCapabilities(access.auth);
   return access;
 }
 
