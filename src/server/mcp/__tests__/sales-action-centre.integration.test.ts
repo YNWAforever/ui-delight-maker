@@ -153,7 +153,7 @@ function enable(owner: string) {
     vi.stubEnv(key, value);
 }
 
-async function call(args: Record<string, unknown>, tool = name) {
+async function requestMcp(method: "tools/call" | "tools/list", params: Record<string, unknown>) {
   const reply = await handleMcpRequest(
     new Request(origin + "/api/mcp", {
       method: "POST",
@@ -161,8 +161,8 @@ async function call(args: Record<string, unknown>, tool = name) {
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
-        method: "tools/call",
-        params: { name: tool, arguments: args },
+        method,
+        params,
       }),
     }),
     {
@@ -182,7 +182,12 @@ async function call(args: Record<string, unknown>, tool = name) {
   const payload = await reply.json();
   expect(payload.error).toBeUndefined();
   expect(payload.result.isError).not.toBe(true);
-  return JSON.parse(payload.result.content[0].text);
+  return payload.result;
+}
+
+async function call(args: Record<string, unknown>, tool = name) {
+  const result = await requestMcp("tools/call", { name: tool, arguments: args });
+  return JSON.parse(result.content[0].text);
 }
 
 async function draft(label: string) {
@@ -1547,6 +1552,48 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     });
     expect(restored).toMatchObject({ items: [a], focus: 1, set_aside: 0 });
   });
+
+  it.each(["retained", "replaced"] as const)(
+    "refreshes original guide numbers after advance with a %s batch",
+    async (batch) => {
+      const ids = await guideTasks(4);
+      const [a, b, c, d] = ids.map((id) => refFor(sales.actor.profileId, "task:" + id));
+      const promoteD = () =>
+        pool().query("update tasks set due_date='2019-12-31' where id=$1", [ids[3]]);
+      const list = await call(guide);
+      expect(list.items.map((row: SalesAction) => row.reference)).toEqual([a, b, c]);
+
+      // An arrival before advance replaces the batch with D. A later arrival leaves A/B/C retained.
+      if (batch === "replaced") await promoteD();
+      const offer = await call({ ...guide, move: "advance", continuation: list.continuation });
+      expect(offer).toMatchObject({
+        focus: 1,
+        items: [{ reference: batch === "replaced" ? d : b }],
+      });
+      if (batch === "retained") await promoteD();
+
+      // Replay the published instruction for "original number one", without forwarding that number.
+      const { tools } = await requestMcp("tools/list", {});
+      const briefing = tools.find((tool: { name: string }) => tool.name === name);
+      const move = /any number or a different item after advance, use move=(\w+)/i.exec(
+        briefing.description,
+      )?.[1];
+      expect(move).toBe("refresh");
+      const fresh = await call({ ...guide, move, continuation: offer.continuation });
+      expect(fresh.items.map((row: SalesAction) => row.reference)).toEqual([d, a, b]);
+
+      // The salesperson now explicitly chooses A from the refreshed list.
+      const position = fresh.items.findIndex((row: SalesAction) => row.reference === a) + 1;
+      expect(position).toBe(2);
+      const chosen = await call({
+        ...guide,
+        move: "select",
+        position,
+        continuation: fresh.continuation,
+      });
+      expect(chosen.items).toEqual([list.items[0]]);
+    },
+  );
 
   it("retains a guide skip when only age changes and restores the item on explicit selection", async () => {
     const [id] = await guideTasks(2);

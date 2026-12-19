@@ -13423,6 +13423,21 @@ describe.runIf(hasDatabase)("guided sales", () => {
           /ambiguous number[^.]*ask[^.]*or[^.]*fresh numbered list/i,
         );
         expect(enabled.description).not.toMatch(/turn with at most three my_actions numbered/i);
+        expect(enabled.description).toMatch(
+          /after every move=advance[^.]*discard[^.]*earlier[^.]*numbers/i,
+        );
+        expect(enabled.description).toMatch(
+          /after every move=advance[^.]*\. [^.]*by title without numbering[^.]*\. [^.]*accepted[^.]*without move=select/i,
+        );
+        expect(enabled.description).toMatch(
+          /after advance[^.]*move=refresh[^.]*without position[^.]*numbered list/i,
+        );
+        expect(enabled.description).toMatch(
+          /next move=select[^.]*only[^.]*new choice[^.]*refreshed list/i,
+        );
+        expect(enabled.inputSchema.properties.position.description).toMatch(
+          /after advance[^.]*only[^.]*move=refresh/i,
+        );
         expect(enabled.description).toMatch(/work one item at a time/i);
         expect(enabled.description).toMatch(/one missing fact at a time/i);
         expect(enabled.description).toMatch(

@@ -41,7 +41,7 @@ const guideFields = {
     .max(3)
     .optional()
     .describe(
-      "Required only for select. Use the item's original number on the last numbered list. Never copy focus.",
+      "Required only for select. After advance, use only a number chosen from a fresh move=refresh list. Otherwise use the item's original number on the last numbered list. Never copy focus.",
     ),
 };
 
