@@ -6743,8 +6743,45 @@ describe.runIf(hasDatabase)("guided sales", () => {
       }))
         vi.stubEnv(name, value);
       expect(await linkHistoricalCallback(actor, task)).toMatchObject({ status: "linked" });
+      const tool = "list_my_callback_outcomes";
+      const action_reference = refFor(actor, "task:" + task);
+      const reference = await choices();
+      const prepare = "prepare_callback_outcome";
+      const details = { outcome: "not_interested", summary: "No further call" };
+      const fields = async (name: string) =>
+        (await rpc(auth)).find((entry: { name: string }) => entry.name === name).inputSchema
+          .properties;
+      vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
+      expect(await fields(tool)).not.toHaveProperty("action_reference");
+      expect(await fields(prepare)).not.toHaveProperty("action_reference");
+      expect(await rpc(auth, tool, { action_reference })).toEqual({ error: true });
+      expect(await rpc(auth, prepare, { action_reference, reference, details })).toEqual({
+        error: true,
+      });
+      vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+      expect(await fields(tool)).toHaveProperty("action_reference");
+      expect(await fields(prepare)).toHaveProperty("action_reference");
+      for (const args of [
+        { action_reference: action_reference.slice(-6) },
+        { action_reference: "CB-ABC123" },
+        { action_reference: "A".repeat(24) },
+        { action_reference, receipt: randomUUID() },
+        { action_reference, review_id: randomUUID() },
+        { review_id: randomUUID(), receipt: randomUUID() },
+        { action_reference, review_id: "invalid", receipt: randomUUID() },
+        { action_reference, extra: true },
+      ])
+        expect(await rpc(auth, tool, args)).toEqual({ error: true });
+      expect(await rpc(auth, prepare, { action_reference, details })).toEqual({ error: true });
+      expect(await rpc(auth, prepare, { action_reference, reference })).toEqual({ error: true });
+      expect(
+        await rpc(auth, tool, { action_reference: refFor("other", "task:" + task) }),
+      ).toMatchObject({ status: "unavailable" });
+      expect(await rpc(auth, tool, { action_reference }, "oauth", "another-reader")).toEqual({
+        error: true,
+      });
       const callLater = await rpc(auth, "prepare_callback_outcome", {
-        reference: await choices(),
+        reference,
         details: {
           outcome: "call_later",
           summary: "Requested a follow-up after the consultation.",
@@ -6812,6 +6849,55 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const interestedId = new URL(interested.review_url).searchParams.get("id")!;
       const interestedSave = await reviewOutcome(actor, interestedId, "save");
       expect(interestedSave.kind).toBe("saved");
+      if (interestedSave.kind !== "saved") throw Error("Missing completed receipt");
+      const first = { action_reference, review_id: callLaterId, receipt: firstSave.receipt };
+      const historical = {
+        status: "saved",
+        version: 1,
+        task_status: "in_progress",
+        due: "2099-12-20",
+        outcome: "call_later",
+        qualification_review: false,
+        receipt: firstSave.receipt,
+      };
+      expect(await rpc(auth, tool, { receipt: firstSave.receipt })).toEqual(historical);
+      expect(await rpc(auth, tool, first)).toEqual({ ...historical, ...first });
+      expect(await rpc(auth, tool, { ...first, review_id: interestedId })).toMatchObject({
+        status: "unavailable",
+      });
+      expect(await rpc(auth, tool, { action_reference })).toMatchObject({ status: "unavailable" });
+      expect(
+        await rpc(auth, tool, {
+          action_reference,
+          review_id: interestedId,
+          receipt: interestedSave.receipt,
+        }),
+      ).toMatchObject({
+        status: "saved",
+        version: 2,
+        task_status: "done",
+        due: null,
+        outcome: "interested",
+      });
+      consent.mockResolvedValue("b".repeat(64));
+      expect(await rpc(auth, tool, first)).toMatchObject({ status: "unavailable" });
+      consent.mockResolvedValue("a".repeat(64));
+      for (const change of [{ version: 2 }, { outcome: "interested" }]) {
+        await sql("update command_receipts set result=result || $2::jsonb where id=$1", [
+          first.receipt,
+          change,
+        ]);
+        expect(await rpc(auth, tool, first)).toMatchObject({ status: "unavailable" });
+        await sql("update command_receipts set result=result || $2::jsonb where id=$1", [
+          first.receipt,
+          { version: 1, outcome: "call_later" },
+        ]);
+      }
+      await sql("update command_receipts set idempotency_key=$2 where id=$1", [
+        first.receipt,
+        randomUUID(),
+      ]);
+      expect(await rpc(auth, tool, first)).toMatchObject({ status: "unavailable" });
       expect(
         (await sql("select status,due_date::text due from tasks where id=$1", [task])).rows[0],
       ).toEqual({ status: "done", due: null });

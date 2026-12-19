@@ -561,7 +561,9 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
   });
 
   it("gives callback contact restrictions priority over expiry and hides reassigned work", async () => {
-    const { read, expire, sql, reviewId, member } = await callbackFixture();
+    const { read, expire, sql, reviewId, member, owner, task } = await callbackFixture();
+    const exact = () =>
+      call({ action_reference: refFor(owner, "task:" + task) }, "list_my_callback_outcomes");
     await sql(
       "insert into callback_contact_holds(review_id,member_id,channel,endpoint_digest) values($1,$2,'member','')",
       [reviewId, member],
@@ -572,6 +574,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     expect(held.items[0].next).toMatch(/contact restricted/i);
     expect(held.items[0].next).not.toMatch(/prepare|renew/i);
     expect(held.items[0].link).toBeUndefined();
+    expect(await exact()).toEqual({ status: "restricted", next: held.items[0].next });
     const other = await actor("sales", manager);
     expect((await read(other)).items).toEqual([]);
     await sql("update campaign_members set follow_up_owner=$2 where id=$1", [
@@ -579,6 +582,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       other.actor.profileId,
     ]);
     expect((await read()).items).toEqual([]);
+    expect(await exact()).toEqual({ status: "unavailable", next: expect.any(String) });
   });
 
   it("checks callback holds on fallback email before preparation and review", async () => {
@@ -634,6 +638,38 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     expect(states.get(missing)).toEqual({ status: "unavailable" });
     await expire();
     expect((await read()).items[0].next).toMatch(/campaign access expired/i);
+  });
+
+  it("refuses a callback review that expires during guided preparation", async () => {
+    const { owner, task, choice, sql, reviewId } = await callbackFixture();
+    const { prepareOutcome } = await import("@/server/commands/callback-outcomes.server");
+    const eligibility = await import("@/server/commands/callback-eligibility.server");
+    const linked = eligibility.linked;
+    let reachedBoundary = false;
+    vi.spyOn(eligibility, "linked").mockImplementationOnce(async (...args) => {
+      const rows = await linked(...args);
+      // Simulate a deadline crossing after the evidence read, before returning the link.
+      await sql("update callback_outcome_reviews set expires_at=clock_timestamp() where id=$1", [
+        reviewId,
+      ]);
+      reachedBoundary = true;
+      return rows;
+    });
+    await expect(
+      prepareOutcome(owner, {
+        action_reference: refFor(owner, "task:" + task),
+        reference: choice.reference,
+        details: {
+          outcome: "call_later",
+          summary: "Requested a follow-up after the consultation.",
+          next_date: "2099-12-18",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(reachedBoundary).toBe(true);
+    expect(
+      (await sql("select id,state from callback_outcome_reviews where task_id=$1", [task])).rows,
+    ).toEqual([{ id: reviewId, state: "pending" }]);
   });
 
   it("caps callback review instructions at the earlier deadline", async () => {
@@ -714,6 +750,16 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     expect(blocked.items[0].link).toBeUndefined();
     expect(blocked.items[0].next).not.toMatch(/prepare|renew/i);
     expect(blocked.items[0].next).toMatch(/review|refresh/i);
+    if (reason !== "permission" && reason !== "disabled") {
+      const exact = await call(
+        { action_reference: refFor(owner, "task:" + task) },
+        "list_my_callback_outcomes",
+      );
+      expect(exact).toEqual({
+        status: "check_required",
+        next: expect.stringMatching(/review|refresh/i),
+      });
+    }
   });
 
   it("withholds callback selection and preparation when a pending review has stale consent", async () => {
@@ -740,6 +786,93 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     expect(failed.partial).toBe(true);
     expect(failed.items).toEqual([]);
   });
+
+  it("finds task 51 and reuses its existing review across simultaneous callback preparations", async () => {
+    const { addCallback, sql, owner, task, expire } = await callbackFixture();
+    const ids = Array.from({ length: 50 }, () => randomUUID()).sort();
+    for (const id of ids) await addCallback(id, randomUUID());
+    // The first fixture task already has a review. The other 50 share a title and due date.
+    await sql("update tasks set due_date='2099-12-15' where id=any($1)", [ids]);
+    const selected = ids[49],
+      sibling = ids[48];
+    const tool = "list_my_callback_outcomes";
+    const action_reference = refFor(owner, "task:" + selected);
+    const other = refFor(owner, "task:" + sibling);
+    const list = await call({}, tool);
+    expect(list.items).toHaveLength(50);
+    const exact = await call({ action_reference }, tool);
+    expect(exact).toMatchObject({
+      status: "ready",
+      reference: expect.stringMatching(/^[a-f0-9]{64}$/),
+      next: expect.any(String),
+    });
+    expect(JSON.stringify(exact)).not.toContain(selected);
+    expect(list.items).not.toContainEqual(expect.objectContaining({ reference: exact.reference }));
+    const { prepareOutcome, reviewOutcome } =
+      await import("@/server/commands/callback-outcomes.server");
+    const details = {
+      outcome: "call_later",
+      next_date: "2099-12-20",
+      summary: "Requested another call",
+    } as const;
+    const args = { action_reference, reference: exact.reference, details };
+    const rows = async () =>
+      (await sql("select task_id,state from callback_outcome_reviews where task_id=any($1)", [ids]))
+        .rows;
+    await expect(prepareOutcome(owner, { ...args, action_reference: other })).rejects.toThrow();
+    await expect(
+      prepareOutcome(owner, { ...args, details: { ...details, next_date: "2000-01-01" } }),
+    ).rejects.toThrow();
+    expect(await rows()).toEqual([]);
+    const prepare = "prepare_callback_outcome";
+    const [prepared, retry] = await Promise.all([call(args, prepare), call(args, prepare)]);
+    expect(prepared.status).toBe("awaiting_browser");
+    expect(retry).toEqual(prepared);
+    const rechecked = await call({ action_reference }, tool);
+    expect(rechecked).toMatchObject({
+      status: "review",
+      review_url: prepared.review_url,
+      expires_at: prepared.expires_at,
+    });
+    expect(rechecked).not.toHaveProperty("reference");
+    const conflict = await call(
+      { ...args, details: { ...details, summary: "Different facts" } },
+      prepare,
+    );
+    expect(conflict).toMatchObject({
+      status: "review",
+      review_url: prepared.review_url,
+      next: expect.stringMatching(/cancel/i),
+    });
+    expect(await rows()).toEqual([{ task_id: selected, state: "pending" }]);
+    // Invalid evidence on an earlier row must not crowd out the last valid choice.
+    await sql(
+      "update campaign_participation set consultation=false where member_id=(select member_id from callback_task_links where task_id=$1)",
+      [task],
+    );
+    const refreshed = await call({}, tool);
+    expect(refreshed.items).toHaveLength(50);
+    expect(refreshed.items).toContainEqual(expect.objectContaining({ reference: exact.reference }));
+    const review_id = new URL(prepared.review_url).searchParams.get("id")!;
+    const saved = await reviewOutcome(owner, review_id, "save");
+    if (saved.kind !== "saved") throw Error("Missing callback receipt");
+    const proof = { review_id, receipt: saved.receipt };
+    expect(await call({ ...proof, action_reference: other }, tool)).toMatchObject({
+      status: "unavailable",
+    });
+    expect(await call({ ...proof, action_reference }, tool)).toMatchObject({
+      status: "saved",
+      version: 1,
+    });
+    const fresh = await call({ action_reference }, tool);
+    await expire();
+    expect(await call({ action_reference }, tool)).toMatchObject({
+      status: "access_expired",
+      next: expect.stringMatching(/renew/i),
+    });
+    await expect(prepareOutcome(owner, { ...args, reference: fresh.reference })).rejects.toThrow();
+    expect(await rows()).toEqual([{ task_id: selected, state: "saved" }]);
+  }, 30000);
 
   it("batches callback eligibility for 1 and 51 linked tasks in one snapshot", async () => {
     const { addCallback } = await callbackFixture();

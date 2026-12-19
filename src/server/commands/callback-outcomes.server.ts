@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { z } from "zod";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
 import type { outcomeInput } from "@/lib/callback-outcome";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { callbackCode } from "@/server/native-ops/callback-code.server";
@@ -10,12 +11,16 @@ import { sealPreview } from "./draft-preview.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import {
   access,
+  actionAvailability,
+  actionTask,
   effectFor,
   key,
   linked,
   openOutcome,
   reference,
+  reviewLink,
   stamp,
+  type CallbackAvailability,
   type LinkedTask,
   type prepareOutcomeInput,
 } from "./callback-eligibility.server";
@@ -30,6 +35,63 @@ type StoredOutcome = {
   version: number;
   qualification_review: boolean;
 };
+
+type Verification = { review_id: string; receipt: string };
+export type VerifiedOutcome = Verification &
+  Omit<StoredOutcome, "status"> & {
+    status: "saved";
+    task_status: StoredOutcome["status"];
+    action_reference: string;
+  };
+
+const savedFields = z.object({
+  status: z.enum(["done", "in_progress"]),
+  due: z.iso.date().nullable(),
+  qualification_review: z.boolean(),
+});
+
+export async function readActionOutcome(
+  owner: string,
+  actionReference: string,
+  verification?: Verification,
+): Promise<CallbackAvailability | VerifiedOutcome> {
+  return transaction(async (db) => {
+    const current = await access(owner, db);
+    const taskId = await actionTask(owner, db, actionReference);
+    if (!taskId) return { status: "unavailable" } as const;
+    if (!verification) return actionAvailability(current, db, taskId);
+    // Verify this save, even after a subsequent correction or completion.
+    // The current task grants visibility but does not supply historical facts.
+    const saved = await queryOne<
+      Verification & Pick<StoredOutcome, "outcome" | "version"> & { result: unknown }
+    >(
+      `select r.id review_id, cr.id receipt, o.outcome, o.version, cr.result
+       from callback_outcome_reviews r
+       join callback_outcomes o on o.review_id=r.id and o.task_id=r.task_id and o.actor_id=r.actor_id
+       join command_receipts cr on cr.id=r.receipt_id and cr.actor_id=r.actor_id
+         and cr.scope=$6 and cr.idempotency_key=r.id::text
+         and cr.result->'outcome'=to_jsonb(o.outcome) and cr.result->'version'=to_jsonb(o.version)
+       where r.actor_id=$1 and r.consent_digest=$2 and r.task_id=$3 and r.id=$4
+         and r.receipt_id=$5 and r.state='saved'`,
+      [owner, current.binding, taskId, verification.review_id, verification.receipt, scope],
+      db,
+    );
+    const fields = savedFields.safeParse(saved?.result);
+    if (!saved || !fields.success || !(await linked(current, db, taskId, { history: true })).length)
+      return { status: "unavailable" } as const;
+    return {
+      status: "saved" as const,
+      receipt: saved.receipt,
+      review_id: saved.review_id,
+      action_reference: actionReference,
+      version: saved.version,
+      outcome: saved.outcome,
+      task_status: fields.data.status,
+      due: fields.data.due,
+      qualification_review: fields.data.qualification_review,
+    };
+  });
+}
 
 export async function interestedConsultation(
   owner: string,
@@ -109,36 +171,72 @@ export async function prepareOutcome(owner: string, input: z.infer<typeof prepar
   return transaction(async (db) => {
     const current = await access(owner, db);
     await db.query("select pg_advisory_xact_lock(hashtext($1))", [scope + owner]);
-    const matches = (await linked(current, db, null)).filter(
+    const { action_reference } = input;
+    const guided = action_reference !== undefined;
+    const taskId = guided ? await actionTask(owner, db, action_reference) : null;
+    if (guided && !taskId) return unavailable();
+    await lockContactHolds(db);
+    const matches = (await linked(current, db, taskId, { lock: guided })).filter(
       (row) => reference(current, row) === input.reference,
     );
     if (matches.length !== 1) return unavailable();
     const row = matches[0];
+    if (guided && row.status === "done") return unavailable();
     effectFor(row, input, current.today);
     await lockOutcomeGrant(db, owner);
+    if (guided && row.pending_id) {
+      // A lock wait may outlast the pending review. Read the live sealed
+      // facts and the earlier deadline again before returning any link.
+      const pending = await queryOne<{ sealed: string; deadline: Date }>(
+        `select r.sealed, least(r.expires_at,g.expires_at) deadline
+         from callback_outcome_reviews r join campaign_pilot_access g on g.profile_id=r.actor_id
+         where r.id=$1 and r.task_id=$2 and r.actor_id=$3 and r.consent_digest=$4
+           and r.state='pending' and g.can_reconcile
+           and least(r.expires_at,g.expires_at)>clock_timestamp() for update of r`,
+        [row.pending_id, row.task_id, owner, current.binding],
+        db,
+      );
+      if (!pending) return unavailable();
+      const prior = openOutcome(current, row, row.pending_id, pending.sealed, current.today).input;
+      const review = reviewLink(current, row.pending_id, pending.deadline);
+      if (prior.correct !== input.correct || !isDeepStrictEqual(prior.details, input.details))
+        return {
+          ...review,
+          status: "review" as const,
+          saved: false,
+          next: "Inspect the existing review or cancel it before preparing different facts.",
+        };
+      return { ...review, status: "awaiting_browser" as const, saved: false };
+    }
     const id = randomUUID();
-    await db.query(
-      `update callback_outcome_reviews set state='superseded',sealed=null
+    if (!guided)
+      await db.query(
+        `update callback_outcome_reviews set state='superseded',sealed=null
        where task_id=$1 and actor_id=$2 and state='pending'`,
-      [row.task_id, owner],
-    );
+        [row.task_id, owner],
+      );
     const saved = await queryOne<{ expires_at: Date }>(
       `insert into callback_outcome_reviews(id,task_id,actor_id,consent_digest,sealed,expires_at)
-       values($1,$2,$3,$4,$5,clock_timestamp()+interval '1 hour') returning expires_at`,
+       select $1,$2,$3,$4,$5,case when $6 then least(g.expires_at,clock_timestamp()+interval '1 hour')
+         else clock_timestamp()+interval '1 hour' end
+       from campaign_pilot_access g where g.profile_id=$3 and g.can_reconcile
+         and g.expires_at>clock_timestamp() returning expires_at`,
       [
         id,
         row.task_id,
         owner,
         current.binding,
         sealPreview(key(current, id), { ...input, stamp: stamp(row) }),
+        guided,
       ],
       db,
     );
+    if (!saved) return unavailable();
     return {
       status: "awaiting_browser",
       saved: false,
-      expires_at: saved?.expires_at,
       review_url: current.c.origin + "/api/callback-outcome-review?id=" + id,
+      expires_at: guided ? new Date(saved.expires_at).toISOString() : saved.expires_at,
     };
   });
 }

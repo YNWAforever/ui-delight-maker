@@ -8,7 +8,7 @@ import {
 } from "@/server/auth/authorization.server";
 import { query, queryOne, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
-import { visible } from "@/server/native-ops/briefing-access.server";
+import { refFor, visible } from "@/server/native-ops/briefing-access.server";
 import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import {
   pilotCampaignAccess,
@@ -23,7 +23,9 @@ import { openPreview, previewKey } from "./draft-preview.server";
 import { draftAccess } from "./lead-draft.server";
 
 export const outcomesEnabled = () => process.env.CLIENTOPS_CALLBACK_OUTCOMES === "true";
+export const actionReferenceInput = z.string().regex(/^[a-f0-9]{24}$/);
 export const prepareOutcomeInput = z.strictObject({
+  action_reference: actionReferenceInput.optional(),
   reference: z.string().regex(/^[a-f0-9]{64}$/),
   details: outcomeInput,
   correct: z.literal(true).optional(),
@@ -128,7 +130,7 @@ async function forecastAccess(auth: RequestAuthorization, db: Queryable) {
 async function taskEvidence(
   owner: string,
   db: Queryable,
-  taskIds: readonly string[] | null,
+  taskIds: readonly string[],
   lock = false,
 ) {
   return query<LinkedTask>(
@@ -173,9 +175,9 @@ async function taskEvidence(
        and hr.result->>'sessionId'=s.id::text and hr.result->>'campaignId'=c.id::text
      left join callback_outcome_reviews pending on pending.task_id=t.id and pending.state='pending'
      where l.actor_id=$1 and t.assigned_to=$1 and m.follow_up_owner=$1 and c.owner=$1
-       and ($2::uuid[] is null or t.id=any($2))
+       and t.id=any($2::uuid[])
        and (t.status<>'done' or exists(select 1 from callback_outcomes o where o.task_id=t.id))
-     order by t.due_date nulls last,t.id ${taskIds === null ? "limit 50" : ""} ${lock ? "for update of t,m,p,s" : ""}`,
+     order by t.due_date nulls last,t.id ${lock ? "for update of l,t,m,p,s" : ""}`,
     [owner, taskIds],
     db,
   );
@@ -209,25 +211,59 @@ function eligibility(auth: RequestAuthorization, row: LinkedTask, history = fals
   }
 }
 
+// Resolve identity from owner-scoped IDs alone. Fetch potentially sensitive
+// evidence only for the selected task or a bounded batch of list candidates.
+async function ownedTasks(owner: string, db: Queryable) {
+  const rows = await query<{ task_id: string }>(
+    `select l.task_id from callback_task_links l join tasks t on t.id=l.task_id
+     where l.actor_id=$1 and t.assigned_to=$1 order by t.due_date nulls last,t.id`,
+    [owner],
+    db,
+  );
+  return rows.map((row) => row.task_id);
+}
+
+export async function actionTask(owner: string, db: Queryable, actionReference: string) {
+  const matches = (await ownedTasks(owner, db)).filter(
+    (id) => refFor(owner, "task:" + id) === actionReference,
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export async function actionAvailability(
+  current: Awaited<ReturnType<typeof access>>,
+  db: Queryable,
+  taskId: string,
+): Promise<CallbackAvailability> {
+  const [row] = await taskEvidence(current.c.owner, db, [taskId]);
+  return row ? forecast(current, current.auth, row) : { status: "unavailable" };
+}
+
+const choiceLimit = 50;
+
 export async function linked(
   current: Access & { today: string },
   db: Queryable,
   taskId: string | null,
   { lock = false, history = false }: { lock?: boolean; history?: boolean } = {},
 ) {
-  const rows = await taskEvidence(current.c.owner, db, taskId ? [taskId] : null, lock);
+  const ids = taskId === null ? await ownedTasks(current.c.owner, db) : [taskId];
   const allowed: LinkedTask[] = [];
-  for (const row of rows) {
-    if (eligibility(current.auth, row, history || row.status === "done") !== "ready") continue;
-    // Legacy list and prepare can replace a valid review. Never offer a stale
-    // one for selection. Receipt, cancellation and conversion check their own IDs.
-    if (taskId === null && row.pending_id && pendingReview(current, row).status !== "review")
-      continue;
-    try {
-      await readSession(current.auth, row.session_id, db, true);
-      allowed.push(row);
-    } catch (error) {
-      if (!denied(error)) throw error;
+  for (let i = 0; i < ids.length; i += choiceLimit) {
+    const rows = await taskEvidence(current.c.owner, db, ids.slice(i, i + choiceLimit), lock);
+    for (const row of rows) {
+      if (eligibility(current.auth, row, history || row.status === "done") !== "ready") continue;
+      // Legacy list and prepare can replace a valid review. Never offer a stale
+      // one for selection. Receipt, cancellation and conversion check their own IDs.
+      if (taskId === null && row.pending_id && pendingReview(current, row).status !== "review")
+        continue;
+      try {
+        await readSession(current.auth, row.session_id, db, true);
+        allowed.push(row);
+        if (allowed.length === choiceLimit) return allowed;
+      } catch (error) {
+        if (!denied(error)) throw error;
+      }
     }
   }
   return allowed;
@@ -295,6 +331,8 @@ export function openOutcome(
   if (!parsed.success) return unavailable();
   const input = parsed.data;
   if (
+    (input.action_reference !== undefined &&
+      input.action_reference !== refFor(current.c.owner, "task:" + row.task_id)) ||
     input.stamp !== stamp(row) ||
     input.reference !== reference(current, row) ||
     (input.details.next_date && input.details.next_date < today)
@@ -316,6 +354,13 @@ function forecast(
   return pendingReview(current, row);
 }
 
+export function reviewLink(current: Access, id: string, deadline: Date | string) {
+  return {
+    review_url: current.c.origin + "/api/callback-outcome-review?id=" + id,
+    expires_at: new Date(deadline).toISOString(),
+  };
+}
+
 function pendingReview(current: Access & { today: string }, row: LinkedTask): CallbackAvailability {
   if (
     !row.pending_id ||
@@ -333,8 +378,7 @@ function pendingReview(current: Access & { today: string }, row: LinkedTask): Ca
   }
   return {
     status: "review",
-    review_url: current.c.origin + "/api/callback-outcome-review?id=" + row.pending_id,
-    expires_at: new Date(row.deadline).toISOString(),
+    ...reviewLink(current, row.pending_id, row.deadline),
   };
 }
 
