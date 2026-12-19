@@ -87,6 +87,7 @@ const cases: Record<SalesActionStage, Case> = {
   renewal_review: ["renewal", "You", "upcoming", "2026-12-23"],
   account_inactive: ["inactivity", "You", "needs_review", null],
   draft_review: ["quote", "You", "needs_review", null],
+  proposal_choice_review: ["proposal", "You", "needs_review", null],
   submission_review: [
     "quote",
     "You",
@@ -163,6 +164,88 @@ const why = {
 };
 
 describe("sales action catalogue", () => {
+  const choice = (changes: Partial<Signal> = {}) =>
+    fixture("proposal_choice_review", {
+      kind: "proposal",
+      label: "Proposal options · Studio growth paths",
+      reason: "Saved comparison awaiting your choice",
+      next: "Ask Sasha to prepare the option you want as a new draft quotation.",
+      sales_action: {
+        stage: "proposal_choice_review",
+        family: "private-opportunity-family",
+      },
+      ...changes,
+    });
+
+  it("projects a text-only proposal choice reminder", () => {
+    const [item] = project([choice()]);
+    expect(item).toMatchObject({
+      kind: "proposal",
+      owner: "You",
+      group: "my_actions",
+      urgency: "needs_review",
+      why_now: "Needs your review",
+      due: null,
+      next: choice().next,
+    });
+    expect(item).not.toHaveProperty("amount");
+    expect(item).not.toHaveProperty("link");
+    expect(JSON.stringify(item)).not.toMatch(/private|sales_action|proposal_promotion_/);
+  });
+
+  const promotionUrl = url("proposal-option-promotion");
+  const expires = "2026-12-19T16:01:00Z";
+
+  it("offers the current proposal confirmation link", () => {
+    expect(
+      project([
+        choice({
+          proposal_promotion_url: promotionUrl,
+          proposal_promotion_expires_at: expires,
+        }),
+      ])[0],
+    ).toMatchObject({
+      urgency: "ready_now",
+      why_now: "Ready for your next step",
+      link: { label: "Continue option confirmation", url: promotionUrl, audience: "you" },
+    });
+  });
+
+  it.each([
+    [promotionUrl, undefined],
+    [promotionUrl, "2026-12-17T16:01:00Z"],
+    [promotionUrl, now],
+    [url("guided-quote-submission"), expires],
+    [promotionUrl.replace(base, "https://example.invalid/api/"), expires],
+    [promotionUrl + "&extra=1", expires],
+    [promotionUrl.replace(id, "invalid"), expires],
+  ])("omits unusable proposal confirmation %s (%s)", (link, expiry) => {
+    const [item] = project([
+      choice({
+        proposal_promotion_url: link,
+        proposal_promotion_expires_at: expiry,
+      }),
+    ]);
+    expect(item).not.toHaveProperty("link");
+    expect(item.urgency).toBe("needs_review");
+  });
+
+  it("selects proposal choice ahead of generic draft stages but behind blockers and manager review", () => {
+    const reminder = choice({
+      sales_action: { stage: "proposal_choice_review", family: "private-family" },
+    });
+    expect(
+      project([fixture("draft_review"), fixture("submission_review"), reminder]),
+    ).toMatchObject([{ kind: "proposal" }]);
+    expect(
+      project([
+        reminder,
+        fixture("manager_waiting", { owner: "Manager", group: "waiting_on_others" }),
+      ]),
+    ).toMatchObject([{ owner: "Manager" }]);
+    expect(project([reminder, fixture("blocked_review")])).toMatchObject([{ kind: "review" }]);
+  });
+
   for (const stage of Object.keys(cases) as SalesActionStage[]) {
     it("maps " + stage + " with only its permitted action", () => {
       const [kind, owner, urgency, due, field, label, audience] = cases[stage];

@@ -57,6 +57,16 @@ const ordered = (items: ActionCandidate[]) =>
   projectAndRankSalesActions(items).map(({ reference }) => reference);
 
 describe("public sales actions", () => {
+  it("projects a proposal reminder as a text-only public action", () => {
+    const [item] = projectAndRankSalesActions([
+      candidate(1, { kind: "proposal", urgency: "needs_review", family: "private-family" }),
+    ]);
+    expect(item).toMatchObject({ kind: "proposal", why_now: "Needs your review", due: null });
+    expect(item).not.toHaveProperty("link");
+    expect(item).not.toHaveProperty("amount");
+    expect(item).not.toHaveProperty("family");
+  });
+
   it("projects only public fields including nested link and amount fields", () => {
     const amount = { ...money(100), source_key: "private amount metadata" };
     const link = {
