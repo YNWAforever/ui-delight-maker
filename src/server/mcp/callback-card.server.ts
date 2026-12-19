@@ -6,7 +6,11 @@ import {
   isSalesCallbackClient,
   testReader,
 } from "./callback-oauth.server";
-import { issueReview, decideReview } from "@/server/commands/callback-review.server";
+import {
+  issueReview,
+  decideReview,
+  readCallbackReceipt,
+} from "@/server/commands/callback-review.server";
 import { createHmac, createHash, timingSafeEqual, randomBytes } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -336,6 +340,24 @@ export function registerCallbackCard(server: McpServer, ctx: McpToolContext, tes
             message: `No task created yet. Show the exact review_url as a clickable Review one callback link. The signed-in salesperson can create one internal task before ${new Date(ticket.expires).toISOString()}. After saving, this same link shows the original receipt. Reuse it to check the result. No client contact. Never submit on their behalf.`,
           };
           return { ...response(value), structuredContent: value };
+        } catch {
+          return refused();
+        }
+      },
+    );
+    const { owner } = ctx.callbackGrant;
+    server.registerTool(
+      "get_callback_task_receipt",
+      {
+        title: "Read a saved callback task receipt",
+        description:
+          "Use the review ID from the browser review link to read the original receipt and the task's current due date and status.",
+        inputSchema: z.strictObject({ review_id: z.uuid() }),
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      },
+      async ({ review_id }) => {
+        try {
+          return response(await readCallbackReceipt(owner, review_id));
         } catch {
           return refused();
         }
