@@ -38,6 +38,7 @@ const connection = vi.hoisted(() => ({
   count: undefined as { queries: number; transactions: number; approvals: number } | undefined,
   failTasks: false,
   failEligibility: false,
+  beforeLinkLock: undefined as ((db: Queryable) => Promise<void>) | undefined,
   charge: undefined as (() => void) | undefined,
 }));
 const pool = () => connection.pool!;
@@ -53,6 +54,14 @@ vi.mock("@/server/db/neon.server", () => ({
       await client.query("begin");
       const db: Queryable = {
         query<T>(sql: string, params?: readonly unknown[]) {
+          if (
+            connection.beforeLinkLock &&
+            sql.includes("from callback_task_links where task_id=$1 or member_id=$2 for update")
+          ) {
+            const before = connection.beforeLinkLock;
+            connection.beforeLinkLock = undefined;
+            return before(db).then(() => (client as unknown as Queryable).query<T>(sql, params));
+          }
           if (connection.count) {
             connection.count.queries++;
             if (sql.includes("current_digest") && sql.includes("stored_digest")) {
@@ -272,6 +281,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
   afterEach(() => {
     connection.failTasks = false;
     connection.failEligibility = false;
+    connection.beforeLinkLock = undefined;
     connection.charge = undefined;
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -333,7 +343,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "true");
 
     const { linkHistoricalCallback } = await import("@/server/commands/campaign-callbacks.server");
-    async function addCallback(task: string, member: string) {
+    async function addCallback(task: string, member: string, link = true) {
       tasks.push(task);
       await sql(
         "insert into campaign_members(id,campaign_id,follow_up_owner,follow_up_status) values($1,$2,$3,'task_created')",
@@ -366,6 +376,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
           [member, campaign],
         );
       }
+      if (!link) return;
       if (tasks.length === 1) {
         const unlinked = await read();
         expect(unlinked.items).toHaveLength(1);
@@ -431,6 +442,208 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       prepared,
     };
   }
+
+  it.each(["email", "whatsapp"] as const)(
+    "invalidates a callback review when its %s endpoint is replaced",
+    async (channel) => {
+      const { owner, task, member, sql, reviewId } = await callbackFixture(true);
+      const { prepareOutcome, reviewOutcome } =
+        await import("@/server/commands/callback-outcomes.server");
+      await reviewOutcome(owner, reviewId, "cancel");
+      const action_reference = refFor(owner, "task:" + task);
+      const exact = () => call({ action_reference }, "list_my_callback_outcomes");
+      const { reference } = await exact();
+      const input = {
+        reference,
+        action_reference,
+        details: { outcome: "stop_contact", channel, summary: "Stop this channel" },
+      } as const;
+      const prepared = await prepareOutcome(owner, input);
+      const id = new URL(prepared.review_url).searchParams.get("id")!;
+      const replace = (value: string) =>
+        sql(
+          `update account_contacts set ${channel}=$2 where id=(select contact_id from campaign_members where id=$1)`,
+          [member, value],
+        );
+      await replace(channel === "email" ? " ACCOUNT@example.invalid " : "+852-5555-0101");
+      expect((await reviewOutcome(owner, id)).kind).toBe("preview");
+      await replace(channel === "email" ? "replacement@example.invalid" : "+852 5555 0109");
+      expect.soft((await exact()).status).toBe("check_required");
+      await expect(reviewOutcome(owner, id, "save")).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(
+        (
+          await sql(
+            `select state,receipt_id,
+        (select count(*)::int from callback_outcomes where review_id=$1) outcomes,
+        (select count(*)::int from callback_contact_holds where review_id=$1) holds
+        from callback_outcome_reviews where id=$1`,
+            [id],
+          )
+        ).rows,
+      ).toEqual([{ state: "pending", receipt_id: null, outcomes: 0, holds: 0 }]);
+      await reviewOutcome(owner, id, "cancel");
+      const refreshed = await exact();
+      expect(refreshed.status).toBe("ready");
+      expect(refreshed.reference).not.toBe(reference);
+      await expect(prepareOutcome(owner, input)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    },
+  );
+
+  it("protects the callback endpoint while the hold writer resolves it", async () => {
+    const { owner, member, sql, choice } = await callbackFixture(true);
+    const { prepareOutcome, reviewOutcome } =
+      await import("@/server/commands/callback-outcomes.server");
+    const prepared = await prepareOutcome(owner, {
+      reference: choice.reference,
+      details: { outcome: "stop_contact", channel: "email", summary: "Stop emails" },
+    });
+    const id = new URL(prepared.review_url).searchParams.get("id")!;
+    const holds = await import("@/server/commands/callback-holds.server");
+    const write = holds.holdContact;
+    let blocked: unknown;
+    vi.spyOn(holds, "holdContact").mockImplementationOnce(async (...args) => {
+      const other = await pool().connect();
+      try {
+        await other.query("begin");
+        await other.query("set local lock_timeout='150ms'");
+        await other
+          .query(
+            "update account_contacts set email='replacement@example.invalid' where id=(select contact_id from campaign_members where id=$1)",
+            [member],
+          )
+          .catch((error) => {
+            blocked = error;
+          });
+      } finally {
+        await other.query("rollback");
+        other.release();
+      }
+      await write(...args);
+    });
+    expect((await reviewOutcome(owner, id, "save")).kind).toBe("saved");
+    expect(blocked).toMatchObject({ code: "55P03" });
+    expect(
+      (
+        await sql("select channel,endpoint_digest from callback_contact_holds where review_id=$1", [
+          id,
+        ])
+      ).rows,
+    ).toEqual([
+      {
+        channel: "email",
+        endpoint_digest: createHash("sha256").update("account@example.invalid").digest("hex"),
+      },
+    ]);
+  });
+
+  it("serializes historical replay with guided callback preparation on two connections", async () => {
+    const { owner, task, sql, reviewId, choice } = await callbackFixture();
+    const { prepareOutcome, reviewOutcome } =
+      await import("@/server/commands/callback-outcomes.server");
+    const { linkHistoricalCallback } = await import("@/server/commands/campaign-callbacks.server");
+    await reviewOutcome(owner, reviewId, "cancel");
+    const prior = await linkHistoricalCallback(owner, task);
+    expect(prior.status).toBe("linked");
+    let start!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    // Historical linking holds task and member. Don't request the link until
+    // PostgreSQL confirms that preparation is waiting on this transaction.
+    connection.beforeLinkLock = async (db) => {
+      start();
+      await vi.waitFor(
+        async () => {
+          const { rows } = await db.query(
+            "select 1 from pg_locks where not granted and transactionid=pg_current_xact_id()::text::xid",
+          );
+          expect(rows).toHaveLength(1);
+        },
+        { timeout: 4000, interval: 20 },
+      );
+    };
+    const [replayed, prepared] = await Promise.allSettled([
+      linkHistoricalCallback(owner, task).finally(start),
+      ready.then(() =>
+        prepareOutcome(owner, {
+          action_reference: refFor(owner, "task:" + task),
+          reference: choice.reference,
+          details: { outcome: "not_interested", summary: "No follow-up" },
+        }),
+      ),
+    ]);
+    if (replayed.status === "rejected") throw replayed.reason;
+    if (prepared.status === "rejected") throw prepared.reason;
+    expect(connection.beforeLinkLock).toBeUndefined();
+    expect(replayed.value).toEqual(prior);
+    expect(prepared.value.status).toBe("awaiting_browser");
+    expect(
+      (
+        await sql("select id from callback_outcome_reviews where task_id=$1 and state='pending'", [
+          task,
+        ])
+      ).rows,
+    ).toHaveLength(1);
+  }, 15000);
+
+  it("withholds a callback until its first historical link commits", async () => {
+    const { owner, addCallback } = await callbackFixture();
+    const task = randomUUID();
+    await addCallback(task, randomUUID(), false);
+    const { linkHistoricalCallback } = await import("@/server/commands/campaign-callbacks.server");
+    const exact = () =>
+      call({ action_reference: refFor(owner, "task:" + task) }, "list_my_callback_outcomes");
+    const receipts = await import("@/server/commands/receipts.server");
+    const complete = receipts.completeCommandReceipt;
+    let during: string | undefined;
+    vi.spyOn(receipts, "completeCommandReceipt").mockImplementationOnce(async (...args) => {
+      await complete(...args);
+      // The link has been inserted, but a second connection cannot see it yet.
+      during = (await exact()).status;
+    });
+    expect((await linkHistoricalCallback(owner, task)).status).toBe("linked");
+    expect(during).toBe("unavailable");
+    expect((await exact()).status).toBe("ready");
+  });
+
+  it("rolls back a callback hold if a new fallback permission appears during save", async () => {
+    const { owner, member, task, reviewId, sql } = await callbackFixture();
+    const { prepareOutcome, reviewOutcome } =
+      await import("@/server/commands/callback-outcomes.server");
+    await reviewOutcome(owner, reviewId, "cancel");
+    const phone = "test-" + randomUUID();
+    await sql("update campaign_members set raw_phone=$2 where id=$1", [member, phone]);
+    const action_reference = refFor(owner, "task:" + task);
+    const { reference } = await call({ action_reference }, "list_my_callback_outcomes");
+    const prepared = await prepareOutcome(owner, {
+      reference,
+      action_reference,
+      details: { outcome: "stop_contact", channel: "whatsapp", summary: "Stop messaging" },
+    });
+    const id = new URL(prepared.review_url).searchParams.get("id")!;
+    const holds = await import("@/server/commands/callback-holds.server");
+    const write = holds.holdContact;
+    vi.spyOn(holds, "holdContact").mockImplementationOnce(async (...args) => {
+      await sql(
+        "insert into campaign_channel_permissions(endpoint,channel,purpose,permitted,source) values($1,'whatsapp','outreach',true,'test')",
+        [phone],
+      );
+      await write(...args);
+    });
+    try {
+      await expect(reviewOutcome(owner, id, "save")).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(
+        (await sql("select channel from callback_contact_holds where review_id=$1", [id])).rows,
+      ).toEqual([]);
+      expect(
+        (await sql("select state,receipt_id from callback_outcome_reviews where id=$1", [id])).rows,
+      ).toEqual([{ state: "pending", receipt_id: null }]);
+    } finally {
+      await sql("delete from campaign_channel_permissions where endpoint=$1 and source='test'", [
+        phone,
+      ]);
+    }
+  });
 
   it("rolls back every callback effect if the locked grant expires during save", async () => {
     const { sql, owner, task, member, choice } = await callbackFixture();

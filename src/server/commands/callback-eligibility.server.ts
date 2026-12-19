@@ -45,8 +45,8 @@ export type LinkedTask = PilotCampaign & {
   evidence: string;
   held: boolean;
   lead_linked: boolean;
-  can_hold_email: boolean;
-  can_hold_whatsapp: boolean;
+  email_digest: string | null;
+  whatsapp_digest: string | null;
   verified: boolean;
   pending_id: string | null;
   pending_valid: boolean;
@@ -133,6 +133,24 @@ async function taskEvidence(
   taskIds: readonly string[],
   lock = false,
 ) {
+  if (lock) {
+    // Match linkHistoricalCallback even when the planner visits the link first.
+    // The order of aliases in a single FOR UPDATE clause cannot enforce this.
+    const tasks = await db.query(
+      "select id from tasks where assigned_to=$1 and id=any($2::uuid[]) for update",
+      [owner, taskIds],
+    );
+    if (tasks.rows.length !== taskIds.length) return [];
+    const members = await db.query(
+      `select m.id from campaign_members m join callback_task_links l on l.member_id=m.id
+       where l.actor_id=$1 and l.task_id=any($2::uuid[]) for update of m`,
+      [owner, taskIds],
+    );
+    if (members.rows.length !== taskIds.length) return [];
+  }
+  // Lock the source rows inside their subqueries. PostgreSQL cannot lock the
+  // nullable side of an outer join. The read-only forecast takes no locks.
+  const share = lock ? "for share" : "";
   return query<LinkedTask>(
     `select t.id task_id,${pilotCampaignColumns},l.session_id,l.member_id,t.title,s.title session,
      t.status,t.due_date::text due,coalesce((select max(o.version) from callback_outcomes o where o.task_id=t.id),0) version,
@@ -143,13 +161,13 @@ async function taskEvidence(
        as endpoint(email,whatsapp)
        where h.released_at is null and ${holdMatch("m.id", "endpoint.email", "endpoint.whatsapp")}) held,
      exists(select 1 from sales_consultation_leads link where link.member_id=m.id) lead_linked,
-     nullif(campaign_endpoint('email',coalesce(contact.email,person.email)),'') is not null can_hold_email,
-     nullif(coalesce(campaign_endpoint('whatsapp',contact.whatsapp),(
+     encode(sha256(convert_to(nullif(campaign_endpoint('email',coalesce(contact.email,person.email)),''),'UTF8')),'hex') email_digest,
+     encode(sha256(convert_to(nullif(coalesce(campaign_endpoint('whatsapp',contact.whatsapp),(
        select campaign_endpoint('whatsapp',permission.endpoint) from campaign_channel_permissions permission
        where permission.channel='whatsapp'
        and permission.permitted and permission.withdrawn_at is null
        and campaign_endpoint('whatsapp',permission.endpoint)=campaign_endpoint('whatsapp',m.raw_phone)
-       limit 1)), '') is not null can_hold_whatsapp,
+       limit 1 ${share})), ''),'UTF8')),'hex') whatsapp_digest,
      ((original.id is not null or hr.id is not null) and p.consultation and not p.unresolved
        and p.registration<>'cancelled' and not exists(select 1 from campaign_report_issues issue
          where issue.session_id=s.id and issue.resolved_at is null)) verified,
@@ -161,8 +179,10 @@ async function taskEvidence(
      join campaign_sessions s on s.id=l.session_id and s.campaign_id=c.id
      join campaign_members m on m.id=l.member_id and m.campaign_id=c.id
      ${lock ? "join" : "left join"} campaign_participation p on p.member_id=m.id and p.session_id=s.id and p.campaign_id=c.id
-     left join campaign_private_people person on person.member_id=m.id and person.campaign_id=c.id
-     left join account_contacts contact on contact.id=m.contact_id and contact.active
+     left join lateral (select email from campaign_private_people
+       where member_id=m.id and campaign_id=c.id ${share}) person on true
+     left join lateral (select case when active then email end email,case when active then whatsapp end whatsapp
+       from account_contacts where id=m.contact_id ${share}) contact on true
      left join callback_reviews r on r.id=l.callback_review_id and r.receipt_id=l.creation_receipt_id
        and r.state='saved' and r.actor_id=l.actor_id and r.session_id=s.id and r.campaign_id=c.id and r.member_id=m.id
      left join command_receipts original on original.id=r.receipt_id and original.actor_id=l.actor_id
@@ -277,8 +297,10 @@ export const stamp = (row: LinkedTask) =>
         row.version,
         row.held,
         row.lead_linked,
-        row.can_hold_email,
-        row.can_hold_whatsapp,
+        // Keep the original false value when no endpoint exists. A previous
+        // true flag alone can never authenticate a specific endpoint.
+        row.email_digest ?? false,
+        row.whatsapp_digest ?? false,
       ]),
     )
     .digest("hex");

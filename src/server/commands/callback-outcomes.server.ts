@@ -280,8 +280,9 @@ export async function reviewOutcome(
     const { input, effect } = openOutcome(current, row, id, review.sealed, current.today);
     const preview = {
       code: callbackCode(owner, row.session_id, row.member_id),
-      channelVerified:
-        input.details.channel === "email" ? row.can_hold_email : row.can_hold_whatsapp,
+      channelVerified: Boolean(
+        input.details.channel === "email" ? row.email_digest : row.whatsapp_digest,
+      ),
       campaign: label(row.campaign),
       session: label(row.session),
       currentStatus: row.status,
@@ -336,13 +337,18 @@ export async function reviewOutcome(
       qualification_review: Boolean(input.correct && row.lead_linked),
     };
     await completeCommandReceipt(db, ticket.id, result);
+    // An absent fallback permission has no row to lock. If one appeared
+    // before holdContact ran, never commit a hold outside the sealed evidence.
     if (
       !(await queryOne(
         `update callback_outcome_reviews set state='saved',sealed=null,receipt_id=$2
        where id=$1 and state='pending' and expires_at>clock_timestamp()
+         and not exists (select 1 from callback_contact_holds h where h.review_id=$1
+           and h.channel<>'member' and h.endpoint_digest is distinct from
+             case h.channel when 'email' then $3::text when 'whatsapp' then $4::text end)
          and exists (select 1 from campaign_pilot_access g where g.profile_id=callback_outcome_reviews.actor_id
            and g.can_reconcile and g.expires_at>clock_timestamp()) returning id`,
-        [id, ticket.id],
+        [id, ticket.id, row.email_digest, row.whatsapp_digest],
         db,
       ))
     )
