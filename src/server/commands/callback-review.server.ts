@@ -16,6 +16,7 @@ import {
 import { readCallback, type CallbackTarget } from "@/server/native-ops/callback-preview.server";
 import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import { visible } from "@/server/native-ops/briefing-access.server";
+import { distinguishableConsultationPerson } from "@/server/native-ops/consultation-person.server";
 import { saveOneCallback } from "./campaign-callbacks.server";
 import { lockContactHolds } from "./callback-holds.server";
 import { unavailable } from "@/server/repositories/campaign-sessions";
@@ -84,6 +85,31 @@ async function evidence(db: Queryable, auth: McpToolContext["authorization"], in
   };
   return { fields, target: targets[0], hash: digest(JSON.stringify([fields, input.reference])) };
 }
+export async function reviewDisplayName(
+  db: Queryable,
+  owner: string,
+  campaignId: string,
+  memberId: string,
+): Promise<string | null> {
+  const row = await queryOne<{ display_name: string }>(
+    `select trim(pp.display_name) as display_name
+     from campaign_private_people pp
+     join campaign_members m on m.id=pp.member_id and m.campaign_id=pp.campaign_id
+     join campaigns c on c.id=m.campaign_id
+     join lateral (
+       select s.title from campaign_participation p
+       join campaign_sessions s on s.id=p.session_id and s.campaign_id=p.campaign_id
+       where p.member_id=m.id and p.campaign_id=c.id
+       order by s.starts_at desc,s.id limit 1
+     ) s on true
+     where c.owner=$1 and c.id=$2 and m.id=$3 and coalesce(m.follow_up_owner,c.owner)=$1
+       and ${distinguishableConsultationPerson}`,
+    [owner, campaignId, memberId],
+    db,
+  );
+  return row?.display_name ?? null;
+}
+
 export function issueReview(
   ctx: McpToolContext,
   input: Selection,
@@ -112,7 +138,7 @@ export function issueReview(
     const row = await queryOne<{ id: string; expires: string }>(
       `insert into callback_reviews(id,actor_id,client_digest,consent_digest,handle_digest,preview_digest,
      selection_ref,campaign_id,session_id,member_id,due_date,expires_at,mode,channel)
-     values(coalesce($14::uuid,gen_random_uuid()),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(clock_timestamp()+case when $13='form' then interval '45 seconds' else interval '5 minutes' end,to_timestamp($11)),$12,$13)
+     values(coalesce($14::uuid,gen_random_uuid()),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(clock_timestamp()+case when $13='form' then interval '45 seconds' when $12='save' then interval '1 hour' else interval '5 minutes' end,to_timestamp($11)),$12,$13)
      returning id,expires_at as expires`,
       [
         grant.owner,
@@ -261,7 +287,8 @@ async function completeReview(
     if (!tested) return unavailable();
     return { status: "tested", saved: false };
   }
-  if (!enabled()) return unavailable();
+  if (!enabled() || !(await reviewDisplayName(db, owner, row.campaign_id, row.member_id)))
+    return unavailable();
   const receipt = await saveOneCallback(authorization, db, {
     campaignId: row.campaign_id,
     sessionId: row.session_id,
@@ -366,6 +393,8 @@ export async function browserReview(
       expires <= Date.now()
     )
       return unavailable();
-    return { fields: checked.fields, expires };
+    const person = await reviewDisplayName(db, owner, row.campaign_id, row.member_id);
+    if (person === null) return unavailable();
+    return { fields: { ...checked.fields, person }, expires };
   });
 }

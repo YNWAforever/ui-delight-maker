@@ -1,5 +1,6 @@
 import { query } from "@/server/db/neon.server";
 import { callbackNotHeld } from "@/server/commands/callback-holds.server";
+import { distinguishableConsultationPerson } from "./consultation-person.server";
 import type { Signal } from "@/lib/sales-briefing";
 import { can, canPreview } from "./access.server";
 import { campaignPilotEnabled } from "@/server/repositories/campaign-sessions";
@@ -22,6 +23,7 @@ export async function visibleTasks(
   ctx: Parameters<Reader>[0],
   db: Parameters<Reader>[2],
   through: string | null,
+  includeUpcomingCallbacks = false,
 ) {
   if (!can(ctx, "tasks.view")) return [];
   const rows = await query<
@@ -63,7 +65,8 @@ export async function visibleTasks(
  cross join lateral (select coalesce(link.member_id::text,substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})')) member_id) x
  left join campaign_members m on m.id::text=x.member_id left join campaigns c on c.id=m.campaign_id
  left join campaign_private_people person on person.member_id=m.id
- where t.assigned_to=$1 and t.status<>'done' and ($2::date is null or t.due_date<=$2::date)
+ where t.assigned_to=$1 and t.status<>'done' and ($2::date is null or t.due_date<=$2::date
+   or ($3 and link.actor_id=$1 and t.due_date>$2::date))
  and (t.lead_id is null or (l.assigned_to=$1 and ${leadScope}))
  and (t.client_id is null or (cl.account_owner=$1 and (cl.account_id is null or cla.account_owner=$1)))
  and (t.account_id is null or a.account_owner=$1) and (t.contact_id is null or ca.account_owner=$1)
@@ -71,7 +74,7 @@ export async function visibleTasks(
  and (x.member_id is null or (c.owner=$1 and m.follow_up_owner=$1))
  and not exists(select 1 from guided_quotation_followups gf where gf.task_id=t.id)
  order by t.due_date nulls last,t.created_at,t.id`,
-    [ctx.actor.profileId, through],
+    [ctx.actor.profileId, through, includeUpcomingCallbacks],
     db,
   );
   return rows.filter(
@@ -93,8 +96,16 @@ export async function visibleTasks(
       ),
   );
 }
-export const tasks: Reader = async (ctx, day, db) => {
-  const rows = await visibleTasks(ctx, db, day.date);
+export const tasks: Reader = (ctx, day, db) => taskSignals(ctx, day, db, false);
+export const actionTasks: Reader = (ctx, day, db) => taskSignals(ctx, day, db, true);
+
+async function taskSignals(
+  ctx: Parameters<Reader>[0],
+  day: Parameters<Reader>[1],
+  db: Parameters<Reader>[2],
+  includeUpcomingCallbacks: boolean,
+) {
+  const rows = await visibleTasks(ctx, db, day.date, includeUpcomingCallbacks);
   return rows.flatMap<Signal>((r) => {
     if (!r.due) return [];
     const late = r.due < day.date;
@@ -119,7 +130,7 @@ export const tasks: Reader = async (ctx, day, db) => {
         due: r.due,
         created: stamp(r.created),
         label: displayRef(ctx, r.callback ? "Consultation callback" : "Follow-up task", r.id),
-        reason: late ? "Overdue task" : "Task due today",
+        reason: late ? "Overdue task" : r.due === day.date ? "Task due today" : "Upcoming callback",
         next: r.restricted
           ? "Contact restricted. Review this task with an authorized person."
           : outcomeReady
@@ -134,7 +145,7 @@ export const tasks: Reader = async (ctx, day, db) => {
       },
     ];
   });
-};
+}
 
 export const leads: Reader = async (ctx, day, db) => {
   if (!can(ctx, "leads.view") || !can(ctx, "tasks.view")) return [];
@@ -195,15 +206,7 @@ export async function consultationRequests(ctx: Parameters<Reader>[0], db: Param
  c.name campaign_name,s.title session_title,s.starts_at,
  (p.consultation and not p.unresolved and (p.registration='registered' or (p.registration='unknown' and p.attendance='attended'))
  and count(*) over (partition by m.id,s.starts_at)=1) eligible,
- (nullif(trim(pp.display_name),'') is not null and trim(pp.display_name) not like '%@%' and nullif(trim(pp.email),'') is not null
-   and not exists (
-     select 1 from campaign_private_people other
-     where other.campaign_id=c.id and nullif(trim(other.display_name),'') is not null
-     and ((other.member_id<>m.id and lower(regexp_replace(trim(other.display_name),'[[:space:]]+',' ','g'))
-       =lower(regexp_replace(trim(pp.display_name),'[[:space:]]+',' ','g')))
-       or position(lower(regexp_replace(trim(other.display_name),'[[:space:]]+','','g'))
-         in lower(regexp_replace(c.name||' '||s.title,'[[:space:]]+','','g')))>0)
-   )) distinguishable,
+ ${distinguishableConsultationPerson} distinguishable,
  (exists(select 1 from campaign_report_issues issue where issue.session_id=s.id and issue.resolved_at is null)
    or exists(select 1 from import_sessions i where i.state in ('running','paused')
      and i.source_namespace in ('webinar:'||s.id::text||':registration','webinar:'||s.id::text||':attendance'))) pending,
@@ -264,7 +267,7 @@ export const consultations: Reader = async (ctx, _day, db) => {
       " consultation request" +
       (items.length === 1 ? "" : "s") +
       " awaiting follow-up",
-    next: "Check the selected requests and permission before arranging callbacks.",
+    next: "Ask Sasha to list the request codes for this consultation group. Choose one code and a due date, then confirm one task in your signed-in browser.",
     owner: "You",
   }));
 };

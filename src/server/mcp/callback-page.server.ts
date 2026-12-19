@@ -118,6 +118,7 @@ export async function callbackPage(request: Request) {
       ["Due", f.due_date + " · " + f.timezone],
       ["Priority", f.priority],
       ["Request", f.code],
+      ["Person", f.person],
     ];
     const time = new Date(expires).toLocaleTimeString("en-GB", { timeZone: f.timezone });
     return page(

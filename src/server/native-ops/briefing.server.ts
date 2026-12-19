@@ -13,7 +13,7 @@ import {
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { guard } from "./repository.server";
-import { tasks, leads, consultations, replies } from "./briefing-inbox.server";
+import { tasks, actionTasks, leads, consultations, replies } from "./briefing-inbox.server";
 import { commercial, commercialWithGuidedApproval, renewals } from "./briefing-sales.server";
 import { refFor, type Reader } from "./briefing-access.server";
 import {
@@ -177,7 +177,7 @@ export async function getSalesActionCentre(
       ctx,
       day,
       db,
-      guidedBriefingReaders(),
+      { ...guidedBriefingReaders(), tasks: actionTasks },
       undefined,
       true,
     );
