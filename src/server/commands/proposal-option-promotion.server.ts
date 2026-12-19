@@ -17,6 +17,8 @@ import {
   proposalOptionSet,
   publicProposalSnapshot,
   rebuildProposalSnapshot,
+  rebuildProposalSnapshots,
+  readProposalSnapshotCandidates,
   type ProposalAccess,
   type ProposalOpportunity,
   type StoredProposalSnapshot,
@@ -49,11 +51,11 @@ type Draft = {
   version: number;
   digest: string;
 };
-type Destination = { mode: "create" } | ({ mode: "update" } & Draft);
+export type ProposalDestination = { mode: "create" } | ({ mode: "update" } & Draft);
 type Promotion = {
   snapshot: StoredProposalSnapshot;
   option: PricedProposalOption;
-  destination: Destination;
+  destination: ProposalDestination;
 };
 type Review = Selection & {
   id: string;
@@ -92,48 +94,120 @@ function refused(error: unknown) {
   );
 }
 
+// A baseline uses the latest saved title. Commands and pending reviews can
+// explicitly select an older comparison, whose title must be checked instead.
+type DestinationDeal = ProposalOpportunity & { comparisonTitle?: string };
+
+async function creatableDeals(db: Queryable, owner: string, deals: DestinationDeal[]) {
+  if (!deals.length) return [];
+  return query<{ id: string }>(
+    `with comparisons as (
+       select d.id,d.lead_id,chosen.client_id,
+         coalesce(chosen.title, (
+           select s.snapshot->>'title' from proposal_option_sets s
+           where s.owner_id=d.owner and s.opportunity_id=d.id
+           order by s.created_at desc,s.id desc limit 1
+         )) comparison_title
+       from unnest($2::uuid[],$3::uuid[],$4::text[]) chosen(id,client_id,title)
+       join deals d on d.id=chosen.id and d.owner=$1
+     )
+     select c.id from comparisons c where c.comparison_title is not null
+       and not exists (
+         select 1 from sales_briefs b join sales_brief_versions v
+           on v.brief_id=b.id and v.version=b.version
+         where (b.lead_id=c.lead_id or b.client_id=c.client_id)
+           and lower(v.scope->>'title')=lower(c.comparison_title)
+       )`,
+    [
+      owner,
+      deals.map((d) => d.id),
+      deals.map((d) => d.client_id),
+      deals.map((d) => d.comparisonTitle ?? null),
+    ],
+    db,
+  );
+}
+
+async function editableDrafts(
+  db: Queryable,
+  owner: string,
+  targets: { deal: ProposalOpportunity; quoteId: string }[],
+  lock: boolean,
+) {
+  if (!targets.length) return [];
+  return query<Draft & { opportunity_id: string }>(
+    `select d.id opportunity_id,q.id quote_id,q.number quote_number,q.status,b.id brief_id,b.version,r.digest
+     from unnest($2::uuid[],$3::uuid[],$4::uuid[]) target(id,quote_id,client_id)
+     join deals d on d.id=target.id and d.owner=$1
+     join quotes q on q.id=target.quote_id
+     join sales_briefs b on b.id=q.sales_brief_id
+     join sales_quote_reviews r on r.quote_id=q.id and r.brief_id=b.id and r.brief_version=b.version
+     join sales_brief_versions v on v.brief_id=b.id and v.version=b.version
+     where q.created_by=d.owner and q.currency=d.currency
+       and (q.deal_id is null or q.deal_id=d.id) and (q.account_id is null or q.account_id=d.account_id)
+       and q.lead_id is not distinct from d.lead_id and q.client_id is not distinct from target.client_id
+       and not exists(select 1 from deals other where other.quote_id=q.id and other.id<>d.id)
+       and ${proposalDraftEligibleSql}
+     ${lock ? "for update of b,r nowait" : ""}`,
+    [
+      owner,
+      targets.map(({ deal }) => deal.id),
+      targets.map(({ quoteId }) => quoteId),
+      targets.map(({ deal }) => deal.client_id),
+    ],
+    db,
+  );
+}
+
+export async function resolveProposalDestinations(
+  db: Queryable,
+  access: Pick<ProposalAccess, "auth">,
+  deals: readonly DestinationDeal[],
+  lock = true,
+): Promise<Map<string, ProposalDestination | null>> {
+  const destinations = new Map<string, ProposalDestination | null>(
+    deals.map(({ id }) => [id, null]),
+  );
+  const owner = access.auth.actor.profileId;
+  const owned = new Map(
+    deals.filter((deal) => deal.owner === owner).map((deal) => [deal.id, deal]),
+  );
+  if (!owned.size) return destinations;
+  const candidates = await query<{ id: string; quote_ids: string[] }>(
+    `select d.id,array(
+       select q.id from quotes q where q.deal_id=d.id or q.id=d.quote_id
+       order by q.id limit 2 ${lock ? "for update nowait" : ""}
+     ) quote_ids from deals d where d.owner=$1 and d.id=any($2::uuid[])`,
+    [owner, [...owned.keys()]],
+    db,
+  );
+  const creates: DestinationDeal[] = [];
+  const updates: { deal: ProposalOpportunity; quoteId: string }[] = [];
+  for (const { id, quote_ids } of candidates) {
+    const deal = owned.get(id)!;
+    if (!quote_ids.length && !deal.quote_id) creates.push(deal);
+    if (quote_ids.length !== 1) continue;
+    const [quoteId] = quote_ids;
+    if (deal.quote_id && deal.quote_id !== quoteId) continue;
+    if (canEdit(access, "quote", quoteId)) updates.push({ deal, quoteId });
+  }
+  for (const { id } of await creatableDeals(db, owner, creates))
+    destinations.set(id, { mode: "create" });
+  for (const { opportunity_id, ...draft } of await editableDrafts(db, owner, updates, lock))
+    destinations.set(opportunity_id, { mode: "update", ...draft });
+  return destinations;
+}
+
 async function destinationFor(
   db: Queryable,
   access: ProposalAccess,
   deal: ProposalOpportunity,
   title: string,
-): Promise<Destination | null> {
-  const candidates = await query<{ id: string }>(
-    `select id from quotes where deal_id=$1 or id=$2
-     order by id limit 2 for update nowait`,
-    [deal.id, deal.quote_id],
-    db,
-  );
-  if (!candidates.length && !deal.quote_id) {
-    const duplicate = await queryOne(
-      `select b.id from sales_briefs b join sales_brief_versions v
-         on v.brief_id=b.id and v.version=b.version
-       where (b.lead_id=$1 or b.client_id=$2) and lower(v.scope->>'title')=lower($3) limit 1`,
-      [deal.lead_id, deal.client_id, title],
-      db,
-    );
-    return duplicate ? null : { mode: "create" };
-  }
-  if (candidates.length !== 1) return null;
-  const quoteId = candidates[0].id;
-  if (deal.quote_id && deal.quote_id !== quoteId) return null;
-  if (!canEdit(access, "quote", quoteId)) return null;
-  const draft = await queryOne<Draft>(
-    `select q.id quote_id,q.number quote_number,q.status,b.id brief_id,b.version,r.digest
-     from quotes q
-     join sales_briefs b on b.id=q.sales_brief_id
-     join sales_quote_reviews r on r.quote_id=q.id and r.brief_id=b.id and r.brief_version=b.version
-     join sales_brief_versions v on v.brief_id=b.id and v.version=b.version
-     where q.id=$1 and q.created_by=$2 and q.currency=$7
-       and (q.deal_id is null or q.deal_id=$3) and (q.account_id is null or q.account_id=$4)
-       and q.lead_id is not distinct from $5 and q.client_id is not distinct from $6
-       and not exists(select 1 from deals where quote_id=q.id and id<>$3)
-       and ${proposalDraftEligibleSql}
-     for update of b,r nowait`,
-    [quoteId, deal.owner, deal.id, deal.account_id, deal.lead_id, deal.client_id, deal.currency],
-    db,
-  );
-  return draft ? { mode: "update", ...draft } : null;
+) {
+  const destinations = await resolveProposalDestinations(db, access, [
+    { ...deal, comparisonTitle: title },
+  ]);
+  return destinations.get(deal.id) ?? null;
 }
 
 async function currentPromotion(
@@ -150,6 +224,95 @@ async function currentPromotion(
   if (!snapshot || !option) return null;
   const destination = await destinationFor(db, access, deal, snapshot.title);
   return destination ? { snapshot, option, destination } : null;
+}
+
+function openPromotion(access: ProposalAccess, review: Review): unknown {
+  if (!review.sealed) return null;
+  try {
+    return openPreview(promotionKey(access, review.id, review), review.sealed);
+  } catch {
+    return null;
+  }
+}
+
+function matchesPromotion(
+  review: Review,
+  original: unknown,
+  snapshot: StoredProposalSnapshot,
+  destination: ProposalDestination,
+) {
+  return (
+    review.opportunity_id === snapshot.opportunity.id &&
+    review.target_draft_id === (destination.mode === "update" ? destination.quote_id : null) &&
+    review.target_digest === (destination.mode === "update" ? destination.digest : null) &&
+    isDeepStrictEqual(original, { snapshot, destination })
+  );
+}
+
+export type ConfirmableProposalPromotion = Selection & {
+  review_id: string;
+  opportunity_id: string;
+  title: string;
+  option_name: string;
+  prepared_at: string;
+  expires_at: string;
+};
+
+export async function readConfirmableProposalPromotions(
+  db: Queryable,
+  access: ProposalAccess,
+  reviewIds: readonly string[],
+): Promise<Map<string, ConfirmableProposalPromotion>> {
+  const result = new Map<string, ConfirmableProposalPromotion>();
+  const ids = reviewIds.filter((id) => z.uuid().safeParse(id).success);
+  if (!ids.length || !proposalAlternativesEnabled()) return result;
+  const reviews = await query<Review & { created_at: Date | string }>(
+    `select id,option_set_id,option_id,opportunity_id,target_draft_id,target_digest,
+            state,sealed,created_at,${deadline} expires_at
+     from proposal_option_promotion_reviews
+     where id=any($1::uuid[]) and owner_id=$2 and client_digest=$3 and consent_digest=$4
+       and state='pending' and ${deadline}>clock_timestamp()`,
+    [ids, access.c.owner, access.c.client, access.binding],
+    db,
+  );
+  const candidates = await readProposalSnapshotCandidates(
+    db,
+    access,
+    reviews.map((r) => r.option_set_id),
+  );
+  const snapshots = await rebuildProposalSnapshots(db, access.auth, candidates, false);
+  const destinations = await resolveProposalDestinations(
+    db,
+    access,
+    [...snapshots.values()].map(({ opportunity, title }) => ({
+      ...opportunity,
+      comparisonTitle: title,
+    })),
+    false,
+  );
+  for (const review of reviews) {
+    const { option_set_id, option_id } = review;
+    const selection = promotionInput.safeParse({ option_set_id, option_id });
+    if (!selection.success) continue;
+    const snapshot = snapshots.get(option_set_id);
+    const option = snapshot?.options.find((entry) => entry.option_id === option_id);
+    const destination = destinations.get(review.opportunity_id);
+    if (!snapshot || !option || !destination) continue;
+    if (!matchesPromotion(review, openPromotion(access, review), snapshot, destination)) continue;
+    const prepared = new Date(review.created_at);
+    const expires = new Date(review.expires_at);
+    if (!Number.isFinite(prepared.getTime()) || !Number.isFinite(expires.getTime())) continue;
+    result.set(review.id, {
+      review_id: review.id,
+      opportunity_id: review.opportunity_id,
+      ...selection.data,
+      title: snapshot.title,
+      option_name: option.name,
+      prepared_at: prepared.toISOString(),
+      expires_at: expires.toISOString(),
+    });
+  }
+  return result;
 }
 
 function summaryFor({ snapshot, option: selected, destination }: Promotion) {
@@ -445,21 +608,10 @@ export async function reviewProposalOptionPromotion(
         );
         return cancelled ? ({ status: "cancelled", saved: false } as const) : stale;
       }
-      let original: unknown;
-      try {
-        original = openPreview(promotionKey(access, review.id, review), review.sealed);
-      } catch {
-        return stale;
-      }
+      const original = openPromotion(access, review);
+      if (!original) return stale;
       const current = await currentPromotion(db, access, review);
-      if (!current) return stale;
-      const { snapshot, destination } = current;
-      if (
-        review.opportunity_id !== snapshot.opportunity.id ||
-        review.target_draft_id !== (destination.mode === "update" ? destination.quote_id : null) ||
-        review.target_digest !== (destination.mode === "update" ? destination.digest : null) ||
-        !isDeepStrictEqual(original, { snapshot, destination })
-      )
+      if (!current || !matchesPromotion(review, original, current.snapshot, current.destination))
         return stale;
       if (action === undefined)
         return {

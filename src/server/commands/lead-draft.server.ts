@@ -49,14 +49,14 @@ type Config = NonNullable<ReturnType<typeof leadConfig>>;
 export async function draftAccess(
   owner: string,
   db: Queryable,
-  profileLock: "update" | "no key update" = "update",
+  profileLock: "update" | "no key update" | "none" = "update",
 ) {
   const c = leadConfig();
   if (!c || c.owner !== owner) return denied();
-  const binding = await leadConsent(owner, db);
+  const binding = await leadConsent(owner, db, profileLock !== "none");
   if (!binding) return denied();
   const profile = await queryOne<Profile>(
-    `select * from profiles where id=$1 and role='sales' and status='active' for ${profileLock}`,
+    `select * from profiles where id=$1 and role='sales' and status='active'${profileLock === "none" ? "" : ` for ${profileLock}`}`,
     [owner],
     db,
   );
