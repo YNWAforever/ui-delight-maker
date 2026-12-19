@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { briefingDay, rankBriefing, type Signal } from "../sales-briefing";
+import { briefingDay, rankBriefing, serializeBriefingSignal, type Signal } from "../sales-briefing";
 
 const signal = (i: number): Signal => ({
   key: "task-" + i,
@@ -54,4 +54,42 @@ it("breaks ties by earliest due date, oldest evidence, stable key and places und
       signal(4),
     ]).map((s) => s.key),
   ).toEqual(["task-2", "task-3", "task-4", "task-1"]);
+});
+
+it("keeps action evidence on ranked signals but out of existing briefing items", () => {
+  const raw: Signal = {
+    ...signal(1),
+    key: "quote:private-family:review",
+    action_evidence_at: "2026-12-14T14:00:00Z",
+    subject: { lead_id: "private-lead" },
+    sales_action: {
+      family: "private-family",
+      stage: "manager_waiting",
+      amount: { currency: "HKD", value: 4321 },
+    },
+    manager_url: "existing manager link",
+    approval_request_receipt: "existing receipt",
+  };
+  const [ranked] = rankBriefing([raw]);
+  expect(ranked).toBe(raw);
+  const reference = "a".repeat(24);
+  const item = serializeBriefingSignal(ranked, reference);
+  expect(item).toMatchObject({
+    reference,
+    has_client: true,
+    manager_url: raw.manager_url,
+    approval_request_receipt: raw.approval_request_receipt,
+  });
+  for (const key of [
+    "subject",
+    "key",
+    "created",
+    "action_evidence_at",
+    "sales_action",
+    "amount",
+    "family",
+    "stage",
+  ])
+    expect(item).not.toHaveProperty(key);
+  expect(JSON.stringify(item)).not.toMatch(/private-family|private-lead|manager_waiting|4321|HKD/);
 });

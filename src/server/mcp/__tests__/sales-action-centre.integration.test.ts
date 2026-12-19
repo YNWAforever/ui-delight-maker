@@ -1,0 +1,977 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { Pool, types } from "pg";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
+import type { SalesActionPage } from "@/lib/sales-actions";
+import type { Profile } from "@/lib/types";
+import {
+  loadAuthorizationForProfile,
+  type RequestAuthorization,
+} from "@/server/auth/authorization.server";
+import {
+  confirmGuidedApprovalReview,
+  prepareGuidedApprovalReview,
+  type GuidedApprovalReviewResult,
+} from "@/server/commands/guided-quote-approval.server";
+import { saveBrief } from "@/server/commands/sales-brief.server";
+import { saveSalesQuote } from "@/server/commands/sales-quote.server";
+import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
+import type { Queryable } from "@/server/db/neon.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
+import { canUseSalesActionCentre, getSalesActionCentre } from "@/server/native-ops/briefing.server";
+import * as leadAccess from "../lead-draft-access.server";
+import { handleMcpRequest, resetMcpRateLimitForTests } from "../protocol.server";
+
+const connection = vi.hoisted(() => ({
+  pool: null as Pool | null,
+  count: undefined as { queries: number; transactions: number; approvals: number } | undefined,
+  failTasks: false,
+  charge: undefined as (() => void) | undefined,
+}));
+const pool = () => connection.pool!;
+vi.mock("@/server/db/neon.server", () => ({
+  query: async (sql: string, params: readonly unknown[] = [], db?: Queryable) =>
+    (await (db ?? pool()).query(sql, [...params])).rows,
+  queryOne: async (sql: string, params: readonly unknown[] = [], db?: Queryable) =>
+    (await (db ?? pool()).query(sql, [...params])).rows[0] ?? null,
+  transaction: async <T>(work: (db: Queryable) => Promise<T>) => {
+    const client = await pool().connect();
+    if (connection.count) connection.count.transactions++;
+    try {
+      await client.query("begin");
+      const db: Queryable = {
+        query<T>(sql: string, params?: readonly unknown[]) {
+          if (connection.count) {
+            connection.count.queries++;
+            if (sql.includes("current_digest") && sql.includes("stored_digest")) {
+              connection.count.approvals++;
+            }
+            connection.charge?.();
+          }
+          if (connection.failTasks && sql.includes("select t.id,t.status,t.created_at created")) {
+            return (client as unknown as Queryable).query<T>(
+              "select * from disposable_task_source_missing",
+            );
+          }
+          return (client as unknown as Queryable).query<T>(sql, params);
+        },
+      };
+      const result = await work(db);
+      await client.query("commit");
+      return result;
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
+    }
+  },
+}));
+
+const origin = "https://clientops-uat-20260930.vercel.app";
+const clientId = "task3-actions-reader";
+const actions = { view: "actions" } as const;
+const name = "get_daily_sales_briefing";
+let sales: RequestAuthorization;
+let manager: string;
+
+async function actor(role: "sales" | "manager" | "accounting", reportsTo?: string) {
+  const id = "task3-actions-" + role + "-" + randomUUID();
+  const { rows } = await pool().query<Profile>(
+    "insert into profiles(id,email,name,role,status,timezone,manager_profile_id) values($1,$2,$1,$3,'active','Asia/Singapore',$4) returning *",
+    [id, id + "@example.invalid", role, reportsTo],
+  );
+  return loadAuthorizationForProfile(rows[0]);
+}
+
+function enable(owner: string) {
+  const issuer = "https://uat.neon.tech/clientops_uat/auth";
+  for (const [key, value] of Object.entries({
+    APP_BASE_URL: origin,
+    VERCEL_PROJECT_ID: "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ",
+    VERCEL_ENV: "production",
+    CLIENTOPS_NATIVE_OPS: "true",
+    CLIENTOPS_NATIVE_CUTOVER: "true",
+    CLIENTOPS_MCP_OAUTH: "true",
+    CLIENTOPS_SALES_ACTIONS: "true",
+    CLIENTOPS_OPS_EXPLAIN: "false",
+    CLIENTOPS_OPS_SIMULATE: "true",
+    CLIENTOPS_SALES_PILOT: "true",
+    CLIENTOPS_DEAL_FOLLOW_UP: "true",
+    CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
+    CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
+    CLIENTOPS_GUIDED_APPROVAL_SUBMISSION: "true",
+    CLIENTOPS_GUIDED_QUOTE_REVIEWER: manager,
+    CLIENTOPS_GUIDED_QUOTE_SIGNER: "ab".repeat(32),
+    CLIENTOPS_LEAD_DRAFTS: "true",
+    CLIENTOPS_LEAD_DRAFT_OWNER: owner,
+    CLIENTOPS_LEAD_DRAFT_CLIENT: createHash("sha256").update(clientId).digest("hex"),
+    CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+    CLIENTOPS_CALLBACK_ISSUER_PIN: issuer,
+    CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+    CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+    NEON_AUTH_URL: issuer,
+  }))
+    vi.stubEnv(key, value);
+}
+
+async function call(args: Record<string, unknown>, tool = name) {
+  const reply = await handleMcpRequest(
+    new Request(origin + "/api/mcp", {
+      method: "POST",
+      headers: { Authorization: "Bearer disposable-oauth", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: tool, arguments: args },
+      }),
+    }),
+    {
+      resolveToken: async () => null,
+      resolveOAuthToken: async () => ({
+        authorization: sales,
+        token: {
+          credential: { kind: "oauth", clientId },
+          profileId: sales.actor.profileId,
+          tokenName: "Task 3 fixture",
+          scopes: ["read"],
+        },
+      }),
+    },
+  );
+  expect(reply.status).toBe(200);
+  const payload = await reply.json();
+  expect(payload.error).toBeUndefined();
+  expect(payload.result.isError).not.toBe(true);
+  return JSON.parse(payload.result.content[0].text);
+}
+
+async function draft(label: string) {
+  const owner = sales.actor.profileId;
+  const {
+    rows: [lead],
+  } = await pool().query<{ id: string }>(
+    "insert into leads(company_name,assigned_to,source,status) values($1,$2,'email','new') returning id",
+    ["Disposable Task 3 " + label, owner],
+  );
+  const brief = await saveBrief(sales, {
+    leadId: lead.id,
+    version: 0,
+    receiptId: randomUUID(),
+    scope: {
+      title: "Task 3 action quote",
+      objective: "Increase enquiries",
+      audience: "Retail teams",
+      kpi: "300 enquiries",
+      timeline: "Two weeks",
+      exclusions: "Paid media",
+      dependencies: "Client assets",
+      currency: "HKD",
+      budget: 2000,
+      deliverables: [
+        {
+          service: "Creative",
+          description: "Launch video",
+          quantity: 2,
+          rights: "30 days",
+          kind: "priced",
+        },
+      ],
+    },
+  });
+  const {
+    rows: [template],
+  } = await pool().query<{ id: string }>(
+    "select id from quote_templates where active and business_unit='fimmick' order by id limit 1",
+  );
+  const saved = await saveSalesQuote(sales, {
+    briefId: brief.id,
+    version: 1,
+    templateId: template.id,
+    prices: [{ rateId: null, unitPrice: 1100, discount: 10, reason: "Task 3 private exception" }],
+    paymentTerms: "30 days",
+    validUntil: "2099-10-01",
+    overBudget: false,
+    receiptId: randomUUID(),
+  });
+  await pool().query(
+    "insert into sales_quote_reviewer_assignments(quote_id,owner_id,reviewer_id,reason) values($1,$2,$3,'Disposable Task 3 sample')",
+    [saved.id, owner, manager],
+  );
+  return { ...saved, reference: refFor(owner, "quote:" + brief.id + ":routing") };
+}
+
+function review(result: GuidedApprovalReviewResult) {
+  if (result.state !== "review") throw Error(result.message);
+  return result.review;
+}
+
+async function prepare(id: string) {
+  return review(await prepareGuidedApprovalReview(sales.actor.profileId, id));
+}
+
+async function measure(read: () => Promise<SalesActionPage>) {
+  const count = { queries: 0, transactions: 0, approvals: 0 };
+  connection.count = count;
+  try {
+    const page = await read();
+    expect(page.partial).toBe(false);
+    return { page, ...count };
+  } finally {
+    connection.count = undefined;
+  }
+}
+
+describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", () => {
+  beforeAll(async () => {
+    const url = new URL(process.env.DATABASE_TEST_URL!);
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+      throw new Error("Sales action centre fixtures require disposable loopback PostgreSQL");
+    connection.pool = new Pool({
+      connectionString: url.href,
+      types: {
+        getTypeParser: ((oid: number, format?: "text" | "binary") =>
+          oid === 1700 ? Number : types.getTypeParser(oid, format)) as typeof types.getTypeParser,
+      },
+    });
+    await runClientOpsMigrations(
+      pool(),
+      await Promise.all(
+        CLIENTOPS_MIGRATION_PATHS.map(async (path) => ({
+          path,
+          sql: await readFile(path, "utf8"),
+        })),
+      ),
+    );
+  }, 60000);
+
+  beforeEach(async () => {
+    resetMcpRateLimitForTests();
+    manager = (await actor("manager")).actor.profileId;
+    sales = await actor("sales", manager);
+    enable(sales.actor.profileId);
+    vi.spyOn(leadAccess, "leadConsent").mockResolvedValue("a".repeat(64));
+  });
+
+  afterEach(() => {
+    connection.failTasks = false;
+    connection.charge = undefined;
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+  afterAll(async () => {
+    await connection.pool?.end();
+  });
+
+  it("reads an owned family across preparation and manager handoff without leaking private data", async () => {
+    const quote = await draft("submission");
+    const owner = sales.actor.profileId;
+    const read = () => getSalesActionCentre(sales, { ...actions, reference: quote.reference });
+    expect((await read()).items).toMatchObject([
+      { reference: quote.reference, title: quote.number, urgency: "needs_review", owner: "You" },
+    ]);
+    const prepared = await prepare(quote.id);
+    const pending = await read();
+    expect(pending.items).toMatchObject([
+      {
+        reference: quote.reference,
+        title: quote.number,
+        amount: { currency: "HKD", value: 1980 },
+        link: {
+          audience: "you",
+          url: origin + "/api/guided-quote-submission?id=" + prepared.reviewId,
+        },
+      },
+    ]);
+    const raw = await call({ view: "deals", reference: quote.reference });
+    expect(raw.items[0].approval_review_url).toBe(pending.items[0].link?.url);
+    expect(raw.items[0].approval_summary.pricing[0].reason).toBe("Task 3 private exception");
+    expect(JSON.stringify(pending)).not.toMatch(
+      /Task 3 private exception|approval_summary|sales_action|action_evidence_at|source_key|subject|reviewer_notes/,
+    );
+
+    const confirmed = review(await confirmGuidedApprovalReview(owner, prepared.reviewId));
+    if (!confirmed.receipt) throw Error("Missing confirmation receipt");
+    const managerPage = await read();
+    expect(managerPage.items).toMatchObject([
+      {
+        reference: quote.reference,
+        owner: "Manager",
+        group: "waiting_on_others",
+        link: {
+          audience: "manager",
+          url: origin + "/api/guided-quote-approval?id=" + confirmed.receipt.approvalId,
+        },
+      },
+    ]);
+    expect((await call({ ...actions, reference: quote.reference })).items).toEqual(
+      managerPage.items,
+    );
+    expect(
+      (await getSalesActionCentre(await actor("sales"), { ...actions, reference: quote.reference }))
+        .items,
+    ).toEqual([]);
+
+    await pool().query(
+      "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+      [quote.id],
+    );
+    expect((await read()).items).toHaveLength(1);
+    expect((await read()).items[0]).not.toHaveProperty("link");
+  }, 30000);
+
+  it("keeps legacy manager waiting context when the assigned manager browser is unavailable", async () => {
+    const { requestQuoteApprovalCommand } =
+      await import("@/server/commands/quote-lifecycle.server");
+    const { salesDigest } = await import("@/server/commands/sales-guard.server");
+    const { guidedQuotePage } = await import("../guided-quote-page.server");
+    const owner = sales.actor.profileId;
+    const quote = await draft("legacy manager availability");
+    const approval = await requestQuoteApprovalCommand(sales, {
+      id: quote.id,
+      assignedTo: manager,
+      expectedDigest: await salesDigest(pool(), quote.id),
+    });
+    const browser = vi.spyOn(await import("@/lib/auth/neon-auth.server"), "getNeonAuthSession");
+    const {
+      rows: [profile],
+    } = await pool().query<Profile>("select * from profiles where id=$1", [manager]);
+    const managerAuth = await loadAuthorizationForProfile(profile);
+    browser.mockResolvedValue({
+      ...managerAuth.session,
+      session: { ...managerAuth.session.session, id: randomUUID() },
+    });
+    const signer = createHash("sha256")
+      .update("uat-guided-quote-v1:" + manager + ":" + managerAuth.session.user.id)
+      .digest("hex");
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_SIGNER", signer);
+    const request = () => new Request(origin + "/api/guided-quote-approval?id=" + approval.id);
+    const read = () => getSalesActionCentre(sales, { ...actions, reference: quote.reference });
+    const ready = await read();
+    expect(ready.items[0]).toMatchObject({
+      owner: "Manager",
+      link: { audience: "manager", url: request().url },
+    });
+    expect((await guidedQuotePage(request())).status).toBe(200);
+
+    vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", (await actor("sales", manager)).actor.profileId);
+    expect((await guidedQuotePage(request())).status).toBe(403);
+    expect((await read()).items[0]).toMatchObject({ owner: "Manager", group: "waiting_on_others" });
+    expect.soft((await read()).items[0].link).toBeUndefined();
+
+    vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", owner);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_SIGNER", "");
+    expect((await guidedQuotePage(request())).status).toBe(403);
+    const withoutSigner = await read();
+    expect(withoutSigner.items[0]).toMatchObject({ owner: "Manager", group: "waiting_on_others" });
+    expect.soft(withoutSigner.items[0].link).toBeUndefined();
+    expect((await call({ ...actions, reference: quote.reference })).items).toEqual(
+      withoutSigner.items,
+    );
+  });
+
+  it("authorizes issuance and dependent browser actions against the approval that issued the version", async () => {
+    for (const flag of [
+      "CLIENTOPS_OFFICIAL_QUOTATIONS",
+      "CLIENTOPS_QUOTATION_DRAFTS",
+      "CLIENTOPS_GUIDED_QUOTE_PDFS",
+      "CLIENTOPS_GUIDED_QUOTE_ISSUANCE",
+      "CLIENTOPS_QUOTE_FOLLOWTHROUGH",
+    ])
+      vi.stubEnv(flag, "true");
+    const { decideGuidedQuote } = await import("@/server/commands/guided-quote-decision.server");
+    const { guidedQuotationPdf } = await import("@/server/commands/guided-quotation-pdf.server");
+    const { guidedQuotationIssue } =
+      await import("@/server/commands/guided-quotation-issue.server");
+    const { recordManualSend } =
+      await import("@/server/commands/guided-quotation-followthrough.server");
+    const { localDay } = await import("@/lib/sales-briefing");
+    const { guidedIssuePage, guidedIssuedDownload } =
+      await import("../guided-quotation-issue-page.server");
+    const { guidedSendPage, guidedOutcomePage } =
+      await import("../guided-quotation-followthrough-page.server");
+    const owner = sales.actor.profileId;
+    const quote = await draft("issued approval identity");
+    const prepared = await prepare(quote.id);
+    const confirmed = review(await confirmGuidedApprovalReview(owner, prepared.reviewId));
+    const approvalId = confirmed.receipt!.approvalId;
+    const {
+      rows: [approval],
+    } = await pool().query("select row_version from human_approvals where id=$1", [approvalId]);
+    const decision = await decideGuidedQuote({
+      actor: manager,
+      approvalId,
+      decision: "approve",
+      expectedVersion: approval.row_version,
+      expectedDigest: confirmed.digest,
+      notes: "Disposable approval for the frozen issue",
+    });
+    const expires = Date.now() + 3600000;
+    const pdf = await guidedQuotationPdf(owner, quote.id, { digest: confirmed.digest, expires });
+    await pool().query(
+      `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+         values($1,$2,$3,$4,$5,'Disposable final issuance identity fixture')`,
+      [owner, quote.id, decision.receiptId, pdf.receipt, manager],
+    );
+    vi.spyOn(await import("@/lib/auth/neon-auth.server"), "getNeonAuthSession").mockResolvedValue({
+      ...sales.session,
+      session: { ...sales.session.session, id: randomUUID() },
+    });
+    const issueUrl = origin + "/api/guided-quotation-issue?id=" + quote.id;
+    const before = await guidedIssuePage(new Request(issueUrl));
+    expect(before.status).toBe(200);
+    const html = await before.text();
+    const proof = html.match(/name="csrf" value="([^"]+)"/)?.[1];
+    const browserExpires = html.match(/name="expires" value="([^"]+)"/)?.[1];
+    if (!proof || !browserExpires) throw Error("Missing issuer form proof");
+    const submitted = await guidedIssuePage(
+      new Request(issueUrl, {
+        method: "POST",
+        headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ action: "issue", csrf: proof, expires: browserExpires }),
+      }),
+    );
+    expect(submitted.status).toBe(303);
+    const issued = await guidedQuotationIssue(owner, quote.id);
+    if (issued.status !== "issued") throw Error("Expected a persisted issue");
+    expect(issued.decision).toBe(decision.receiptId);
+    const canonical = await guidedIssuePage(new Request(issueUrl));
+    expect(await canonical.text()).toContain(issued.receipt);
+    const sendUrl = origin + "/api/guided-quotation-send?id=" + quote.id;
+    const outcomeUrl = origin + "/api/guided-quotation-outcome?id=" + quote.id;
+    const action = () => getSalesActionCentre(sales, { ...actions, reference: quote.reference });
+    expect((await action()).items[0]?.link?.url).toBe(sendUrl);
+    expect((await guidedSendPage(new Request(sendUrl))).status).toBe(200);
+    await recordManualSend(owner, quote.id, {
+      review: { digest: issued.reviewDigest, expires },
+      channel: "email",
+      reportedSentAt: new Date().toISOString(),
+      followUpDate: localDay(new Date(), "Asia/Singapore"),
+      expectedSendId: "none",
+      idempotencyKey: randomUUID(),
+    });
+    expect((await action()).items[0]?.link?.url).toBe(outcomeUrl);
+    expect((await guidedOutcomePage(new Request(outcomeUrl))).status).toBe(200);
+
+    const alternate = randomUUID();
+    await pool().query(
+      `insert into human_approvals(id,approval_type,requested_by,assigned_to,status,context_data,decided_at)
+       select $2,approval_type,requested_by,assigned_to,status,context_data,clock_timestamp()
+       from human_approvals where id=$1`,
+      [approvalId, alternate],
+    );
+    await pool().query(
+      `insert into command_receipts(scope,actor_id,idempotency_key,request_hash,result)
+       select scope,actor_id,$2,request_hash,jsonb_set(result,'{approvalId}',to_jsonb($2::text))
+       from command_receipts where id=$1`,
+      [decision.receiptId, alternate],
+    );
+    await pool().query(
+      `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+       values($1,'approvals.view','deny','human_approval',$2,'Disposable deny of exact issuing approval',$3)`,
+      [owner, approvalId, manager],
+    );
+    const fresh = (await pool().query<Profile>("select * from profiles where id=$1", [owner]))
+      .rows[0];
+    sales = await loadAuthorizationForProfile(fresh);
+    const { approvalViewAllowed } = await import("@/server/commands/guided-quote-approval.server");
+    expect(approvalViewAllowed(sales, { id: approvalId, assigned_to: manager })).toBe(false);
+    expect(approvalViewAllowed(sales, { id: alternate, assigned_to: manager })).toBe(true);
+    const denied = await action();
+    expect(denied.partial).toBe(false);
+    expect.soft(denied.items.every((item) => !item.link)).toBe(true);
+    expect
+      .soft((await call({ ...actions, reference: quote.reference })).items)
+      .toEqual(denied.items);
+    expect.soft((await guidedIssuePage(new Request(issueUrl))).status).toBe(403);
+    expect.soft((await guidedIssuedDownload(new Request(issued.url))).status).toBe(403);
+    expect.soft((await guidedSendPage(new Request(sendUrl))).status).toBe(403);
+    expect.soft((await guidedOutcomePage(new Request(outcomeUrl))).status).toBe(403);
+    // Access to an unrelated approval is unnecessary once the exact issuing approval is visible.
+    await pool().query(
+      "update permission_overrides set resource_id=$3 where profile_id=$1 and capability='approvals.view' and resource_id=$2",
+      [owner, approvalId, alternate],
+    );
+    const restored = (await pool().query<Profile>("select * from profiles where id=$1", [owner]))
+      .rows[0];
+    sales = await loadAuthorizationForProfile(restored);
+    expect(approvalViewAllowed(sales, { id: alternate, assigned_to: manager })).toBe(false);
+    const restoredAction = await action();
+    expect(restoredAction.items[0]?.link?.url).toBe(outcomeUrl);
+    expect((await call({ ...actions, reference: quote.reference })).items).toEqual(
+      restoredAction.items,
+    );
+    expect((await call({ view: "deals", reference: quote.reference })).items).toMatchObject([
+      {
+        decision_receipt: decision.receiptId,
+        issue_receipt: issued.receipt,
+        outcome_url: outcomeUrl,
+      },
+    ]);
+    expect((await guidedOutcomePage(new Request(outcomeUrl))).status).toBe(200);
+  }, 30000);
+
+  it("withholds only dependent review links after permission loss, changed terms, or elapsed validity", async () => {
+    const blocked = await draft("reviewer missing");
+    await pool().query(
+      "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
+      [blocked.id],
+    );
+    await pool().query("update profiles set manager_profile_id=null where id=$1", [
+      sales.actor.profileId,
+    ]);
+    const stale = await draft("stale terms");
+    const expired = await draft("expired validity");
+    const peer = await draft("unaffected review");
+    await prepare(stale.id);
+    await prepare(expired.id);
+    const peerReview = await prepare(peer.id);
+    const context: RequestAuthorization = {
+      ...sales,
+      overrides: [
+        {
+          profileId: sales.actor.profileId,
+          capability: "quotes.request_approval",
+          effect: "deny",
+          resourceType: "quote",
+          resourceId: stale.id,
+          departmentId: null,
+          teamId: null,
+          expiresAt: null,
+          revokedAt: null,
+        },
+      ],
+    };
+    const read = (reference: string, auth = sales) =>
+      getSalesActionCentre(auth, { ...actions, reference });
+    const blocker = await read(blocked.reference);
+    expect(blocker.items).toMatchObject([
+      { reason: "No eligible manager assigned", urgency: "needs_review" },
+    ]);
+    expect(blocker.items[0]).not.toHaveProperty("link");
+    expect((await read(stale.reference)).items[0].link).toBeDefined();
+    expect((await read(stale.reference, context)).items[0]?.link).toBeUndefined();
+    await pool().query("update quotes set payment_terms='Changed disposable terms' where id=$1", [
+      stale.id,
+    ]);
+    await pool().query("update quotes set valid_until=current_date-2 where id=$1", [expired.id]);
+    for (const reference of [stale.reference, expired.reference]) {
+      const page = await read(reference);
+      expect(page.partial).toBe(false);
+      expect(page.items[0]?.link).toBeUndefined();
+    }
+    expect((await read(peer.reference)).items[0].link).toMatchObject({
+      audience: "you",
+      url: origin + "/api/guided-quote-submission?id=" + peerReview.reviewId,
+    });
+  }, 30000);
+
+  it("paginates the same public order natively and over MCP with a bounded snapshot", async () => {
+    const read = () => getSalesActionCentre(sales, actions);
+    const first = await draft("volume 1");
+    await prepare(first.id);
+    const one = await measure(read);
+    expect(one.approvals).toBe(1);
+    const refs = [first.reference];
+    for (let index = 2; index <= 7; index++) {
+      const next = await draft("volume " + index);
+      await prepare(next.id);
+      refs.push(next.reference);
+    }
+    const many = await measure(read);
+    expect(many.queries).toBe(one.queries);
+    expect(many.approvals).toBe(1);
+    expect([one.transactions, many.transactions]).toEqual([1, 1]);
+
+    const next = await getSalesActionCentre(sales, { ...actions, page: 2 });
+    expect(many.page).toMatchObject({ page: 1, next_page: 2 });
+    expect(many.page.items).toHaveLength(5);
+    expect(next.total).toBe(many.page.total);
+    const pages = [many.page, next];
+    let remaining = next.next_page;
+    while (remaining) {
+      const page = await getSalesActionCentre(sales, { ...actions, page: remaining });
+      pages.push(page);
+      remaining = page.next_page;
+    }
+    const combined = pages.flatMap((page) => page.items.map((item) => item.reference));
+    expect(combined).toEqual(expect.arrayContaining(refs));
+    expect(new Set(combined).size).toBe(many.page.total);
+    expect((await call({ ...actions, page: 2 })).items).toEqual(next.items);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    try {
+      // Charge measured SQL work so it exceeds the default while staying inside the briefing allowance.
+      const charge = 8500 / many.queries;
+      connection.charge = () => vi.advanceTimersByTime(charge);
+      const timed = await measure(() => call(actions));
+      expect(timed.page.items).toEqual(many.page.items);
+      expect(timed.queries).toBe(many.queries);
+      expect(timers.mock.calls.map(([, timeout]) => timeout)).toContain(20_000);
+      timers.mockClear();
+      expect((await call({}, "whoami")).token.scopes).toEqual(["read"]);
+      expect(timers.mock.calls.map(([, timeout]) => timeout)).toContain(5_000);
+    } finally {
+      connection.charge = undefined;
+      timers.mockRestore();
+      vi.useRealTimers();
+    }
+
+    const chosen = next.items[0];
+    const recheck = { ...actions, page: 2, reference: chosen.reference };
+    const native = await getSalesActionCentre(sales, recheck);
+    expect.soft(native).toMatchObject({ page: 1, total: 1, next_page: null, items: [chosen] });
+    expect.soft({ ...(await call(recheck)), as_of: native.as_of }).toEqual(native);
+    const link = chosen.link;
+    if (link?.audience !== "you") throw Error("Expected an owned prepared review on page two");
+    const { guidedQuoteApprovalPage } = await import("../guided-quote-approval-page.server");
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(await import("@/lib/auth/neon-auth.server"), "getNeonAuthSession").mockResolvedValue({
+      ...sales.session,
+      session: { ...sales.session.session, id: randomUUID() },
+    });
+    const form = await (await guidedQuoteApprovalPage(new Request(link.url))).text();
+    const csrf = form.match(/name="csrf" value="([^"]+)"/)?.[1];
+    if (!csrf) throw Error("Missing submission proof on second page");
+    expect(
+      (
+        await guidedQuoteApprovalPage(
+          new Request(link.url, {
+            method: "POST",
+            headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ action: "submit", csrf }),
+          }),
+        )
+      ).status,
+    ).toBe(303);
+    const advanced = await getSalesActionCentre(sales, recheck);
+    expect.soft(advanced).toMatchObject({
+      page: 1,
+      total: 1,
+      items: [{ reference: chosen.reference, owner: "Manager" }],
+    });
+    expect.soft({ ...(await call(recheck)), as_of: advanced.as_of }).toEqual(advanced);
+    expect(await call({ view: "deals", page: 2, reference: chosen.reference })).toMatchObject({
+      page: 2,
+      total: 1,
+      items: [],
+    });
+    await pool().query(
+      "update leads set assigned_to=null where id=(select lead_id from quotes where number=$1 and created_by=$2)",
+      [chosen.title, sales.actor.profileId],
+    );
+    const missing = recheck;
+    const unavailable = await getSalesActionCentre(sales, missing);
+    expect.soft(unavailable).toMatchObject({
+      page: 1,
+      total: 0,
+      items: [],
+      notice: "This item is no longer available. Refresh your briefing.",
+    });
+    expect.soft({ ...(await call(missing)), as_of: unavailable.as_of }).toEqual(unavailable);
+  }, 30000);
+
+  it.each(["ready", "issued", "follow-up", "accepted", "completed"] as const)(
+    "keeps SQL work flat for one versus three %s quotation families",
+    async (stage) => {
+      vi.stubEnv("CLIENTOPS_OFFICIAL_QUOTATIONS", "true");
+      vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "true");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_PDFS", "true");
+      vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_ISSUANCE", "true");
+      vi.stubEnv("CLIENTOPS_QUOTE_FOLLOWTHROUGH", "true");
+      const owner = sales.actor.profileId;
+      const accounting =
+        stage === "accepted" || stage === "completed" ? await actor("accounting") : null;
+      const { decideGuidedQuote } = await import("@/server/commands/guided-quote-decision.server");
+      const { guidedQuotationPdf } = await import("@/server/commands/guided-quotation-pdf.server");
+      const { guidedQuotationIssue } =
+        await import("@/server/commands/guided-quotation-issue.server");
+      const { recordManualSend } =
+        await import("@/server/commands/guided-quotation-followthrough.server");
+      const { acceptQuoteCommand } = await import("@/server/commands/quote-lifecycle.server");
+      const { localDay } = await import("@/lib/sales-briefing");
+      const today = localDay(new Date(), "Asia/Singapore");
+
+      async function fixture(index: number) {
+        const quote = await draft(stage + " budget " + index);
+        const pending = await prepare(quote.id);
+        const confirmed = review(await confirmGuidedApprovalReview(owner, pending.reviewId));
+        const approvalId = confirmed.receipt!.approvalId;
+        const {
+          rows: [approval],
+        } = await pool().query("select row_version from human_approvals where id=$1", [approvalId]);
+        const decision = await decideGuidedQuote({
+          actor: manager,
+          approvalId,
+          decision: "approve",
+          expectedVersion: approval.row_version,
+          expectedDigest: confirmed.digest,
+          notes: "Disposable test decision",
+        });
+        const expires = Date.now() + 3600000;
+        const pdf = await guidedQuotationPdf(owner, quote.id, {
+          digest: confirmed.digest,
+          expires,
+        });
+        await pool().query(
+          `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+             values($1,$2,$3,$4,$5,'Disposable Task 3 budget test')`,
+          [owner, quote.id, decision.receiptId, pdf.receipt, manager],
+        );
+        const ready = await guidedQuotationIssue(owner, quote.id);
+        if (ready.status !== "ready") throw Error("Expected issuance eligibility");
+        if (stage === "ready") return { quote, url: ready.reviewUrl };
+        const issued = await guidedQuotationIssue(owner, quote.id, {
+          digest: ready.digest,
+          expires,
+        });
+        if (issued.status !== "issued") throw Error("Expected verified issuance");
+        if (stage === "issued")
+          return { quote, url: origin + "/api/guided-quotation-send?id=" + quote.id };
+        if (stage === "follow-up") {
+          await recordManualSend(owner, quote.id, {
+            review: { digest: issued.reviewDigest, expires },
+            channel: "email",
+            reportedSentAt: new Date().toISOString(),
+            followUpDate: today,
+            expectedSendId: "none",
+            idempotencyKey: randomUUID(),
+          });
+          return { quote, url: origin + "/api/guided-quotation-outcome?id=" + quote.id };
+        }
+        vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "false");
+        const accepted = await acceptQuoteCommand(accounting!, {
+          id: quote.id,
+          issuedVersionId: issued.versionId,
+          acceptanceEvidence: { reference: "Disposable signed acceptance" },
+        });
+        vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+        if (stage === "completed") {
+          const sheets = await import("@/server/repositories/job-sheets");
+          const sheetId = accepted.jobSheet.id;
+          const accountingId = accounting!.actor.profileId;
+          await sheets.updateJobSheetHeader(
+            sheetId,
+            {
+              accountingOwner: accountingId,
+              poNumber: "Disposable PO",
+              noPoReason: null,
+              clientOrder: null,
+              billingInstructions: "Disposable billing schedule",
+            },
+            accountingId,
+          );
+          const { portions } = await sheets.getJobSheet(sheetId);
+          await sheets.replaceJobSheetPortions(
+            sheetId,
+            portions.map((part) => ({
+              ...part,
+              description: part.description ?? "",
+              target_invoice_date: today,
+            })),
+          );
+          await sheets.acceptJobSheet(sheetId, { accepted_by: accountingId });
+        }
+        return { quote };
+      }
+      const check = async ({ quote, url }: Awaited<ReturnType<typeof fixture>>) => {
+        const result = await getSalesActionCentre(sales, {
+          ...actions,
+          reference: quote.reference,
+        });
+        const legacy = await call({ view: "deals", reference: quote.reference });
+        expect(legacy.partial).toBe(false);
+        if (stage === "ready") expect(legacy.items[0].issue_url).toBe(url);
+        if (stage === "issued") expect(legacy.items[0].send_url).toBe(url);
+        if (stage === "follow-up") expect(legacy.items[0].outcome_url).toBe(url);
+        if (stage === "completed") {
+          expect(result.items).toEqual([]);
+        } else {
+          expect(result.items).toHaveLength(1);
+          expect(result.items[0].link?.url).toBe(url);
+          if (stage === "accepted") expect(result.items[0].reason).toBe("Complete the handoff");
+          if (stage === "follow-up") expect(result.items[0].urgency).toBe("due_now");
+        }
+      };
+      const first = await fixture(1);
+      const one = await measure(() => getSalesActionCentre(sales, actions));
+      const second = await fixture(2);
+      const third = await fixture(3);
+      const three = await measure(() => getSalesActionCentre(sales, actions));
+      expect.soft(three.queries, stage + " query count").toBe(one.queries);
+      expect([one.transactions, three.transactions]).toEqual([1, 1]);
+      await check(first);
+      await check(second);
+      await check(third);
+      expect((await call(actions)).items).toEqual(three.page.items);
+      if (stage === "ready" || stage === "issued" || stage === "follow-up") {
+        const capability = stage === "ready" ? "quotes.issue" : "quotes.update";
+        const {
+          rows: [override],
+        } = await pool().query(
+          `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+           values($1,$2,'deny','quote',$3,'Disposable issuance capability denial',$4) returning id`,
+          [owner, capability, first.quote.id, manager],
+        );
+        try {
+          const deniedPage = await getSalesActionCentre(sales, {
+            ...actions,
+            reference: first.quote.reference,
+          });
+          expect(deniedPage.partial).toBe(false);
+          expect(deniedPage.items[0]?.link).toBeUndefined();
+          await check(third);
+        } finally {
+          await pool().query("delete from permission_overrides where id=$1", [override.id]);
+        }
+        await check(first);
+      }
+    },
+    60000,
+  );
+
+  it("keeps private draft reviewer verification flat and scoped to each persisted draft", async () => {
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_BRIEFS", "true");
+    vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", "true");
+    const owner = sales.actor.profileId;
+    const leads = await import("@/server/commands/lead-draft.server");
+    const briefs = await import("@/server/commands/campaign-brief.server");
+    const quotes = await import("@/server/commands/quotation-draft.server");
+    const reviewId = (url: string) => new URL(url).searchParams.get("id")!;
+    async function privateQuote(index: number) {
+      const company = "Disposable private draft " + index;
+      const lead = await leads.prepareLeadDraft(owner, {
+        company,
+        source: "email",
+        enquiry: "Plan invitations",
+        next_step: "Confirm attendance",
+      });
+      const savedLead = await leads.reviewLeadDraft(owner, reviewId(lead.review_url), "save");
+      const brief = await briefs.prepareCampaignBrief(owner, {
+        lead_receipt: savedLead.receipt!,
+        title: "Webinar registration",
+        objective: "Increase registrations",
+        audience: "Opted-in prospects",
+        deliverables: "One invitation and a reminder",
+        timeline: "Two weeks",
+        kpis: "Registrations and attendance",
+        budget: "To confirm",
+        email_subject: "Join the webinar",
+        email_body: "Reserve a place at the link.",
+        whatsapp_message: "Register at the link. Reply STOP to opt out.",
+        reminders: "Remind registrants",
+        registration_plan: "Deduplicate registrations",
+        attendance_plan: "Reconcile attendees by registration",
+        open_questions: "Confirm date and target",
+      });
+      const savedBrief = await briefs.reviewCampaignBrief(
+        owner,
+        reviewId(brief.review_url),
+        "save",
+      );
+      const preview = await quotes.prepareQuotation(owner, {
+        campaign_receipt: savedBrief.receipt!,
+        business_unit: "fimmick",
+        currency: "HKD",
+        valid_days: 30,
+        payment_terms: "Confirm before issue",
+        exclusions: "No sending",
+        rights: "One webinar",
+        lines: [
+          {
+            service: "Email copy",
+            description: "One email invitation",
+            quantity: 1,
+            unit_price: 3000,
+            discount: 0,
+            reason: "Disposable private price",
+          },
+        ],
+      });
+      if (!preview.review_url) throw Error("Missing private quotation review");
+      const saved = await quotes.reviewQuotation(owner, reviewId(preview.review_url), "submit");
+      expect(saved.status).toBe("pending_manager");
+      return { company, id: saved.quotationId! };
+    }
+    const first = await privateQuote(1);
+    const one = await measure(() => getSalesActionCentre(sales, actions));
+    const second = await privateQuote(2);
+    const third = await privateQuote(3);
+    const many = await measure(() => getSalesActionCentre(sales, actions));
+    expect(many.queries).toBe(one.queries);
+    expect(many.transactions).toBe(1);
+    expect(many.page.items).toHaveLength(3);
+    expect(many.page.items.map((item) => item.title)).toEqual(
+      expect.arrayContaining([first.company, second.company, third.company]),
+    );
+    for (const item of many.page.items)
+      expect(item).toMatchObject({ owner: "Manager", reason: "Pending manager decision" });
+    expect((await call(actions)).items).toEqual(many.page.items);
+
+    await pool().query(
+      `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+         values($1,'approvals.decide','deny','private_quotation',$2,'Disposable scoped reviewer denial',$3)`,
+      [manager, second.id, owner],
+    );
+    const restricted = await getSalesActionCentre(sales, actions);
+    expect(restricted.items.find((item) => item.title === second.company)).toMatchObject({
+      owner: "You",
+      reason: "Reviewer needs attention",
+    });
+    expect(restricted.items.find((item) => item.title === third.company)).toMatchObject({
+      owner: "Manager",
+      reason: "Pending manager decision",
+    });
+  }, 30000);
+
+  it("marks a failed reader partial and preserves surviving items in the PostgreSQL snapshot", async () => {
+    const quote = await draft("partial");
+    connection.failTasks = true;
+    const result = await getSalesActionCentre(sales, { ...actions, reference: quote.reference });
+    expect(result).toMatchObject({ partial: true, unavailable_sources: ["tasks"], total: 1 });
+    const missing = await getSalesActionCentre(sales, { ...actions, reference: "0".repeat(24) });
+    expect(missing).toMatchObject({
+      partial: true,
+      unavailable_sources: ["tasks"],
+      total: 0,
+      items: [],
+      notice: "Could not verify this item. Refresh your briefing.",
+    });
+  });
+
+  it("gates the native read by cutover, active Sales identity and capability", async () => {
+    const owner = sales.actor.profileId;
+    expect(canUseSalesActionCentre(sales)).toBe(true);
+    const denied: RequestAuthorization = {
+      ...sales,
+      overrides: [
+        {
+          profileId: owner,
+          capability: "agents.run",
+          effect: "deny",
+          resourceType: null,
+          resourceId: null,
+          departmentId: null,
+          teamId: null,
+          expiresAt: null,
+          revokedAt: null,
+        },
+      ],
+    };
+    const wrongProfile = { ...sales, session: (await actor("sales")).session };
+    for (const ctx of [denied, wrongProfile, await actor("manager")]) {
+      expect(canUseSalesActionCentre(ctx)).toBe(false);
+      await expect(getSalesActionCentre(ctx, actions)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    }
+    vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
+    expect(canUseSalesActionCentre(sales)).toBe(false);
+    await expect(getSalesActionCentre(sales, actions)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+    await pool().query("update profiles set status='deactivated' where id=$1", [owner]);
+    await expect(getSalesActionCentre(sales, actions)).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+});

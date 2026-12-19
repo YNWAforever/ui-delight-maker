@@ -4,18 +4,28 @@ import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Profile } from "@/lib/types";
 import {
   loadAuthorizationForProfile,
+  loadProfileAuthorizations,
+  type RequestAuthorization,
   requireResolvedCapability,
 } from "@/server/auth/authorization.server";
-import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
+import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent } from "@/server/mcp/lead-draft-access.server";
 import { guidedQuoteDecisionEnabled } from "./guided-quote-decision.server";
-import { guidedQuotationPdfEnabled, verifiedGuidedPdf } from "./guided-quotation-pdf.server";
+import {
+  guidedQuotationPdfEnabled,
+  verifiedGuidedPdf,
+  verifiedGuidedPdfs,
+} from "./guided-quotation-pdf.server";
 import { freezeApprovedVersion } from "./quote-lifecycle.server";
 import { renderOfficialPdf, type OfficialDocument } from "./quotation-pdf.server";
 import { issuedEvidence } from "./guided-issuance-status.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied } from "./sales-brief.server";
-import { guidedQuoteSubject } from "./guided-quote-subject.server";
+import {
+  guidedQuoteSubject,
+  guidedQuoteSubjects,
+  type GuidedQuoteSubject,
+} from "./guided-quote-subject.server";
 
 const scope = "sales.guided_quotation.issue";
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -33,6 +43,75 @@ type Grant = {
   valid: boolean;
   active: boolean;
 };
+type RecordedIssueRow = {
+  id: string;
+  profile: Profile;
+  lead_id: string | null;
+  client_id: string | null;
+  brief_id: string;
+  number: string;
+  version_id: string;
+  version_number: number;
+  approval_id: string | null;
+  reviewer: string | null;
+  receipt_id: string | null;
+  document: OfficialDocument | null;
+  decision_receipt: string;
+  pdf_receipt: string;
+  created_at: string;
+  valid_until: string;
+  seeded_approval: boolean;
+  current_version: boolean;
+  renewal: boolean;
+  bytes?: Buffer;
+};
+
+async function recordedIssueRows(
+  db: Queryable,
+  owner: string,
+  ids: readonly string[],
+  download: boolean,
+) {
+  if (!ids.length) return [];
+  return query<RecordedIssueRow>(
+    `select q.id,to_jsonb(u) as profile,q.number,q.lead_id,q.client_id,b.id brief_id,q.valid_until::text valid_until,
+      ver.id version_id,ver.version_number,ver.created_at,
+      e.receipt_id,e.document,e.seeded_approval,e.decision_receipt,e.pdf_receipt${download ? ",e.bytes" : ""},
+      coalesce(e.approval_id,ordinary.approval_id) approval_id,coalesce(e.reviewer,ordinary.reviewer) reviewer,
+      exists(select 1 from sales_renewal_drafts d where d.brief_id=b.id) renewal,
+      coalesce(b.issued_quote_id=q.id and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
+        and q.status in ('sent','viewed'),false) current_version
+    from quotes q join profiles u on u.id=q.created_by and u.role='sales' and u.status='active'
+    join sales_briefs b on b.id=q.sales_brief_id and b.lead_id is not distinct from q.lead_id
+      and b.client_id is not distinct from q.client_id and b.created_by=u.id
+    join quote_versions ver on ver.id=q.issued_version_id and ver.quote_id=q.id and ver.reason='issued'
+    left join lateral(select i.receipt_id,i.document,g.seeded_approval,g.decision_receipt,g.pdf_receipt,a.id approval_id,a.assigned_to reviewer
+       ${download ? ",i.pdf bytes" : ""} ${issuedEvidence}) e on true
+    -- Ordinary issuance has no guided issue receipt. Preserve the reconciliation view
+    -- only when the grant identifies a unique approval the owner may actually read.
+    left join lateral (
+      select (array_agg(eligible.approval_id))[1] approval_id,(array_agg(eligible.reviewer))[1] reviewer
+      from (
+        select distinct a.id approval_id,a.assigned_to reviewer
+        from guided_quotation_issue_grants g
+        join command_receipts d on d.id=g.decision_receipt and d.scope='quote.guided_decision'
+          and d.result->>'quoteId'=q.id::text and d.result->>'decision'='approved'
+        join human_approvals a on a.id::text=d.idempotency_key and a.assigned_to=d.actor_id
+          and d.result->>'approvalId'=a.id::text and a.context_data->>'quote_id'=q.id::text
+          and a.approval_type='quote_send' and a.status='approved' and a.requested_by=u.id
+          and a.assigned_to=q.approved_by and a.assigned_to<>u.id
+        where g.quote_id=q.id and g.owner_id=u.id
+          and not exists(select 1 from guided_quotation_issues existing where existing.quote_id=q.id)
+      ) eligible
+      having count(*)=1
+    ) ordinary on e.approval_id is null
+    where q.id=any($1::uuid[]) and u.id=$2 and exists(select 1 from guided_quotation_issue_grants grant_row
+      where grant_row.quote_id=q.id and grant_row.owner_id=u.id)`,
+    [ids, owner],
+    db,
+  );
+}
+
 /** Historical downloads use the frozen file, while current permissions control access. */
 async function recordedIssue(
   db: Queryable,
@@ -42,45 +121,7 @@ async function recordedIssue(
   consent: string,
   download: boolean,
 ) {
-  const row = await queryOne<{
-    profile: Profile;
-    lead_id: string | null;
-    client_id: string | null;
-    brief_id: string;
-    number: string;
-    version_id: string;
-    version_number: number;
-    approval_id: string;
-    reviewer: string;
-    receipt_id: string | null;
-    document: OfficialDocument | null;
-    decision_receipt: string;
-    pdf_receipt: string;
-    created_at: string;
-    valid_until: string;
-    seeded_approval: boolean;
-    current_version: boolean;
-    renewal: boolean;
-    bytes?: Buffer;
-  }>(
-    `select to_jsonb(u) as profile,q.number,q.lead_id,q.client_id,b.id brief_id,q.valid_until::text valid_until,
-      ver.id version_id,ver.version_number,ver.created_at,e.*,a.id approval_id,a.assigned_to reviewer,
-      exists(select 1 from sales_renewal_drafts d where d.brief_id=b.id) renewal,
-      coalesce(b.issued_quote_id=q.id and q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date
-        and q.status in ('sent','viewed'),false) current_version
-    from quotes q join profiles u on u.id=q.created_by and u.role='sales' and u.status='active'
-    join sales_briefs b on b.id=q.sales_brief_id and b.lead_id is not distinct from q.lead_id
-      and b.client_id is not distinct from q.client_id and b.created_by=u.id
-    join quote_versions ver on ver.id=q.issued_version_id and ver.quote_id=q.id and ver.reason='issued'
-    join human_approvals a on a.context_data->>'quote_id'=q.id::text and a.assigned_to=q.approved_by
-      and a.approval_type='quote_send' and a.status='approved' and a.requested_by=u.id
-    left join lateral(select i.receipt_id,i.document,g.seeded_approval,g.decision_receipt,g.pdf_receipt
-       ${download ? ",i.pdf bytes" : ""} ${issuedEvidence}) e on true
-    where q.id=$1 and u.id=$2 and exists(select 1 from guided_quotation_issue_grants grant_row
-      where grant_row.quote_id=q.id and grant_row.owner_id=u.id)`,
-    [id, owner],
-    db,
-  );
+  const [row] = await recordedIssueRows(db, owner, [id], download);
   if (!row) return denied();
   const auth = await loadAuthorizationForProfile(row.profile, db);
   const subject = await guidedQuoteSubject(db, auth, {
@@ -89,7 +130,19 @@ async function recordedIssue(
     lead_id: row.lead_id,
     client_id: row.client_id,
   });
-  if (!subject) return denied();
+  return projectRecordedIssue(row, auth, subject ?? undefined, origin, consent);
+}
+
+function projectRecordedIssue(
+  row: RecordedIssueRow,
+  auth: RequestAuthorization,
+  subject: GuidedQuoteSubject | undefined,
+  origin: string,
+  consent: string,
+) {
+  if (!subject || !row.approval_id || !row.reviewer) return denied();
+  const id = row.id;
+  const owner = auth.actor.profileId;
   row.current_version = row.current_version && row.document?.company === subject.name;
   requireResolvedCapability(auth, "quotes.view", {
     resourceType: "quote",
@@ -117,6 +170,7 @@ async function recordedIssue(
     briefId: row.brief_id,
     number: row.number,
     document: row.document,
+    approvalId: row.approval_id,
     decision: row.decision_receipt,
     internal: row.pdf_receipt,
     seeded: row.seeded_approval,
@@ -150,15 +204,29 @@ export async function readGuidedIssue(
   if (!state) return denied();
   if (state.issued_version_id)
     return recordedIssue(db, owner, id, config.origin, consent, download);
-  const { source, stored, document, validUntil } = await verifiedGuidedPdf(db, owner, id, false);
-  const { quote, auth } = source;
-  const grant = await queryOne<Grant>(
-    `select g.id,g.seeded_approval,old.number predecessor,
+  const pdf = await verifiedGuidedPdf(db, owner, id, false);
+  const [grant] = await readyIssueGrants(db, owner, [pdf], lock);
+  if (!grant) return denied();
+  return projectReadyIssue(pdf, grant, config.origin, consent, download);
+}
+
+type VerifiedPdf = Awaited<ReturnType<typeof verifiedGuidedPdf>>;
+
+async function readyIssueGrants(
+  db: Queryable,
+  owner: string,
+  pdfs: readonly VerifiedPdf[],
+  lock: boolean,
+) {
+  if (!pdfs.length) return [];
+  return query<Grant & { quote_id: string }>(
+    `select g.id,g.quote_id,g.seeded_approval,old.number predecessor,
        q.valid_until>=(clock_timestamp() at time zone 'Asia/Singapore')::date as valid,
        (g.revoked_at is null and g.granted_at<=clock_timestamp() and g.expires_at>clock_timestamp()
          and b.version=r.brief_version and r.replaces_id is not distinct from b.issued_quote_id
          and b.accepted_quote_id is null) as active
-     from guided_quotation_issue_grants g
+     from unnest($2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[]) requested(quote_id,decision_receipt,pdf_receipt,approval_id)
+     join guided_quotation_issue_grants g on g.quote_id=requested.quote_id
      join quotes q on q.id=g.quote_id and q.created_by=g.owner_id
      join profiles u on u.id=g.owner_id and u.role='sales' and u.status='active'
      join sales_briefs b on b.id=q.sales_brief_id and b.created_by=g.owner_id
@@ -171,29 +239,49 @@ export async function readGuidedIssue(
      join sales_brief_versions s on s.brief_id=b.id and s.version=r.brief_version
      join guided_quotation_pdfs p on p.quote_id=g.quote_id and p.decision_receipt=g.decision_receipt
        and p.conversion_receipt=g.pdf_receipt and p.pdf_digest=encode(sha256(p.pdf),'hex')
-     join human_approvals a on a.id=$5 and a.assigned_to=q.approved_by and a.requested_by=g.owner_id
+     join human_approvals a on a.id=requested.approval_id and a.assigned_to=q.approved_by and a.requested_by=g.owner_id
        and a.status='approved' and a.context_data->>'quote_number'=q.number
        and a.context_data->>'currency'=q.currency and (a.context_data->>'total_value')::numeric=q.total_value
      left join quotes old on old.id=r.replaces_id
-     where g.owner_id=$1 and g.quote_id=$2 and g.decision_receipt=$3 and g.pdf_receipt=$4
+     where g.owner_id=$1 and g.decision_receipt=requested.decision_receipt and g.pdf_receipt=requested.pdf_receipt
        and current_database()='clientops_uat'
        and g.revoked_at is null and q.issued_version_id is null
        and ((q.lead_id is not null and q.client_id is null and l.assigned_to=u.id)
          or (q.lead_id is null and q.client_id is not null and c.account_owner=u.id
            and q.account_id=c.account_id and ca.account_owner=u.id))
      ${lock ? "for update of b,g for share of u,t,r,s,p,a" : ""}`,
-    [owner, id, source.decisionReceipt, stored.receipt, source.approvalId],
+    [
+      owner,
+      pdfs.map(({ source }) => source.quote.id),
+      pdfs.map(({ source }) => source.decisionReceipt),
+      pdfs.map(({ stored }) => stored.receipt),
+      pdfs.map(({ source }) => source.approvalId),
+    ],
     db,
   );
-  if (!grant) return denied();
+}
+
+function projectReadyIssue(
+  pdf: VerifiedPdf,
+  grant: Grant,
+  origin: string,
+  consent: string,
+  download: boolean,
+) {
+  const { source, stored, document, validUntil } = pdf;
+  const { quote, auth } = source;
+  const id = quote.id;
+  const owner = auth.actor.profileId;
+
   const common = {
     number: stored.number,
     document,
     validUntil,
     seeded: grant.seeded_approval,
+    approvalId: source.approvalId,
     decision: source.decisionReceipt,
     internal: stored.receipt,
-    reviewUrl: config.origin + issuePath(id),
+    reviewUrl: origin + issuePath(id),
   };
   const decision = evaluateAuthorization({
     ...auth,
@@ -325,6 +413,68 @@ export async function guidedQuotationIssue(
 }
 
 export type GuidedIssue = Awaited<ReturnType<typeof readGuidedIssue>>;
+
+/** Verify the quotation set against one live owner authorization and consent binding. */
+export async function visibleGuidedIssues(
+  db: Queryable,
+  owner: string,
+  consent: string,
+  quotes: readonly { id: string; issued_version_id: string | null }[],
+) {
+  const issues = new Map<string, GuidedIssue>();
+  const config = leadConfig();
+  if (!quotes.length || !guidedIssueEnabled() || config?.owner !== owner)
+    return { auth: undefined, issues };
+  const auth = (await loadProfileAuthorizations(db, [owner])).get(owner);
+  if (auth?.actor.role !== "sales" || auth.actor.status !== "active")
+    return { auth: undefined, issues };
+  const recorded = await recordedIssueRows(
+    db,
+    owner,
+    quotes.filter((q) => q.issued_version_id).map((q) => q.id),
+    false,
+  );
+  const subjects = await guidedQuoteSubjects(
+    db,
+    auth,
+    recorded.map((row) => ({
+      id: row.id,
+      created_by: owner,
+      lead_id: row.lead_id,
+      client_id: row.client_id,
+    })),
+  );
+  for (const row of recorded) {
+    try {
+      issues.set(
+        row.id,
+        projectRecordedIssue(row, auth, subjects.get(row.id), config.origin, consent),
+      );
+    } catch (error) {
+      if (!isIssueDenied(error)) throw error;
+    }
+  }
+  const pdfs = await verifiedGuidedPdfs(
+    db,
+    auth,
+    quotes.filter((q) => !q.issued_version_id).map((q) => q.id),
+  );
+  const grants = await readyIssueGrants(db, owner, [...pdfs.values()], false);
+  for (const grant of grants) {
+    const pdf = pdfs.get(grant.quote_id);
+    if (!pdf) continue;
+    try {
+      issues.set(grant.quote_id, projectReadyIssue(pdf, grant, config.origin, consent, false));
+    } catch (error) {
+      if (!isIssueDenied(error)) throw error;
+    }
+  }
+  return { auth, issues };
+}
+
+function isIssueDenied(error: unknown) {
+  return error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code);
+}
 
 export async function visibleGuidedIssue(db: Queryable, owner: string, id: string) {
   try {

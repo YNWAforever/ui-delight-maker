@@ -6,10 +6,11 @@ import { localDay } from "@/lib/sales-briefing";
 import type { Profile, Task } from "@/lib/types";
 import {
   loadAuthorizationForProfile,
+  type RequestAuthorization,
   requireResolvedCapability,
 } from "@/server/auth/authorization.server";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
-import { readGuidedIssue } from "./guided-quotation-issue.server";
+import { readGuidedIssue, type GuidedIssue } from "./guided-quotation-issue.server";
 import { createTask } from "@/server/repositories/tasks";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied } from "./sales-brief.server";
@@ -99,6 +100,15 @@ export function followthroughEnabled() {
   return nativeCutover() && process.env.CLIENTOPS_QUOTE_FOLLOWTHROUGH === "true";
 }
 
+function requireFollowthroughCapabilities(auth: RequestAuthorization, id: string) {
+  for (const capability of ["quotes.update", "tasks.create", "tasks.update"] as const)
+    requireResolvedCapability(auth, capability, {
+      resourceType: "quote",
+      resourceId: id,
+      ownerProfileId: auth.actor.profileId,
+    });
+}
+
 async function issuedFor(db: Queryable, owner: string, id: string, lock: boolean) {
   if (!followthroughEnabled()) return denied();
   const issue = await readGuidedIssue(db, owner, id, lock);
@@ -110,12 +120,7 @@ async function issuedFor(db: Queryable, owner: string, id: string, lock: boolean
   );
   if (!profile) return denied();
   const auth = await loadAuthorizationForProfile(profile, db);
-  for (const capability of ["quotes.update", "tasks.create", "tasks.update"] as const)
-    requireResolvedCapability(auth, capability, {
-      resourceType: "quote",
-      resourceId: id,
-      ownerProfileId: owner,
-    });
+  requireFollowthroughCapabilities(auth, id);
   const today = localDay(new Date(), "Asia/Singapore");
   if (issue.validUntil < today) return denied();
   const brief = await queryOne<{
@@ -236,6 +241,14 @@ export async function followthroughStatus(db: Queryable, owner: string, id: stri
         db,
       )
     : null;
+  return projectFollowthrough(id, value, followup);
+}
+
+function projectFollowthrough(
+  id: string,
+  value: Pick<Awaited<ReturnType<typeof reviewFor>>, "issue" | "today" | "send" | "latest">,
+  followup: FollowupRow | null,
+) {
   const latest = value.latest;
   let stage: FollowthroughStage = "send_required";
   if (value.send) {
@@ -266,6 +279,61 @@ export async function followthroughStatus(db: Queryable, owner: string, id: stri
         }
       : {}),
   };
+}
+
+/** Follow-through uses the issued snapshot already verified for the same owner and transaction. */
+export async function followthroughStatuses(
+  db: Queryable,
+  auth: RequestAuthorization,
+  issues: ReadonlyMap<string, GuidedIssue>,
+  now: string,
+) {
+  const statuses = new Map<string, ReturnType<typeof projectFollowthrough>>();
+  if (!followthroughEnabled()) return statuses;
+  const today = localDay(now, "Asia/Singapore");
+  const eligible = new Map<string, Extract<GuidedIssue, { status: "issued" }>>();
+  for (const issue of issues.values()) {
+    if (issue.status !== "issued" || !issue.current || issue.validUntil < today) continue;
+    try {
+      requireFollowthroughCapabilities(auth, issue.quoteId);
+      eligible.set(issue.versionId, issue);
+    } catch (error) {
+      if (!(error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code)))
+        throw error;
+    }
+  }
+  if (!eligible.size) return statuses;
+  const { rows } = await db.query<{
+    version_id: string;
+    send: SendRow | null;
+    latest: OutcomeRow | null;
+    followup: FollowupRow | null;
+  }>(
+    `select versions.id version_id,to_jsonb(s) send,to_jsonb(o) latest,to_jsonb(f) followup
+       from unnest($1::uuid[]) versions(id)
+       left join lateral (
+         select id,channel,reported_sent_at::text,external_reference,receipt_id,created_at::text,superseded_at::text
+         from guided_quotation_sends where version_id=versions.id and superseded_at is null
+       ) s on true
+       left join lateral (
+         select id,send_id,kind,summary,next_follow_up_date::text,is_correction,receipt_id,created_at::text
+         from guided_quotation_outcomes where send_id=s.id and superseded_at is null
+         order by created_at desc,id desc limit 1
+       ) o on true
+       left join lateral (
+         select id,task_id,due_date::text,last_outcome_id from guided_quotation_followups
+         where version_id=versions.id and state='active'
+       ) f on s.id is not null`,
+    [[...eligible.keys()]],
+  );
+  for (const row of rows) {
+    const issue = eligible.get(row.version_id)!;
+    statuses.set(
+      issue.quoteId,
+      projectFollowthrough(issue.quoteId, { ...row, issue, today }, row.followup),
+    );
+  }
+  return statuses;
 }
 
 export async function sendReview(owner: string, id: string) {

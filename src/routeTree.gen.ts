@@ -27,6 +27,7 @@ import { Route as RelationshipsRouteImport } from './routes/relationships'
 import { Route as RenewalsRouteImport } from './routes/renewals'
 import { Route as ReportsRouteImport } from './routes/reports'
 import { Route as RevenueDeskRouteImport } from './routes/revenue-desk'
+import { Route as SalesActionsRouteImport } from './routes/sales-actions'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as TasksRouteImport } from './routes/tasks'
 import { Route as AccountsIdRouteImport } from './routes/accounts.$id'
@@ -185,6 +186,11 @@ const ReportsRoute = ReportsRouteImport.update({
 const RevenueDeskRoute = RevenueDeskRouteImport.update({
   id: '/revenue-desk',
   path: '/revenue-desk',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SalesActionsRoute = SalesActionsRouteImport.update({
+  id: '/sales-actions',
+  path: '/sales-actions',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsRoute = SettingsRouteImport.update({
@@ -567,6 +573,7 @@ export interface FileRoutesByFullPath {
   '/renewals': typeof RenewalsRoute
   '/reports': typeof ReportsRoute
   '/revenue-desk': typeof RevenueDeskRoute
+  '/sales-actions': typeof SalesActionsRoute
   '/settings': typeof SettingsRoute
   '/tasks': typeof TasksRoute
   '/accounts/$id': typeof AccountsIdRoute
@@ -655,6 +662,7 @@ export interface FileRoutesByTo {
   '/renewals': typeof RenewalsRoute
   '/reports': typeof ReportsRoute
   '/revenue-desk': typeof RevenueDeskRoute
+  '/sales-actions': typeof SalesActionsRoute
   '/settings': typeof SettingsRoute
   '/tasks': typeof TasksRoute
   '/accounts/$id': typeof AccountsIdRoute
@@ -745,6 +753,7 @@ export interface FileRoutesById {
   '/renewals': typeof RenewalsRoute
   '/reports': typeof ReportsRoute
   '/revenue-desk': typeof RevenueDeskRoute
+  '/sales-actions': typeof SalesActionsRoute
   '/settings': typeof SettingsRoute
   '/tasks': typeof TasksRoute
   '/accounts/$id': typeof AccountsIdRoute
@@ -836,6 +845,7 @@ export interface FileRouteTypes {
     | '/renewals'
     | '/reports'
     | '/revenue-desk'
+    | '/sales-actions'
     | '/settings'
     | '/tasks'
     | '/accounts/$id'
@@ -924,6 +934,7 @@ export interface FileRouteTypes {
     | '/renewals'
     | '/reports'
     | '/revenue-desk'
+    | '/sales-actions'
     | '/settings'
     | '/tasks'
     | '/accounts/$id'
@@ -1013,6 +1024,7 @@ export interface FileRouteTypes {
     | '/renewals'
     | '/reports'
     | '/revenue-desk'
+    | '/sales-actions'
     | '/settings'
     | '/tasks'
     | '/accounts/$id'
@@ -1103,6 +1115,7 @@ export interface RootRouteChildren {
   RenewalsRoute: typeof RenewalsRoute
   ReportsRoute: typeof ReportsRoute
   RevenueDeskRoute: typeof RevenueDeskRoute
+  SalesActionsRoute: typeof SalesActionsRoute
   SettingsRoute: typeof SettingsRoute
   TasksRoute: typeof TasksRoute
   ApiBuildRoute: typeof ApiBuildRoute
@@ -1279,6 +1292,13 @@ declare module '@tanstack/react-router' {
       path: '/revenue-desk'
       fullPath: '/revenue-desk'
       preLoaderRoute: typeof RevenueDeskRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sales-actions': {
+      id: '/sales-actions'
+      path: '/sales-actions'
+      fullPath: '/sales-actions'
+      preLoaderRoute: typeof SalesActionsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings': {
@@ -1939,6 +1959,7 @@ const rootRouteChildren: RootRouteChildren = {
   RenewalsRoute: RenewalsRoute,
   ReportsRoute: ReportsRoute,
   RevenueDeskRoute: RevenueDeskRoute,
+  SalesActionsRoute: SalesActionsRoute,
   SettingsRoute: SettingsRoute,
   TasksRoute: TasksRoute,
   ApiBuildRoute: ApiBuildRoute,
@@ -1994,11 +2015,15 @@ export const routeTree = rootRouteImport
   ._addFileTypes<FileRouteTypes>()
 
 import type { getRouter } from './router.tsx'
+
 import type { startInstance } from './start.ts'
+
 declare module '@tanstack/react-start' {
   interface Register {
     ssr: true
+
     router: Awaited<ReturnType<typeof getRouter>>
+
     config: Awaited<ReturnType<typeof startInstance.getOptions>>
   }
 }

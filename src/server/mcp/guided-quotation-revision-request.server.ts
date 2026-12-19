@@ -1,3 +1,4 @@
+import { isGuidedSalesOwner } from "@/server/mcp/guided-sales-owner.server";
 import type { RevisionDraft } from "@/lib/guided-quotation-revision";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { getNeonAuthSession } from "@/lib/auth/neon-auth.server";
@@ -26,14 +27,7 @@ export async function guidedRevisionRequest(request: Request) {
   )
     return unavailable();
   const session = await getNeonAuthSession();
-  if (
-    !session?.session.id ||
-    session.user.id !== config.owner ||
-    session.profile.id !== config.owner ||
-    session.profile.role !== "sales" ||
-    session.profile.status !== "active"
-  )
-    return unavailable();
+  if (!session?.session.id || !isGuidedSalesOwner(session, config.owner)) return unavailable();
   const proof = (reviewId: string, expires: number, binding: string, action: string) =>
     createHmac("sha256", Buffer.from(config.key, "hex"))
       .update(

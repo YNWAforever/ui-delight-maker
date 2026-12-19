@@ -8,7 +8,11 @@ import {
   decideGuidedQuote,
   guidedQuoteReview,
 } from "@/server/commands/guided-quote-decision.server";
-import { getBriefing, resolveBriefingSubject } from "@/server/native-ops/briefing.server";
+import {
+  getBriefing,
+  getSalesActionCentre,
+  resolveBriefingSubject,
+} from "@/server/native-ops/briefing.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { assignApproval } from "@/server/repositories/approvals";
 import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.server";
@@ -61,6 +65,7 @@ async function rpc(
   args: Record<string, unknown> = {},
   kind: "oauth" | "personal" = "oauth",
   clientId = "grok-uat",
+  scopes: ("read" | "write")[] = ["read"],
 ) {
   const method = tool ? "tools/call" : "tools/list";
   const token = {
@@ -70,7 +75,7 @@ async function rpc(
         : { kind: "personal" as const, tokenId: "personal-test" },
     profileId: auth.actor.profileId,
     tokenName: "test",
-    scopes: ["read" as const],
+    scopes,
   };
   const request = new Request("https://clientops-uat-20260930.vercel.app/api/mcp", {
     method: "POST",
@@ -177,7 +182,11 @@ function context(
   role: "admin" | "manager" | "sales" | "accounting",
 ): RequestAuthorization {
   return {
-    session: { profile: { id, role, status: "active" } } as AppSession,
+    session: {
+      user: { id },
+      session: { id: randomUUID() },
+      profile: { id, role, status: "active" },
+    } as AppSession,
     actor: {
       profileId: id,
       role,
@@ -1039,6 +1048,27 @@ describe.runIf(hasDatabase)("guided sales", () => {
     vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", managerId);
     vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
     const f = await pilotPendingQuote();
+    const browserConfig = {
+      CLIENTOPS_LEAD_DRAFTS: "true",
+      CLIENTOPS_LEAD_DRAFT_OWNER: f.soloId,
+      CLIENTOPS_LEAD_DRAFT_CLIENT: createHash("sha256").update("grok-uat").digest("hex"),
+      CLIENTOPS_LEAD_DRAFT_KEY: "cd".repeat(32),
+      NEON_AUTH_URL: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_ISSUER_PIN: "https://uat.neon.tech/clientops_uat/auth",
+      CLIENTOPS_CALLBACK_BRANCH_PIN: "br-local",
+      CLIENTOPS_CALLBACK_ENDPOINT_PIN: "ep-local",
+      CLIENTOPS_GUIDED_QUOTE_SIGNER: createHash("sha256")
+        .update("uat-guided-quote-v1:" + managerId + ":" + managerId)
+        .digest("hex"),
+    };
+    const previousConfig = Object.entries(browserConfig).map(([key, value]) => {
+      const previous = process.env[key];
+      vi.stubEnv(key, value);
+      return [key, previous] as const;
+    });
+    const consent = vi
+      .spyOn(await import("../lead-draft-access.server"), "leadConsent")
+      .mockResolvedValue("a".repeat(64));
     try {
       const pending = await getBriefing(f.solo, { page: 1 });
       expect(pending.partial).toBe(false);
@@ -1157,6 +1187,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
       vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_DECISIONS", "false");
       vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", "");
       vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "false");
+      consent.mockRestore();
+      for (const [key, previous] of previousConfig) vi.stubEnv(key, previous);
       await cleanupPilot(f);
     }
   }, 30000);
@@ -2179,6 +2211,27 @@ describe.runIf(hasDatabase)("guided sales", () => {
         replacement_reference: saved.number,
         client_outcome_receipt: changed.receiptId,
       });
+      const { guidedRevisions } = await import("@/server/native-ops/briefing-deals.server");
+      const { attachGuidedRevisionEvidence } =
+        await import("@/server/native-ops/guided-approval-signals.server");
+      const { catalogActionCandidates } =
+        await import("@/server/native-ops/sales-action-catalog.server");
+      const { briefingDay } = await import("@/lib/sales-briefing");
+      const restricted = await transaction(async (tx) => {
+        await tx.query("set transaction isolation level repeatable read, read only");
+        const now = new Date().toISOString(),
+          day = { now, ...briefingDay(now, "Asia/Singapore") };
+        const rows = await attachGuidedRevisionEvidence(
+          tx,
+          owner,
+          await guidedRevisions(f.solo, day, tx),
+        );
+        return catalogActionCandidates(f.solo, day, rows, refFor).find(
+          (item) => item.family === blocked.briefId,
+        );
+      });
+      expect(restricted).toMatchObject({ owner: "Authorized reviewer", urgency: "waiting" });
+      expect(restricted).not.toHaveProperty("link");
       const blockedHandoff = await rpc(f.solo, "check_job_sheet_status", {
         quote_number: f.q.number,
       });
@@ -7216,6 +7269,13 @@ describe.runIf(hasDatabase)("guided sales", () => {
           evidence: { kind: "signed_document", reference: "UAT signed renewal" },
         }),
       ).toEqual(verifiedAcceptance);
+      vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+      const completedFamily = () =>
+        getSalesActionCentre(owner, {
+          view: "actions",
+          reference: refFor(ownerId, "quote:" + issuedRenewal.briefId + ":routing"),
+        });
+      expect((await completedFamily()).items).toMatchObject([{ reason: "Complete the handoff" }]);
       const newJob = (
         await db().query(
           `select quote_id,status,accounting_owner,sales_owner,total_amount::numeric::text,accepted_quote_version_id
@@ -7279,6 +7339,35 @@ describe.runIf(hasDatabase)("guided sales", () => {
       await expect
         .soft(renewal.reviewRenewalDraft(ownerId, prepared.review_id, "save"))
         .resolves.toMatchObject({ saved: true, receipt: saved.receipt });
+
+      const sheets = await import("@/server/repositories/job-sheets");
+      const sheetId = verifiedAcceptance.jobSheetId;
+      await sheets.updateJobSheetHeader(
+        sheetId,
+        {
+          accountingOwner: accountingId,
+          poNumber: "Disposable Task 3 PO",
+          noPoReason: null,
+          clientOrder: null,
+          billingInstructions: "Review the disposable billing allocation.",
+        },
+        accountingId,
+      );
+      const { portions } = await sheets.getJobSheet(sheetId);
+      await sheets.replaceJobSheetPortions(
+        sheetId,
+        portions.map((portion) => ({
+          ...portion,
+          description: portion.description ?? "",
+          target_invoice_date: followUpDate,
+        })),
+      );
+      await expect(
+        sheets.acceptJobSheet(sheetId, { accepted_by: accountingId }),
+      ).resolves.toMatchObject({
+        status: "accepted",
+      });
+      expect(await completedFamily()).toMatchObject({ total: 0, items: [] });
 
       const secondEngagement = randomUUID();
       await db().query(
@@ -8095,6 +8184,45 @@ describe.runIf(hasDatabase)("guided sales", () => {
             partial: boolean;
             items: Array<{ reference: string }>;
           };
+      const { guidedRevisions } = await import("@/server/native-ops/briefing-deals.server");
+      const { attachGuidedRevisionEvidence } =
+        await import("@/server/native-ops/guided-approval-signals.server");
+      const { catalogActionCandidates } =
+        await import("@/server/native-ops/sales-action-catalog.server");
+      const { briefingDay } = await import("@/lib/sales-briefing");
+      const actionForReplacement = async (actor: RequestAuthorization = owner) =>
+        transaction(async (tx) => {
+          await tx.query("set transaction isolation level repeatable read, read only");
+          const now = new Date().toISOString(),
+            day = { now, ...briefingDay(now, "Asia/Singapore") };
+          const rows = await attachGuidedRevisionEvidence(
+            tx,
+            ownerId,
+            await guidedRevisions(actor, day, tx),
+          );
+          return catalogActionCandidates(actor, day, rows, refFor).find(
+            (item) => item.family === briefId,
+          );
+        });
+      // This Sales profile owns the editable family but is not the configured pilot.
+      const { guidedRevisionRequest } = await import("../guided-quotation-revision-request.server");
+      const authSession = await import("@/lib/auth/neon-auth.server");
+      const session = vi.spyOn(authSession, "getNeonAuthSession").mockResolvedValue(owner.session);
+      const browserRequest = () =>
+        guidedRevisionRequest(
+          new Request(origin + "/api/guided-quotation-revision?id=" + originalId),
+        );
+      try {
+        await expect(browserRequest()).resolves.toMatchObject({ owner: ownerId });
+        vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", salesId);
+        await expect(browserRequest()).rejects.toThrow();
+        const unavailable = await actionForReplacement();
+        expect.soft(unavailable?.link).toBeUndefined();
+        expect.soft(unavailable?.urgency).toBe("needs_review");
+      } finally {
+        session.mockRestore();
+        vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", ownerId);
+      }
       const fullBefore = await fullDeals();
       expect(fullBefore.partial).toBe(false);
       expect(fullBefore.items.some((item) => item.reference === routingReference)).toBe(false);
@@ -8108,6 +8236,38 @@ describe.runIf(hasDatabase)("guided sales", () => {
       });
       expect(beforePrepare.items[0].approval_review_url).toBeUndefined();
       expect(beforePrepare.items[0].next).toMatch(/prepare/i);
+      expect(await actionForReplacement()).toMatchObject({
+        link: {
+          label: "Review and revise quotation",
+          url: beforePrepare.items[0].revision_url,
+          audience: "you",
+        },
+      });
+      expect(beforePrepare.items[0]).not.toHaveProperty("sales_action");
+      const denyQuote = (
+        capability: "quotes.update" | "quotes.view" | "quotes.request_approval",
+        resourceId: string,
+      ): RequestAuthorization => ({
+        ...owner,
+        overrides: [
+          ...owner.overrides,
+          {
+            profileId: ownerId,
+            capability,
+            resourceType: "quote",
+            resourceId,
+            effect: "deny",
+            departmentId: null,
+            teamId: null,
+            revokedAt: null,
+            expiresAt: null,
+          },
+        ],
+      });
+      // Without a prepared review, losing edit rights cannot produce a button.
+      expect(
+        (await actionForReplacement(denyQuote("quotes.update", originalId)))?.link,
+      ).toBeUndefined();
 
       await db().query(
         "update sales_quote_reviewer_assignments set revoked_at=now() where quote_id=$1",
@@ -8135,6 +8295,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(unready.items).toHaveLength(1);
         expect(unready.items[0].approval_review_url).toBeUndefined();
         expect(unready.items[0].next).not.toMatch(/prepare/i);
+        expect((await actionForReplacement())?.link).toBeUndefined();
         expect(unready.items[0].next).toMatch(/Review the saved changes/);
       } finally {
         await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
@@ -8155,6 +8316,11 @@ describe.runIf(hasDatabase)("guided sales", () => {
         approval_summary: { quoteId: replacement.quoteId },
       });
       expect(afterPrepare.items[0].next).toMatch(/Review and submit for approval/);
+      expect((await actionForReplacement())?.link).toEqual({
+        label: "Review and submit for approval",
+        url: afterPrepare.items[0].approval_review_url,
+        audience: "you",
+      });
       await db().query(
         `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
         values($1,'quotes.request_approval','deny','quote',$2,'Revision permission test',$3)`,
@@ -8169,6 +8335,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         );
         expect(denied.items[0].revision_url).toBe(afterPrepare.items[0].revision_url);
         expect(denied.items[0]).not.toHaveProperty("approval_summary");
+        expect((await actionForReplacement())?.link).toBeUndefined();
         expect(denied.items[0]).not.toHaveProperty("approval_review_expires_at");
       } finally {
         await db().query(
@@ -8180,10 +8347,55 @@ describe.runIf(hasDatabase)("guided sales", () => {
       expect((await briefingAt(revisionReference)).items[0].approval_review_url).toBe(
         afterPrepare.items[0].approval_review_url,
       );
-      const confirmed = reviewResult(
+      // The original workspace and the prepared replacement have distinct
+      // permission targets. Keep the original denial in force through confirmation.
+      const { loadProfileAuthorizations } = await import("@/server/auth/authorization.server");
+      const denyOriginal = await db().query(
+        `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+         values($1,'quotes.update','deny','quote',$2,'Original edit denial only',$3) returning id`,
+        [ownerId, originalId, actorId],
+      );
+      let confirmed: ReturnType<typeof reviewResult>;
+      try {
+        const restricted = (await loadProfileAuthorizations(db(), [ownerId])).get(ownerId)!;
+        await expect(
+          rev.previewGuidedRevision(ownerId, originalId, preview.preview.draft),
+        ).rejects.toMatchObject({ code: "FORBIDDEN" });
+        const submission = await actionForReplacement(restricted);
+        expect.soft(submission).toMatchObject({
+          owner: "You",
+          urgency: "ready_now",
+          link: {
+            label: "Review and submit for approval",
+            audience: "you",
+            url: origin + submissionPath + preparedReview.reviewId,
+          },
+        });
+        expect(
+          (
+            await actionForReplacement({
+              ...restricted,
+              session: { ...restricted.session, user: { ...restricted.session.user, id: salesId } },
+            })
+          )?.link,
+        ).toBeUndefined();
+        expect(
+          (await actionForReplacement(denyQuote("quotes.view", replacement.quoteId)))?.link,
+        ).toBeUndefined();
+        expect
+          .soft(
+            (await actionForReplacement(denyQuote("quotes.request_approval", replacement.quoteId)))
+              ?.link,
+          )
+          .toBeUndefined();
+        confirmed = reviewResult(
           await confirmGuidedApprovalReview(ownerId, preparedReview.reviewId),
-        ),
-        receipt = confirmed.receipt!,
+        );
+        expect(confirmed.receipt?.quoteId).toBe(replacement.quoteId);
+      } finally {
+        await db().query("delete from permission_overrides where id=$1", [denyOriginal.rows[0].id]);
+      }
+      const receipt = confirmed.receipt!,
         afterConfirm = await briefingAt(revisionReference);
       expect(afterConfirm.items).toHaveLength(1);
       expect(afterConfirm.items[0]).toMatchObject({
@@ -8222,6 +8434,119 @@ describe.runIf(hasDatabase)("guided sales", () => {
         decision_receipt: rejected.receiptId,
         reviewer_notes: notes,
       });
+      vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+      const replacementPage = await getSalesActionCentre(owner, {
+        view: "actions",
+        reference: revisionReference,
+      });
+      expect(replacementPage).toMatchObject({ partial: false, total: 1 });
+      expect(replacementPage.items).toMatchObject([
+        {
+          reference: routingReference,
+          reason: "Changes requested",
+          link: { label: "Review and revise quotation", url: afterReject.items[0].revision_url },
+        },
+      ]);
+      expect(JSON.stringify(replacementPage)).not.toContain(notes);
+      const revisionAction = await actionForReplacement();
+      expect(revisionAction?.link?.label).toBe("Review and revise quotation");
+      expect(JSON.stringify(revisionAction)).not.toContain(notes);
+      // Exercise isolated variants of this exact rejection without mutating its
+      // durable history. Roll back every variant, including the legacy case.
+      const variants = [
+        ["missing approval", "delete from human_approvals where id=$1", receipt.approvalId],
+        [
+          "superseded approval",
+          "update human_approvals set status='superseded',superseded_by=gen_random_uuid() where id=$1",
+          receipt.approvalId,
+        ],
+        ["missing decision", "delete from command_receipts where id=$1", rejected.receiptId],
+        [
+          "wrong decision",
+          "update command_receipts set result=jsonb_set(result,'{approvalId}',to_jsonb(gen_random_uuid())) where id=$1",
+          rejected.receiptId,
+        ],
+        [
+          "missing guided view",
+          "update guided_quote_approval_reviews set snapshot_digest=repeat('0',64) where id=$1",
+          preparedReview.reviewId,
+        ],
+        [
+          "mismatched approval",
+          "insert into human_approvals(approval_type,requested_by,assigned_to,status,context_data,decided_at) select approval_type,requested_by,assigned_to,status,context_data,now() from human_approvals where id=$1",
+          receipt.approvalId,
+        ],
+        [
+          "orphaned submission receipt",
+          "delete from guided_quote_approval_reviews where id=$1",
+          preparedReview.reviewId,
+        ],
+        [
+          "denied legacy rejection",
+          "delete from guided_quote_approval_reviews where id=$1",
+          preparedReview.reviewId,
+        ],
+        [
+          "legacy rejection",
+          "delete from guided_quote_approval_reviews where id=$1",
+          preparedReview.reviewId,
+        ],
+      ] as const;
+      for (const [label, sql, key] of variants) {
+        const client = await db().connect();
+        try {
+          await client.query("begin");
+          await client.query("set local session_replication_role = replica");
+          expect((await client.query(sql, [key])).rowCount).toBe(1);
+          if (label.endsWith("legacy rejection"))
+            await client.query("delete from command_receipts where id=$1", [receipt.receiptId]);
+          if (label === "denied legacy rejection")
+            await client.query(
+              `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+             values($1,'approvals.view','deny','human_approval',$2,'Legacy revision visibility test',$3)`,
+              [ownerId, receipt.approvalId, actorId],
+            );
+          if (label === "mismatched approval")
+            await client.query(
+              `insert into command_receipts(scope,actor_id,idempotency_key,request_hash,result)
+              select c.scope,c.actor_id,a.id::text,c.request_hash,jsonb_set(c.result,'{approvalId}',to_jsonb(a.id::text))
+              from command_receipts c join human_approvals a on a.context_data->>'quote_id'=$1
+              where c.id=$2 and a.id<>$3`,
+              [replacement.quoteId, rejected.receiptId, receipt.approvalId],
+            );
+          await client.query("set local session_replication_role = origin");
+          const tx = client as unknown as Queryable;
+          const now = new Date().toISOString(),
+            day = { now, ...briefingDay(now, "Asia/Singapore") };
+          const raw = await guidedRevisions(owner, day, tx);
+          const rows = await attachGuidedRevisionEvidence(tx, ownerId, raw);
+          const candidate = catalogActionCandidates(owner, day, rows, refFor).find(
+            (row) => row.family === briefId,
+          );
+          expect(rows.find((row) => row.key === revisionKey)?.revision_url).toBe(
+            beforePrepare.items[0].revision_url,
+          );
+          if (label === "legacy rejection") {
+            expect.soft(candidate?.link?.url, label).toBe(beforePrepare.items[0].revision_url);
+            expect(
+              rows.find((row) => row.key === revisionKey)?.approval_request_receipt,
+            ).toBeUndefined();
+          } else {
+            expect.soft(candidate?.link, label).toBeUndefined();
+            expect
+              .soft(
+                catalogActionCandidates(owner, day, raw, refFor).find(
+                  (row) => row.family === briefId,
+                )?.link,
+                label,
+              )
+              .toBeUndefined();
+          }
+        } finally {
+          await client.query("rollback");
+          client.release();
+        }
+      }
       const byOldReference = await briefingAt(afterConfirm.items[0].reference);
       expect(byOldReference.items).toHaveLength(1);
       expect(byOldReference.items[0]).toMatchObject({
@@ -8264,6 +8589,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(hiddenRejected.items[0]).not.toHaveProperty("reviewer_notes");
         expect(hiddenRejected.items[0]).not.toHaveProperty("approval_id");
         expect(hiddenRejected.items[0]).not.toHaveProperty("approval_request_receipt");
+        expect((await actionForReplacement(restrictedOwner))?.link).toBeUndefined();
         expect(hiddenRejected.items[0]).not.toHaveProperty("decision_receipt");
         expect(JSON.stringify(hiddenRejected)).not.toContain(notes);
         expect(JSON.stringify(hiddenRejected)).not.toContain(rejected.receiptId);
@@ -10302,6 +10628,368 @@ describe.runIf(hasDatabase)("guided sales", () => {
         await check(true);
       }, 60000);
 
+      it.each([
+        "disabled renewal",
+        "nonpilot owner",
+        "ambiguous approvals",
+        "invalid document",
+      ] as const)(
+        "matches browser PDF eligibility for %s",
+        async (variant) => {
+          const f = await listedRenewalFixture("PDF eligibility");
+          const id = f.q.id;
+          if (variant === "invalid document") {
+            // Keep the approved digest consistent while the line extension
+            // no longer adds up to the stored document total.
+            await db().query(
+              "update quotes set line_items=jsonb_set(line_items,'{0,unit_price}','1'::jsonb) where id=$1",
+              [id],
+            );
+            const digest = await salesDigest(db(), id);
+            await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
+              id,
+              digest,
+            ]);
+          }
+          const digest = await salesDigest(db(), id);
+          const approval = await requestQuoteApprovalCommand(sales, {
+            id,
+            assignedTo: managerId,
+            expectedDigest: digest,
+          });
+          const decision = await decideGuidedQuote({
+            actor: managerId,
+            approvalId: approval.id,
+            decision: "approve",
+            expectedVersion: approval.row_version,
+            expectedDigest: digest,
+            notes: "Local PDF eligibility",
+          });
+          if (variant === "disabled renewal")
+            vi.stubEnv("CLIENTOPS_RENEWAL_FOLLOWTHROUGH", "false");
+          if (variant === "nonpilot owner") vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", otherId);
+          if (variant === "ambiguous approvals") {
+            const duplicate = randomUUID();
+            await db().query(
+              `insert into human_approvals(id,approval_type,requested_by,assigned_to,status,context_data,decided_at)
+            select $2,approval_type,requested_by,assigned_to,status,context_data,now() from human_approvals where id=$1`,
+              [approval.id, duplicate],
+            );
+            await db().query(
+              `insert into command_receipts(scope,actor_id,idempotency_key,request_hash,result)
+            select scope,actor_id,$2,request_hash,jsonb_set(result,'{approvalId}',to_jsonb($2::text)) from command_receipts where id=$1`,
+              [decision.receiptId, duplicate],
+            );
+          }
+          const { guidedDecisions } = await import("@/server/native-ops/briefing-deals.server");
+          const { briefingDay } = await import("@/lib/sales-briefing");
+          const { catalogActionCandidates } =
+            await import("@/server/native-ops/sales-action-catalog.server");
+          const now = new Date().toISOString(),
+            day = { now, ...briefingDay(now, "Asia/Singapore") };
+          const rows = await transaction(async (tx) => {
+            await tx.query("set transaction isolation level repeatable read, read only");
+            return guidedDecisions(sales, day, tx);
+          });
+          const signal = rows.find((row) => row.key === "quote:" + familyOf(f) + ":decision")!;
+          expect(signal.conversion_url).toBe(origin + "/api/guided-quotation-conversion?id=" + id);
+          const { guidedQuotationPdfRequest } =
+            await import("../guided-quotation-pdf-request.server");
+          const session = vi
+            .spyOn(await import("@/lib/auth/neon-auth.server"), "getNeonAuthSession")
+            .mockResolvedValue(sales.session);
+          try {
+            const browser = guidedQuotationPdfRequest(
+              new Request(signal.conversion_url!),
+              "conversion",
+            );
+            if (variant === "nonpilot owner") await expect(browser).rejects.toThrow();
+            else {
+              await expect(browser).resolves.toMatchObject({ owner: salesId });
+              await expect(guidedQuotationPdf(salesId, id)).rejects.toThrow();
+            }
+          } finally {
+            session.mockRestore();
+          }
+          expect(catalogActionCandidates(sales, day, [signal], refFor)[0]?.link).toBeUndefined();
+        },
+        30000,
+      );
+
+      it("attaches sales action evidence inside the briefing snapshot only", async () => {
+        const { commercialWithGuidedApproval } =
+          await import("@/server/native-ops/briefing-sales.server");
+        const { guidedDecisions } = await import("@/server/native-ops/briefing-deals.server");
+        const { briefingApprovalLoader } =
+          await import("@/server/native-ops/guided-approval-signals.server");
+        const { catalogActionCandidates } =
+          await import("@/server/native-ops/sales-action-catalog.server");
+        vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_ISSUANCE", "true");
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        vi.stubEnv("CLIENTOPS_QUOTE_FOLLOWTHROUGH", "true");
+        const ownerId = salesId,
+          owner = sales;
+        const f = await listedRenewalFixture("Disposable action catalogue"),
+          family = familyOf(f);
+        const reference = refFor(ownerId, "quote:" + family + ":routing");
+        const actionPage = () => getSalesActionCentre(owner, { view: "actions", reference });
+        const check = async (label?: string, route?: string) => {
+          const commercial = commercialWithGuidedApproval(briefingApprovalLoader());
+          const matches: import("@/lib/sales-actions").ActionCandidate[] = [];
+          const observe =
+            (read: typeof commercial): typeof commercial =>
+            async (ctx, day, tx, snapshot) => {
+              const rows = await read(ctx, day, tx, snapshot);
+              matches.push(
+                ...catalogActionCandidates(ctx, day, rows, refFor).filter(
+                  (item) => item.family === family,
+                ),
+              );
+              return rows;
+            };
+          const output = await getBriefing(
+            owner,
+            { view: "deals", reference: refFor(ownerId, "quote:" + family + ":routing") },
+            {
+              commercial: observe(commercial),
+              guidedDecisions: observe(guidedDecisions),
+            },
+          );
+          expect(output.partial).toBe(false);
+          expect(output.items).toHaveLength(1);
+          expect(output.items[0]).not.toHaveProperty("sales_action");
+          expect(output.items[0]).not.toHaveProperty("action_evidence_at");
+          expect(output.items[0]).not.toHaveProperty("amount");
+          expect(matches).toHaveLength(1);
+          expect(matches[0].amount).toEqual({
+            value: Number(f.q.total_value),
+            currency: f.q.currency,
+          });
+          expect(matches[0].link?.label).toBe(label);
+          expect(matches[0].link?.url).toBe(route);
+          const centre = await actionPage();
+          expect(centre).toMatchObject({ partial: false, total: 1 });
+          expect(centre.items).toHaveLength(1);
+          expect(centre.items[0].link).toEqual(matches[0].link);
+          expect(centre.items[0].amount).toEqual(matches[0].amount);
+          return centre.items[0];
+        };
+        const prepared = reviewOf(await prepareGuidedApprovalReview(ownerId, f.q.id));
+        await check("Review and submit for approval", origin + submissionPath + prepared.reviewId);
+        const confirmed = reviewOf(await confirmGuidedApprovalReview(ownerId, prepared.reviewId));
+        const receipt = confirmed.receipt!;
+        await check("Manager review", origin + managerPath + receipt.approvalId);
+        const version = (
+          await db().query("select row_version from human_approvals where id=$1", [
+            receipt.approvalId,
+          ])
+        ).rows[0].row_version;
+        const decision = await decideGuidedQuote({
+          actor: managerId,
+          approvalId: receipt.approvalId,
+          decision: "approve",
+          expectedVersion: version,
+          expectedDigest: f.digest,
+          notes: "Local action catalogue test",
+        });
+        await check(
+          "Review official quotation",
+          origin + "/api/guided-quotation-conversion?id=" + f.q.id,
+        );
+        await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
+          f.q.id,
+          "0".repeat(64),
+        ]);
+        // The detailed reader preserves its original fields, but stale terms
+        // must not qualify for an action-centre conversion button.
+        const stale = await transaction(async (tx) => {
+          await tx.query("set transaction isolation level repeatable read, read only");
+          const now = new Date().toISOString();
+          const { briefingDay } = await import("@/lib/sales-briefing");
+          return guidedDecisions(owner, { now, ...briefingDay(now, "Asia/Singapore") }, tx);
+        });
+        const staleDecision = stale.find((row) => row.key === "quote:" + family + ":decision")!;
+        expect(staleDecision.conversion_url).toBe(
+          origin + "/api/guided-quotation-conversion?id=" + f.q.id,
+        );
+        expect(staleDecision.sales_action?.stage).not.toBe("pdf_review");
+        expect((await actionPage()).items[0]?.link).toBeUndefined();
+        await db().query("update sales_quote_reviews set digest=$2 where quote_id=$1", [
+          f.q.id,
+          f.digest,
+        ]);
+        const expires = Date.now() + 3600000;
+        const pdf = await guidedQuotationPdf(ownerId, f.q.id, { digest: f.digest, expires });
+        await db().query(
+          `insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason)
+           values($1,$2,$3,$4,$5,'Disposable action catalogue')`,
+          [ownerId, f.q.id, decision.receiptId, pdf.receipt, actorId],
+        );
+        const { guidedQuotationIssue } =
+          await import("@/server/commands/guided-quotation-issue.server");
+        const ready = await guidedQuotationIssue(ownerId, f.q.id);
+        if (ready.status !== "ready") throw Error("Expected ready issue");
+        await check("Review and issue quotation", ready.reviewUrl);
+        const issued = await guidedQuotationIssue(ownerId, f.q.id, {
+          digest: ready.digest,
+          expires,
+        });
+        if (issued.status !== "issued") throw Error("Expected issued version");
+        await check("Record manual send", origin + "/api/guided-quotation-send?id=" + f.q.id);
+        const { recordManualSend, recordQuotationOutcome } =
+          await import("@/server/commands/guided-quotation-followthrough.server");
+        const review = { digest: issued.reviewDigest, expires };
+        const send = await recordManualSend(ownerId, f.q.id, {
+          review,
+          channel: "email",
+          reportedSentAt: new Date().toISOString(),
+          followUpDate: issued.validUntil,
+          expectedSendId: "none",
+          idempotencyKey: randomUUID(),
+        });
+        expect(await check()).toMatchObject({
+          owner: "Client",
+          due: issued.validUntil,
+          urgency: "waiting",
+        });
+        // Same persisted deadline and instant, different profile calendars.
+        const { briefingDay } = await import("@/lib/sales-briefing");
+        const due = addLocalDays(localDay(new Date(), "Asia/Singapore"), 1);
+        const scheduled = await recordQuotationOutcome(ownerId, f.q.id, {
+          review,
+          kind: "interested",
+          nextFollowUpDate: due,
+          expectedSendId: send.sendId,
+          expectedOutcomeId: "none",
+          idempotencyKey: randomUUID(),
+        });
+        async function localFollowup(zone: string, instant: string, actor = owner) {
+          vi.useFakeTimers({ toFake: ["Date"] });
+          try {
+            vi.setSystemTime(new Date(instant));
+            const day = { now: instant, ...briefingDay(instant, zone) };
+            return await transaction(async (tx) => {
+              await tx.query("set transaction isolation level repeatable read, read only");
+              const signal = (await guidedDecisions(actor, day, tx)).find(
+                (row) => row.key === "quote:" + family + ":decision",
+              )!;
+              const [action] = catalogActionCandidates(actor, day, [signal], refFor);
+              return { action, signal };
+            });
+          } finally {
+            vi.useRealTimers();
+          }
+        }
+        const previousDay = localDay(new Date(), "Asia/Singapore");
+        const ahead = await localFollowup("Asia/Tokyo", previousDay + "T15:00:00Z");
+        expect(ahead.signal.owner).toBe("Client");
+        expect.soft(ahead.action).toMatchObject({
+          owner: "You",
+          urgency: "due_now",
+          due,
+          link: { label: "Record client outcome", url: ahead.signal.outcome_url },
+        });
+        const behind = await localFollowup("America/Los_Angeles", previousDay + "T16:00:00Z");
+        expect(behind.signal.owner).toBe("You");
+        expect(behind.action).toMatchObject({ owner: "Client", urgency: "waiting", due });
+        expect(behind.action.link).toBeUndefined();
+        const deniedTask: RequestAuthorization = {
+          ...owner,
+          overrides: [
+            {
+              profileId: ownerId,
+              capability: "tasks.update",
+              effect: "deny",
+              resourceType: "task",
+              resourceId: send.followUpTaskId,
+              departmentId: null,
+              teamId: null,
+              expiresAt: null,
+              revokedAt: null,
+            },
+          ],
+        };
+        const restricted = await localFollowup(
+          "Asia/Tokyo",
+          previousDay + "T15:00:00Z",
+          deniedTask,
+        );
+        expect(restricted.action.link).toBeUndefined();
+        expect(restricted.action).toMatchObject({ owner: "You", urgency: "due_now", due });
+        await db().query("update tasks set assigned_to=$1 where id=$2", [
+          otherId,
+          send.followUpTaskId,
+        ]);
+        try {
+          const moved = await localFollowup("Asia/Tokyo", previousDay + "T15:00:00Z");
+          expect(moved.action.link).toBeUndefined();
+        } finally {
+          await db().query("update tasks set assigned_to=$1 where id=$2", [
+            ownerId,
+            send.followUpTaskId,
+          ]);
+        }
+        const outcome = await recordQuotationOutcome(ownerId, f.q.id, {
+          review,
+          kind: "interested",
+          nextFollowUpDate: localDay(new Date(), "Asia/Singapore"),
+          expectedSendId: send.sendId,
+          expectedOutcomeId: scheduled.outcomeId,
+          idempotencyKey: randomUUID(),
+        });
+        expect(
+          await check(
+            "Record client outcome",
+            origin + "/api/guided-quotation-outcome?id=" + f.q.id,
+          ),
+        ).toMatchObject({ owner: "You", urgency: "due_now" });
+        await db().query("update tasks set assigned_to=$1 where id=$2", [
+          otherId,
+          send.followUpTaskId,
+        ]);
+        try {
+          await check();
+        } finally {
+          await db().query("update tasks set assigned_to=$1 where id=$2", [
+            ownerId,
+            send.followUpTaskId,
+          ]);
+        }
+        const indicated = await recordQuotationOutcome(ownerId, f.q.id, {
+          review,
+          kind: "client_indicated_acceptance",
+          summary: "Disposable client outcome",
+          expectedSendId: send.sendId,
+          expectedOutcomeId: outcome.outcomeId,
+          idempotencyKey: randomUUID(),
+        });
+        expect(
+          await check(
+            "Accounting review",
+            origin + "/api/renewal-acceptance?id=" + f.q.id + "&version=" + issued.versionId,
+          ),
+        ).toMatchObject({ owner: "Accounting", link: { audience: "accounting" } });
+        vi.stubEnv("CLIENTOPS_RENEWAL_DRAFTS", "false");
+        expect(await check()).toMatchObject({ owner: "Accounting", urgency: "waiting" });
+
+        vi.stubEnv("CLIENTOPS_RENEWAL_DRAFTS", "true");
+        await recordQuotationOutcome(ownerId, f.q.id, {
+          review,
+          kind: "declined",
+          summary: "Disposable corrected client response",
+          correction: true,
+          previousOutcomeId: indicated.outcomeId,
+          expectedSendId: send.sendId,
+          expectedOutcomeId: indicated.outcomeId,
+          idempotencyKey: randomUUID(),
+        });
+        expect(await actionPage()).toMatchObject({
+          total: 0,
+          items: [],
+          notice: "This item is no longer available. Refresh your briefing.",
+        });
+      }, 60000);
+
       it("prepares a selected draft explicitly and returns the same review through the read-only briefing", async () => {
         const f = await approvalFixture(),
           family = familyOf(f),
@@ -11240,6 +11928,266 @@ describe.runIf(hasDatabase)("guided sales", () => {
           vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", "true");
         }
       }, 90000);
+
+      it("sales action centre advertises actions only to the original read-scoped Sales OAuth connection", async () => {
+        const name = "get_daily_sales_briefing";
+        const readTool = async (
+          kind: "oauth" | "personal" = "oauth",
+          client = "grok-uat",
+          scopes: ("read" | "write")[] = ["read"],
+        ) =>
+          (await rpc(sales, undefined, {}, kind, client, scopes)).find(
+            (tool: { name: string }) => tool.name === name,
+          );
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
+        const off = await readTool();
+        expect(off.inputSchema.properties.view).toMatchObject({ const: "deals" });
+        expect(off.description).not.toContain("view=actions");
+        expect(await rpc(sales, name, { view: "actions" })).toEqual({ error: true });
+        const noView = await rpc(sales, name);
+        const deals = await rpc(sales, name, { view: "deals" });
+        expect(noView.read_only).toBe(true);
+        expect(deals.read_only).toBe(true);
+
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const enabled = await readTool();
+        expect(enabled.inputSchema.properties.view).toMatchObject({ enum: ["deals", "actions"] });
+        expect(enabled.description).toMatch(/view=actions[^.]*what next/i);
+        expect(enabled.description).toMatch(/manager[^.]*Accounting[^.]*handoff/i);
+        expect(await rpc(sales, name, { view: "actions" })).toMatchObject({
+          read_only: true,
+          items: expect.any(Array),
+        });
+        for (const [args, before] of [
+          [{}, noView],
+          [{ view: "deals" }, deals],
+        ] as const) {
+          expect({ ...(await rpc(sales, name, args)), as_of: before.as_of }).toEqual(before);
+        }
+        expect(await readTool("oauth", "other-client")).toMatchObject({
+          inputSchema: { properties: { view: { const: "deals" } } },
+        });
+        expect((await readTool("oauth", "other-client")).description).not.toContain("view=actions");
+        expect(await rpc(sales, name, { view: "actions" }, "oauth", "other-client")).toEqual({
+          error: true,
+        });
+        expect(await readTool("oauth", "grok-uat", ["write"])).toBeUndefined();
+        expect(await readTool("personal")).toBeUndefined();
+        expect(await readTool("personal", "grok-uat", ["read", "write"])).toBeUndefined();
+        expect(await rpc(sales, name, { view: "actions" }, "personal")).toEqual({ error: true });
+        vi.stubEnv("VERCEL_PROJECT_ID", "customer-production");
+        expect(await readTool()).toBeUndefined();
+      });
+
+      it("sales action centre guidance follows the original reader and flag", async () => {
+        const name = "get_daily_sales_briefing";
+        const readTool = async (kind: "oauth" | "personal" = "oauth", client = "grok-uat") =>
+          (await rpc(sales, undefined, {}, kind, client)).find(
+            (tool: { name: string }) => tool.name === name,
+          );
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
+        const off = await readTool();
+        const otherOff = await readTool("oauth", "other-client");
+        const legacyDefault = "No arguments for the five highest priorities.";
+        expect(off.description).toContain(legacyDefault);
+        expect(off.inputSchema.properties.view).toMatchObject({ const: "deals" });
+        expect(off.description).not.toContain("view=actions");
+
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const enabled = await readTool();
+        expect(enabled.annotations.readOnlyHint).toBe(true);
+        expect(enabled.inputSchema.properties.view).toMatchObject({ enum: ["deals", "actions"] });
+        expect
+          .soft(enabled.description)
+          .toMatch(/view=actions[^.]*default[^.]*what next[^.]*top priorities/i);
+        expect.soft(enabled.description).not.toContain(legacyDefault);
+        expect
+          .soft(enabled.description)
+          .toMatch(
+            /My next actions[^.]*my_actions[^.]*before Waiting on others[^.]*waiting_on_others/i,
+          );
+        expect
+          .soft(enabled.description)
+          .toMatch(/number[^.]*within each section[^.]*exact returned order/i);
+        expect
+          .soft(enabled.description)
+          .toMatch(
+            /title[^.]*reason[^.]*next[^.]*why_now[^.]*owner[^.]*due[^.]*amount[^.]*when returned/i,
+          );
+        expect
+          .soft(enabled.description)
+          .toMatch(
+            /one primary button[^.]*my_actions[^.]*audience you[^.]*exact[^.]*label[^.]*URL/i,
+          );
+        expect
+          .soft(enabled.description)
+          .toMatch(
+            /manager[^.]*Accounting[^.]*labelled handoffs[^.]*assigned manager or Accounting/i,
+          );
+        expect
+          .soft(enabled.description)
+          .toMatch(/partial[^.]*unavailable_sources[^.]*incomplete[^.]*even when empty/i);
+        expect
+          .soft(enabled.description)
+          .toMatch(/after (?:a|any) browser confirmation[^.]*fresh[^.]*action read/i);
+        expect.soft(enabled.description).toMatch(/click[^.]*timeout[^.]*unverified/i);
+        expect.soft(enabled.description).toMatch(/fresh notice[^.]*unavailable/i);
+
+        const otherOn = await readTool("oauth", "other-client");
+        expect(otherOn).toEqual(otherOff);
+        expect(otherOn.description).toContain(legacyDefault);
+        expect(otherOn.inputSchema.properties.view).toMatchObject({ const: "deals" });
+        expect(await readTool("personal")).toBeUndefined();
+        expect(await rpc(sales, name, { view: "actions" }, "oauth", "other-client")).toEqual({
+          error: true,
+        });
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
+        expect(await readTool()).toEqual(off);
+        expect(await rpc(sales, name, { view: "actions" })).toEqual({ error: true });
+      });
+
+      it.each([
+        { label: "both verification readers enabled", approval: true, renewal: true },
+        { label: "approval verification disabled", approval: false, renewal: true },
+        { label: "renewal verification disabled", approval: true, renewal: false },
+      ])(
+        "sales action centre publishes available verification guidance with $label",
+        async ({ approval, renewal }) => {
+          vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+          vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", String(approval));
+          vi.stubEnv("CLIENTOPS_RENEWAL_DRAFTS", String(renewal));
+          const tools: { name: string; description: string; inputSchema: unknown }[] =
+            await rpc(sales);
+          const briefing = tools.find((tool) => tool.name === "get_daily_sales_briefing")!;
+          expect(briefing.inputSchema).toMatchObject({
+            properties: { view: { enum: ["deals", "actions"] } },
+          });
+          expect(briefing.description).toContain("Use view=actions by default");
+          expect(briefing.description).toMatch(/view=deals[^.]*quotation preparation/i);
+
+          const lookup = tools.find((tool) => tool.name === "get_quotation_approval_status");
+          const renewals = tools.find((tool) => tool.name === "list_my_renewal_drafts");
+          if (approval) {
+            expect(lookup?.inputSchema).toMatchObject({ required: ["quote_number"] });
+            expect
+              .soft(briefing.description)
+              .toMatch(
+                /get_quotation_approval_status[^.]*exact owned quotation number[^.]*submission[^.]*manager decision/i,
+              );
+          } else {
+            expect(lookup).toBeUndefined();
+            expect.soft(briefing.description).not.toContain("get_quotation_approval_status");
+            expect.soft(briefing.description).not.toContain("approval_quote_number");
+          }
+          if (renewal) {
+            expect(renewals?.inputSchema).toMatchObject({
+              properties: { company: { type: "string" } },
+            });
+            expect
+              .soft(briefing.description)
+              .toMatch(/list_my_renewal_drafts[^.]*renewal[^.]*progress/i);
+          } else {
+            expect(renewals).toBeUndefined();
+            expect.soft(briefing.description).not.toContain("list_my_renewal_drafts");
+          }
+          expect
+            .soft(briefing.description)
+            .toMatch(/required verification tool[^.]*current tool list[^.]*outcome as unverified/i);
+        },
+      );
+
+      it.each([
+        { submission: true, quotation: true },
+        { submission: true, quotation: false },
+        { submission: false, quotation: true },
+      ])(
+        "sales action centre follows independent preparation availability ($submission/$quotation)",
+        async ({ submission, quotation }) => {
+          vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+          vi.stubEnv("CLIENTOPS_GUIDED_APPROVAL_SUBMISSION", String(submission));
+          vi.stubEnv("CLIENTOPS_QUOTATION_DRAFTS", String(quotation));
+          const tools: {
+            name: string;
+            description: string;
+            inputSchema: { properties: Record<string, unknown> };
+          }[] = await rpc(sales);
+          const briefing = tools.find(({ name }) => name === "get_daily_sales_briefing")!;
+          expect(briefing.inputSchema.properties.view).toMatchObject({
+            enum: ["deals", "actions"],
+          });
+          const preparation = tools.find(({ name }) => name === "prepare_quotation_draft");
+          expect(!!preparation).toBe(quotation);
+          if (submission && quotation) {
+            expect(preparation!.inputSchema.properties).toHaveProperty("approval_quote_number");
+            expect(briefing.description).toMatch(
+              /prepare_quotation_draft[^.]*approval_quote_number/,
+            );
+          } else {
+            expect(preparation?.inputSchema.properties ?? {}).not.toHaveProperty(
+              "approval_quote_number",
+            );
+            expect(briefing.description).not.toMatch(
+              /prepare a quotation review|prepare_quotation_draft|approval_quote_number|approval_review_url/i,
+            );
+          }
+          expect(!!tools.find(({ name }) => name === "get_quotation_approval_status")).toBe(
+            submission,
+          );
+        },
+      );
+
+      it("sales action centre keeps detailed views separate", async () => {
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const name = "get_daily_sales_briefing";
+        const fixture = await approvalFixture({ company: "Disposable Task 5 approval guidance" });
+        const prepared = reviewOf(await prepareGuidedApprovalReview(salesId, fixture.q.id));
+        const confirmed = reviewOf(await confirmGuidedApprovalReview(salesId, prepared.reviewId));
+        const receipt = confirmed.receipt!;
+        const reference = refFor(salesId, "quote:" + familyOf(fixture) + ":routing");
+        const tools: { name: string; description: string }[] = await rpc(sales);
+        const description = tools.find((tool) => tool.name === name)!.description;
+        const actionGuidance = description.slice(description.indexOf("Use view=actions"));
+        expect
+          .soft(actionGuidance)
+          .toMatch(
+            /view=deals[^.]*preparation[^.]*PDFs?[^.]*issuance[^.]*send[^.]*outcome[^.]*revision/i,
+          );
+        expect.soft(actionGuidance).toMatch(/list_my_renewal_drafts[^.]*renewal[^.]*progress/i);
+        expect
+          .soft(actionGuidance)
+          .toMatch(
+            /get_quotation_approval_status[^.]*exact owned quotation number[^.]*submission[^.]*manager decision/i,
+          );
+        expect.soft(actionGuidance).toMatch(/verify[^.]*persisted[^.]*receipts/i);
+
+        const queue = await rpc(sales, name, { view: "actions", reference });
+        expect(queue.items).toMatchObject([
+          {
+            reference,
+            title: fixture.q.number,
+            group: "waiting_on_others",
+            owner: "Manager",
+            link: { audience: "manager", url: origin + managerPath + receipt.approvalId },
+          },
+        ]);
+        expect(queue.items[0]).not.toHaveProperty("approval_request_receipt");
+        expect(queue.items[0]).not.toHaveProperty("manager_url");
+        const deals = await rpc(sales, name, { view: "deals", reference });
+        expect(deals.items).toMatchObject([
+          {
+            approval_request_receipt: receipt.receiptId,
+            manager_url: queue.items[0].link.url,
+          },
+        ]);
+        expect(deals.items[0]).not.toHaveProperty("why_now");
+        expect(
+          await rpc(sales, "get_quotation_approval_status", { quote_number: fixture.q.number }),
+        ).toMatchObject({
+          stage: "pending_manager",
+          approval_id: receipt.approvalId,
+          approval_request_receipt: receipt.receiptId,
+        });
+      });
 
       it("guided approval tool guidance advertises exact verification", async () => {
         const tools: {

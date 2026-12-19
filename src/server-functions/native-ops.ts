@@ -2,8 +2,12 @@ import { callbackInput } from "@/lib/callback-preview";
 import { previewCallback } from "@/server/native-ops/callback-preview.server";
 import { client360Input } from "@/lib/client-360";
 import { client360 } from "@/server/native-ops/client-360.server";
-import { briefingInput } from "@/lib/sales-briefing";
-import { getBriefing } from "@/server/native-ops/briefing.server";
+import { briefingInput, salesActionBriefingInput } from "@/lib/sales-briefing";
+import {
+  canUseSalesActionCentre,
+  getBriefing,
+  getSalesActionCentre,
+} from "@/server/native-ops/briefing.server";
 import { assistantInput } from "@/lib/native-workforce";
 import {
   canUseWorkforce,
@@ -68,6 +72,7 @@ export const getNativeOps = createServerFn({ method: "GET" }).handler(async () =
     legacy,
     cutover: nativeCutover(),
     canCallback: canUseWorkforce(ctx, "callback"),
+    canSalesActions: canUseSalesActionCentre(ctx),
     canClient360: canUseWorkforce(ctx, "client360"),
     canRun: can(ctx, "agents.run"),
     canConfigure: can(ctx, "agents.configure"),
@@ -139,6 +144,13 @@ export const dailySalesBriefing = createServerFn({ method: "POST" })
     const ctx = await loadRequestAuthorization();
     await requireCapability("agents.run", {}, ctx);
     return getBriefing(ctx, data);
+  });
+export const salesActionCentre = createServerFn({ method: "POST" })
+  .validator((v: unknown) => salesActionBriefingInput.parse(v))
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("agents.run", {}, ctx);
+    return getSalesActionCentre(ctx, data);
   });
 export const client360Preview = createServerFn({ method: "POST" })
   .validator((v: unknown) => client360Input.parse(v))

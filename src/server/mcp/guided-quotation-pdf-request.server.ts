@@ -1,3 +1,4 @@
+import { isGuidedSalesOwner } from "@/server/mcp/guided-sales-owner.server";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { getNeonAuthSession } from "@/lib/auth/neon-auth.server";
 import { leadConfig } from "./lead-draft-access.server";
@@ -25,14 +26,7 @@ export async function guidedQuotationPdfRequest(
   )
     unavailable();
   const session = await getNeonAuthSession();
-  if (
-    !session?.session.id ||
-    session.user.id !== c.owner ||
-    session.profile.id !== c.owner ||
-    session.profile.role !== "sales" ||
-    session.profile.status !== "active"
-  )
-    unavailable();
+  if (!session?.session.id || !isGuidedSalesOwner(session, c.owner)) unavailable();
   const proof = (payload: string) =>
     createHmac("sha256", Buffer.from(c.key, "hex"))
       .update(

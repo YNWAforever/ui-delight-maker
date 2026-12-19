@@ -3,7 +3,7 @@ import { previewCallback } from "@/server/native-ops/callback-preview.server";
 import { callbackPreviewEnabled } from "@/server/native-ops/callback-code.server";
 import { client360Input } from "@/lib/client-360";
 import { client360 } from "@/server/native-ops/client-360.server";
-import { briefingInput } from "@/lib/sales-briefing";
+import { briefingInput, salesEnabledBriefingInput } from "@/lib/sales-briefing";
 import { leadReader } from "./lead-draft-access.server";
 import {
   guidedIssueEnabled,
@@ -14,15 +14,14 @@ import {
   quotationCopy,
   receiptFields,
 } from "@/server/native-ops/issued-quotation.server";
-import { getBriefing } from "@/server/native-ops/briefing.server";
-import { commercialWithGuidedApproval } from "@/server/native-ops/briefing-sales.server";
-import { guidedDecisions, guidedRevisions } from "@/server/native-ops/briefing-deals.server";
 import {
-  attachGuidedApprovalDecisionEvidence,
-  attachGuidedRevisionEvidence,
-  briefingApprovalLoader,
-} from "@/server/native-ops/guided-approval-signals.server";
+  getBriefing,
+  getSalesActionCentre,
+  guidedBriefingReaders,
+  salesActionCentreEnabled,
+} from "@/server/native-ops/briefing.server";
 import { guidedApprovalSubmissionEnabled } from "@/server/commands/guided-quote-approval.server";
+import { quotationEnabled } from "@/server/commands/quotation-draft.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Choice } from "@/lib/native-workforce";
 import { z } from "zod";
@@ -36,7 +35,10 @@ import { withWorkSnapshot, workChoices } from "@/server/native-ops/workforce.ser
 import { campaignPlan } from "@/server/native-ops/campaign.server";
 import { handoffPlan } from "@/server/native-ops/handoff.server";
 import { renewalPlanInput } from "@/lib/renewal-planning";
-import { renewalExceptionsEnabled } from "@/server/commands/renewal-pricing.server";
+import {
+  renewalDraftEnabled,
+  renewalExceptionsEnabled,
+} from "@/server/commands/renewal-pricing.server";
 import { planRenewal, renewalPlannerEnabled } from "@/server/native-ops/renewal-planning.server";
 
 const term = z.string().trim().min(1).max(160);
@@ -317,56 +319,71 @@ const handoff: McpTool = {
     });
   },
 };
+const briefingIntro = "Read-only personal briefing for today. ";
+const legacyBriefingDefault = "No arguments for the five highest priorities. ";
 const briefingDescription =
-  "Read-only personal briefing for today. No arguments for the five highest priorities. Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. For deal follow-up use view=deals, recheck the reference and show the returned action_url. For issuance show issue_url as Review and issue quotation. Only the signed-in owner can confirm. Recheck for issue_receipt, issued_version and issued_pdf_url. Label seeded_approval as test data. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. ";
+  "Use page=next_page for more, or reference to recheck a single item. Separate my_actions from waiting_on_others. For deal follow-up use view=deals, recheck the reference and show the returned action_url. For issuance show issue_url as Review and issue quotation. Only the signed-in owner can confirm. Recheck for issue_receipt, issued_version and issued_pdf_url. Label seeded_approval as test data. Preserve priority order, local date, partial warnings and next owner. Never infer a send or approval. Use list_my_proposals with view=reply_drafts and run_id=reply_run_id only for an explicit exact copy request. ";
+const briefingApprovalPreparationDescription =
+  "An ordinary briefing creates no approval review. For an eligible guided draft, prepare one private review with prepare_quotation_draft using only approval_quote_number. Show the exact returned approval_review_url as Review and submit for approval, repeat the exact quotation total, validity, reviewer and any pricing exception reason from approval_summary, and explain that only the signed-in salesperson can submit it in their browser. ";
 const briefingApprovalDescription =
-  "An ordinary briefing creates no approval review. For an eligible guided draft, prepare one private review with prepare_quotation_draft using only approval_quote_number. Show the exact returned approval_review_url as Review and submit for approval, repeat the exact quotation total, validity, reviewer and any pricing exception reason from approval_summary, and explain that only the signed-in salesperson can submit it in their browser. " +
   "After a browser submission or a claimed manager decision, use get_quotation_approval_status with the exact owned quotation number. " +
   "Report Pending manager approval only for pending_manager with matching persisted approval_id and approval_request_receipt, the assigned reviewer_name, and the returned manager_url. " +
   "For later verified stages (approved_internally, changes_requested, issued, accepted), report the original approval_request_receipt when returned and report the current lifecycle separately. " +
   "For a verified manager decision, report its separate decision_receipt. For approved_internally, show Approved internally and the PDF next step. For changes_requested, share the saved reviewer_notes privately and show the returned revise action. " +
   "An error or timeout leaves the outcome unverified. Recheck the exact quotation before reporting a save outcome. " +
   "Never open review links, submit or decide approval. Keep approval separate from issuance and sending. ";
+const briefingActionsDescription =
+  "Use view=actions by default for general what next questions and top priorities. A priority request uses this read alone. " +
+  "Show My next actions (my_actions) before Waiting on others (waiting_on_others). Number items within each section in exact returned order. " +
+  "Report the title, reason and next step, and show why_now, owner, due date or age_days, and amount in its returned currency only when returned. " +
+  "Show one primary button only for my_actions with link audience you, using the exact returned label and URL. Show manager and Accounting links as labelled handoffs for the assigned manager or Accounting to use in their own signed-in browser. " +
+  "If partial, name unavailable_sources and say the queue is incomplete even when empty. Stop any conclusion that depends on a missing source. " +
+  "Use next_page for more and the returned reference alone with view=actions to recheck a single item. Replace the old item with the fresh result, or show the fresh notice when it is unavailable. " +
+  "After any browser confirmation, make a fresh action read before reporting a change. A click or timeout leaves the outcome unverified until persisted evidence matches. " +
+  "Use view=deals for detailed quotation preparation, PDFs, issuance, send, outcome and revision. " +
+  "Verify each saved outcome from its persisted stage and matching receipts. If a required verification tool is missing from the current tool list, report the outcome as unverified. " +
+  "Use only returned urgency, dates, amounts and links. Keep results private. Never schedule reminders, open review links, submit, decide or send. ";
+const briefingActionRenewalDescription =
+  "Use list_my_renewal_drafts for saved renewal and handoff progress. ";
+const briefingActionApprovalDescription =
+  "Use get_quotation_approval_status with the exact owned quotation number to verify a claimed submission or manager decision. ";
 function briefingTool(context?: McpToolContext): McpTool {
+  const showActions = !!context && salesActionCentreEnabled() && leadReader(context);
   const showApprovalGuidance = context && guidedApprovalSubmissionEnabled() && leadReader(context);
+  const showPreparationGuidance =
+    context && showApprovalGuidance && quotationEnabled(context.authorization);
   return {
     oauthReadOnly: "briefing",
     definition: {
       name: "get_daily_sales_briefing",
       title: "Daily Sales Briefing · my priorities",
       description:
+        briefingIntro +
+        (showActions
+          ? briefingActionsDescription +
+            (renewalDraftEnabled() ? briefingActionRenewalDescription : "") +
+            (showApprovalGuidance ? briefingActionApprovalDescription : "")
+          : legacyBriefingDefault) +
         briefingDescription +
+        (showPreparationGuidance ? briefingApprovalPreparationDescription : "") +
         (showApprovalGuidance ? briefingApprovalDescription : "") +
         instructions,
     },
-    inputSchema: briefingInput,
+    inputSchema: showActions ? salesEnabledBriefingInput : briefingInput,
     async handler(ctx, args) {
       requireOAuth(ctx, true);
-      const input = briefingInput.parse(args);
+      const input = (
+        salesActionCentreEnabled() && leadReader(ctx) ? salesEnabledBriefingInput : briefingInput
+      ).parse(args);
+      if (input.view === "actions")
+        return getSalesActionCentre(ctx.authorization, { ...input, view: "actions" });
       if (!leadReader(ctx))
         return getBriefing(ctx.authorization, args, {
           drafts: async () => [],
           guidedDecisions: async () => [],
         });
       if (input.view !== "deals") return getBriefing(ctx.authorization, args);
-      const approvals = briefingApprovalLoader();
-      return getBriefing(ctx.authorization, args, {
-        commercial: commercialWithGuidedApproval(approvals),
-        guidedDecisions: async (auth, day, db, snapshot) =>
-          attachGuidedApprovalDecisionEvidence(
-            db,
-            auth.actor.profileId,
-            await guidedDecisions(auth, day, db, snapshot),
-            approvals,
-          ),
-        guidedRevisions: async (auth, day, db, snapshot) =>
-          attachGuidedRevisionEvidence(
-            db,
-            auth.actor.profileId,
-            await guidedRevisions(auth, day, db, snapshot),
-            approvals,
-          ),
-      });
+      return getBriefing(ctx.authorization, args, guidedBriefingReaders());
     },
   };
 }

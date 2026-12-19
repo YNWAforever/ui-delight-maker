@@ -6,6 +6,7 @@ import { query } from "@/server/db/neon.server";
 import { loadProfileAuthorizations } from "@/server/auth/authorization.server";
 import { approvalViewAllowed } from "@/server/commands/guided-quote-approval.server";
 import { salesEnabled } from "@/server/commands/sales-brief.server";
+import { guidedDecisionBrowserConfig } from "@/server/mcp/guided-quote-request.server";
 import {
   guidedManagerLinks,
   guidedManagerReviewUrl,
@@ -21,6 +22,7 @@ import {
   pendingApprovalReviewFields,
   approvalEvidenceById,
 } from "./guided-approval-signals.server";
+import { quotationAction } from "./sales-action-catalog.server";
 import { handoffPlan } from "./handoff.server";
 import { renewalFindings } from "./renewal.server";
 import {
@@ -48,6 +50,7 @@ export const renewals: Reader = async (ctx, day, db) => {
       return {
         key: "engagement:" + f.evidence,
         subject: subjectFor({ client_id: f.targetId }),
+        sales_action: { stage: inactive ? "account_inactive" : "renewal_review" },
         kind: inactive ? "inactivity" : "renewal",
         group: "my_actions",
         priority: overdue ? 1 : 4,
@@ -206,6 +209,7 @@ async function commercialReader(
         ),
       )
     : null;
+  const managerBrowser = guidedDecisionBrowserConfig();
   const results: Signal[] = [];
   const families = new Set<string>();
   for (const a of visibleApprovals) {
@@ -232,6 +236,8 @@ async function commercialReader(
     const family = q?.brief_id ?? q?.id;
     if (family && families.has(family)) continue;
     if (family) families.add(family);
+    const valueSource =
+      q && (!q.brief_id || visible(ctx, "sales_brief", q.brief_id)) ? q : undefined;
     const verifiedEvidence = evidence?.get(a.id);
     const verified = q ? approvalReviews?.reviews.get(q.id) : undefined;
     const pilotReview =
@@ -255,10 +261,17 @@ async function commercialReader(
         status?: string;
       } | null;
       const ready = pilotReview.ready && a.status === "pending" && q!.status === "pending_approval";
+      const canOpenManagerReview =
+        ready && managerBrowser?.c.owner === id && managerBrowser.reviewer === a.reviewer;
       const deadline = Date.parse(a.created) + SLA_HOURS * 3600000;
       results.push({
         key: family ? "quote:" + family + ":review" : "review:" + a.id,
         kind: "review",
+        sales_action: quotationAction(
+          ready ? "manager_waiting" : "blocked_review",
+          family!,
+          ready ? valueSource : undefined,
+        ),
         subject: subjectFor(q!),
         label: quoteLabel(q!.number, displayRef(ctx, "Review", a.id)),
         group: ready ? "waiting_on_others" : "my_actions",
@@ -272,10 +285,12 @@ async function commercialReader(
         due: ready ? localDay(new Date(deadline), day.zone) : null,
         owner: ready ? roleName(a.role) : "You",
         next: ready
-          ? "Share the Manager review link with the assigned manager. They sign in separately to decide."
+          ? canOpenManagerReview
+            ? "Share the Manager review link with the assigned manager. They sign in separately to decide."
+            : "Wait for the assigned manager to review the quotation."
           : "Ask an administrator to check the reviewer assignment before a decision.",
         ...(dealFollowUp() ? { action_url: quoteLink(q!.id) } : {}),
-        ...(ready ? { manager_url: guidedManagerReviewUrl(a.id) } : {}),
+        ...(canOpenManagerReview ? { manager_url: guidedManagerReviewUrl(a.id) } : {}),
         ...(revision?.status === "pending_review"
           ? {
               revision_url: revision.revisionUrl,
@@ -308,6 +323,13 @@ async function commercialReader(
     results.push({
       key: family ? "quote:" + family + ":review" : "review:" + a.id,
       kind: "review",
+      sales_action: family
+        ? quotationAction(
+            !mine && a.role === "manager" ? "manager_waiting" : "blocked_review",
+            family,
+            valueSource,
+          )
+        : { stage: !mine && a.role === "manager" ? "manager_waiting" : "blocked_review" },
       subject: subjectFor(q ?? { lead_id: a.lead }),
       label: quoteLabel(q?.number ?? null, displayRef(ctx, "Review", a.id)),
       group: mine ? "my_actions" : "waiting_on_others",
@@ -327,6 +349,18 @@ async function commercialReader(
       ...(verifiedEvidence ?? {}),
     });
   }
+  const acceptedPlans =
+    snapshot.lifecycle && can(ctx, "job_sheets.view")
+      ? await snapshot.lifecycle.accepted(
+          quotes.filter(
+            (quote) =>
+              quote.status === "accepted" &&
+              !families.has(quote.brief_id ?? quote.id) &&
+              (!quote.accepted_quote_id || quote.accepted_quote_id === quote.id) &&
+              (!quote.guided || !quote.issued_version_id || quote.issued_quote_id === quote.id),
+          ),
+        )
+      : null;
   for (const q of quotes) {
     const family = q.brief_id ?? q.id;
     if (families.has(family) || q.status === "expired" || q.status === "rejected") continue;
@@ -364,6 +398,15 @@ async function commercialReader(
       results.push({
         ...common,
         key: "quote:" + family + ":routing",
+        sales_action: quotationAction(
+          prepared
+            ? "submission_review"
+            : noManager.has(q.id) || scopeChanged
+              ? "blocked_review"
+              : "draft_review",
+          family,
+          !scopeChanged && (!q.brief_id || visible(ctx, "sales_brief", q.brief_id)) ? q : undefined,
+        ),
         kind: "quote",
         reason: noManager.has(q.id)
           ? "No eligible manager assigned"
@@ -385,7 +428,8 @@ async function commercialReader(
       families.add(family);
     } else if (q.status === "accepted" && can(ctx, "job_sheets.view")) {
       try {
-        const plan = await handoffPlan(ctx, q.id, db);
+        const plan = acceptedPlans ? acceptedPlans.get(q.id) : await handoffPlan(ctx, q.id, db);
+        if (!plan) continue;
         if (
           ["Accounting accepted", "Job sheet cancelled", "Ready for Accounting review"].includes(
             plan.title,
@@ -396,6 +440,7 @@ async function commercialReader(
           ...common,
           key: "quote:" + family + ":handoff",
           kind: "handoff",
+          sales_action: quotationAction("blocked_review", family),
           reason: plan.title,
           next: "Check the handoff with Accounting before proceeding.",
         });

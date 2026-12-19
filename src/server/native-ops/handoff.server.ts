@@ -1,3 +1,4 @@
+import { AdminError } from "@/lib/admin/errors";
 import { visible } from "./briefing-access.server";
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
 import type { JsonValue } from "@/lib/types";
@@ -9,7 +10,7 @@ import {
   requireResolvedCapability,
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
-import { query, queryOne, type Queryable } from "@/server/db/neon.server";
+import { query, type Queryable } from "@/server/db/neon.server";
 import { denied } from "@/server/commands/sales-brief.server";
 import { eligibleReviewer } from "@/server/commands/sales-guard.server";
 import { permitted, canPreview } from "./access.server";
@@ -213,12 +214,116 @@ export function sheetStage(q: Candidate, sheet: LinkedSheet) {
   if (sheet.status === "change_required") return "Changes requested";
   return sheet.status === "accounting_review" ? null : "Verify Accounting status";
 }
-export async function handoffPlan(
+type HandoffVersions = {
+  id: string;
+  line_items: JsonValue;
+  issued: JsonValue | null;
+  accepted: JsonValue | null;
+  proof: boolean;
+};
+async function handoffVersions(db: Queryable, ids: readonly string[]) {
+  return query<HandoffVersions>(
+    `
+  select q.id,q.line_items,i.snapshot issued,a.snapshot accepted,coalesce(
+   a.snapshot->>'issued_version_id'=q.issued_version_id::text
+   and jsonb_typeof(a.snapshot#>'{acceptance_evidence,reference}')='string'
+   and nullif(btrim(a.snapshot#>>'{acceptance_evidence,reference}'),'') is not null
+   and q.accepted_at is not null and q.accepted_by is not null and a.snapshot->>'accepted_by'=q.accepted_by,false) proof
+  from quotes q left join quote_versions i on i.id=q.issued_version_id and i.quote_id=q.id and i.reason='issued'
+  left join quote_versions a on a.id=q.accepted_version_id and a.quote_id=q.id and a.reason='accepted'
+  where q.id=any($1::uuid[])`,
+    [ids],
+    db,
+  );
+}
+
+type HandoffSheet = Sheet & LinkedSheet & { quote_id: string };
+async function handoffSheets(db: Queryable, owner: string, ids: readonly string[]) {
+  return query<HandoffSheet>(
+    `select j.id,j.quote_id,j.account_id,j.contact_id,j.client_id,j.locked_at,coalesce(j.job_number,j.number) as number,j.status,j.accepted_quote_version_id,j.currency,j.total_amount,j.po_number,j.no_po_reason,
+ nullif(btrim(j.special_billing_instructions),'') is not null instructions,
+ exists(select 1 from profiles p where p.id=j.accounting_owner and p.status='active' and p.role in ('accounting','admin','super_admin')) owner_active
+ from job_sheets j where j.quote_id=any($1::uuid[]) and j.sales_owner=$2 and (select count(*) from job_sheets where quote_id=j.quote_id)=1`,
+    [ids, owner],
+    db,
+  );
+}
+
+type HandoffPortion = Portion & { id: string; job_sheet_id: string };
+async function handoffPortions(db: Queryable, ids: readonly string[]) {
+  return query<HandoffPortion>(
+    "select id,job_sheet_id,amount,currency,target_invoice_date,status from job_sheet_portions where job_sheet_id=any($1::uuid[])",
+    [ids],
+    db,
+  );
+}
+
+type HandoffRevision = Awaited<ReturnType<typeof optionalRevisionState>>;
+type AcceptedEvidence = {
+  quote: Candidate;
+  revision: HandoffRevision;
+  versions: HandoffVersions | undefined;
+  sheets: HandoffSheet[];
+  portions: HandoffPortion[];
+};
+
+export async function acceptedHandoffPlans(
+  db: Queryable,
+  ctx: RequestAuthorization,
+  candidates: readonly Candidate[],
+  revisions: ReadonlyMap<string, NonNullable<HandoffRevision>> | null,
+) {
+  const plans = new Map<string, HandoffPlan>();
+  const accepted = candidates.filter((quote) => quote.status === "accepted");
+  if (!accepted.length) return plans;
+  const ids = accepted.map(({ id }) => id);
+  const versionsByQuote = new Map((await handoffVersions(db, ids)).map((row) => [row.id, row]));
+  const sheets = await handoffSheets(db, ctx.actor.profileId, ids);
+  const sheetsByQuote = new Map(sheets.map((sheet) => [sheet.quote_id, sheet]));
+  const portionsBySheet = new Map<string, HandoffPortion[]>();
+  if (sheets.length) {
+    for (const portion of await handoffPortions(
+      db,
+      sheets.map(({ id }) => id),
+    )) {
+      const existing = portionsBySheet.get(portion.job_sheet_id) ?? [];
+      existing.push(portion);
+      portionsBySheet.set(portion.job_sheet_id, existing);
+    }
+  }
+  for (const quote of accepted) {
+    const versions = versionsByQuote.get(quote.id);
+    const sheet = sheetsByQuote.get(quote.id);
+    try {
+      plans.set(
+        quote.id,
+        await projectHandoffPlan(ctx, quote.id, db, {
+          quote: { ...quote, line_items: versions?.line_items ?? null },
+          revision: quote.brief_id ? (revisions?.get(quote.brief_id) ?? null) : null,
+          versions,
+          sheets: sheet ? [sheet] : [],
+          portions: sheet ? (portionsBySheet.get(sheet.id) ?? []) : [],
+        }),
+      );
+    } catch (error) {
+      if (!(error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code)))
+        throw error;
+    }
+  }
+  return plans;
+}
+
+export function handoffPlan(ctx: RequestAuthorization, quoteId: string, db: Queryable) {
+  return projectHandoffPlan(ctx, quoteId, db);
+}
+
+async function projectHandoffPlan(
   ctx: RequestAuthorization,
   quoteId: string,
   db: Queryable,
+  accepted?: AcceptedEvidence,
 ): Promise<HandoffPlan> {
-  const q = (await ownedQuotes(ctx, quoteId, db))[0];
+  const q = accepted ? accepted.quote : (await ownedQuotes(ctx, quoteId, db))[0];
   if (!q) return denied();
   requireResolvedCapability(ctx, "agents.run", {
     resourceType: "quote",
@@ -243,8 +348,9 @@ export async function handoffPlan(
     sheet: sheet?.number ?? null,
     ...extra,
   });
-  const revision =
-    q.guided && revisionEnabled()
+  const revision = accepted
+    ? accepted.revision
+    : q.guided && revisionEnabled()
       ? await optionalRevisionState(db, ctx.actor.profileId, q.id)
       : null;
   if (
@@ -373,23 +479,7 @@ export async function handoffPlan(
       "Authorized issuance needed",
       "An authorized person must issue the approved quote before acceptance.",
     );
-  const versions = await queryOne<{
-    issued: JsonValue | null;
-    accepted: JsonValue | null;
-    proof: boolean;
-  }>(
-    `
-  select i.snapshot issued,a.snapshot accepted,coalesce(
-   a.snapshot->>'issued_version_id'=q.issued_version_id::text
-   and jsonb_typeof(a.snapshot#>'{acceptance_evidence,reference}')='string'
-   and nullif(btrim(a.snapshot#>>'{acceptance_evidence,reference}'),'') is not null
-   and q.accepted_at is not null and q.accepted_by is not null and a.snapshot->>'accepted_by'=q.accepted_by,false) proof
-  from quotes q left join quote_versions i on i.id=q.issued_version_id and i.quote_id=q.id and i.reason='issued'
-  left join quote_versions a on a.id=q.accepted_version_id and a.quote_id=q.id and a.reason='accepted'
-  where q.id=$1`,
-    [q.id],
-    db,
-  );
+  const versions = accepted ? accepted.versions : (await handoffVersions(db, [q.id]))[0];
   const evidence = {
     issued: !!versions && matchesCommercialSnapshot(q, versions.issued),
     accepted: !!versions?.proof && matchesCommercialSnapshot(q, versions.accepted),
@@ -475,28 +565,21 @@ export async function handoffPlan(
       "Client acceptance needed",
       "Record the client’s acceptance reference against this issued version. Only that action creates a job sheet.",
     );
-  const accepted =
+  const hasAcceptance =
     q.status === "accepted" && evidence.accepted && (!q.guided || q.accepted_quote_id === q.id);
   checks.push({
     label: "Acceptance evidence",
-    ok: accepted,
-    detail: accepted
+    ok: hasAcceptance,
+    detail: hasAcceptance
       ? "Linked to the issued version"
       : "Verify the signed version, amount and acceptance reference.",
   });
-  if (!accepted)
+  if (!hasAcceptance)
     return result(
       "Acceptance review needed",
       "Ask the authorized owner to reconcile the accepted quote.",
     );
-  const sheets = await query<Sheet & LinkedSheet>(
-    `select j.id,j.account_id,j.contact_id,j.client_id,j.locked_at,coalesce(j.job_number,j.number) as number,j.status,j.accepted_quote_version_id,j.currency,j.total_amount,j.po_number,j.no_po_reason,
- nullif(btrim(j.special_billing_instructions),'') is not null instructions,
- exists(select 1 from profiles p where p.id=j.accounting_owner and p.status='active' and p.role in ('accounting','admin','super_admin')) owner_active
- from job_sheets j where j.quote_id=$1 and j.sales_owner=$2 and (select count(*) from job_sheets where quote_id=$1)=1`,
-    [q.id, ctx.actor.profileId],
-    db,
-  );
+  const sheets = accepted ? accepted.sheets : await handoffSheets(db, ctx.actor.profileId, [q.id]);
   if (sheets.length !== 1)
     return result(
       "Job sheet unavailable",
@@ -513,11 +596,7 @@ export async function handoffPlan(
     return result(stage, "Reconcile the customer, version, currency and amount with Accounting.");
   if (stage === "Job sheet cancelled")
     return result(stage, "Check the cancellation with Accounting before continuing.", sheet);
-  const portions = await query<Portion & { id: string }>(
-    "select id,amount,currency,target_invoice_date,status from job_sheet_portions where job_sheet_id=$1",
-    [sheet.id],
-    db,
-  );
+  const portions = accepted ? accepted.portions : await handoffPortions(db, [sheet.id]);
   for (const p of portions)
     requireResolvedCapability(ctx, "job_sheets.view", {
       resourceType: "job_sheet_portion",

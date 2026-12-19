@@ -1,18 +1,44 @@
+import type { SalesActionStage, SalesActionAmount } from "./sales-actions";
 import { z } from "zod";
 import type { GuidedApprovalSummary } from "@/server/commands/guided-quote-approval.server";
+
+const briefingPagination = {
+  page: z.int().min(1).max(10000).default(1),
+  reference: z
+    .string()
+    .regex(/^[a-f0-9]{24}$/)
+    .optional(),
+};
 
 export const briefingInput = z.strictObject({
   view: z
     .literal("deals")
     .optional()
     .describe("Only campaign scopes, quotations, their reviews and handoffs."),
-  page: z.int().min(1).max(10000).default(1),
-  reference: z
-    .string()
-    .regex(/^[a-f0-9]{24}$/)
-    .optional(),
+  ...briefingPagination,
 });
+
+export const salesActionBriefingInput = z.strictObject({
+  view: z.literal("actions"),
+  ...briefingPagination,
+  page: briefingPagination.page.describe(
+    "Queue page. With reference, the recheck returns page one.",
+  ),
+});
+export type SalesActionBriefingRequest = z.input<typeof salesActionBriefingInput>;
+
+export const salesEnabledBriefingInput = briefingInput.extend({
+  view: z
+    .enum(["deals", "actions"])
+    .optional()
+    .describe("Use actions for the verified next-action queue, or deals for commercial detail."),
+});
+
 export type Signal = {
+  /** Internal evidence for the action catalogue only. */
+  sales_action?: { family?: string; stage: SalesActionStage; amount?: SalesActionAmount };
+  /** Recorded action timestamp when created is only the legacy briefing sort key. */
+  action_evidence_at?: string;
   key: string;
   priority: 1 | 2 | 3 | 4;
   created: string;
@@ -118,4 +144,17 @@ export function rankBriefing(input: Signal[]) {
       seen.add(row.key);
       return true;
     });
+}
+
+/** Keep the legacy response shape even when a reader supplies action evidence. */
+export function serializeBriefingSignal(signal: Signal, reference: string) {
+  const {
+    key: _key,
+    created: _created,
+    subject,
+    sales_action: _action,
+    action_evidence_at: _evidenceAt,
+    ...item
+  } = signal;
+  return { ...item, has_client: !!subject, reference };
 }

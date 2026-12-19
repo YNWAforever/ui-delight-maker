@@ -559,3 +559,35 @@ it("scopes callback choices to the selected Client 360 record", async () => {
     data: { client_reference: summary.reference, page: 1 },
   });
 });
+
+it.each([
+  [true, true, true, true],
+  [true, true, false, false],
+  [true, false, true, false],
+  [false, true, true, false],
+])(
+  "gates the Sales action centre entry on cutover %s, run access %s and availability %s",
+  async (cutover, canRun, canSalesActions, visible) => {
+    api.getNativeOps.mockResolvedValue({ ...fixture, cutover, canRun, canSalesActions });
+    await mount();
+    const entry = screen.queryByRole("link", { name: "Sales action centre" });
+    if (visible) {
+      expect(entry?.getAttribute("href")).toBe("/sales-actions");
+      expect(screen.getByRole("button", { name: "Daily briefing" })).toBeTruthy();
+    } else {
+      expect(entry).toBeNull();
+    }
+  },
+);
+
+it("does not expose the Sales action centre when the native view rejects access", async () => {
+  api.getNativeOps.mockRejectedValueOnce(new Error("Authentication required"));
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <NativeOps actorId="sales" legacy={<p>Original run directory</p>} />
+    </QueryClientProvider>,
+  );
+  expect((await screen.findByRole("alert")).textContent).toMatch(/check your access/i);
+  expect(screen.queryByRole("link", { name: "Sales action centre" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Daily briefing" })).toBeNull();
+});
