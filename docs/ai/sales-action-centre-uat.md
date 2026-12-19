@@ -16,6 +16,15 @@ Give up to one primary action button for a My next actions item with `link.audie
 
 Use the returned `next_page` with the same view for **Show more**. When `partial` is true, name the `unavailable_sources` and say the queue is incomplete even when empty. An unavailable or failed read leaves the queue unverified.
 
+## Proposal choices
+
+With `CLIENTOPS_PROPOSAL_ALTERNATIVES=true`, compare the owner's `/sales-actions` queue with Sasha's actions view. Both show the same **Proposal options · <saved comparison title>**, reason and next step. The legacy briefing and deals view omit these reminders.
+
+1. Save a comparison. **Saved comparison awaiting your choice** gives a text-only next step to ask Sasha about a new draft or an update to the current draft. Show no button. A replacement keeps the same reference. An editable draft has one current action, with genuine blockers taking precedence.
+2. Only when the owner wants to inspect the comparison or choose an option, pass its returned `reference` as `opportunity_reference` to `list_my_proposal_options`. This finds the latest comparison even beyond the twenty most recent sets.
+3. After the owner chooses and Sasha prepares a review, recheck the reference. **Option confirmation awaiting your browser review** names the option in the next step. Show one **Continue option confirmation** link using the exact returned URL only for the owner's `my_actions` item with `link.audience` equal to `you`. Sasha must never open or submit it. After cancellation, expiry or a stale review, discard the link and show only the fresh result.
+4. After promotion, refresh the full actions queue for the quotation next step. The retired reference returns no action and still finds saved history. A click, timeout or disappearance alone leaves the outcome unverified. Check the matching promotion receipt before reporting success.
+
 ## Recheck after a browser action
 
 After the responsible person confirms in their browser, refresh the native queue or make a fresh action read in Sasha. In chat, recheck an individual item with the returned `reference` and `view: "actions"`. Show the newly returned stage and next action if the family advanced, or show the fresh notice if it is unavailable. Use the latest check time. A click, error, timeout or disappearance from the queue leaves the attempted save unverified until matching persisted evidence confirms the outcome.

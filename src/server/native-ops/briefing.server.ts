@@ -15,6 +15,7 @@ import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { guard } from "./repository.server";
 import { tasks, actionTasks, leads, consultations, replies } from "./briefing-inbox.server";
 import { commercial, commercialWithGuidedApproval, renewals } from "./briefing-sales.server";
+import { proposalChoices } from "./briefing-proposals.server";
 import { refFor, type Reader } from "./briefing-access.server";
 import {
   draftSignals,
@@ -177,14 +178,15 @@ export async function getSalesActionCentre(
       ctx,
       day,
       db,
-      { ...guidedBriefingReaders(), tasks: actionTasks },
+      { ...guidedBriefingReaders(), tasks: actionTasks, proposalChoices },
       undefined,
       true,
     );
     const actions = catalogActionCandidates(ctx, day, candidates);
     const familyKeys = new Map<string, string>();
     for (const action of actions) {
-      if (!action.family) continue;
+      // Proposals share the draft family for ranking but use the opportunity for lookup.
+      if (!action.family || action.kind === "proposal") continue;
       // Reuse the existing owner-scoped quotation routing reference across stages.
       const key = "quote:" + action.family + ":routing";
       action.reference = refFor(owner, key);
@@ -221,14 +223,14 @@ async function readCurrentSignals(
   ctx: RequestAuthorization,
   day: BriefingDay,
   db: Queryable,
-  overrides: BriefingReaders = {},
+  overrides: BriefingReaders & { proposalChoices?: Reader } = {},
   view?: "deals",
   batchLifecycle = false,
 ) {
   const unavailable: string[] = [];
   const candidates: Signal[] = [];
   const snapshot = briefingQuotes(ctx, db, batchLifecycle);
-  for (const key of Object.keys(readers) as (keyof typeof readers)[]) {
+  for (const [key, reader] of Object.entries({ ...readers, ...overrides })) {
     if (
       view === "deals" &&
       key !== "commercial" &&
@@ -241,7 +243,7 @@ async function readCurrentSignals(
     // a rollback target only the latest reader, without a RELEASE round trip per source.
     await db.query("savepoint briefing_source");
     try {
-      const rows = await (overrides[key] ?? readers[key])(ctx, day, db, snapshot);
+      const rows = await reader(ctx, day, db, snapshot);
       for (const row of rows) {
         if (view === "deals" && row.kind === "review" && !row.action_url) continue;
         candidates.push(row);

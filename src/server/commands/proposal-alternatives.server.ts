@@ -753,7 +753,7 @@ export async function listProposalOptions(owner: string, opportunityReference?: 
     const rows = await query<SavedSet>(
       savedSelect +
         ` and ($4::text is null or s.snapshot->>'opportunity_reference'=$4)
-        order by s.created_at desc,s.id`,
+        order by s.created_at desc,s.id desc`,
       [owner, access.c.client, access.binding, opportunityReference ?? null],
       db,
     );

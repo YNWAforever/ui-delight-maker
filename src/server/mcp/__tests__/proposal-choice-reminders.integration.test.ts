@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   hasProposalDatabase,
   proposalFixture,
@@ -9,21 +9,25 @@ import {
   type ProposalFixture,
 } from "./proposal-fixture";
 import { AdminError } from "@/lib/admin/errors";
-import { projectAndRankSalesActions } from "@/lib/sales-actions";
+import { projectAndRankSalesActions, type SalesActionPage } from "@/lib/sales-actions";
 import { briefingDay } from "@/lib/sales-briefing";
 import type { Profile } from "@/lib/types";
 import { loadAuthorizationForProfile } from "@/server/auth/authorization.server";
 import { previewKey, sealPreview } from "@/server/commands/draft-preview.server";
-import { listProposalOpportunities } from "@/server/commands/proposal-alternatives.server";
-import {
-  prepareProposalOptionPromotion,
-  reviewProposalOptionPromotion,
-} from "@/server/commands/proposal-option-promotion.server";
+import * as alternatives from "@/server/commands/proposal-alternatives.server";
+import * as promotions from "@/server/commands/proposal-option-promotion.server";
+import { prepareGuidedApprovalReview } from "@/server/commands/guided-quote-approval.server";
+import * as database from "@/server/db/neon.server";
 import type { Queryable } from "@/server/db/neon.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { proposalChoices } from "@/server/native-ops/briefing-proposals.server";
+import { getSalesActionCentre } from "@/server/native-ops/briefing.server";
 import { catalogActionCandidates } from "@/server/native-ops/sales-action-catalog.server";
 import { leadConfig } from "../lead-draft-access.server";
+import { handleMcpRequest, resetMcpRateLimitForTests } from "../protocol.server";
+
+const { listProposalOpportunities, listProposalOptions } = alternatives;
+const { prepareProposalOptionPromotion, reviewProposalOptionPromotion } = promotions;
 
 type Saved = Awaited<ReturnType<typeof saveProposalSet>>;
 
@@ -93,8 +97,404 @@ async function anotherDeal(f: ProposalFixture, title: string) {
   return { ...f, dealId, input: { ...f.input, title, opportunity_reference } };
 }
 
+const actions = { view: "actions" } as const;
+
+async function actionFixture() {
+  const f = await proposalFixture();
+  const manager = randomUUID();
+  await f.db.query(
+    "insert into profiles(id,email,name,role,status) values($1,$2,'Review manager','manager','active')",
+    [manager, manager + "@example.invalid"],
+  );
+  // Leave the reporting line empty so promotion records the configured quote reviewer.
+  for (const [key, value] of Object.entries({
+    CLIENTOPS_SALES_ACTIONS: "true",
+    CLIENTOPS_DEAL_FOLLOW_UP: "true",
+    CLIENTOPS_QUOTATION_QUOTE_PILOT: "true",
+    CLIENTOPS_GUIDED_QUOTE_DECISIONS: "true",
+    CLIENTOPS_GUIDED_APPROVAL_SUBMISSION: "true",
+    CLIENTOPS_GUIDED_QUOTE_REVIEWER: manager,
+    CLIENTOPS_GUIDED_QUOTE_SIGNER: "ab".repeat(32),
+  }))
+    vi.stubEnv(key, value);
+  return { ...f, manager };
+}
+
+async function sasha(
+  f: ProposalFixture,
+  args: object = actions,
+  name = "get_daily_sales_briefing",
+) {
+  const reply = await handleMcpRequest(
+    new Request(leadConfig()!.origin + "/api/mcp", {
+      method: "POST",
+      headers: { Authorization: "Bearer disposable-oauth", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    }),
+    {
+      resolveToken: async () => null,
+      resolveOAuthToken: async () => ({
+        authorization: f.owner,
+        token: {
+          credential: { kind: "oauth", clientId: f.readerClient },
+          profileId: f.ownerId,
+          tokenName: "Sales reader",
+          scopes: ["read"],
+        },
+      }),
+      recordToolCall: async () => {},
+    },
+  );
+  expect(reply.status).toBe(200);
+  const payload = await reply.json();
+  expect(payload.error).toBeUndefined();
+  expect(payload.result.isError, payload.result.content[0].text).not.toBe(true);
+  return JSON.parse(payload.result.content[0].text);
+}
+
+// Keep the fixture's actual transaction and PostgreSQL client, including savepoints.
+function observeSql(transform: (sql: string) => string) {
+  const original = database.transaction;
+  return vi.spyOn(database, "transaction").mockImplementation((work) =>
+    original((client) =>
+      work({
+        query: (sql, params) => client.query(transform(sql), params),
+      }),
+    ),
+  );
+}
+
+async function measure(f: ProposalFixture, run: () => Promise<SalesActionPage>, fail = false) {
+  const statements: string[] = [];
+  const before = await counts(f);
+  const transaction = observeSql((sql) => {
+    statements.push(sql);
+    if (fail && sql.includes("from proposal_option_sets")) return "select 1/0";
+    return sql;
+  });
+  const commands = [
+    vi.spyOn(alternatives, "listProposalOpportunities"),
+    vi.spyOn(alternatives, "listProposalOptions"),
+    vi.spyOn(alternatives, "prepareProposalAlternatives"),
+    vi.spyOn(alternatives, "reviewProposalOptions"),
+    vi.spyOn(alternatives, "rebuildProposalSnapshot"),
+    vi.spyOn(promotions, "prepareProposalOptionPromotion"),
+    vi.spyOn(promotions, "reviewProposalOptionPromotion"),
+  ];
+  const pool = vi.spyOn(f.db, "query");
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network"));
+  try {
+    const page = await run();
+    expect(transaction).toHaveBeenCalledTimes(1);
+    for (const command of commands) expect(command).not.toHaveBeenCalled();
+    expect(pool).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(statements[0]).toMatch(/set transaction isolation level repeatable read, read only/i);
+    expect(statements.join("\n")).not.toMatch(
+      /\b(?:insert into|delete from|update \w+ set|for (?:no key )?update|for (?:key )?share|begin|commit)\b/i,
+    );
+    if (!fail) expect(page.partial, page.unavailable_sources.join(",")).toBe(false);
+    return { page, statements };
+  } finally {
+    fetch.mockRestore();
+    pool.mockRestore();
+    for (const command of commands) command.mockRestore();
+    transaction.mockRestore();
+    expect(await counts(f)).toEqual(before);
+  }
+}
+
+function commercial(page: SalesActionPage) {
+  return page.items.filter(({ kind }) => ["quote", "review", "proposal"].includes(kind));
+}
+
+async function checkRetirement(f: ProposalFixture, draft: Awaited<ReturnType<typeof promote>>) {
+  const reference = f.input.opportunity_reference;
+  const fresh = await getSalesActionCentre(f.owner, actions);
+  expect(fresh.partial).toBe(false);
+  expect(commercial(fresh)).toMatchObject([
+    {
+      kind: "quote",
+      reference: refFor(f.ownerId, "quote:" + draft.brief_id + ":routing"),
+      reason: "Draft ready for manager review",
+    },
+  ]);
+  expect((await sasha(f)).items).toEqual(fresh.items);
+  expect(await sasha(f, { ...actions, reference })).toMatchObject({
+    total: 0,
+    items: [],
+    notice: "This item is no longer available. Refresh your briefing.",
+  });
+  const history = await sasha(f, { opportunity_reference: reference }, "list_my_proposal_options");
+  expect(history.items[0]).toMatchObject({
+    opportunity_reference: reference,
+    promotions: [{ receipt: draft.receipt }],
+  });
+}
+
 describe.runIf(hasProposalDatabase)("proposal choice reminders", () => {
   useProposalDatabase();
+  afterEach(resetMcpRateLimitForTests);
+
+  it("native actions and Sasha return the same baseline and pending proposal reminder", async () => {
+    const f = await actionFixture();
+    await f.db.query(
+      "insert into tasks(title,assigned_to,due_date) values('Call back',$1,current_date-1)",
+      [f.ownerId],
+    );
+    const [{ reference }] = (await listProposalOpportunities(f.ownerId)).items;
+    await saveProposalSet(f);
+    expect((await sasha(f, { ...actions, reference })).items).toMatchObject([
+      { reference, title: "Proposal options · " + f.input.title },
+    ]);
+    f.input.title = "Replacement " + f.dealId;
+    f.input.options[1].name = "Launch" + f.leadId;
+    const saved = await saveProposalSet(f);
+    for (const pending of [false, true]) {
+      const preview = pending ? await prepare(f, saved) : null;
+      const native = await measure(f, () => getSalesActionCentre(f.owner, actions));
+      const remote = await measure(f, () => sasha(f));
+      expect(remote.page.items).toEqual(native.page.items);
+      expect(native.page.items[0].kind).toBe("task");
+      const proposals = native.page.items.filter((item) => item.kind === "proposal");
+      expect(proposals).toMatchObject([
+        {
+          reference,
+          group: "my_actions",
+          owner: "You",
+          due: null,
+          title: "Proposal options · Replacement [identifier hidden]",
+          urgency: pending ? "ready_now" : "needs_review",
+          reason: pending
+            ? "Option confirmation awaiting your browser review"
+            : "Saved comparison awaiting your choice",
+          next: pending
+            ? 'Finish the browser review Sasha prepared for "Launch[identifier hidden]" to save this option as a quotation draft.'
+            : "Ask Sasha to prepare the option you want as a new draft quotation.",
+        },
+      ]);
+      const [item] = proposals;
+      expect(item).not.toHaveProperty("amount");
+      if (preview)
+        expect(item.link).toEqual({
+          audience: "you",
+          label: "Continue option confirmation",
+          url: preview.review_url,
+        });
+      else expect(item).not.toHaveProperty("link");
+      for (const secret of [
+        f.dealId,
+        f.leadId,
+        f.ownerId,
+        saved.option_set_id,
+        f.rateId,
+        "Reuse approved layout",
+      ])
+        expect(JSON.stringify(item)).not.toContain(secret);
+      expect((await sasha(f, { ...actions, reference })).items).toEqual(proposals);
+    }
+  });
+
+  it("a proposal reminder replaces only generic draft and submission nudges until promotion", async () => {
+    const f = await actionFixture();
+    const first = await promote(f, await saveProposalSet(f));
+    const reference = f.input.opportunity_reference;
+    const quoteRef = refFor(f.ownerId, "quote:" + first.brief_id + ":routing");
+    const current = async () => commercial(await getSalesActionCentre(f.owner, actions));
+    expect(await current()).toMatchObject([
+      { kind: "quote", reference: quoteRef, reason: "Draft ready for manager review" },
+    ]);
+    f.input.title = "Alternative launch";
+    const saved = await saveProposalSet(f);
+    const update = [
+      {
+        kind: "proposal",
+        reference,
+        title: "Proposal options · Alternative launch",
+        next: "Ask Sasha to prepare the option you want to update the current draft quotation.",
+      },
+    ];
+    expect(await current()).toMatchObject(update);
+    const approval = await prepareGuidedApprovalReview(f.ownerId, first.quote_id);
+    if (approval.state !== "review") throw new Error(approval.message);
+    vi.stubEnv("CLIENTOPS_PROPOSAL_ALTERNATIVES", "false");
+    expect(await current()).toMatchObject([
+      {
+        kind: "quote",
+        reference: quoteRef,
+        link: { url: expect.stringContaining(approval.review.reviewId) },
+      },
+    ]);
+    vi.stubEnv("CLIENTOPS_PROPOSAL_ALTERNATIVES", "true");
+    expect(await current()).toMatchObject(update);
+    await f.db.query("update profiles set status='suspended' where id=$1", [f.manager]);
+    expect((await read(f)).signals).toHaveLength(1);
+    expect(await current()).toMatchObject([
+      { kind: "review", reference: quoteRef, reason: "No eligible manager assigned" },
+    ]);
+    await f.db.query("update profiles set status='active' where id=$1", [f.manager]);
+    const pending = await prepare(f, saved);
+    expect(await current()).toMatchObject([
+      { kind: "proposal", reference, link: { url: pending.review_url } },
+    ]);
+    const result = await reviewProposalOptionPromotion(f.ownerId, pending.id, "save");
+    if (result.status !== "saved") throw new Error("Expected update");
+    expect(result.quote_id).toBe(first.quote_id);
+    await checkRetirement(f, result);
+  });
+
+  it("create mode reminder retires after promotion and its reference still finds history", async () => {
+    const f = await actionFixture();
+    const saved = await saveProposalSet(f);
+    expect(commercial(await getSalesActionCentre(f.owner, actions))).toMatchObject([
+      {
+        kind: "proposal",
+        reference: f.input.opportunity_reference,
+        next: expect.stringContaining("new draft quotation"),
+      },
+    ]);
+    await checkRetirement(f, await promote(f, saved));
+  });
+
+  it("opportunity reference finds latest saved set beyond twenty newer history rows", async () => {
+    const f = await actionFixture();
+    await saveProposalSet(f);
+    f.input.title = "Revised";
+    const latest = await saveProposalSet(f);
+    for (let i = 0; i < 21; i++) await saveProposalSet(await anotherDeal(f, "Other " + i));
+    const global = await listProposalOptions(f.ownerId);
+    expect(global.items).toHaveLength(20);
+    expect(global.items.map((item) => item.opportunity_reference)).not.toContain(
+      f.input.opportunity_reference,
+    );
+    const { items } = await getSalesActionCentre(f.owner, {
+      ...actions,
+      reference: f.input.opportunity_reference,
+    });
+    expect(items).toMatchObject([{ kind: "proposal", title: "Proposal options · Revised" }]);
+    expect(JSON.stringify(items)).not.toMatch(/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/i);
+    const history = await sasha(
+      f,
+      { opportunity_reference: items[0].reference },
+      "list_my_proposal_options",
+    );
+    expect(history.items[0].option_set_id).toBe(latest.option_set_id);
+  });
+
+  it("orders equal-time saved sets by descending id for both history and reminder", async () => {
+    const f = await actionFixture();
+    const first = await saveProposalSet(f);
+    f.input.title = "Tied comparison";
+    // Supply an identical database timestamp at insertion, preserving immutable sets and receipts.
+    const transaction = observeSql((sql) =>
+      sql.includes("insert into proposal_option_sets(")
+        ? sql
+            .replace("receipt_id,snapshot)", "receipt_id,snapshot,created_at)")
+            .replace(
+              "$5::jsonb)",
+              "$5::jsonb,(select created_at from proposal_option_sets where owner_id=$1))",
+            )
+        : sql,
+    );
+    const second = await saveProposalSet(f).finally(() => transaction.mockRestore());
+    const [latest, previous] =
+      first.option_set_id > second.option_set_id ? [first, second] : [second, first];
+    const { items } = await listProposalOptions(f.ownerId, f.input.opportunity_reference);
+    expect(items[0].created_at).toEqual(items[1].created_at);
+    expect(items.map((item) => item.option_set_id)).toEqual([
+      latest.option_set_id,
+      previous.option_set_id,
+    ]);
+    expect(commercial(await getSalesActionCentre(f.owner, actions))).toMatchObject([
+      {
+        reference: f.input.opportunity_reference,
+        title: "Proposal options · " + latest.snapshot.title,
+      },
+    ]);
+  });
+
+  it("legacy briefing and deals mode do not include proposal reminders", async () => {
+    const f = await actionFixture();
+    const legacy = async () => {
+      const results = [];
+      for (const args of [{}, { view: "deals" }]) {
+        const { page, statements } = await measure(f, () => sasha(f, args));
+        expect(statements.join(" ")).not.toContain("proposal_option_");
+        results.push({ ...page, as_of: undefined });
+      }
+      return results;
+    };
+    const before = await legacy();
+    await prepare(f, await saveProposalSet(f));
+    expect(await legacy()).toEqual(before);
+    vi.stubEnv("CLIENTOPS_PROPOSAL_ALTERNATIVES", "false");
+    const disabled = await measure(f, () => getSalesActionCentre(f.owner, actions));
+    expect(disabled.statements.join(" ")).not.toContain("proposal_option_");
+    expect(commercial(disabled.page)).toEqual([]);
+  });
+
+  it("partial action read names the proposal source when it fails", async () => {
+    const f = await actionFixture();
+    await saveProposalSet(f);
+    await f.db.query(
+      "insert into tasks(title,assigned_to,due_date) values('Call back',$1,current_date-1)",
+      [f.ownerId],
+    );
+    const { page, statements } = await measure(f, () => sasha(f), true);
+    expect(page).toMatchObject({ partial: true, unavailable_sources: ["proposalChoices"] });
+    expect(statements).toContain("rollback to savepoint briefing_source");
+    expect(page.items.some((item) => item.kind === "task")).toBe(true);
+    expect(JSON.stringify(page)).not.toMatch(/division by zero|proposal_option_sets/i);
+  });
+
+  it("query count stays bounded as eligible saved sets grow", async () => {
+    const f = await actionFixture();
+    const run = () => measure(f, () => getSalesActionCentre(f.owner, actions));
+    await saveProposalSet(f);
+    vi.stubEnv("CLIENTOPS_PROPOSAL_ALTERNATIVES", "false");
+    const off = await run();
+    vi.stubEnv("CLIENTOPS_PROPOSAL_ALTERNATIVES", "true");
+    const one = await run();
+    expect(commercial(one.page)).toHaveLength(1);
+    expect(one.statements.length - off.statements.length).toBeLessThanOrEqual(7);
+    for (let i = 0; i < 10; i++) await saveProposalSet(await anotherDeal(f, "Campaign " + i));
+    const many = await run();
+    expect(many.page.total).toBe(one.page.total + 10);
+    expect(many.statements.length).toBe(one.statements.length);
+    const pending = await prepare(f, await saveProposalSet(f));
+    const mixed = await run();
+    expect(mixed.page.items[0].link?.url).toBe(pending.review_url);
+    expect(mixed.statements.length - off.statements.length).toBeLessThanOrEqual(20);
+  });
+
+  it("withholds the pending link from other owners and after cancellation or stale access", async () => {
+    const f = await actionFixture();
+    const saved = await saveProposalSet(f);
+    const pending = await prepare(f, saved);
+    const input = { ...actions, reference: f.input.opportunity_reference };
+    const foreign = (await f.db.query<Profile>("select * from profiles where id=$1", [f.otherId]))
+      .rows[0];
+    const other = await loadAuthorizationForProfile(foreign, f.db);
+    expect((await getSalesActionCentre(other, input)).items).toEqual([]);
+    expect((await sasha(f, input)).items).toMatchObject([
+      { group: "my_actions", link: { audience: "you", url: pending.review_url } },
+    ]);
+    await reviewProposalOptionPromotion(f.ownerId, pending.id, "cancel");
+    const baseline = (await sasha(f, input)).items;
+    expect(baseline).toMatchObject([{ kind: "proposal", urgency: "needs_review" }]);
+    expect(baseline[0]).not.toHaveProperty("link");
+    await prepare(f, saved);
+    f.consent.mockResolvedValue("b".repeat(64));
+    expect((await sasha(f, input)).items).toEqual(baseline);
+    f.consent.mockResolvedValue("a".repeat(64));
+    await f.db.query("update pricing_templates set unit_price=125 where id=$1", [f.rateId]);
+    expect((await sasha(f, input)).items).toEqual([]);
+  });
 
   it("flag off returns no reminder and queries no proposal tables", async () => {
     const f = await proposalFixture();
@@ -359,6 +759,13 @@ describe.runIf(hasProposalDatabase)("proposal choice reminders", () => {
       );
       const { signals } = await read(f);
       expect(signals).toHaveLength(1);
+      if (expired) {
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const page = await getSalesActionCentre(f.owner, actions);
+        expect(commercial(page)).toMatchObject([{ kind: "proposal", urgency: "needs_review" }]);
+        expect(JSON.stringify(page)).not.toContain(id);
+        expect(commercial(page)[0]).not.toHaveProperty("link");
+      }
       expect(signals[0].proposal_promotion_url).toBe(
         ready ? config.origin + "/api/proposal-option-promotion?id=" + id : undefined,
       );

@@ -337,6 +337,10 @@ const briefingActionsDescription =
   "Show My next actions (my_actions) before Waiting on others (waiting_on_others). Number items within each section in exact returned order. " +
   "Report the title, reason and next step, and show why_now, owner, due date or age_days, and amount in its returned currency only when returned. " +
   "Show one primary button only for my_actions with link audience you, using the exact returned label and URL. Show manager and Accounting links as labelled handoffs for the assigned manager or Accounting to use in their own signed-in browser. " +
+  "Report the returned proposal title, reason and next step. The baseline has no button. " +
+  "Show the exact returned Continue option confirmation link only for the owner's my_actions item with link audience you. Never open or submit the review link. " +
+  "Pass the returned proposal reference as opportunity_reference to list_my_proposal_options only when the salesperson wants to inspect the saved comparison or choose an option. " +
+  "After promotion, make a fresh action read of the full queue for the quotation next step. " +
   "If partial, name unavailable_sources and say the queue is incomplete even when empty. Stop any conclusion that depends on a missing source. " +
   "Use next_page for more and the returned reference alone with view=actions to recheck a single item. Replace the old item with the fresh result, or show the fresh notice when it is unavailable. " +
   "After any browser confirmation, make a fresh action read before reporting a change. A click or timeout leaves the outcome unverified until persisted evidence matches. " +
