@@ -1,7 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool, types } from "pg";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
 import type { SalesActionPage } from "@/lib/sales-actions";
 import type { Profile } from "@/lib/types";
@@ -27,6 +37,7 @@ const connection = vi.hoisted(() => ({
   pool: null as Pool | null,
   count: undefined as { queries: number; transactions: number; approvals: number } | undefined,
   failTasks: false,
+  failEligibility: false,
   charge: undefined as (() => void) | undefined,
 }));
 const pool = () => connection.pool!;
@@ -49,9 +60,23 @@ vi.mock("@/server/db/neon.server", () => ({
             }
             connection.charge?.();
           }
-          if (connection.failTasks && sql.includes("select t.id,t.status,t.created_at created")) {
+          if (
+            (connection.failTasks && sql.includes("select t.id,t.status,t.created_at created")) ||
+            (connection.failEligibility && sql.includes("from callback_task_links l"))
+          ) {
             return (client as unknown as Queryable).query<T>(
               "select * from disposable_task_source_missing",
+            );
+          }
+          // The two quotation pilots pin the hosted database name in SQL.
+          // Use this suite's disposable database for those fixtures only.
+          if (
+            sql.includes("from sales_quote_reviewer_assignments a") ||
+            sql.includes("join guided_quotation_issue_grants g")
+          ) {
+            sql = sql.replace(
+              "current_database()='clientops_uat'",
+              "current_database() in ('clientops_uat','clientops_guide')",
             );
           }
           return (client as unknown as Queryable).query<T>(sql, params);
@@ -257,6 +282,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
 
   afterEach(() => {
     connection.failTasks = false;
+    connection.failEligibility = false;
     connection.charge = undefined;
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -266,7 +292,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     await connection.pool?.end();
   });
 
-  it("shows one callback outcome link only after a verified link and prepared browser review", async () => {
+  async function callbackFixture() {
     const owner = sales.actor.profileId;
     const campaign = randomUUID(),
       session = randomUUID(),
@@ -276,19 +302,42 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       pool().query<Record<string, unknown>>(text, params);
     const reference = refFor(owner, "task:" + task);
     const read = (auth = sales) => getSalesActionCentre(auth, { ...actions, reference });
-    try {
-      await sql(
-        "insert into campaigns(id,name,type,status,owner) values($1,'Lantern callback action','webinar','active',$2)",
-        [campaign, owner],
-      );
-      await sql(
-        "insert into campaign_pilot_access(profile_id,can_prepare,can_reconcile,expires_at) values($1,true,true,now()+interval '1 day') on conflict(profile_id) do update set can_prepare=true,can_reconcile=true,expires_at=now()+interval '1 day'",
-        [owner],
-      );
-      await sql(
-        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'Private rehearsal',now()-interval '3 hours',now()-interval '2 hours','Asia/Singapore')",
-        [session, campaign],
-      );
+
+    const tasks: string[] = [];
+    onTestFinished(async () => {
+      await sql("delete from callback_contact_holds where member_id=$1", [member]);
+      await sql("delete from callback_outcome_reviews where task_id=any($1)", [tasks]);
+      await sql("delete from callback_task_links where task_id=any($1)", [tasks]);
+      await sql("delete from command_receipts where actor_id=$1 and idempotency_key=any($2)", [
+        owner,
+        tasks,
+      ]);
+      await sql("delete from tasks where id=any($1)", [tasks]);
+      await sql("delete from campaign_participation where campaign_id=$1", [campaign]);
+      await sql("delete from campaign_members where campaign_id=$1", [campaign]);
+      await sql("delete from campaign_sessions where campaign_id=$1", [campaign]);
+      await sql("delete from campaigns where id=$1", [campaign]);
+      await sql("delete from campaign_pilot_access where profile_id=$1", [owner]);
+    });
+    await sql(
+      "insert into campaigns(id,name,type,status,owner) values($1,'Lantern callback action','webinar','active',$2)",
+      [campaign, owner],
+    );
+    await sql(
+      "insert into campaign_pilot_access(profile_id,can_prepare,can_reconcile,expires_at) values($1,true,true,now()+interval '1 day') on conflict(profile_id) do update set can_prepare=true,can_reconcile=true,expires_at=now()+interval '1 day'",
+      [owner],
+    );
+    await sql(
+      "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'Private rehearsal',now()-interval '3 hours',now()-interval '2 hours','Asia/Singapore')",
+      [session, campaign],
+    );
+    vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "true");
+
+    const { linkHistoricalCallback } = await import("@/server/commands/campaign-callbacks.server");
+    async function addCallback(task: string, member: string) {
+      tasks.push(task);
       await sql(
         "insert into campaign_members(id,campaign_id,follow_up_owner,follow_up_status) values($1,$2,$3,'task_created')",
         [member, campaign, owner],
@@ -301,78 +350,290 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
         "insert into tasks(id,title,description,assigned_to,due_date,status) values($1,'Consultation · Operator check · 12 Dec 2026','Pilot guest 1\\nCampaign member: '||$2::text,$3,'2026-12-14','open')",
         [task, member, owner],
       );
-      vi.stubEnv("CLIENTOPS_CAMPAIGN_PILOT", "true");
-      vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
-      vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "true");
-      const unlinked = await read();
-      expect(unlinked.items).toHaveLength(1);
-      expect(unlinked.items[0]).toMatchObject({ kind: "task", owner: "You" });
-      expect(unlinked.items[0]).not.toHaveProperty("link");
 
-      const { linkHistoricalCallback } =
-        await import("@/server/commands/campaign-callbacks.server");
+      if (tasks.length === 1) {
+        const unlinked = await read();
+        expect(unlinked.items).toHaveLength(1);
+        expect(unlinked.items[0]).toMatchObject({ kind: "task", owner: "You" });
+        expect(unlinked.items[0]).not.toHaveProperty("link");
+      }
       expect(await linkHistoricalCallback(owner, task)).toMatchObject({ status: "linked" });
-      const linked = await read();
-      expect(linked.items[0]).toMatchObject({
-        kind: "task",
-        group: "my_actions",
-        next: "Ask Sasha to prepare the callback outcome for browser review.",
-      });
-      expect(linked.items[0]).not.toHaveProperty("link");
-
-      const { listOutcomeTasks, prepareOutcome } =
-        await import("@/server/commands/callback-outcomes.server");
-      const choices = await listOutcomeTasks(owner);
-      expect(choices.status).toBe("choose");
-      if (choices.status !== "choose" || !choices.items) return;
-      const choice = choices.items.find(
-        (item: { due_date: string | null }) => item.due_date === "2026-12-14",
-      );
-      if (!choice) throw Error("Missing linked callback outcome choice");
-      const prepared = await prepareOutcome(owner, {
-        reference: choice.reference,
-        details: {
-          outcome: "call_later",
-          summary: "Requested a follow-up after the consultation.",
-          next_date: "2099-12-18",
-        },
-      });
-      expect(prepared.status).toBe("awaiting_browser");
-      if (prepared.status !== "awaiting_browser") return;
-      const pending = await read();
-      expect(pending.items[0].link).toEqual({
-        label: "Record callback outcome",
-        audience: "you",
-        url: prepared.review_url,
-      });
-
-      const reviewId = new URL(prepared.review_url).searchParams.get("id")!;
-      await sql(
-        "insert into callback_contact_holds(review_id,member_id,channel,endpoint_digest) values($1,$2,'member','')",
-        [reviewId, member],
-      );
-      expect((await read()).items[0]).not.toHaveProperty("link");
-      await sql("delete from callback_contact_holds where review_id=$1", [reviewId]);
-
-      const other = await actor("sales", manager);
-      expect((await read(other)).items).toEqual([]);
-      vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "false");
-      expect((await read()).items[0]).not.toHaveProperty("link");
-    } finally {
-      await sql("delete from callback_contact_holds where member_id=$1", [member]);
-      await sql("delete from callback_outcome_reviews where task_id=$1", [task]);
-      await sql("delete from callback_task_links where task_id=$1", [task]);
-      await sql("delete from command_receipts where actor_id=$1 and idempotency_key=$2", [
-        owner,
-        task,
-      ]);
-      await sql("delete from tasks where id=$1", [task]);
-      await sql("delete from campaign_participation where campaign_id=$1", [campaign]);
-      await sql("delete from campaign_members where campaign_id=$1", [campaign]);
-      await sql("delete from campaign_sessions where campaign_id=$1", [campaign]);
-      await sql("delete from campaigns where id=$1", [campaign]);
-      await sql("delete from campaign_pilot_access where profile_id=$1", [owner]);
+      await sql("update tasks set due_date='2099-12-14' where id=$1", [task]);
     }
+    await addCallback(task, member);
+    const linked = await read();
+    expect(linked.items[0]).toMatchObject({
+      kind: "task",
+      group: "my_actions",
+      next: "Ask Sasha to prepare the callback outcome for browser review.",
+    });
+    expect(linked.items[0]).not.toHaveProperty("link");
+
+    const { listOutcomeTasks, prepareOutcome } =
+      await import("@/server/commands/callback-outcomes.server");
+    const choices = await listOutcomeTasks(owner);
+    expect(choices.status).toBe("choose");
+    if (!choices.items) throw Error("Missing choices");
+    const choice = choices.items.find(
+      (item: { due_date: string | null }) => item.due_date === "2099-12-14",
+    );
+    if (!choice) throw Error("Missing linked callback outcome choice");
+    const prepared = await prepareOutcome(owner, {
+      reference: choice.reference,
+      details: {
+        outcome: "call_later",
+        summary: "Requested a follow-up after the consultation.",
+        next_date: "2099-12-18",
+      },
+    });
+    expect(prepared.status).toBe("awaiting_browser");
+
+    const pending = await read();
+    expect(pending.items[0].link).toEqual({
+      label: "Record callback outcome",
+      audience: "you",
+      url: prepared.review_url,
+    });
+
+    const reviewId = new URL(prepared.review_url).searchParams.get("id")!;
+
+    const expire = () =>
+      sql(
+        "update campaign_pilot_access set expires_at=now()-interval '1 minute' where profile_id=$1",
+        [owner],
+      );
+    return {
+      read,
+      sql,
+      owner,
+      task,
+      member,
+      session,
+      reviewId,
+      expire,
+      addCallback,
+      choice,
+      prepared,
+    };
+  }
+
+  it("keeps the upcoming callback visible without the outcome button when campaign access expires", async () => {
+    const { read, expire, owner, reviewId, choice } = await callbackFixture();
+    await expire();
+    const expired = await read();
+    expect(expired.items[0].next).toBe(
+      "Campaign access expired. Ask your UAT administrator to renew it before recording the outcome.",
+    );
+    expect(expired.items[0].link).toBeUndefined();
+    expect(expired.partial).toBe(false);
+    const { listOutcomeTasks, prepareOutcome, reviewOutcome } =
+      await import("@/server/commands/callback-outcomes.server");
+    expect((await listOutcomeTasks(owner)).items).toEqual([]);
+    await expect(
+      prepareOutcome(owner, {
+        reference: choice.reference,
+        details: { outcome: "no_answer", summary: "No reply", next_date: "2099-12-18" },
+      }),
+    ).rejects.toThrow();
+    await expect(reviewOutcome(owner, reviewId, "save")).rejects.toThrow();
+  });
+
+  it("gives callback contact restrictions priority over expiry and hides reassigned work", async () => {
+    const { read, expire, sql, reviewId, member } = await callbackFixture();
+    await sql(
+      "insert into callback_contact_holds(review_id,member_id,channel,endpoint_digest) values($1,$2,'member','')",
+      [reviewId, member],
+    );
+
+    await expire();
+    const held = await read();
+    expect(held.items[0].next).toMatch(/contact restricted/i);
+    expect(held.items[0].next).not.toMatch(/prepare|renew/i);
+    expect(held.items[0].link).toBeUndefined();
+    const other = await actor("sales", manager);
+    expect((await read(other)).items).toEqual([]);
+    await sql("update campaign_members set follow_up_owner=$2 where id=$1", [
+      member,
+      other.actor.profileId,
+    ]);
+    expect((await read()).items).toEqual([]);
+  });
+
+  it("checks callback holds on fallback email before preparation and review", async () => {
+    const { sql, reviewId, member, owner, read } = await callbackFixture();
+    await sql("update campaign_members set raw_email='guest@example.invalid' where id=$1", [
+      member,
+    ]);
+    await sql(
+      "insert into callback_contact_holds(review_id,member_id,channel,endpoint_digest) values($1,$2,'email',encode(sha256(convert_to(campaign_endpoint('email','guest@example.invalid'),'UTF8')),'hex'))",
+      [reviewId, member],
+    );
+    const { listOutcomeTasks, reviewOutcome } =
+      await import("@/server/commands/callback-outcomes.server");
+    expect((await read()).items[0].next).toMatch(/contact restricted/i);
+    expect((await listOutcomeTasks(owner)).items).toEqual([]);
+    await expect(reviewOutcome(owner, reviewId)).rejects.toThrow();
+  });
+
+  it("withholds a callback for a hidden session", async () => {
+    const { owner, session, read } = await callbackFixture();
+    const hidden = await read({
+      ...sales,
+      overrides: [
+        {
+          profileId: owner,
+          capability: "campaigns.view",
+          effect: "deny",
+          resourceType: "campaign_session",
+          resourceId: session,
+          departmentId: null,
+          teamId: null,
+          expiresAt: null,
+          revokedAt: null,
+        },
+      ],
+    });
+    expect(hidden.partial).toBe(false);
+    expect(hidden.items).toEqual([]);
+  });
+
+  it("keeps a callback without a review visible on expiry", async () => {
+    const { sql, task, expire, read, choice } = await callbackFixture();
+    await sql("delete from callback_outcome_reviews where task_id=$1", [task]);
+    const { readCallbackAvailability } =
+      await import("@/server/commands/callback-eligibility.server");
+    const { transaction } = await import("@/server/db/neon.server");
+    const missing = randomUUID();
+    const states = await transaction(async (db) => {
+      await db.query("set transaction isolation level repeatable read, read only");
+      return readCallbackAvailability(sales, db, [task, missing]);
+    });
+    expect(states.get(task)).toEqual({ status: "ready", reference: choice.reference });
+    expect(states.get(missing)).toEqual({ status: "unavailable" });
+    await expire();
+    expect((await read()).items[0].next).toMatch(/campaign access expired/i);
+  });
+
+  it("caps callback review instructions at the earlier deadline", async () => {
+    const { read, sql, owner, prepared } = await callbackFixture();
+    expect((await read()).items[0].next).toContain(new Date(prepared.expires_at!).toISOString());
+    const {
+      rows: [grant],
+    } = await sql(
+      "update campaign_pilot_access set expires_at=now()+interval '10 minutes' where profile_id=$1 returning expires_at",
+      [owner],
+    );
+    expect((await read()).items[0].next).toContain((grant.expires_at as Date).toISOString());
+  });
+
+  it.each([
+    "consent",
+    "stamp",
+    "sealed",
+    "receipt",
+    "participation",
+    "permission",
+    "disabled",
+    "grant",
+    "deadline",
+  ])("withholds stale callback actions for %s", async (reason) => {
+    const { read, sql, task, member, owner, reviewId } = await callbackFixture();
+    switch (reason) {
+      case "consent":
+        vi.mocked(leadAccess.leadConsent).mockResolvedValue("b".repeat(64));
+        break;
+      case "stamp":
+        await sql("update tasks set status='in_progress' where id=$1", [task]);
+        break;
+      case "sealed":
+        await sql("update callback_outcome_reviews set sealed='invalid' where id=$1", [reviewId]);
+        break;
+      case "receipt":
+        await sql(
+          "update command_receipts set result='{}' where actor_id=$1 and idempotency_key=$2",
+          [owner, task],
+        );
+        break;
+      case "participation":
+        await sql("update campaign_participation set unresolved=true where member_id=$1", [member]);
+        break;
+      case "permission":
+        sales = {
+          ...sales,
+          overrides: [
+            {
+              profileId: owner,
+              capability: "tasks.update",
+              effect: "deny",
+              resourceType: "campaign_member",
+              resourceId: member,
+              departmentId: null,
+              teamId: null,
+              expiresAt: null,
+              revokedAt: null,
+            },
+          ],
+        };
+        break;
+      case "disabled":
+        vi.stubEnv("CLIENTOPS_CALLBACK_OUTCOMES", "false");
+        break;
+      case "grant":
+        await sql("update campaign_pilot_access set can_reconcile=false where profile_id=$1", [
+          owner,
+        ]);
+        break;
+      case "deadline":
+        await sql("update callback_outcome_reviews set expires_at=now() where id=$1", [reviewId]);
+        break;
+    }
+    const blocked = await read();
+    expect(blocked.partial).toBe(false);
+    expect(blocked.items[0].link).toBeUndefined();
+    expect(blocked.items[0].next).not.toMatch(/prepare|renew/i);
+    expect(blocked.items[0].next).toMatch(/review|refresh/i);
+  });
+
+  it("withholds callback selection and preparation when a pending review has stale consent", async () => {
+    const { owner, choice, reviewId, sql } = await callbackFixture();
+    const { listOutcomeTasks, prepareOutcome } =
+      await import("@/server/commands/callback-outcomes.server");
+    await sql("update callback_outcome_reviews set consent_digest=repeat('b',64) where id=$1", [
+      reviewId,
+    ]);
+    expect((await listOutcomeTasks(owner)).items).toEqual([]);
+    await expect(
+      prepareOutcome(owner, {
+        reference: choice.reference,
+        details: { outcome: "not_interested", summary: "No further follow-up" },
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("reports a failed callback eligibility query as a partial tasks source", async () => {
+    const { read } = await callbackFixture();
+    connection.failEligibility = true;
+    const failed = await read();
+    expect(failed.unavailable_sources).toContain("tasks");
+    expect(failed.partial).toBe(true);
+    expect(failed.items).toEqual([]);
+  });
+
+  it("batches callback eligibility for 1 and 51 linked tasks in one snapshot", async () => {
+    const { addCallback } = await callbackFixture();
+    const page = () => getSalesActionCentre(sales, actions);
+    const one = await measure(page);
+    for (let i = 0; i < 50; i++) await addCallback(randomUUID(), randomUUID());
+    const many = await measure(page);
+    expect(many.page.total).toBe(51);
+    expect(many.page.items).toHaveLength(5);
+    expect(many.queries).toBe(one.queries);
+    expect(many.transactions).toBe(1);
+    expect(leadAccess.leadConsent).toHaveBeenCalledWith(
+      sales.actor.profileId,
+      expect.anything(),
+      false,
+    );
   }, 30000);
 
   it("reads an owned family across preparation and manager handoff without leaking private data", async () => {

@@ -1,4 +1,8 @@
 import { query } from "@/server/db/neon.server";
+import {
+  callbackNext,
+  readCallbackAvailability,
+} from "@/server/commands/callback-eligibility.server";
 import { callbackNotHeld } from "@/server/commands/callback-holds.server";
 import { distinguishableConsultationPerson } from "./consultation-person.server";
 import type { Signal } from "@/lib/sales-briefing";
@@ -40,8 +44,7 @@ export async function visibleTasks(
       project_id: string | null;
       callback: boolean;
       restricted: boolean;
-      can_record_outcome: boolean;
-      callback_outcome_review_id: string | null;
+      linked: boolean;
       mid: string | null;
       campaign: string | null;
       accounts: (string | null)[];
@@ -50,10 +53,7 @@ export async function visibleTasks(
     `
  select t.id,t.status,t.created_at created,t.due_date::date::text due,t.lead_id,t.account_id,t.client_id,t.contact_id,t.deal_id,t.project_id,
  x.member_id is not null as callback,m.id mid,c.id campaign,array[cl.account_id,tc.account_id,d.account_id,p.account_id,m.account_id] accounts,
- link.task_id is not null and link.actor_id=$1 can_record_outcome,
- (select review.id::text from callback_outcome_reviews review
-   where review.task_id=t.id and review.actor_id=$1 and review.state='pending'
-     and review.expires_at>clock_timestamp() limit 1) callback_outcome_review_id,
+ link.task_id is not null as linked,
  not (${callbackNotHeld("m.id", "coalesce(person.email,m.raw_email)", "m.raw_phone")}) restricted,${leadColumns}
  from tasks t left join leads l on t.lead_id=l.id ${ownedLeadLinks}
  left join clients cl on t.client_id=cl.id left join accounts a on a.id=t.account_id
@@ -106,19 +106,17 @@ async function taskSignals(
   includeUpcomingCallbacks: boolean,
 ) {
   const rows = await visibleTasks(ctx, db, day.date, includeUpcomingCallbacks);
+  const states = await readCallbackAvailability(
+    ctx,
+    db,
+    rows.filter((r) => r.linked).map((r) => r.id),
+  );
   return rows.flatMap<Signal>((r) => {
     if (!r.due) return [];
     const late = r.due < day.date;
-    const outcomeReady =
-      r.callback &&
-      r.can_record_outcome &&
-      !r.restricted &&
-      process.env.CLIENTOPS_CALLBACK_OUTCOMES === "true";
-    const callbackOutcomeUrl =
-      outcomeReady && r.callback_outcome_review_id
-        ? "https://clientops-uat-20260930.vercel.app/api/callback-outcome-review?id=" +
-          r.callback_outcome_review_id
-        : undefined;
+    const state = states.get(r.id);
+    if (state?.status === "unavailable") return [];
+    const outcomeReady = state?.status === "ready" || state?.status === "review";
     return [
       {
         key: "task:" + r.id,
@@ -131,16 +129,12 @@ async function taskSignals(
         created: stamp(r.created),
         label: displayRef(ctx, r.callback ? "Consultation callback" : "Follow-up task", r.id),
         reason: late ? "Overdue task" : r.due === day.date ? "Task due today" : "Upcoming callback",
-        next: r.restricted
-          ? "Contact restricted. Review this task with an authorized person."
-          : outcomeReady
-            ? callbackOutcomeUrl
-              ? "Open the prepared callback outcome review and save it in your signed-in browser."
-              : "Ask Sasha to prepare the callback outcome for browser review."
-            : r.can_record_outcome && process.env.CLIENTOPS_CALLBACK_OUTCOMES === "true"
-              ? "After the call, ask Sasha to prepare a callback outcome for review."
-              : "Review the task and record the outcome after completing it.",
-        ...(callbackOutcomeUrl && { outcome_url: callbackOutcomeUrl }),
+        next: state
+          ? callbackNext(state)
+          : r.restricted
+            ? callbackNext({ status: "restricted" })
+            : "Review the task and record the outcome after completing it.",
+        ...(state?.status === "review" && { outcome_url: state.review_url }),
         owner: "You",
       },
     ];

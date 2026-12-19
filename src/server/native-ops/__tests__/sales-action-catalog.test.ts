@@ -466,6 +466,12 @@ describe("sales action catalogue", () => {
       project([linked], { ...ctx, actor: { ...ctx.actor, profileId: "other-sales" } }),
     ).toEqual([]);
     expect(project([{ ...linked, outcome_url: undefined } as Signal])[0].link).toBeUndefined();
+    const [blocked] = project([
+      { ...linked, outcome_url: callbackOutcomeUrl + "&extra=1" } as Signal,
+    ]);
+    expect(blocked.link).toBeUndefined();
+    expect(blocked.next).not.toMatch(/ask Sasha to prepare/i);
+    expect(blocked.next).toMatch(/refresh/i);
     const withoutFlagStage = fixture("task_due", {
       kind: "task",
       due: day.date,
