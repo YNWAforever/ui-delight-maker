@@ -3843,6 +3843,257 @@ describe.runIf(hasDatabase)("guided sales", () => {
     await checkLifetime("card", "save", 9 * 60, 11 * 60);
   });
 
+  it("callback connection rechecks one salesperson reference", async () => {
+    useNativeOAuth();
+    const owner = randomUUID();
+    const other = randomUUID();
+    const auth = context(owner, "sales");
+    const salesClient = "grok-uat";
+    const grant = {
+      clientId: "callback-client-uat",
+      owner,
+      resource: "https://clientops-uat-20260930.vercel.app/api/mcp-callbacks",
+      expiresAt: Math.floor(Date.now() / 1000) + 7200,
+      binding: "c".repeat(64),
+      check: async () => true,
+    };
+    const settings = {
+      CLIENTOPS_CALLBACK_CARD: "true",
+      CLIENTOPS_CALLBACK_PREVIEW: "true",
+      CLIENTOPS_CALLBACK_PILOT_OWNER: owner,
+      CLIENTOPS_CALLBACK_SAVES: "true",
+      CLIENTOPS_CALLBACK_WRITE_CLIENT: grant.clientId,
+      CLIENTOPS_CALLBACK_REHEARSAL_CLIENT: createHash("sha256").update(salesClient).digest("hex"),
+      CLIENTOPS_CALLBACK_CONNECT: "true",
+      CLIENTOPS_CALLBACK_REHEARSAL_KEY: "bc".repeat(32),
+      CLIENTOPS_CALLBACK_SAVE_KEY: "dd".repeat(32),
+      CLIENTOPS_CALLBACK_CLICK_VERIFIED: "browser",
+      CLIENTOPS_CALLBACK_HOST_PROMPT: "true",
+      CLIENTOPS_CALLBACK_OUTCOMES: "true",
+    };
+    const previous = Object.keys(settings).map((key) => [key, process.env[key]] as const);
+    for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
+    const grants = await import("../callback-oauth.server");
+    const consent = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
+    const { browserReview } = await import("@/server/commands/callback-review.server");
+    const { callbackCode } = await import("../../native-ops/callback-code.server");
+    const sql = (s: string, values: unknown[]) => db().query(s, values);
+    const actors = [owner, other];
+    onTestFinished(async () => {
+      consent.mockRestore();
+      for (const [key, value] of previous) vi.stubEnv(key, value);
+      await sql("delete from callback_task_links where actor_id=any($1)", [actors]);
+      await sql("delete from callback_reviews where actor_id=any($1)", [actors]);
+      await sql("delete from command_receipts where actor_id=any($1)", [actors]);
+      await sql("delete from tasks where assigned_to=any($1)", [actors]);
+      await sql("delete from campaign_members where follow_up_owner=any($1)", [actors]);
+      await sql("delete from campaigns where owner=any($1)", [actors]);
+      await sql("delete from profiles where id=any($1)", [actors]);
+    });
+    const seed = async (actor: string, names: string[]) => {
+      const campaign = randomUUID();
+      const session = randomUUID();
+      await sql(
+        "insert into profiles(id,name,email,status,role,timezone) values($1,'Callback Sales',$2,'active','sales','Asia/Hong_Kong')",
+        [actor, actor + "@example.invalid"],
+      );
+      await sql("insert into campaign_pilot_access values($1,true,true,now()+interval '1 day')", [
+        actor,
+      ]);
+      await sql("insert into campaigns(id,name,type,owner) values($1,'Call test','webinar',$2)", [
+        campaign,
+        actor,
+      ]);
+      await sql(
+        "insert into campaign_sessions(id,campaign_id,title,starts_at,ends_at,timezone) values($1,$2,'June session',now()-interval '3 hours',now()-interval '2 hours','Asia/Hong_Kong')",
+        [session, campaign],
+      );
+      const members = names.map(() => randomUUID());
+      for (const [i, member] of members.entries()) {
+        await sql(
+          "insert into campaign_members(id,campaign_id,attendee_status,follow_up_owner,raw_phone) values($1,$2,'unknown',$3,'+85290000000')",
+          [member, campaign, actor],
+        );
+        await sql(
+          "insert into campaign_private_people(member_id,campaign_id,email,display_name) values($1,$2,$3,$4)",
+          [member, campaign, member + "@example.invalid", names[i]],
+        );
+        await sql(
+          "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
+          [session, campaign, member],
+        );
+      }
+      return { session, members };
+    };
+    const { session, members } = await seed(owner, ["Ada Guest", "Bea Guest"]);
+    await seed(other, ["Cara Guest"]);
+    const preview = (ctx: RequestAuthorization) =>
+      rpc(
+        ctx,
+        "preview_consultation_callback",
+        { campaign_name: "Call test" },
+        "oauth",
+        salesClient,
+      );
+    const choices = (await preview(auth)).choices;
+    expect(choices).toHaveLength(2);
+    const code = callbackCode(owner, session, members[0]);
+    const choice = choices.find((item: { code: string }) => item.code === code);
+    expect(choice).toMatchObject({ code: expect.stringMatching(/^CB-[0-9A-F]{10}$/) });
+    const foreign = (await preview(context(other, "sales"))).choices;
+    expect(foreign).toHaveLength(1);
+    expect(foreign[0].reference).toMatch(/^[a-f0-9]{24}$/);
+
+    const due_date = "2099-12-22";
+    const requestMcp = async (
+      connection: "callback" | "sales",
+      method: string,
+      params: unknown,
+      sessionId?: string,
+    ) => {
+      const callback = connection === "callback";
+      const clientId = callback ? grant.clientId : salesClient;
+      const url = callback ? grant.resource : "https://clientops-uat-20260930.vercel.app/api/mcp";
+      const request = new Request(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-" + connection,
+          accept: "application/json, text/event-stream",
+          ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      const response = await handleMcpRequest(request, {
+        resolveToken: async () => null,
+        resolveOAuthToken: async () => ({
+          token: {
+            profileId: owner,
+            tokenName: connection,
+            credential: { kind: "oauth", clientId },
+            scopes: ["read"],
+          },
+          authorization: auth,
+          ...(callback ? { callbackGrant: grant } : {}),
+        }),
+        recordToolCall: async (row) => {
+          receipts.push(row);
+        },
+      });
+      expect(response.status).toBe(200);
+      return response;
+    };
+    const review = async (reference: string, connection: "callback" | "sales") => {
+      const response = await requestMcp(connection, "tools/call", {
+        name: "review_consultation_callback",
+        arguments: { reference, due_date },
+      });
+      const { result } = await response.json();
+      return result;
+    };
+    const reviews = async () =>
+      (
+        await sql(
+          "select id,actor_id,member_id,mode,state,expires_at from callback_reviews where actor_id=any($1)",
+          [actors],
+        )
+      ).rows;
+    const effects = async () =>
+      (
+        await sql(
+          `select (select count(*)::int from tasks where assigned_to=any($1)) tasks,
+                  (select count(*)::int from command_receipts where actor_id=any($1) and scope='campaign.selected.callbacks') receipts,
+                  (select count(*)::int from callback_task_links where actor_id=any($1)) links`,
+          [actors],
+        )
+      ).rows[0];
+
+    const result = await review(choice.reference, "callback");
+    expect(result.isError, result.content[0].text).not.toBe(true);
+    const message = JSON.parse(result.content[0].text);
+    expect(message).toMatchObject({
+      status: "awaiting_browser",
+      saved: false,
+      code,
+      campaign: "Call test",
+      session: "June session",
+      session_date: choice.session_date,
+      due_date,
+      review_url: expect.stringMatching(
+        /^https:\/\/clientops-uat-20260930\.vercel\.app\/api\/callback-review\?id=[0-9a-f-]{36}$/,
+      ),
+    });
+    expect(result.structuredContent).toEqual(message);
+    for (const value of ["Ada Guest", "Bea Guest", "@example.invalid", "+85290000000"])
+      expect(JSON.stringify(result)).not.toContain(value);
+    const id = new URL(message.review_url).searchParams.get("id")!;
+    const pending = await reviews();
+    expect(pending).toMatchObject([
+      { id, actor_id: owner, member_id: members[0], mode: "save", state: "pending" },
+    ]);
+    expect(message.expires).toBe(new Date(pending[0].expires_at).getTime());
+    expect(message.expires - Date.now()).toBeGreaterThan(59 * 60_000);
+    expect(message.expires - Date.now()).toBeLessThanOrEqual(61 * 60_000);
+
+    const refused = await review(foreign[0].reference, "callback");
+    expect(refused.isError).toBe(true);
+    expect(JSON.parse(refused.content[0].text)).toMatchObject({
+      status: "unavailable",
+      saved: false,
+    });
+    expect(await reviews()).toEqual(pending);
+    const salesReview = await review(choice.reference, "sales");
+    expect(JSON.parse(salesReview.content[0].text)).toEqual({
+      status: "use_callback_connection",
+      saved: false,
+      message:
+        "Use the ClientOps callback connection at https://clientops-uat-20260930.vercel.app/api/mcp-callbacks. Nothing was created.",
+    });
+    expect(salesReview._meta).toBeUndefined();
+    expect(await reviews()).toEqual(pending);
+
+    // A Sales host can retain a negotiated form session across a flag change.
+    const formCapabilities = {
+      protocolVersion: "2025-06-18",
+      capabilities: { elicitation: { form: {} } },
+    };
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
+    const init = await requestMcp("sales", "initialize", formCapabilities);
+    const sessionId = init.headers.get("mcp-session-id");
+    expect(sessionId).toBeTruthy();
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "true");
+    const blocked = await requestMcp("sales", "initialize", formCapabilities);
+    expect.soft(blocked.headers.has("mcp-session-id")).toBe(false);
+    const form = await requestMcp(
+      "sales",
+      "tools/call",
+      {
+        name: "request_callback_confirmation",
+        arguments: { reference: choice.reference, due_date },
+      },
+      sessionId!,
+    );
+    if (form.headers.get("content-type")?.includes("text/event-stream")) await form.body?.cancel();
+    expect(await reviews()).toEqual(pending);
+    expect(form.headers.get("content-type")).toContain("application/json");
+    const denied = await form.json();
+    expect(denied.error ?? denied.result?.isError).toBeTruthy();
+    expect(await effects()).toEqual({ tasks: 0, receipts: 0, links: 0 });
+
+    const saved = await browserReview(owner, id, "create");
+    expect(saved.receipt).toEqual(expect.any(String));
+    expect((await browserReview(owner, id, "create")).receipt).toBe(saved.receipt);
+    expect(await effects()).toEqual({ tasks: 1, receipts: 1, links: 1 });
+    expect(
+      (
+        await sql(
+          "select member_id,creation_receipt_id from callback_task_links where actor_id=$1 and callback_review_id=$2",
+          [owner, id],
+        )
+      ).rows,
+    ).toEqual([{ member_id: members[0], creation_receipt_id: saved.receipt }]);
+  }, 60000);
+
   it("browser callback review shows one person and replays one task", async () => {
     const previousEnv = new Map([
       ["CLIENTOPS_CALLBACK_CARD", process.env.CLIENTOPS_CALLBACK_CARD],

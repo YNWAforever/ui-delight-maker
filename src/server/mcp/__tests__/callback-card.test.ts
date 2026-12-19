@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as reviewCommands from "@/server/commands/callback-review.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { handleMcpRequest, type McpToolCallRecord } from "../protocol.server";
 
@@ -86,6 +87,7 @@ beforeEach(() => {
   ])
     vi.stubEnv("CLIENTOPS_" + key, "true");
   vi.stubEnv("CLIENTOPS_CALLBACK_PILOT_OWNER", actor);
+  vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
   vi.stubEnv(
     "CLIENTOPS_CALLBACK_REHEARSAL_CLIENT",
     createHash("sha256").update(client).digest("hex"),
@@ -99,6 +101,59 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 describe("Grok callback card", () => {
+  it.each([
+    { condition: "enabled with a browser save key", saves: "true", saveKey: "cd".repeat(32) },
+    { condition: "enabled without a browser save key", saves: "true", saveKey: "" },
+    { condition: "unset", saves: undefined, saveKey: "" },
+    { condition: "malformed", saves: "FALSE", saveKey: "" },
+  ])("sales review is refused when saves are $condition", async ({ saves, saveKey }) => {
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", saves);
+    vi.stubEnv("CLIENTOPS_CALLBACK_CLICK_VERIFIED", "browser");
+    vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
+    vi.stubEnv("CLIENTOPS_CALLBACK_SAVE_KEY", saveKey);
+    const issueReview = vi
+      .spyOn(reviewCommands, "issueReview")
+      .mockRejectedValue(new Error("Unexpected review write"));
+
+    const result = (await invoke(modelTool, selection)).result;
+    const payload = JSON.parse(result.content[0].text);
+    expect(payload).toEqual({
+      status: "use_callback_connection",
+      saved: false,
+      message:
+        "Use the ClientOps callback connection at https://clientops-uat-20260930.vercel.app/api/mcp-callbacks. Nothing was created.",
+    });
+    expect(payload).not.toHaveProperty("review_url");
+    expect(result._meta).toBeUndefined();
+    expect(result.content).toEqual([{ type: "text", text: JSON.stringify(payload) }]);
+    expect(issueReview).not.toHaveBeenCalled();
+  });
+  it.each(["true", undefined, "false "])(
+    "hides Sales rehearsal resources and forms when saves is %s",
+    async (saves) => {
+      vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", saves);
+      vi.stubEnv("CLIENTOPS_CALLBACK_HOST_PROMPT", "true");
+      const init = await call("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: { elicitation: { form: {} } },
+      });
+      expect.soft(init.result.capabilities.resources).toBeUndefined();
+      expect.soft((await call("resources/list")).error).toBeDefined();
+      for (const uri of [
+        "ui://clientops/callback-review-v5.html",
+        "ui://clientops/callback-review-v4.html",
+      ])
+        expect.soft((await call("resources/read", { uri })).error).toBeDefined();
+      const list = await tools();
+      expect.soft(list.find((tool) => tool.name === modelTool)?._meta).toBeUndefined();
+      expect.soft(list.map((tool) => tool.name)).not.toContain(appTool);
+      expect.soft(list.map((tool) => tool.name)).not.toContain("request_callback_confirmation");
+    },
+  );
+  it("sales review still rehearses while saves are off", async () => {
+    const result = (await invoke(modelTool, selection)).result;
+    expect(result.structuredContent).toMatchObject({ status: "rehearsal", saved: false });
+  });
   it("serves the updated rehearsal to a verified host using the previous catalog URI only in no-save mode", async () => {
     const old = "ui://clientops/callback-review-v4.html";
     vi.stubEnv("CLIENTOPS_CALLBACK_SAVES", "false");
