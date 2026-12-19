@@ -1,3 +1,4 @@
+import { calculateSalesOffer } from "@/lib/sales-scope";
 import { addLocalDays } from "@/lib/renewal-draft";
 import { localDay } from "@/lib/sales-briefing";
 import { renewalProgress } from "@/server/commands/renewal-progress.server";
@@ -710,6 +711,41 @@ describe.runIf(hasDatabase)("guided sales", () => {
         prices: [{ rateId: rate.id, expectedRate: 600, unitPrice: null, reason: "", discount: 0 }],
       }),
     ).rejects.toThrow();
+  });
+  it("allows a missing budget only for an exact reviewed proposal and seals its opportunity link", async () => {
+    const leadId = await makeLead();
+    const draft = await proposal(leadId);
+    const reviewedScope = { ...scope, budget: null };
+    const brief = await saveBrief(sales, {
+      briefId: draft.briefId,
+      version: draft.version,
+      scope: reviewedScope,
+      receiptId: randomUUID(),
+    });
+    const { rows } = await db().query<{ id: string }>(
+      "insert into deals(name,owner,lead_id) values('Options test',$1,$2) returning id",
+      [salesId, leadId],
+    );
+    const input = { ...draft, version: brief.version };
+    const offer = calculateSalesOffer(reviewedScope, input.prices, []);
+    const reviewed = {
+      scope: reviewedScope,
+      offer,
+      proposal: { dealId: rows[0].id, accountId: null },
+    };
+    await expect(saveSalesQuote(sales, input)).rejects.toThrow(/Complete the brief/);
+    await expect(
+      transaction((tx) =>
+        saveSalesQuote(sales, input, tx, { ...reviewed, offer: { ...offer, total: 1 } }),
+      ),
+    ).rejects.toThrow(/pricing changed/);
+    const saved = await transaction((tx) => saveSalesQuote(sales, input, tx, reviewed));
+    const review = await getSalesReview(sales, saved.id);
+    expect(review).toMatchObject({ stale: false, scope: { budget: null }, over_budget: false });
+    const quote = await db().query("select deal_id, total_value from quotes where id=$1", [
+      saved.id,
+    ]);
+    expect(quote.rows).toEqual([{ deal_id: rows[0].id, total_value: offer.total }]);
   });
   it("rejects an unreviewed budget overrun and displays the confirmed exception", async () => {
     const p = await proposal();

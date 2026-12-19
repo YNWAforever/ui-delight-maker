@@ -85,6 +85,36 @@ export async function eligibleReviewer(db: Queryable, owner: string, quoteId: st
   const manager = (await reportingManagers(db, owner, [quoteId])).get(quoteId);
   return manager ?? activePilotReviewer(db, owner, quoteId);
 }
+// Every receipt for this exact quote must still identify the same live opportunity.
+// The inner positive match makes missing rows and NULL comparisons fail closed.
+// Writers hold the matching deal and owner through commit, including after a concurrent edit.
+export function promotionOpportunityChangedSql(lock = false) {
+  return `exists (
+    select 1 from proposal_option_promotions promotion
+    where promotion.quote_id=q.id and not exists (
+      select 1 from deals deal
+      join profiles seller on seller.id=deal.owner and seller.status='active' and seller.role='sales'
+      where deal.id=promotion.opportunity_id and deal.id=q.deal_id
+        and deal.owner=promotion.owner_id and deal.owner=q.created_by
+        and deal.status='open' and deal.stage not in ('won','lost')
+        and deal.renewal_engagement_id is null
+        and deal.quote_id=q.id and deal.currency=q.currency and deal.value=q.total_value
+        and deal.lead_id is not distinct from q.lead_id
+        and deal.account_id is not distinct from q.account_id
+      ${lock ? "for share of deal,seller" : ""}
+    )
+  )`;
+}
+
+export async function promotionOpportunityCurrent(db: Queryable, quoteId: string, lock = false) {
+  const row = await queryOne<{ changed: boolean }>(
+    `select ${promotionOpportunityChangedSql(lock)} changed from quotes q where q.id=$1`,
+    [quoteId],
+    db,
+  );
+  return row?.changed === false;
+}
+
 export const salesDigestSql = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.lead_id,q.client_id,q.contact_id,q.account_id,q.deal_id,q.parent_quote_id,q.business_unit,q.quote_template_id,q.valid_until,q.currency,q.line_items,q.total_value,q.payment_terms,q.document_sections,q.assumptions,q.cover_text,q.terms_and_conditions,r.pricing,r.brief_version,r.replaces_id,r.over_budget,v.scope)::text,'UTF8')),'hex')`;
 // Only the commercial projection enters the digest. Mutable status fields must not invalidate a decision.
 export async function salesDigest(db: Queryable, id: string) {
@@ -136,6 +166,8 @@ async function lockFamily(db: Queryable, q: GuidedQuote) {
 }
 export async function assertGuidedQuoteReady(db: Queryable, q: GuidedQuote) {
   const family = await lockFamily(db, q);
+  if (!(await promotionOpportunityCurrent(db, q.id, true)))
+    pilotError("The promoted opportunity changed. Reconcile it before proceeding.");
   if (!family.name_ok) pilotError("Customer name changed. Refresh the brief and review again.");
   if (family.version !== family.brief_version || family.replaces_id !== family.issued_quote_id)
     pilotError("The brief or active quote changed. Refresh and submit a new review.");

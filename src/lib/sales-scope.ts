@@ -43,11 +43,11 @@ export const intakeInput = z.strictObject({
   enquiry: text.min(1),
   existingLeadId: z.uuid().optional(),
 });
-export function missingScope(s: Scope) {
+export function missingScope(s: Scope, { requireBudget = true } = {}) {
   const gaps: string[] = [];
   for (const key of ["objective", "timeline", "audience", "kpi"] as const)
     if (!s[key]) gaps.push(key.charAt(0).toUpperCase() + key.slice(1));
-  if (s.budget === null) gaps.push("Budget");
+  if (requireBudget && s.budget === null) gaps.push("Budget");
   if (!s.deliverables.some((d) => d.kind === "priced")) gaps.push("Priced deliverable");
   s.deliverables.forEach((d, i) => {
     if (!d.service || !d.description) gaps.push("Details for deliverable " + (i + 1));

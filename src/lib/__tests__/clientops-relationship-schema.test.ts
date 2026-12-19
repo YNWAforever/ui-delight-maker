@@ -92,6 +92,7 @@ describe("getClientOpsSchemaMigrationDecision", () => {
       "neon/migrations/058_renewal_acceptances.sql",
       "neon/migrations/059_guided_quote_approval_reviews.sql",
       "neon/migrations/060_historical_callback_links.sql",
+      "neon/migrations/061_proposal_alternatives.sql",
     ]);
   });
 
@@ -107,6 +108,17 @@ describe("getClientOpsSchemaMigrationDecision", () => {
 
     expect(numbers).toEqual([...numbers].sort((a, b) => a - b));
     expect(new Set(numbers).size).toBe(numbers.length);
+  });
+
+  it("requires proposal reviews and their saved results", () => {
+    expect(CLIENTOPS_REQUIRED_TABLES).toEqual(
+      expect.arrayContaining([
+        "proposal_option_reviews",
+        "proposal_option_sets",
+        "proposal_option_promotion_reviews",
+        "proposal_option_promotions",
+      ]),
+    );
   });
 
   it("verifies CRM link columns that older existing tables may miss", () => {

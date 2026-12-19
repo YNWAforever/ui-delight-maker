@@ -20,6 +20,7 @@ import { freezeApprovedVersion } from "./quote-lifecycle.server";
 import { renderOfficialPdf, type OfficialDocument } from "./quotation-pdf.server";
 import { issuedEvidence } from "./guided-issuance-status.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
+import { promotionOpportunityChangedSql } from "./sales-guard.server";
 import { denied } from "./sales-brief.server";
 import {
   guidedQuoteSubject,
@@ -246,6 +247,7 @@ async function readyIssueGrants(
      where g.owner_id=$1 and g.decision_receipt=requested.decision_receipt and g.pdf_receipt=requested.pdf_receipt
        and current_database()='clientops_uat'
        and g.revoked_at is null and q.issued_version_id is null
+       and not ${promotionOpportunityChangedSql(lock)}
        and ((q.lead_id is not null and q.client_id is null and l.assigned_to=u.id)
          or (q.lead_id is null and q.client_id is not null and c.account_owner=u.id
            and q.account_id=c.account_id and ca.account_owner=u.id))

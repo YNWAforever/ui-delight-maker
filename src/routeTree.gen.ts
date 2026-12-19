@@ -61,6 +61,8 @@ import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiMcpCallbacksRouteImport } from './routes/api/mcp-callbacks'
 import { Route as ApiMcpCallbacksMetadataRouteImport } from './routes/api/mcp-callbacks-metadata'
 import { Route as ApiMcpMetadataRouteImport } from './routes/api/mcp-metadata'
+import { Route as ApiProposalOptionPromotionRouteImport } from './routes/api/proposal-option-promotion'
+import { Route as ApiProposalOptionsRouteImport } from './routes/api/proposal-options'
 import { Route as ApiQuotationAcceptanceRouteImport } from './routes/api/quotation-acceptance'
 import { Route as ApiQuotationApprovalRouteImport } from './routes/api/quotation-approval'
 import { Route as ApiQuotationConversionRouteImport } from './routes/api/quotation-conversion'
@@ -368,6 +370,17 @@ const ApiMcpMetadataRoute = ApiMcpMetadataRouteImport.update({
   path: '/api/mcp-metadata',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiProposalOptionPromotionRoute =
+  ApiProposalOptionPromotionRouteImport.update({
+    id: '/api/proposal-option-promotion',
+    path: '/api/proposal-option-promotion',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiProposalOptionsRoute = ApiProposalOptionsRouteImport.update({
+  id: '/api/proposal-options',
+  path: '/api/proposal-options',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiQuotationAcceptanceRoute = ApiQuotationAcceptanceRouteImport.update({
   id: '/api/quotation-acceptance',
   path: '/api/quotation-acceptance',
@@ -606,6 +619,8 @@ export interface FileRoutesByFullPath {
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/api/proposal-option-promotion': typeof ApiProposalOptionPromotionRoute
+  '/api/proposal-options': typeof ApiProposalOptionsRoute
   '/api/quotation-acceptance': typeof ApiQuotationAcceptanceRoute
   '/api/quotation-approval': typeof ApiQuotationApprovalRoute
   '/api/quotation-conversion': typeof ApiQuotationConversionRoute
@@ -695,6 +710,8 @@ export interface FileRoutesByTo {
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/api/proposal-option-promotion': typeof ApiProposalOptionPromotionRoute
+  '/api/proposal-options': typeof ApiProposalOptionsRoute
   '/api/quotation-acceptance': typeof ApiQuotationAcceptanceRoute
   '/api/quotation-approval': typeof ApiQuotationApprovalRoute
   '/api/quotation-conversion': typeof ApiQuotationConversionRoute
@@ -786,6 +803,8 @@ export interface FileRoutesById {
   '/api/mcp-callbacks': typeof ApiMcpCallbacksRoute
   '/api/mcp-callbacks-metadata': typeof ApiMcpCallbacksMetadataRoute
   '/api/mcp-metadata': typeof ApiMcpMetadataRoute
+  '/api/proposal-option-promotion': typeof ApiProposalOptionPromotionRoute
+  '/api/proposal-options': typeof ApiProposalOptionsRoute
   '/api/quotation-acceptance': typeof ApiQuotationAcceptanceRoute
   '/api/quotation-approval': typeof ApiQuotationApprovalRoute
   '/api/quotation-conversion': typeof ApiQuotationConversionRoute
@@ -878,6 +897,8 @@ export interface FileRouteTypes {
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
+    | '/api/proposal-option-promotion'
+    | '/api/proposal-options'
     | '/api/quotation-acceptance'
     | '/api/quotation-approval'
     | '/api/quotation-conversion'
@@ -967,6 +988,8 @@ export interface FileRouteTypes {
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
+    | '/api/proposal-option-promotion'
+    | '/api/proposal-options'
     | '/api/quotation-acceptance'
     | '/api/quotation-approval'
     | '/api/quotation-conversion'
@@ -1057,6 +1080,8 @@ export interface FileRouteTypes {
     | '/api/mcp-callbacks'
     | '/api/mcp-callbacks-metadata'
     | '/api/mcp-metadata'
+    | '/api/proposal-option-promotion'
+    | '/api/proposal-options'
     | '/api/quotation-acceptance'
     | '/api/quotation-approval'
     | '/api/quotation-conversion'
@@ -1141,6 +1166,8 @@ export interface RootRouteChildren {
   ApiMcpCallbacksRoute: typeof ApiMcpCallbacksRoute
   ApiMcpCallbacksMetadataRoute: typeof ApiMcpCallbacksMetadataRoute
   ApiMcpMetadataRoute: typeof ApiMcpMetadataRoute
+  ApiProposalOptionPromotionRoute: typeof ApiProposalOptionPromotionRoute
+  ApiProposalOptionsRoute: typeof ApiProposalOptionsRoute
   ApiQuotationAcceptanceRoute: typeof ApiQuotationAcceptanceRoute
   ApiQuotationApprovalRoute: typeof ApiQuotationApprovalRoute
   ApiQuotationConversionRoute: typeof ApiQuotationConversionRoute
@@ -1530,6 +1557,20 @@ declare module '@tanstack/react-router' {
       path: '/api/mcp-metadata'
       fullPath: '/api/mcp-metadata'
       preLoaderRoute: typeof ApiMcpMetadataRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/proposal-option-promotion': {
+      id: '/api/proposal-option-promotion'
+      path: '/api/proposal-option-promotion'
+      fullPath: '/api/proposal-option-promotion'
+      preLoaderRoute: typeof ApiProposalOptionPromotionRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/proposal-options': {
+      id: '/api/proposal-options'
+      path: '/api/proposal-options'
+      fullPath: '/api/proposal-options'
+      preLoaderRoute: typeof ApiProposalOptionsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/quotation-acceptance': {
@@ -1985,6 +2026,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiMcpCallbacksRoute: ApiMcpCallbacksRoute,
   ApiMcpCallbacksMetadataRoute: ApiMcpCallbacksMetadataRoute,
   ApiMcpMetadataRoute: ApiMcpMetadataRoute,
+  ApiProposalOptionPromotionRoute: ApiProposalOptionPromotionRoute,
+  ApiProposalOptionsRoute: ApiProposalOptionsRoute,
   ApiQuotationAcceptanceRoute: ApiQuotationAcceptanceRoute,
   ApiQuotationApprovalRoute: ApiQuotationApprovalRoute,
   ApiQuotationConversionRoute: ApiQuotationConversionRoute,
