@@ -379,7 +379,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
         [task, member, owner],
       );
 
-      if (withContact) {
+      if (withContact && tasks.length === 1) {
         await sql("insert into accounts(id,name,account_owner) values($1,'Callback account',$2)", [
           account,
           owner,
@@ -457,6 +457,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       member,
       session,
       campaign,
+      account,
       reviewId,
       expire,
       addCallback,
@@ -512,7 +513,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
   );
 
   it("protects the callback endpoint while the hold writer resolves it", async () => {
-    const { owner, member, sql, choice } = await callbackFixture(true);
+    const { owner, member, sql, choice, reviewId } = await callbackFixture(true);
     const { prepareOutcome, reviewOutcome } =
       await import("@/server/commands/callback-outcomes.server");
     const prepared = await prepareOutcome(owner, {
@@ -520,6 +521,10 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       details: { outcome: "stop_contact", channel: "email", summary: "Stop emails" },
     });
     const id = new URL(prepared.review_url).searchParams.get("id")!;
+    expect(id).not.toBe(reviewId);
+    expect(
+      (await sql("select state,sealed from callback_outcome_reviews where id=$1", [reviewId])).rows,
+    ).toEqual([{ state: "superseded", sealed: null }]);
     const holds = await import("@/server/commands/callback-holds.server");
     const write = holds.holdContact;
     let blocked: unknown;
@@ -558,55 +563,199 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     ]);
   });
 
-  it("serializes historical replay with guided callback preparation on two connections", async () => {
-    const { owner, task, sql, reviewId, choice } = await callbackFixture();
-    const { prepareOutcome, reviewOutcome } =
-      await import("@/server/commands/callback-outcomes.server");
-    const { linkHistoricalCallback } = await import("@/server/commands/campaign-callbacks.server");
-    await reviewOutcome(owner, reviewId, "cancel");
-    const prior = await linkHistoricalCallback(owner, task);
-    expect(prior.status).toBe("linked");
-    let start!: () => void;
-    const ready = new Promise<void>((resolve) => {
-      start = resolve;
-    });
-    // Historical linking holds task and member. Don't request the link until
-    // PostgreSQL confirms that preparation is waiting on this transaction.
-    connection.beforeLinkLock = async (db) => {
-      start();
-      await vi.waitFor(
-        async () => {
-          const { rows } = await db.query(
-            "select 1 from pg_locks where not granted and transactionid=pg_current_xact_id()::text::xid",
-          );
-          expect(rows).toHaveLength(1);
-        },
-        { timeout: 4000, interval: 20 },
+  async function waitForLockWaiter(db: { query(sql: string): Promise<{ rows: unknown[] }> }) {
+    await vi.waitFor(
+      async () => {
+        const { rows } = await db.query(
+          "select 1 from pg_locks where not granted and transactionid=pg_current_xact_id()::text::xid",
+        );
+        expect(rows).toHaveLength(1);
+      },
+      { timeout: 5000, interval: 20 },
+    );
+  }
+
+  it.each(["reassignment", "contact", "cancellation", "expiry", "changed deadline"] as const)(
+    "refuses stale standalone callback replacement across two connections after %s",
+    async (change) => {
+      const { owner, task, member, reviewId, choice, sql } = await callbackFixture(true);
+      const { prepareOutcome } = await import("@/server/commands/callback-outcomes.server");
+      const other = await pool().connect();
+      const readReviews =
+        "select id,state,sealed,expires_at::text,receipt_id from callback_outcome_reviews where task_id=$1";
+      try {
+        await other.query("begin");
+        // The resolver still sees the old committed evidence. Even the old, unlocked
+        // implementation must wait at supersession, so both paths cross the same commit.
+        await other.query("select id from callback_outcome_reviews where id=$1 for update", [
+          reviewId,
+        ]);
+        switch (change) {
+          case "reassignment":
+            await other.query("update tasks set assigned_to=$2 where id=$1", [task, manager]);
+            break;
+          case "contact":
+            await other.query(
+              "update account_contacts set email='changed@example.invalid' where id=(select contact_id from campaign_members where id=$1)",
+              [member],
+            );
+            break;
+          case "cancellation":
+            await other.query("select id from tasks where id=$1 for update", [task]);
+            await other.query(
+              "update callback_outcome_reviews set state='cancelled',sealed=null where id=$1",
+              [reviewId],
+            );
+            break;
+          case "expiry":
+            await other.query(
+              "update callback_outcome_reviews set expires_at=clock_timestamp() where id=$1",
+              [reviewId],
+            );
+            break;
+          case "changed deadline":
+            await other.query(
+              "update callback_outcome_reviews set expires_at=expires_at+interval '1 minute' where id=$1",
+              [reviewId],
+            );
+            break;
+        }
+        const {
+          rows: [expected],
+        } = await other.query(readReviews, [task]);
+        const attempt = Promise.allSettled([
+          prepareOutcome(owner, {
+            reference: choice.reference,
+            details: { outcome: "not_interested", summary: "No follow-up" },
+          }),
+        ]);
+        await waitForLockWaiter(other);
+        await other.query("commit");
+        const [result] = await attempt;
+        expect.soft(result.status).toBe("rejected");
+        if (result.status === "rejected")
+          expect(result.reason).toMatchObject({ code: "FORBIDDEN" });
+        const { rows } = await sql(readReviews, [task]);
+        expect(rows).toHaveLength(1);
+        expect(rows[0].sealed === expected.sealed).toBe(true);
+        expect(rows[0]).toMatchObject({
+          id: reviewId,
+          state: expected.state,
+          expires_at: expected.expires_at,
+          receipt_id: null,
+        });
+      } catch (error) {
+        await other.query("rollback");
+        throw error;
+      } finally {
+        other.release();
+      }
+    },
+  );
+
+  it.each(["guided", "standalone"] as const)(
+    "serializes historical replay with %s callback preparation on two connections",
+    async (mode) => {
+      const { owner, task, sql, reviewId, choice } = await callbackFixture();
+      const { prepareOutcome, reviewOutcome } =
+        await import("@/server/commands/callback-outcomes.server");
+      const { linkHistoricalCallback } =
+        await import("@/server/commands/campaign-callbacks.server");
+      await reviewOutcome(owner, reviewId, "cancel");
+      const prior = await linkHistoricalCallback(owner, task);
+      expect(prior.status).toBe("linked");
+      let start!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        start = resolve;
+      });
+      // Historical linking holds task and member. Don't request the link until
+      // PostgreSQL confirms that preparation is waiting on this transaction.
+      connection.beforeLinkLock = async (db) => {
+        start();
+        await waitForLockWaiter(db);
+      };
+      const [replayed, prepared] = await Promise.allSettled([
+        linkHistoricalCallback(owner, task).finally(start),
+        ready.then(() =>
+          prepareOutcome(owner, {
+            ...(mode === "guided" && { action_reference: refFor(owner, "task:" + task) }),
+            reference: choice.reference,
+            details: { outcome: "not_interested", summary: "No follow-up" },
+          }),
+        ),
+      ]);
+      if (replayed.status === "rejected") throw replayed.reason;
+      if (prepared.status === "rejected") throw prepared.reason;
+      expect(connection.beforeLinkLock).toBeUndefined();
+      expect(replayed.value).toEqual(prior);
+      expect(prepared.value.status).toBe("awaiting_browser");
+      expect(
+        (
+          await sql(
+            "select id from callback_outcome_reviews where task_id=$1 and state='pending'",
+            [task],
+          )
+        ).rows,
+      ).toHaveLength(1);
+    },
+    15000,
+  );
+
+  it.each(["email", "whatsapp"] as const)(
+    "checks unlinked callback guidance before linking and honors an account-only %s hold",
+    async (channel) => {
+      const { owner, task, member, reviewId, addCallback, sql } = await callbackFixture(true);
+      const { holdContact } = await import("@/server/commands/callback-holds.server");
+      const { transaction } = await import("@/server/db/neon.server");
+      const { linkHistoricalCallback } =
+        await import("@/server/commands/campaign-callbacks.server");
+      const historical = randomUUID(),
+        guest = randomUUID();
+      await addCallback(historical, guest, false);
+      await sql(
+        `update campaign_members m set account_id=source.account_id,contact_id=source.contact_id,
+         raw_email='other-raw@example.invalid',raw_phone='+852 5555 0199'
+         from campaign_members source where m.id=$1 and source.id=$2`,
+        [guest, member],
       );
-    };
-    const [replayed, prepared] = await Promise.allSettled([
-      linkHistoricalCallback(owner, task).finally(start),
-      ready.then(() =>
-        prepareOutcome(owner, {
-          action_reference: refFor(owner, "task:" + task),
-          reference: choice.reference,
-          details: { outcome: "not_interested", summary: "No follow-up" },
-        }),
-      ),
-    ]);
-    if (replayed.status === "rejected") throw replayed.reason;
-    if (prepared.status === "rejected") throw prepared.reason;
-    expect(connection.beforeLinkLock).toBeUndefined();
-    expect(replayed.value).toEqual(prior);
-    expect(prepared.value.status).toBe("awaiting_browser");
-    expect(
-      (
-        await sql("select id from callback_outcome_reviews where task_id=$1 and state='pending'", [
-          task,
-        ])
-      ).rows,
-    ).toHaveLength(1);
-  }, 15000);
+      await sql(
+        "insert into campaign_private_people(member_id,campaign_id,email) select id,campaign_id,'other-private@example.invalid' from campaign_members where id=$1",
+        [guest],
+      );
+      const [ordinary] = await guideTasks(1);
+      const read = async (id: string) => {
+        const page = await call({ ...actions, reference: refFor(owner, "task:" + id) });
+        expect(page).toMatchObject({ partial: false, items: [{ kind: "task" }] });
+        expect(page.items[0]).not.toHaveProperty("link");
+        expect(JSON.stringify(page)).not.toMatch(/example\.invalid|5555 01|[a-f0-9]{64}/);
+        return page.items[0].next;
+      };
+      const check = "Refresh the task and review its details with an authorized person.";
+      const restricted = "Contact restricted. Review this task with an authorized person.";
+      expect.soft(await read(historical)).toBe(check);
+      await transaction((db) => holdContact(db, reviewId, member, channel));
+      expect(
+        (await sql("select channel from callback_contact_holds where review_id=$1", [reviewId]))
+          .rows,
+      ).toEqual([{ channel }]);
+      expect(await read(task)).toBe(restricted);
+      expect.soft(await read(historical)).toBe(restricted);
+      expect(await read(ordinary)).toBe(
+        "Review the task and record the outcome after completing it.",
+      );
+      await sql(
+        "update account_contacts set active=false where id=(select contact_id from campaign_members where id=$1)",
+        [guest],
+      );
+      expect.soft(await read(historical)).toBe(check);
+      await sql(
+        "update account_contacts set active=true where id=(select contact_id from campaign_members where id=$1)",
+        [guest],
+      );
+      expect((await linkHistoricalCallback(owner, historical)).status).toBe("linked");
+      expect(await read(historical)).toBe(restricted);
+    },
+  );
 
   it("withholds a callback until its first historical link commits", async () => {
     const { owner, addCallback } = await callbackFixture();
@@ -834,6 +983,79 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     expect((await read()).items[0].next).toMatch(/contact restricted/i);
     expect((await listOutcomeTasks(owner)).items).toEqual([]);
     await expect(reviewOutcome(owner, reviewId)).rejects.toThrow();
+  });
+
+  it.each(["ready", "review"] as const)(
+    "hides a callback with a denied member account across every surface (%s)",
+    async (initial) => {
+      const { owner, account, task, choice, sql, reviewId, read } = await callbackFixture(true);
+      const { prepareOutcome, reviewOutcome } =
+        await import("@/server/commands/callback-outcomes.server");
+      const action_reference = refFor(owner, "task:" + task);
+      const lookup = (reference: string) =>
+        call({ action_reference: reference }, "list_my_callback_outcomes");
+      if (initial === "ready") await reviewOutcome(owner, reviewId, "cancel");
+      expect((await lookup(action_reference)).status).toBe(initial);
+
+      await sql(
+        `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+         values($1,'accounts.view','deny','account',$2,'Disposable callback account denial',$3)`,
+        [owner, account, manager],
+      );
+      sales = await loadAuthorizationForProfile(sales.session.profile);
+      expect(await read()).toMatchObject({ partial: false, items: [] });
+      expect(await call(guide)).toMatchObject({ status: "ok", items: [] });
+      const hidden = await lookup(action_reference);
+      expect(hidden.status).toBe("unavailable");
+      expect(hidden).toEqual(await lookup(refFor(owner, "task:" + randomUUID())));
+      expect(await call({}, "list_my_callback_outcomes")).toEqual({ status: "choose", items: [] });
+      const input = {
+        reference: choice.reference,
+        details: { outcome: "not_interested" as const, summary: "No follow-up" },
+      };
+      for (const args of [input, { ...input, action_reference }])
+        await expect(prepareOutcome(owner, args)).rejects.toMatchObject({ code: "FORBIDDEN" });
+      if (initial === "review") {
+        await expect(reviewOutcome(owner, reviewId)).rejects.toMatchObject({ code: "FORBIDDEN" });
+        await expect(reviewOutcome(owner, reviewId, "save")).rejects.toMatchObject({
+          code: "FORBIDDEN",
+        });
+      }
+      expect(
+        (await sql("select id,state from callback_outcome_reviews where task_id=$1", [task])).rows,
+      ).toEqual([{ id: reviewId, state: initial === "review" ? "pending" : "cancelled" }]);
+    },
+  );
+
+  it("hides a callback attached to another owner's lead or a denied lead from exact lookup and review", async () => {
+    const { owner, task, sql, read, reviewId } = await callbackFixture();
+    const other = await actor("sales", manager);
+    const {
+      rows: [lead],
+    } = await sql(
+      "insert into leads(company_name,assigned_to,source,status) values('Other lead',$1,'email','new') returning id",
+      [other.actor.profileId],
+    );
+    await sql("update tasks set lead_id=$2 where id=$1", [task, lead.id]);
+    const lookup = () =>
+      call({ action_reference: refFor(owner, "task:" + task) }, "list_my_callback_outcomes");
+    expect(await read()).toMatchObject({ partial: false, items: [] });
+    expect((await lookup()).status).toBe("unavailable");
+
+    await sql("update leads set assigned_to=$2 where id=$1", [lead.id, owner]);
+    expect((await lookup()).status).toBe("review");
+    await sql(
+      `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+       values($1,'leads.view','deny','lead',$2,'Disposable callback lead denial',$3)`,
+      [owner, lead.id, manager],
+    );
+    sales = await loadAuthorizationForProfile(sales.session.profile);
+    expect(await read()).toMatchObject({ partial: false, items: [] });
+    expect((await lookup()).status).toBe("unavailable");
+    const { reviewOutcome } = await import("@/server/commands/callback-outcomes.server");
+    await expect(reviewOutcome(owner, reviewId, "save")).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
   });
 
   it("withholds a callback for a hidden session", async () => {
@@ -1930,6 +2152,23 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       });
       if (batch === "retained") await promoteD();
 
+      // Even a client that sends an old position directly must keep the current offer.
+      const staleChoice = async (continuation: string, position: number) => {
+        const refused = await call({ ...guide, move: "select", position, continuation });
+        expect.soft(refused.moves).not.toContain("select");
+        expect.soft(refused.notice).toMatch(/refresh.*choose again/i);
+        expect.soft(refused.items).toEqual(offer.items);
+        expect.soft(refused.focus).toBe(1);
+        return refused;
+      };
+      expect.soft(offer.moves).not.toContain("select");
+      expect(offer.moves).toEqual(expect.arrayContaining(["skip", "recheck", "refresh"]));
+      const refused = await staleChoice(offer.continuation, 1);
+      const checked = await call({ ...guide, move: "recheck", continuation: refused.continuation });
+      expect.soft(checked.moves).not.toContain("select");
+      expect.soft(checked.items).toEqual(offer.items);
+      const again = await staleChoice(checked.continuation, batch === "retained" ? 3 : 1);
+
       // Replay the published instruction for "original number one", without forwarding that number.
       const { tools } = await requestMcp("tools/list", {});
       const briefing = tools.find((tool: { name: string }) => tool.name === name);
@@ -1937,7 +2176,8 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
         briefing.description,
       )?.[1];
       expect(move).toBe("refresh");
-      const fresh = await call({ ...guide, move, continuation: offer.continuation });
+      const fresh = await call({ ...guide, move, continuation: again.continuation });
+      expect(fresh.moves).toContain("select");
       expect(fresh.items.map((row: SalesAction) => row.reference)).toEqual([d, a, b]);
 
       // The salesperson now explicitly chooses A from the refreshed list.

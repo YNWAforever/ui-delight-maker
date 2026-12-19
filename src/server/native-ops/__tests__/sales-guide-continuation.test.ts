@@ -32,6 +32,7 @@ const state: GuideState = {
   batch: [a, null, c],
   focus: c,
   backThrough: c,
+  stalePositions: false,
 };
 
 function history(count: number): GuideState {
@@ -97,7 +98,14 @@ describe("Sales guide continuation", () => {
   });
 
   it("accepts the current authenticated payload shape", () => {
-    expect(openGuide(morning, sealedPayload({ v: 1, state }))).toEqual(state);
+    expect(openGuide(morning, sealedPayload({ v: 2, state }))).toEqual(state);
+  });
+
+  it("preserves the need for a fresh numbered list and rejects legacy progress", () => {
+    const advanced = { ...state, stalePositions: true };
+    expect(openGuide(evening, sealGuide(morning, advanced)!)).toEqual(advanced);
+    const legacy = { ...state, stalePositions: undefined };
+    expect(openGuide(morning, sealedPayload({ v: 1, state: legacy }))).toBeNull();
   });
 
   it("rejects a malformed key that has the valid key as a prefix", () => {
@@ -107,16 +115,16 @@ describe("Sales guide continuation", () => {
   });
 
   it("rejects tokens from another preview purpose", () => {
-    expect(openGuide(morning, sealedPayload({ v: 1, state }, "other-preview-v1"))).toBeNull();
+    expect(openGuide(morning, sealedPayload({ v: 2, state }, "other-preview-v1"))).toBeNull();
   });
 
   it("rejects unknown versions and extra fields on the authenticated read boundary", () => {
-    expect(openGuide(morning, sealedPayload({ v: 2, state }))).toBeNull();
-    expect(openGuide(morning, sealedPayload({ v: 1, state, note: "fixture note" }))).toBeNull();
+    expect(openGuide(morning, sealedPayload({ v: 3, state }))).toBeNull();
+    expect(openGuide(morning, sealedPayload({ v: 2, state, note: "fixture note" }))).toBeNull();
     expect(
       openGuide(
         morning,
-        sealedPayload({ v: 1, state: { ...state, url: "https://example.test/" } }),
+        sealedPayload({ v: 2, state: { ...state, url: "https://example.test/" } }),
       ),
     ).toBeNull();
   });
@@ -144,14 +152,23 @@ describe("Sales guide continuation", () => {
     { label: "unseen cursor", invalid: { ...state, backThrough: absent } },
     { label: "cursor outside the slots", invalid: { ...state, backThrough: b } },
     { label: "cursor disagrees with the last slot", invalid: { ...state, backThrough: a } },
+    { label: "missing position state", invalid: { ...state, stalePositions: undefined } },
+    { label: "invalid position state", invalid: { ...state, stalePositions: "false" } },
     { label: "missing field", invalid: { ...state, backThrough: undefined } },
   ])("rejects $label on both boundaries", ({ invalid }) => {
     expect(sealGuide(morning, invalid as GuideState)).toBeNull();
-    expect(openGuide(morning, sealedPayload({ v: 1, state: invalid }))).toBeNull();
+    expect(openGuide(morning, sealedPayload({ v: 2, state: invalid }))).toBeNull();
   });
 
   it("round-trips empty and all-vanished batches without moving slots", () => {
-    const empty: GuideState = { seen: [], skipped: [], batch: [], focus: null, backThrough: null };
+    const empty: GuideState = {
+      seen: [],
+      skipped: [],
+      batch: [],
+      focus: null,
+      backThrough: null,
+      stalePositions: false,
+    };
     const vanished: GuideState = { ...empty, batch: [null, null, null] };
     for (const current of [empty, vanished, history(50)]) {
       const token = sealGuide(morning, current)!;
@@ -164,6 +181,6 @@ describe("Sales guide continuation", () => {
     const oversizedState = history(500);
     expect(sealGuide(morning, oversizedState)).toBeNull();
     expect(openGuide(morning, "x".repeat(16_385))).toBeNull();
-    expect(openGuide(morning, sealedPayload({ v: 1, state: oversizedState }))).toBeNull();
+    expect(openGuide(morning, sealedPayload({ v: 2, state: oversizedState }))).toBeNull();
   });
 });

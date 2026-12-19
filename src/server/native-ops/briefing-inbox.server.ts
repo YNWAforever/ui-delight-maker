@@ -2,8 +2,13 @@ import { query } from "@/server/db/neon.server";
 import {
   callbackNext,
   readCallbackAvailability,
+  type CallbackAvailability,
 } from "@/server/commands/callback-eligibility.server";
-import { callbackNotHeld } from "@/server/commands/callback-holds.server";
+import {
+  callbackEndpointJoins,
+  callbackHeld,
+  callbackNotHeld,
+} from "@/server/commands/callback-holds.server";
 import { distinguishableConsultationPerson } from "./consultation-person.server";
 import type { Signal } from "@/lib/sales-briefing";
 import { can, canPreview } from "./access.server";
@@ -22,6 +27,13 @@ import {
   type Reader,
   type LeadLinks,
 } from "./briefing-access.server";
+import {
+  allowedTask,
+  taskRelationshipColumns,
+  taskRelationshipJoins,
+  taskRelationshipScope,
+  type TaskRelationships,
+} from "./task-visibility.server";
 
 export async function visibleTasks(
   ctx: Parameters<Reader>[0],
@@ -31,46 +43,31 @@ export async function visibleTasks(
 ) {
   if (!can(ctx, "tasks.view")) return [];
   const rows = await query<
-    LeadLinks & {
+    TaskRelationships & {
       id: string;
       created: string;
       due: string | null;
       status: string;
-      lead_id: string | null;
-      account_id: string | null;
-      client_id: string | null;
-      contact_id: string | null;
-      deal_id: string | null;
-      project_id: string | null;
       callback: boolean;
       restricted: boolean;
       linked: boolean;
       mid: string | null;
       campaign: string | null;
-      accounts: (string | null)[];
     }
   >(
     `
- select t.id,t.status,t.created_at created,t.due_date::date::text due,t.lead_id,t.account_id,t.client_id,t.contact_id,t.deal_id,t.project_id,
- x.member_id is not null as callback,m.id mid,c.id campaign,array[cl.account_id,tc.account_id,d.account_id,p.account_id,m.account_id] accounts,
+ select t.id,t.status,t.created_at created,t.due_date::date::text due,${taskRelationshipColumns},
+ x.member_id is not null as callback,m.id mid,c.id campaign,
  link.task_id is not null as linked,
- not (${callbackNotHeld("m.id", "coalesce(person.email,m.raw_email)", "m.raw_phone")}) restricted,${leadColumns}
- from tasks t left join leads l on t.lead_id=l.id ${ownedLeadLinks}
- left join clients cl on t.client_id=cl.id left join accounts a on a.id=t.account_id
- left join account_contacts tc on tc.id=t.contact_id left join accounts ca on ca.id=tc.account_id
- left join deals d on d.id=t.deal_id left join accounts da on da.id=d.account_id
- left join projects p on p.id=t.project_id left join accounts pa on pa.id=p.account_id
- left join accounts cla on cla.id=cl.account_id
+ case when link.task_id is null and m.id is not null then ${callbackHeld} else false end restricted
+ from tasks t ${taskRelationshipJoins}
  left join callback_task_links link on link.task_id=t.id
  cross join lateral (select coalesce(link.member_id::text,substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})')) member_id) x
  left join campaign_members m on m.id::text=x.member_id left join campaigns c on c.id=m.campaign_id
- left join campaign_private_people person on person.member_id=m.id
+ ${callbackEndpointJoins()}
  where t.assigned_to=$1 and t.status<>'done' and ($2::date is null or t.due_date<=$2::date
    or ($3 and link.actor_id=$1 and t.due_date>$2::date))
- and (t.lead_id is null or (l.assigned_to=$1 and ${leadScope}))
- and (t.client_id is null or (cl.account_owner=$1 and (cl.account_id is null or cla.account_owner=$1)))
- and (t.account_id is null or a.account_owner=$1) and (t.contact_id is null or ca.account_owner=$1)
- and (t.deal_id is null or coalesce(da.account_owner,d.owner)=$1) and (t.project_id is null or coalesce(pa.account_owner,p.owner)=$1)
+ and ${taskRelationshipScope}
  and (x.member_id is null or (c.owner=$1 and m.follow_up_owner=$1))
  and not exists(select 1 from guided_quotation_followups gf where gf.task_id=t.id)
  order by t.due_date nulls last,t.created_at,t.id`,
@@ -79,21 +76,12 @@ export async function visibleTasks(
   );
   return rows.filter(
     (r) =>
-      !(
-        !visible(ctx, "task", r.id) ||
-        (r.lead_id && !allowedLead(ctx, r, r.lead_id)) ||
-        (r.client_id && !visible(ctx, "client", r.client_id)) ||
-        (r.account_id && !visible(ctx, "account", r.account_id)) ||
-        r.accounts.some((id) => id && !visible(ctx, "account", id)) ||
-        (r.contact_id && !visible(ctx, "account_contact", r.contact_id)) ||
-        (r.deal_id && !visible(ctx, "deal", r.deal_id)) ||
-        (r.project_id && !visible(ctx, "project", r.project_id)) ||
-        (r.callback &&
-          (!r.mid ||
-            !r.campaign ||
-            !visible(ctx, "campaign", r.campaign) ||
-            !visible(ctx, "campaign_member", r.mid)))
-      ),
+      allowedTask(ctx, r, r.id) &&
+      (!r.callback ||
+        (r.mid &&
+          r.campaign &&
+          visible(ctx, "campaign", r.campaign) &&
+          visible(ctx, "campaign_member", r.mid))),
   );
 }
 export const tasks: Reader = (ctx, day, db) => taskSignals(ctx, day, db, false);
@@ -114,7 +102,9 @@ async function taskSignals(
   return rows.flatMap<Signal>((r) => {
     if (!r.due) return [];
     const late = r.due < day.date;
-    const state = states.get(r.id);
+    const state: CallbackAvailability | undefined =
+      states.get(r.id) ??
+      (r.callback ? { status: r.restricted ? "restricted" : "check_required" } : undefined);
     if (state?.status === "unavailable") return [];
     const outcomeReady = state?.status === "ready" || state?.status === "review";
     return [
@@ -131,9 +121,7 @@ async function taskSignals(
         reason: late ? "Overdue task" : r.due === day.date ? "Task due today" : "Upcoming callback",
         next: state
           ? callbackNext(state)
-          : r.restricted
-            ? callbackNext({ status: "restricted" })
-            : "Review the task and record the outcome after completing it.",
+          : "Review the task and record the outcome after completing it.",
         ...(state?.status === "review" && { outcome_url: state.review_url }),
         owner: "You",
       },

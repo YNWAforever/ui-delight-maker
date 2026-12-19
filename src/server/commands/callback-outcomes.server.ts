@@ -173,22 +173,35 @@ export async function prepareOutcome(owner: string, input: z.infer<typeof prepar
     await db.query("select pg_advisory_xact_lock(hashtext($1))", [scope + owner]);
     const { action_reference } = input;
     const guided = action_reference !== undefined;
-    const taskId = guided ? await actionTask(owner, db, action_reference) : null;
-    if (guided && !taskId) return unavailable();
+    // Resolve a standalone choice without locking unrelated sessions or taking
+    // a session lock ahead of the task. Only the exact, locked read may authorize a write.
+    let choice: LinkedTask | undefined;
+    if (!guided) {
+      const matches = (await linked(current, db, null, { resolveOnly: true })).filter(
+        (row) => reference(current, row) === input.reference,
+      );
+      if (matches.length !== 1) return unavailable();
+      choice = matches[0];
+    }
+    const taskId = guided ? await actionTask(owner, db, action_reference) : choice?.task_id;
+    if (!taskId) return unavailable();
     await lockContactHolds(db);
-    const matches = (await linked(current, db, taskId, { lock: guided })).filter(
-      (row) => reference(current, row) === input.reference,
-    );
-    if (matches.length !== 1) return unavailable();
-    const row = matches[0];
+    const locked = await linked(current, db, taskId, { lock: true });
+    if (locked.length !== 1) return unavailable();
+    const [row] = locked;
     if (guided && row.status === "done") return unavailable();
-    effectFor(row, input, current.today);
     await lockOutcomeGrant(db, owner);
-    if (guided && row.pending_id) {
+    if (
+      reference(current, row) !== input.reference ||
+      (choice && choice.pending_id !== row.pending_id)
+    )
+      return unavailable();
+    effectFor(row, input, current.today);
+    if (row.pending_id) {
       // A lock wait may outlast the pending review. Read the live sealed
       // facts and the earlier deadline again before returning any link.
-      const pending = await queryOne<{ sealed: string; deadline: Date }>(
-        `select r.sealed, least(r.expires_at,g.expires_at) deadline
+      const pending = await queryOne<{ sealed: string; expires_at: string; deadline: Date }>(
+        `select r.sealed,r.expires_at::text,least(r.expires_at,g.expires_at) deadline
          from callback_outcome_reviews r join campaign_pilot_access g on g.profile_id=r.actor_id
          where r.id=$1 and r.task_id=$2 and r.actor_id=$3 and r.consent_digest=$4
            and r.state='pending' and g.can_reconcile
@@ -198,23 +211,34 @@ export async function prepareOutcome(owner: string, input: z.infer<typeof prepar
       );
       if (!pending) return unavailable();
       const prior = openOutcome(current, row, row.pending_id, pending.sealed, current.today).input;
-      const review = reviewLink(current, row.pending_id, pending.deadline);
-      if (prior.correct !== input.correct || !isDeepStrictEqual(prior.details, input.details))
-        return {
-          ...review,
-          status: "review" as const,
-          saved: false,
-          next: "Inspect the existing review or cancel it before preparing different facts.",
-        };
-      return { ...review, status: "awaiting_browser" as const, saved: false };
+      if (guided) {
+        const review = reviewLink(current, row.pending_id, pending.deadline);
+        if (prior.correct !== input.correct || !isDeepStrictEqual(prior.details, input.details))
+          return {
+            ...review,
+            status: "review" as const,
+            saved: false,
+            next: "Inspect the existing review or cancel it before preparing different facts.",
+          };
+        return { ...review, status: "awaiting_browser" as const, saved: false };
+      }
+      // A standalone replacement is allowed only for the same live review
+      // observed during resolution, even if the wait crossed a deadline.
+      if (
+        !choice ||
+        choice.pending_sealed !== pending.sealed ||
+        choice.pending_expires_at !== pending.expires_at
+      )
+        return unavailable();
+      const replaced = await queryOne(
+        `update callback_outcome_reviews set state='superseded',sealed=null
+         where id=$1 and state='pending' and expires_at>clock_timestamp() returning id`,
+        [row.pending_id],
+        db,
+      );
+      if (!replaced) return unavailable();
     }
     const id = randomUUID();
-    if (!guided)
-      await db.query(
-        `update callback_outcome_reviews set state='superseded',sealed=null
-       where task_id=$1 and actor_id=$2 and state='pending'`,
-        [row.task_id, owner],
-      );
     const saved = await queryOne<{ expires_at: Date }>(
       `insert into callback_outcome_reviews(id,task_id,actor_id,consent_digest,sealed,expires_at)
        select $1,$2,$3,$4,$5,case when $6 then least(g.expires_at,clock_timestamp()+interval '1 hour')

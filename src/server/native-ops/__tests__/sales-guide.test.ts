@@ -285,6 +285,50 @@ describe("selectGuideTurn", () => {
     expect(refs(move(rows, initial, { move: "advance" }))).toEqual([B]);
   });
 
+  it("keeps skips and refuses stale numbers through skip and recheck until a new list", () => {
+    const rows = queue(4);
+    const skipped = move(rows, start(rows), { move: "skip" });
+    const advanced = move(rows, skipped, { move: "advance" });
+    expect(refs(advanced)).toEqual([C]);
+    const next = move(rows, advanced, { move: "skip" });
+    expect(refs(next)).toEqual([B]);
+    const checked = move(rows, next, { move: "recheck" });
+    const refused = move(rows, checked, { move: "select", position: 1 });
+    expect(refs(refused)).toEqual([B]);
+    expect(refused.turn.notice).toMatch(/refresh.*choose again/i);
+    expect(refused.state.skipped).toEqual([A, C]);
+    for (const { turn, state } of [advanced, next, checked, refused]) {
+      expect(turn.moves).not.toContain("select");
+      expect(state.stalePositions).toBe(true);
+    }
+    for (const [request, first] of [
+      ["start", A],
+      ["refresh", B],
+      ["more", D],
+      ["back", A],
+    ] as const) {
+      const list = move(rows, refused, { move: request });
+      expect(list.turn.moves).toContain("select");
+      expect(list.state.stalePositions).toBe(false);
+      expect(refs(move(rows, list, { move: "select", position: 1 }))).toEqual([first]);
+    }
+  });
+
+  it("does not revive positions when the post-advance focus vanishes on recheck", () => {
+    const rows = queue(3);
+    const advanced = move(rows, start(rows), { move: "advance" });
+    const current = rows.filter((r) => r.action.reference !== B);
+    const checked = move(current, advanced, { move: "recheck" });
+    expect(checked.turn.focus).toBeNull();
+    expect(checked.turn.moves).not.toContain("select");
+    const refused = move(current, checked, { move: "select", position: 1 });
+    expect(refused.turn).toMatchObject({
+      items: [],
+      focus: null,
+      notice: expect.stringMatching(/refresh/i),
+    });
+  });
+
   it("advances to a changed commercial stage on the same reference", () => {
     const original = [row(1, { kind: "quote" }), row(2)];
     const current = [row(1, { kind: "quote", reason: "Ready to issue" }, 201), row(2)];

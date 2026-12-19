@@ -10,6 +10,7 @@ export type GuideState = {
   batch: (string | null)[];
   focus: string | null;
   backThrough: string | null;
+  stalePositions: boolean;
 };
 export type GuideTurn = {
   items: SalesAction[];
@@ -85,6 +86,8 @@ export function selectGuideTurn(
   let focus = previous?.focus && seen.has(previous.focus) ? previous.focus : null;
   let backThrough =
     previous?.backThrough && seen.has(previous.backThrough) ? previous.backThrough : null;
+  // An automatic offer may keep the batch for skips, but it is never a numbered list.
+  let stalePositions = previous?.stalePositions ?? false;
   let displayed: GuideRow[] = [];
   const notices = changeNotice(previous, current, expiredGroups);
   const available = sales.filter((row) => !skipped.has(reference(row)));
@@ -117,9 +120,15 @@ export function selectGuideTurn(
   } else {
     switch (intent.move) {
       case "refresh":
+        stalePositions = false;
         list(available);
         break;
       case "select": {
+        if (stalePositions) {
+          notices.push("Refresh your priorities and choose again before using a number.");
+          if (focus) offer(current.get(focus));
+          break;
+        }
         const position = intent.position;
         const selected =
           position !== undefined && Number.isInteger(position) && position >= 1
@@ -140,9 +149,11 @@ export function selectGuideTurn(
         offerFromBatch();
         break;
       case "more":
+        stalePositions = false;
         list(available.filter((row) => !seen.has(reference(row))));
         break;
       case "back": {
+        stalePositions = false;
         const shown = sales.filter((row) => seen.has(reference(row)));
         const after = shown.findIndex((row) => reference(row) === previous.backThrough) + 1;
         // Once the earlier work is exhausted, another back request revisits its first page.
@@ -162,6 +173,7 @@ export function selectGuideTurn(
         }
         break;
       case "advance":
+        stalePositions = true;
         // Verification happens outside the guide. A new commercial step is eligible,
         // but a callback on the just-verified task is deferred to a subsequent read.
         offer(
@@ -182,7 +194,7 @@ export function selectGuideTurn(
   });
   const unseen = sales.length - seen.size;
   const moves: GuideMove[] = ["start", "refresh"];
-  if (batch.some((ref) => ref !== null)) moves.push("select");
+  if (!stalePositions && batch.some((ref) => ref !== null)) moves.push("select");
   if (focusIndex >= 0) moves.push("skip", "recheck", "advance");
   if (unseen > 0) moves.push("more");
   if (seen.size > 0) moves.push("back");
@@ -203,6 +215,7 @@ export function selectGuideTurn(
       batch,
       focus,
       backThrough,
+      stalePositions,
     },
   };
 }

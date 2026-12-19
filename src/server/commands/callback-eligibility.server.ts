@@ -9,6 +9,13 @@ import {
 import { query, queryOne, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
 import { refFor, visible } from "@/server/native-ops/briefing-access.server";
+import {
+  allowedTask,
+  taskRelationshipColumns,
+  taskRelationshipJoins,
+  taskRelationshipScope,
+  type TaskRelationships,
+} from "@/server/native-ops/task-visibility.server";
 import { canUseWorkforce } from "@/server/native-ops/workforce.server";
 import {
   pilotCampaignAccess,
@@ -18,7 +25,7 @@ import {
   unavailable,
   type PilotCampaign,
 } from "@/server/repositories/campaign-sessions";
-import { holdMatch } from "./callback-holds.server";
+import { callbackEndpointJoins, callbackHeld } from "./callback-holds.server";
 import { openPreview, previewKey } from "./draft-preview.server";
 import { draftAccess } from "./lead-draft.server";
 
@@ -33,27 +40,29 @@ export const prepareOutcomeInput = z.strictObject({
 const snapshot = prepareOutcomeInput.extend({ stamp: z.string() });
 
 type Access = Pick<Awaited<ReturnType<typeof draftAccess>>, "c" | "binding" | "auth">;
-export type LinkedTask = PilotCampaign & {
-  task_id: string;
-  session_id: string;
-  member_id: string;
-  title: string;
-  session: string;
-  status: "open" | "in_progress" | "done";
-  due: string | null;
-  version: number;
-  evidence: string;
-  held: boolean;
-  lead_linked: boolean;
-  email_digest: string | null;
-  whatsapp_digest: string | null;
-  verified: boolean;
-  pending_id: string | null;
-  pending_valid: boolean;
-  pending_sealed: string | null;
-  pending_consent: string | null;
-  deadline: Date | string | null;
-};
+export type LinkedTask = PilotCampaign &
+  TaskRelationships & {
+    task_id: string;
+    session_id: string;
+    member_id: string;
+    title: string;
+    session: string;
+    status: "open" | "in_progress" | "done";
+    due: string | null;
+    version: number;
+    evidence: string;
+    held: boolean;
+    lead_linked: boolean;
+    email_digest: string | null;
+    whatsapp_digest: string | null;
+    verified: boolean;
+    pending_id: string | null;
+    pending_valid: boolean;
+    pending_sealed: string | null;
+    pending_expires_at: string | null;
+    pending_consent: string | null;
+    deadline: Date | string | null;
+  };
 
 export type CallbackAvailability =
   | { status: "ready"; reference: string }
@@ -148,56 +157,46 @@ async function taskEvidence(
     );
     if (members.rows.length !== taskIds.length) return [];
   }
-  // Lock the source rows inside their subqueries. PostgreSQL cannot lock the
-  // nullable side of an outer join. The read-only forecast takes no locks.
-  const share = lock ? "for share" : "";
   return query<LinkedTask>(
-    `select t.id task_id,${pilotCampaignColumns},l.session_id,l.member_id,t.title,s.title session,
+    `select t.id task_id,${pilotCampaignColumns},${taskRelationshipColumns},
+     link.session_id,link.member_id,t.title,s.title session,
      t.status,t.due_date::text due,coalesce((select max(o.version) from callback_outcomes o where o.task_id=t.id),0) version,
      jsonb_build_array(t.title,t.status,t.due_date,t.assigned_to,m.follow_up_status,m.follow_up_owner,
        p.evidence_version,s.report_version,s.finalized_at)::text evidence,
-     exists(select 1 from callback_contact_holds h
-       cross join (values (contact.email,contact.whatsapp),(person.email,m.raw_phone),(m.raw_email,null))
-       as endpoint(email,whatsapp)
-       where h.released_at is null and ${holdMatch("m.id", "endpoint.email", "endpoint.whatsapp")}) held,
-     exists(select 1 from sales_consultation_leads link where link.member_id=m.id) lead_linked,
-     encode(sha256(convert_to(nullif(campaign_endpoint('email',coalesce(contact.email,person.email)),''),'UTF8')),'hex') email_digest,
-     encode(sha256(convert_to(nullif(coalesce(campaign_endpoint('whatsapp',contact.whatsapp),(
-       select campaign_endpoint('whatsapp',permission.endpoint) from campaign_channel_permissions permission
-       where permission.channel='whatsapp'
-       and permission.permitted and permission.withdrawn_at is null
-       and campaign_endpoint('whatsapp',permission.endpoint)=campaign_endpoint('whatsapp',m.raw_phone)
-       limit 1 ${share})), ''),'UTF8')),'hex') whatsapp_digest,
+     ${callbackHeld} held,
+     exists(select 1 from sales_consultation_leads sl where sl.member_id=m.id) lead_linked,
+     encode(sha256(convert_to(nullif(preferred.email,''),'UTF8')),'hex') email_digest,
+     encode(sha256(convert_to(nullif(preferred.whatsapp,''),'UTF8')),'hex') whatsapp_digest,
      ((original.id is not null or hr.id is not null) and p.consultation and not p.unresolved
        and p.registration<>'cancelled' and not exists(select 1 from campaign_report_issues issue
          where issue.session_id=s.id and issue.resolved_at is null)) verified,
      pending.id pending_id,pending.sealed pending_sealed,pending.consent_digest pending_consent,
-     pending.actor_id=l.actor_id and pending.expires_at>clock_timestamp() pending_valid,
+     pending.expires_at::text pending_expires_at,
+     pending.actor_id=link.actor_id and pending.expires_at>clock_timestamp() pending_valid,
      least(pending.expires_at,grant_row.expires_at) deadline
-     from callback_task_links l join tasks t on t.id=l.task_id
-     join campaigns c on c.id=l.campaign_id ${pilotCampaignJoins}
-     join campaign_sessions s on s.id=l.session_id and s.campaign_id=c.id
-     join campaign_members m on m.id=l.member_id and m.campaign_id=c.id
+     from callback_task_links link join tasks t on t.id=link.task_id
+     ${taskRelationshipJoins}
+     join campaigns c on c.id=link.campaign_id ${pilotCampaignJoins}
+     join campaign_sessions s on s.id=link.session_id and s.campaign_id=c.id
+     join campaign_members m on m.id=link.member_id and m.campaign_id=c.id
      ${lock ? "join" : "left join"} campaign_participation p on p.member_id=m.id and p.session_id=s.id and p.campaign_id=c.id
-     left join lateral (select email from campaign_private_people
-       where member_id=m.id and campaign_id=c.id ${share}) person on true
-     left join lateral (select case when active then email end email,case when active then whatsapp end whatsapp
-       from account_contacts where id=m.contact_id ${share}) contact on true
-     left join callback_reviews r on r.id=l.callback_review_id and r.receipt_id=l.creation_receipt_id
-       and r.state='saved' and r.actor_id=l.actor_id and r.session_id=s.id and r.campaign_id=c.id and r.member_id=m.id
-     left join command_receipts original on original.id=r.receipt_id and original.actor_id=l.actor_id
+     ${callbackEndpointJoins(lock)}
+     left join callback_reviews r on r.id=link.callback_review_id and r.receipt_id=link.creation_receipt_id
+       and r.state='saved' and r.actor_id=link.actor_id and r.session_id=s.id and r.campaign_id=c.id and r.member_id=m.id
+     left join command_receipts original on original.id=r.receipt_id and original.actor_id=link.actor_id
        and original.scope='campaign.selected.callbacks' and original.idempotency_key=r.id::text
        and original.result->>'created'='1' and original.result->>'skipped'='0'
-     left join command_receipts hr on hr.id=l.historical_link_receipt_id
-       and hr.scope='campaign.callback.historical-link' and hr.actor_id=l.actor_id
+     left join command_receipts hr on hr.id=link.historical_link_receipt_id
+       and hr.scope='campaign.callback.historical-link' and hr.actor_id=link.actor_id
        and hr.idempotency_key=t.id::text and hr.result->>'status'='linked'
        and hr.result->>'taskId'=t.id::text and hr.result->>'memberId'=m.id::text
        and hr.result->>'sessionId'=s.id::text and hr.result->>'campaignId'=c.id::text
      left join callback_outcome_reviews pending on pending.task_id=t.id and pending.state='pending'
-     where l.actor_id=$1 and t.assigned_to=$1 and m.follow_up_owner=$1 and c.owner=$1
+     where link.actor_id=$1 and t.assigned_to=$1 and m.follow_up_owner=$1 and c.owner=$1
+       and ${taskRelationshipScope}
        and t.id=any($2::uuid[])
        and (t.status<>'done' or exists(select 1 from callback_outcomes o where o.task_id=t.id))
-     order by t.due_date nulls last,t.id ${lock ? "for update of l,t,m,p,s" : ""}`,
+     order by t.due_date nulls last,t.id ${lock ? "for update of link,t,m,p,s" : ""}`,
     [owner, taskIds],
     db,
   );
@@ -211,7 +210,7 @@ function eligibility(auth: RequestAuthorization, row: LinkedTask, history = fals
       !visible(auth, "campaign", row.campaign_id) ||
       !visible(auth, "campaign_session", row.session_id) ||
       !visible(auth, "campaign_member", row.member_id) ||
-      !visible(auth, "task", row.task_id)
+      !allowedTask(auth, row, row.task_id)
     )
       return "unavailable";
     const targets = [
@@ -265,7 +264,15 @@ export async function linked(
   current: Access & { today: string },
   db: Queryable,
   taskId: string | null,
-  { lock = false, history = false }: { lock?: boolean; history?: boolean } = {},
+  {
+    lock = false,
+    history = false,
+    resolveOnly = false,
+  }: {
+    lock?: boolean;
+    history?: boolean;
+    resolveOnly?: boolean;
+  } = {},
 ) {
   const ids = taskId === null ? await ownedTasks(current.c.owner, db) : [taskId];
   const allowed: LinkedTask[] = [];
@@ -278,7 +285,8 @@ export async function linked(
       if (taskId === null && row.pending_id && pendingReview(current, row).status !== "review")
         continue;
       try {
-        await readSession(current.auth, row.session_id, db, true);
+        if (taskId !== null || !resolveOnly)
+          await readSession(current.auth, row.session_id, db, true);
         allowed.push(row);
         if (allowed.length === choiceLimit) return allowed;
       } catch (error) {

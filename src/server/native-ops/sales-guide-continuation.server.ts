@@ -24,6 +24,7 @@ const stateSchema = z
     batch: z.array(slot).max(3),
     focus: slot,
     backThrough: slot,
+    stalePositions: z.boolean(),
   })
   .refine(({ seen, skipped, batch, focus, backThrough }) => {
     const shown = new Set(seen.map(([ref]) => ref));
@@ -40,7 +41,9 @@ const stateSchema = z
     );
   });
 
-const payloadSchema = z.strictObject({ v: z.literal(1), state: stateSchema });
+// Older continuations cannot distinguish an automatic offer from a numbered list.
+const version = 2;
+const payloadSchema = z.strictObject({ v: z.literal(version), state: stateSchema });
 
 function guideKey({ key, owner, client, consent, date, zone }: GuideBinding) {
   // Reject malformed hex before Buffer.from can silently truncate it.
@@ -52,7 +55,7 @@ function guideKey({ key, owner, client, consent, date, zone }: GuideBinding) {
 export function sealGuide(binding: GuideBinding, state: GuideState): string | null {
   try {
     const key = guideKey(binding);
-    const payload = payloadSchema.safeParse({ v: 1, state });
+    const payload = payloadSchema.safeParse({ v: version, state });
     if (!key || !payload.success) return null;
     const token = sealPreview(key, payload.data);
     return token.length <= maxContinuationLength ? token : null;
