@@ -94,6 +94,17 @@ export async function listOutcomeTasks(owner: string, receipt?: string) {
   });
 }
 
+// Acquire the grant last, after linked() locks the session and campaign.
+// FOR SHARE blocks revocation through commit but cannot stop time passing.
+async function lockOutcomeGrant(db: Queryable, owner: string) {
+  const grant = await queryOne(
+    "select 1 from campaign_pilot_access where profile_id=$1 and can_reconcile and expires_at>clock_timestamp() for share",
+    [owner],
+    db,
+  );
+  if (!grant) return unavailable();
+}
+
 export async function prepareOutcome(owner: string, input: z.infer<typeof prepareOutcomeInput>) {
   return transaction(async (db) => {
     const current = await access(owner, db);
@@ -104,6 +115,7 @@ export async function prepareOutcome(owner: string, input: z.infer<typeof prepar
     if (matches.length !== 1) return unavailable();
     const row = matches[0];
     effectFor(row, input, current.today);
+    await lockOutcomeGrant(db, owner);
     const id = randomUUID();
     await db.query(
       `update callback_outcome_reviews set state='superseded',sealed=null
@@ -182,6 +194,7 @@ export async function reviewOutcome(
       due: row.status === "done" ? row.due : effect.due,
     };
     if (!action) return { kind: "preview" as const, ...preview };
+    await lockOutcomeGrant(db, owner);
     const ticket = await claimCommandReceipt(db, {
       scope,
       actorId: owner,
@@ -228,7 +241,9 @@ export async function reviewOutcome(
     if (
       !(await queryOne(
         `update callback_outcome_reviews set state='saved',sealed=null,receipt_id=$2
-       where id=$1 and state='pending' and expires_at>clock_timestamp() returning id`,
+       where id=$1 and state='pending' and expires_at>clock_timestamp()
+         and exists (select 1 from campaign_pilot_access g where g.profile_id=callback_outcome_reviews.actor_id
+           and g.can_reconcile and g.expires_at>clock_timestamp()) returning id`,
         [id, ticket.id],
         db,
       ))

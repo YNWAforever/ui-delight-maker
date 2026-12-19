@@ -18,7 +18,7 @@ import {
   unavailable,
   type PilotCampaign,
 } from "@/server/repositories/campaign-sessions";
-import { callbackNotHeld } from "./callback-holds.server";
+import { holdMatch } from "./callback-holds.server";
 import { openPreview, previewKey } from "./draft-preview.server";
 import { draftAccess } from "./lead-draft.server";
 
@@ -136,12 +136,18 @@ async function taskEvidence(
      t.status,t.due_date::text due,coalesce((select max(o.version) from callback_outcomes o where o.task_id=t.id),0) version,
      jsonb_build_array(t.title,t.status,t.due_date,t.assigned_to,m.follow_up_status,m.follow_up_owner,
        p.evidence_version,s.report_version,s.finalized_at)::text evidence,
-     not (${callbackNotHeld("m.id", "coalesce(person.email,m.raw_email)", "m.raw_phone")}) held,
+     exists(select 1 from callback_contact_holds h
+       cross join (values (contact.email,contact.whatsapp),(person.email,m.raw_phone),(m.raw_email,null))
+       as endpoint(email,whatsapp)
+       where h.released_at is null and ${holdMatch("m.id", "endpoint.email", "endpoint.whatsapp")}) held,
      exists(select 1 from sales_consultation_leads link where link.member_id=m.id) lead_linked,
-     nullif(campaign_endpoint('email',person.email),'') is not null can_hold_email,
-     exists(select 1 from campaign_channel_permissions permission where permission.channel='whatsapp'
+     nullif(campaign_endpoint('email',coalesce(contact.email,person.email)),'') is not null can_hold_email,
+     nullif(coalesce(campaign_endpoint('whatsapp',contact.whatsapp),(
+       select campaign_endpoint('whatsapp',permission.endpoint) from campaign_channel_permissions permission
+       where permission.channel='whatsapp'
        and permission.permitted and permission.withdrawn_at is null
-       and campaign_endpoint('whatsapp',permission.endpoint)=campaign_endpoint('whatsapp',m.raw_phone)) can_hold_whatsapp,
+       and campaign_endpoint('whatsapp',permission.endpoint)=campaign_endpoint('whatsapp',m.raw_phone)
+       limit 1)), '') is not null can_hold_whatsapp,
      ((original.id is not null or hr.id is not null) and p.consultation and not p.unresolved
        and p.registration<>'cancelled' and not exists(select 1 from campaign_report_issues issue
          where issue.session_id=s.id and issue.resolved_at is null)) verified,
@@ -154,6 +160,7 @@ async function taskEvidence(
      join campaign_members m on m.id=l.member_id and m.campaign_id=c.id
      ${lock ? "join" : "left join"} campaign_participation p on p.member_id=m.id and p.session_id=s.id and p.campaign_id=c.id
      left join campaign_private_people person on person.member_id=m.id and person.campaign_id=c.id
+     left join account_contacts contact on contact.id=m.contact_id and contact.active
      left join callback_reviews r on r.id=l.callback_review_id and r.receipt_id=l.creation_receipt_id
        and r.state='saved' and r.actor_id=l.actor_id and r.session_id=s.id and r.campaign_id=c.id and r.member_id=m.id
      left join command_receipts original on original.id=r.receipt_id and original.actor_id=l.actor_id

@@ -281,7 +281,9 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     await connection.pool?.end();
   });
 
-  async function callbackFixture() {
+  async function callbackFixture(withContact = false) {
+    const account = randomUUID(),
+      contact = randomUUID();
     const owner = sales.actor.profileId;
     const campaign = randomUUID(),
       session = randomUUID(),
@@ -295,7 +297,12 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     const tasks: string[] = [];
     onTestFinished(async () => {
       await sql("delete from callback_contact_holds where member_id=$1", [member]);
+      await sql("delete from callback_outcomes where task_id=any($1)", [tasks]);
       await sql("delete from callback_outcome_reviews where task_id=any($1)", [tasks]);
+      await sql(
+        "delete from command_receipts where actor_id=$1 and scope='campaign.callback.outcome'",
+        [owner],
+      );
       await sql("delete from callback_task_links where task_id=any($1)", [tasks]);
       await sql("delete from command_receipts where actor_id=$1 and idempotency_key=any($2)", [
         owner,
@@ -304,6 +311,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       await sql("delete from tasks where id=any($1)", [tasks]);
       await sql("delete from campaign_participation where campaign_id=$1", [campaign]);
       await sql("delete from campaign_members where campaign_id=$1", [campaign]);
+      if (withContact) await sql("delete from accounts where id=$1", [account]);
       await sql("delete from campaign_sessions where campaign_id=$1", [campaign]);
       await sql("delete from campaigns where id=$1", [campaign]);
       await sql("delete from campaign_pilot_access where profile_id=$1", [owner]);
@@ -340,6 +348,24 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
         [task, member, owner],
       );
 
+      if (withContact) {
+        await sql("insert into accounts(id,name,account_owner) values($1,'Callback account',$2)", [
+          account,
+          owner,
+        ]);
+        await sql(
+          "insert into account_contacts(id,account_id,name,email,whatsapp) values($1,$2,'Guest','account@example.invalid','+852 5555 0101')",
+          [contact, account],
+        );
+        await sql(
+          "update campaign_members set account_id=$2,contact_id=$3,raw_email='raw@example.invalid',raw_phone='+852 5555 0102' where id=$1",
+          [member, account, contact],
+        );
+        await sql(
+          "insert into campaign_private_people(member_id,campaign_id,email) values($1,$2,'private@example.invalid')",
+          [member, campaign],
+        );
+      }
       if (tasks.length === 1) {
         const unlinked = await read();
         expect(unlinked.items).toHaveLength(1);
@@ -405,6 +431,113 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
       prepared,
     };
   }
+
+  it("rolls back every callback effect if the locked grant expires during save", async () => {
+    const { sql, owner, task, member, choice } = await callbackFixture();
+    const { prepareOutcome, reviewOutcome } =
+      await import("@/server/commands/callback-outcomes.server");
+    const prepared = await prepareOutcome(owner, {
+      reference: choice.reference,
+      details: { outcome: "stop_contact", summary: "Stop future contact." },
+    });
+    const id = new URL(prepared.review_url).searchParams.get("id")!;
+    const effects = async () =>
+      (
+        await sql(
+          `select t.status,t.due_date::text due,m.follow_up_status,r.state,r.sealed is not null sealed,r.receipt_id,
+        (select count(*)::int from callback_outcomes where task_id=t.id) outcomes,
+        (select count(*)::int from callback_contact_holds where member_id=m.id) holds,
+        (select count(*)::int from command_receipts where actor_id=r.actor_id and scope='campaign.callback.outcome') receipts,
+        (select revision from callback_hold_epoch where singleton) revision
+       from callback_outcome_reviews r join tasks t on t.id=r.task_id
+       join callback_task_links l on l.task_id=t.id join campaign_members m on m.id=l.member_id
+       where r.id=$1 and t.id=$2 and m.id=$3`,
+          [id, task, member],
+        )
+      ).rows[0];
+    const before = await effects();
+    expect(before).toMatchObject({
+      state: "pending",
+      sealed: true,
+      receipts: 0,
+      outcomes: 0,
+      holds: 0,
+    });
+    const receipts = await import("@/server/commands/receipts.server");
+    const complete = receipts.completeCommandReceipt;
+    let revocationError: unknown;
+    let reachedBoundary = false;
+    vi.spyOn(receipts, "completeCommandReceipt").mockImplementationOnce(
+      async (db, ticket, result) => {
+        await complete(db, ticket, result);
+        // A second connection must be unable to change the grant while the
+        // task, member, hold, outcome and completed receipt are still uncommitted.
+        const other = await pool().connect();
+        try {
+          await other.query("begin");
+          await other.query("set local lock_timeout='100ms'");
+          await other
+            .query("update campaign_pilot_access set can_reconcile=false where profile_id=$1", [
+              owner,
+            ])
+            .catch((error) => {
+              revocationError = error;
+            });
+        } finally {
+          await other.query("rollback");
+          other.release();
+        }
+        await db.query(
+          "select pg_sleep(greatest(0,extract(epoch from expires_at-clock_timestamp()))+0.05) from campaign_pilot_access where profile_id=$1",
+          [owner],
+        );
+        reachedBoundary = true;
+      },
+    );
+    await sql(
+      "update campaign_pilot_access set expires_at=clock_timestamp()+interval '2 seconds' where profile_id=$1",
+      [owner],
+    );
+    await expect(reviewOutcome(owner, id, "save")).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(reachedBoundary).toBe(true);
+    expect(revocationError).toMatchObject({ code: "55P03" });
+    expect(await effects()).toEqual(before);
+  }, 15000);
+
+  it.each(["email", "whatsapp"] as const)(
+    "honors a historical callback's account-contact %s hold before and after expiry",
+    async (channel) => {
+      const { sql, owner, member, reviewId, read, expire, choice } = await callbackFixture(true);
+      const { holdContact } = await import("@/server/commands/callback-holds.server");
+      const { listOutcomeTasks, prepareOutcome, reviewOutcome } =
+        await import("@/server/commands/callback-outcomes.server");
+      const { transaction } = await import("@/server/db/neon.server");
+      await transaction((db) => holdContact(db, reviewId, member, channel));
+      expect(
+        (await sql("select channel from callback_contact_holds where member_id=$1", [member])).rows,
+      ).toEqual([{ channel }]);
+      const checkRestriction = async () => {
+        const page = await read();
+        expect(page.partial).toBe(false);
+        expect.soft(page.items[0].next).toMatch(/contact restricted/i);
+        expect.soft(page.items[0].next).not.toMatch(/prepare|renew/i);
+        expect(page.items[0].link).toBeUndefined();
+      };
+      await checkRestriction();
+      expect.soft((await listOutcomeTasks(owner)).items).toHaveLength(0);
+      await expect(reviewOutcome(owner, reviewId, "save")).rejects.toMatchObject({
+        code: "FORBIDDEN",
+      });
+      await expect(
+        prepareOutcome(owner, {
+          reference: choice.reference,
+          details: { outcome: "not_interested", summary: "No further contact." },
+        }),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expire();
+      await checkRestriction();
+    },
+  );
 
   it("keeps the upcoming callback visible without the outcome button when campaign access expires", async () => {
     const { read, expire, owner, reviewId, choice } = await callbackFixture();
