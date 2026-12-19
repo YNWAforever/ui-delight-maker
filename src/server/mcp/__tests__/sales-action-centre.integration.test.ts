@@ -1520,6 +1520,34 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     expect((await call(args)).items).toEqual(retry.items);
   });
 
+  it("keeps original guide numbers when skip and select each return a single focus", async () => {
+    await guideTasks(3);
+    const list = await call(guide);
+    const [a, b, c] = list.items;
+    const skipped = await call({ ...guide, move: "skip", continuation: list.continuation });
+    expect(skipped).toMatchObject({ items: [b], focus: 1, set_aside: 1 });
+
+    // Accepting the current offer needs no ordinal. A recheck still targets B.
+    const current = await call({ ...guide, move: "recheck", continuation: skipped.continuation });
+    expect(current).toMatchObject({ items: [b], focus: 1, set_aside: 1 });
+    const third = await call({
+      ...guide,
+      move: "select",
+      position: 3,
+      continuation: current.continuation,
+    });
+    expect(third).toMatchObject({ items: [c], focus: 1, set_aside: 1 });
+
+    // Only an explicit choice of the original first item should restore A.
+    const restored = await call({
+      ...guide,
+      move: "select",
+      position: 1,
+      continuation: third.continuation,
+    });
+    expect(restored).toMatchObject({ items: [a], focus: 1, set_aside: 0 });
+  });
+
   it("retains a guide skip when only age changes and restores the item on explicit selection", async () => {
     const [id] = await guideTasks(2);
     const first = await call(guide);

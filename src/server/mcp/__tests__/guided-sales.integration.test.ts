@@ -13410,6 +13410,19 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(enabled.description).toMatch(/restart[^.]*discard[^.]*answers/i);
         expect(enabled.description).toMatch(/focus is null[^.]*choose again/i);
         expect(enabled.description).toMatch(/at most three my_actions[^.]*exact returned order/i);
+        expect(enabled.inputSchema.properties.position.description).toMatch(
+          /original number[^.]*last numbered list/i,
+        );
+        expect(enabled.description).toMatch(/move=select[^.]*original number[^.]*numbered list/i);
+        expect(enabled.description).toMatch(
+          /one-item offer after skip[^.]*select[^.]*title[^.]*without a new number/i,
+        );
+        expect(enabled.description).toMatch(/never use focus as position/i);
+        expect(enabled.description).toMatch(/accepts the current offer[^.]*without move=select/i);
+        expect(enabled.description).toMatch(
+          /ambiguous number[^.]*ask[^.]*or[^.]*fresh numbered list/i,
+        );
+        expect(enabled.description).not.toMatch(/turn with at most three my_actions numbered/i);
         expect(enabled.description).toMatch(/work one item at a time/i);
         expect(enabled.description).toMatch(/one missing fact at a time/i);
         expect(enabled.description).toMatch(

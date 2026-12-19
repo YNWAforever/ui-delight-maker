@@ -40,7 +40,9 @@ const guideFields = {
     .min(1)
     .max(3)
     .optional()
-    .describe("Required only for select, within the last displayed batch."),
+    .describe(
+      "Required only for select. Use the item's original number on the last numbered list. Never copy focus.",
+    ),
 };
 
 export const salesGuideInput = z
