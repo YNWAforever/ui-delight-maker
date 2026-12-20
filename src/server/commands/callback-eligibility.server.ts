@@ -117,7 +117,7 @@ export async function access(owner: string, db: Queryable) {
   return clock ? { ...result, ...clock } : unavailable();
 }
 
-async function forecastAccess(auth: RequestAuthorization, db: Queryable) {
+export async function forecastAccess(auth: RequestAuthorization, db: Queryable) {
   const owner = auth.actor.profileId;
   const c = leadConfig();
   if (!outcomesEnabled() || !c || c.owner !== owner || !canUseWorkforce(auth, "callback"))
@@ -416,6 +416,7 @@ export async function readCallbackAvailability(
   ctx: RequestAuthorization,
   db: Queryable,
   taskIds: readonly string[],
+  versions?: Map<string, number>,
 ): Promise<Map<string, CallbackAvailability>> {
   const states = new Map<string, CallbackAvailability>();
   if (!taskIds.length) return states;
@@ -423,6 +424,15 @@ export async function readCallbackAvailability(
   const rows = await taskEvidence(ctx.actor.profileId, db, taskIds);
   if (!rows.length) return states;
   const current = await forecastAccess(ctx, db);
-  for (const row of rows) states.set(row.task_id, forecast(current, ctx, row));
+  for (const row of rows) {
+    states.set(row.task_id, forecast(current, ctx, row));
+    versions?.set(row.task_id, row.version);
+  }
   return states;
+}
+
+export async function visibleOutcomeHistory(ctx: RequestAuthorization, db: Queryable, id: string) {
+  const rows = await taskEvidence(ctx.actor.profileId, db, [id]);
+  if (rows.length !== 1 || eligibility(ctx, rows[0], true) !== "ready") return null;
+  return rows[0];
 }

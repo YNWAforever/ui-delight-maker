@@ -291,13 +291,14 @@ async function renewalSource(
   db: Queryable,
   auth: RequestAuthorization,
   engagementId: string,
+  lock = true,
 ): Promise<Source> {
   const row = await queryOne<Source>(
     `select e.id,e.client_id,e.product_id,e.owner,e.status,e.renewal_date::text,e.quote_id,
        c.company_name,c.account_id,a.account_owner,c.account_owner client_owner,p.name product_name
      from engagements e join clients c on c.id=e.client_id
      join accounts a on a.id=c.account_id join products p on p.id=e.product_id
-     where e.id=$1 and e.owner=$2 and e.status in ('active','paused') for share of e,c,a`,
+     where e.id=$1 and e.owner=$2 and e.status in ('active','paused')${lock ? " for share of e,c,a" : ""}`,
     [engagementId, auth.actor.profileId],
     db,
   );
@@ -375,9 +376,10 @@ async function buildProposal(
   auth: RequestAuthorization,
   input: RenewalDraftInput,
   now: Date,
+  lock = true,
 ): Promise<Proposal> {
   requireResolvedCapability(auth, "accounts.create", {});
-  const source = await renewalSource(db, auth, input.engagement_id);
+  const source = await renewalSource(db, auth, input.engagement_id, lock);
   if (!source.account_id)
     throw new ProposalBlocked(
       "account_required",
@@ -397,6 +399,7 @@ async function buildProposal(
       planned_budget: input.planned_budget,
     },
     now,
+    !lock,
   )) as unknown as Preview;
   if (preview.status !== "preview")
     throw new ProposalBlocked(
@@ -443,7 +446,7 @@ async function buildProposal(
   // Preserve the reviewed catalogue rows until the quote and receipt commit.
   const selectedRates = await query<Rate>(
     `select id,service,unit_price,currency from pricing_templates
-     where active and id=any($1::uuid[]) order by id for share`,
+     where active and id=any($1::uuid[]) order by id${lock ? " for share" : ""}`,
     [chosen.map((line) => line.rate_id)],
     db,
   );
@@ -501,7 +504,7 @@ async function buildProposal(
     );
   const terms = await queryOne<{ default_terms_and_conditions: string | null }>(
     `select default_terms_and_conditions from quote_templates
-     where id=$1 and active and business_unit=$2 for share`,
+     where id=$1 and active and business_unit=$2${lock ? " for share" : ""}`,
     [template.id, template.business_unit],
     db,
   );
@@ -1088,6 +1091,99 @@ export async function prepareRenewalDraft(owner: string, raw: unknown) {
   });
 }
 
+type PendingRenewal = {
+  id: string;
+  engagement_id: string;
+  sealed: string | null;
+  expires_at: Date | string;
+};
+async function validateRenewalReview(
+  db: Queryable,
+  a: Access,
+  review: PendingRenewal,
+  lock: boolean,
+) {
+  if (!review.sealed) return denied();
+  let original: { input: RenewalDraftInput; proposal: Proposal; prepared_at: string };
+  try {
+    original = openPreview(
+      reviewKey(a, review.id, review.engagement_id),
+      review.sealed,
+    ) as typeof original;
+  } catch {
+    return { status: "stale" as const, saved: false };
+  }
+  let normalizedInput: RenewalDraftInput;
+  try {
+    normalizedInput = renewalDraftInput.parse(original.input);
+  } catch {
+    return { status: "stale" as const, saved: false };
+  }
+  if (hasRenewalPricingExceptions(normalizedInput) && !renewalExceptionsEnabled())
+    return {
+      status: "blocked" as const,
+      saved: false,
+      reason: "exceptions_disabled" as const,
+    };
+  let rebuilt: Proposal;
+  try {
+    rebuilt = await buildProposal(
+      db,
+      a.auth,
+      normalizedInput,
+      new Date(original.prepared_at),
+      lock,
+    );
+  } catch (error) {
+    if (error instanceof ProposalBlocked) return { status: "stale" as const, saved: false };
+    throw error;
+  }
+  if (!isDeepStrictEqual(rebuilt, original.proposal))
+    return { status: "stale" as const, saved: false };
+
+  return { status: "current" as const, rebuilt };
+}
+
+export async function renewalInvitation(db: Queryable, owner: string, engagement: string) {
+  const a = await renewalAccess(owner, db, false);
+  if (await openOpportunity(db, engagement)) return null;
+  try {
+    const source = await renewalSource(db, a.auth, engagement, false);
+    requireResolvedCapability(a.auth, "accounts.create", {});
+    const rows = await query<PendingRenewal & { client_digest: string; consent_digest: string }>(
+      `select id,engagement_id,sealed,expires_at,client_digest,consent_digest from sales_renewal_reviews where owner_id=$1 and engagement_id=$2 and state='pending' and expires_at>clock_timestamp()`,
+      [owner, engagement],
+      db,
+    );
+    if (!rows.length) return { source };
+    const [review] = rows;
+    if (
+      rows.length !== 1 ||
+      review.client_digest !== a.c.client ||
+      review.consent_digest !== a.binding
+    )
+      return null;
+    const result = await validateRenewalReview(db, a, review, false);
+    if (
+      result.status !== "current" ||
+      result.rebuilt.engagement_id !== engagement ||
+      (await duplicateTitle(db, source.client_id, result.rebuilt.title))
+    )
+      return null;
+    return {
+      source,
+      review: {
+        id: review.id,
+        url: a.c.origin + "/api/renewal-review?id=" + review.id,
+        expires_at: new Date(renewalExpiryMillis(review.expires_at)).toISOString(),
+      },
+    };
+  } catch (error) {
+    if (error instanceof ProposalBlocked) return null;
+    throw error;
+  }
+}
+
 export async function reviewRenewalDraft(owner: string, id: string, action?: "save" | "cancel") {
   return transaction(async (db) => {
     const a = await renewalAccess(owner, db);
@@ -1119,37 +1215,9 @@ export async function reviewRenewalDraft(owner: string, id: string, action?: "sa
       );
       return { status: "cancelled" as const, saved: false };
     }
-    if (!review.sealed) return denied();
-    let original: { input: RenewalDraftInput; proposal: Proposal; prepared_at: string };
-    try {
-      original = openPreview(
-        reviewKey(a, review.id, review.engagement_id),
-        review.sealed,
-      ) as typeof original;
-    } catch {
-      return { status: "stale" as const, saved: false };
-    }
-    let normalizedInput: RenewalDraftInput;
-    try {
-      normalizedInput = renewalDraftInput.parse(original.input);
-    } catch {
-      return { status: "stale" as const, saved: false };
-    }
-    if (hasRenewalPricingExceptions(normalizedInput) && !renewalExceptionsEnabled())
-      return {
-        status: "blocked" as const,
-        saved: false,
-        reason: "exceptions_disabled" as const,
-      };
-    let rebuilt: Proposal;
-    try {
-      rebuilt = await buildProposal(db, a.auth, normalizedInput, new Date(original.prepared_at));
-    } catch (error) {
-      if (error instanceof ProposalBlocked) return { status: "stale" as const, saved: false };
-      throw error;
-    }
-    if (!isDeepStrictEqual(rebuilt, original.proposal))
-      return { status: "stale" as const, saved: false };
+    const checked = await validateRenewalReview(db, a, review, true);
+    if (checked.status !== "current") return checked;
+    const { rebuilt } = checked;
     if (!action)
       return {
         status: "preview" as const,
@@ -1329,45 +1397,62 @@ export async function reviewRenewalDraft(owner: string, id: string, action?: "sa
 export async function listRenewalDrafts(owner: string, company?: string) {
   return transaction(async (db) => {
     await db.query("set transaction isolation level repeatable read, read only");
-    const a = await renewalAccess(owner, db, false);
-    const rows = await query<SavedRenewalRow>(
-      savedSelect(true) +
-        " and ($4::text is null or strpos(lower(d.proposal->>'company'),lower($4))>0)" +
-        " order by d.created_at desc,d.id limit 5",
-      [owner, a.c.client, a.binding, company?.trim() || null],
-      db,
-    );
-    const followthrough = renewalFollowthroughEnabled();
-    const approvalTable = await guidedApprovalReviewsAvailable(db);
-    const ids = rows.map((row) => row.quote_id);
-    const approvals = await renewalApprovalBatch(db, a.auth, ids, followthrough && approvalTable);
-    const progressRows = followthrough ? await renewalProgressRows(db, a.auth, ids) : null;
-    const items = [];
-    for (const row of rows) {
-      const listed = approvals.get(row.quote_id);
-      if (!listed) continue;
-      const summary = await savedSummary(db, a, row, true, listed);
-      if (!summary) continue;
-      if (!progressRows) {
-        items.push(summary);
-        continue;
-      }
-      const quote = progressRows.get(row.quote_id);
-      if (!quote) return denied();
-      const { review, approval } = listed;
-      const receipt = review?.receipt;
-      const evidence =
-        receipt &&
-        receipt.approvalId === approval?.id &&
-        receipt.quoteId === quote.id &&
-        receipt.ownerId === owner
-          ? {
-              approval_id: receipt.approvalId,
-              approval_request_receipt: receipt.receiptId,
-              reviewer_name: receipt.reviewerName,
-            }
-          : null;
-      items.push({
+    const items = await readRenewalDrafts(db, owner, { company });
+    return { items: items.map(({ summary }) => summary) };
+  });
+}
+
+export async function readRenewalDrafts(
+  db: Queryable,
+  owner: string,
+  filter: { company?: string } | { engagements: string[] },
+) {
+  const a = await renewalAccess(owner, db, false);
+  const targeted = "engagements" in filter;
+  const rows = await query<SavedRenewalRow>(
+    savedSelect(true) +
+      (targeted
+        ? " and d.engagement_id=any($4::uuid[]) order by d.created_at desc,d.id"
+        : " and ($4::text is null or strpos(lower(d.proposal->>'company'),lower($4))>0) order by d.created_at desc,d.id limit 5"),
+    [owner, a.c.client, a.binding, targeted ? filter.engagements : filter.company?.trim() || null],
+    db,
+  );
+  const followthrough = renewalFollowthroughEnabled();
+  const approvalTable = await guidedApprovalReviewsAvailable(db);
+  const ids = rows.map((row) => row.quote_id);
+  const approvals = await renewalApprovalBatch(db, a.auth, ids, followthrough && approvalTable);
+  const progressRows = followthrough ? await renewalProgressRows(db, a.auth, ids) : null;
+  const items: {
+    reviewId: string;
+    summary: SavedRenewal & { progress?: Awaited<ReturnType<typeof renewalProgress>> };
+  }[] = [];
+  for (const row of rows) {
+    const listed = approvals.get(row.quote_id);
+    if (!listed) continue;
+    const summary = await savedSummary(db, a, row, true, listed);
+    if (!summary) continue;
+    if (!progressRows) {
+      items.push({ reviewId: row.review_id, summary });
+      continue;
+    }
+    const quote = progressRows.get(row.quote_id);
+    if (!quote) return denied();
+    const { review, approval } = listed;
+    const receipt = review?.receipt;
+    const evidence =
+      receipt &&
+      receipt.approvalId === approval?.id &&
+      receipt.quoteId === quote.id &&
+      receipt.ownerId === owner
+        ? {
+            approval_id: receipt.approvalId,
+            approval_request_receipt: receipt.receiptId,
+            reviewer_name: receipt.reviewerName,
+          }
+        : null;
+    items.push({
+      reviewId: row.review_id,
+      summary: {
         ...summary,
         progress: await renewalProgress(db, a.auth, quote.id, review, approvalTable, evidence, {
           quote,
@@ -1375,10 +1460,10 @@ export async function listRenewalDrafts(owner: string, company?: string) {
           canRequest: listed.canRequest,
           managerReady: listed.managerReady,
         }),
-      });
-    }
-    return { items };
-  });
+      },
+    });
+  }
+  return items;
 }
 
 export type RenewalDraftPreview = ReturnType<typeof proposalSummary>;

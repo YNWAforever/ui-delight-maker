@@ -397,8 +397,17 @@ function promotionResult(
   };
 }
 
-async function savedPromotion(db: Queryable, access: ProposalAccess, review: Review) {
-  const set = await proposalOptionSet(db, access, review.option_set_id);
+export async function readSavedPromotion(db: Queryable, access: ProposalAccess, id: string) {
+  const review = await queryOne<Review>(
+    `select * from proposal_option_promotion_reviews where id=$1 and owner_id=$2 and client_digest=$3 and consent_digest=$4 and state='saved'`,
+    [id, access.c.owner, access.c.client, access.binding],
+    db,
+  );
+  return review ? savedPromotion(db, access, review, false) : stale;
+}
+
+async function savedPromotion(db: Queryable, access: ProposalAccess, review: Review, lock = true) {
+  const set = await proposalOptionSet(db, access, review.option_set_id, "set", lock);
   const option = set?.snapshot.options.find((entry) => entry.option_id === review.option_id);
   if (!set || !option || set.opportunity_id !== review.opportunity_id) return stale;
   const deal = set.snapshot.opportunity;

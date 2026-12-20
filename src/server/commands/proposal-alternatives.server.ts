@@ -640,6 +640,64 @@ type ReviewResult =
 
 const deadline = "least(expires_at,created_at+interval '60 minutes')";
 
+function openComparison(access: ProposalAccess, id: string, opportunity: string, sealed: string) {
+  try {
+    return openPreview(reviewKey(access, id, opportunity), sealed) as StoredProposalSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export async function pendingComparisons(
+  db: Queryable,
+  access: ProposalAccess,
+  opportunities: ProposalOpportunity[],
+) {
+  const byId = new Map(opportunities.map((deal) => [deal.id, deal]));
+  const reviews = await query<{
+    id: string;
+    opportunity_id: string;
+    sealed: string | null;
+    expires: string;
+    client_digest: string;
+    consent_digest: string;
+  }>(
+    `select id,opportunity_id,sealed,${deadline} expires,client_digest,consent_digest
+     from proposal_option_reviews where owner_id=$1 and opportunity_id=any($2::uuid[]) and state='pending' and ${deadline}>clock_timestamp()`,
+    [access.c.owner, [...byId.keys()]],
+    db,
+  );
+  const result = new Map<string, { id: string; url: string; expires_at: string } | null>();
+  const candidates = reviews.flatMap((r) => {
+    result.set(r.opportunity_id, null);
+    const opportunity = byId.get(r.opportunity_id);
+    if (
+      !opportunity ||
+      !r.sealed ||
+      r.client_digest !== access.c.client ||
+      r.consent_digest !== access.binding
+    )
+      return [];
+    const stored = openComparison(access, r.id, r.opportunity_id, r.sealed);
+    return stored && isDeepStrictEqual(stored.opportunity, opportunity)
+      ? [{ key: r.id, opportunity, stored }]
+      : [];
+  });
+  const current = await rebuildProposalSnapshots(db, access.auth, candidates, false);
+  for (const row of reviews) {
+    if (
+      current.has(row.id) &&
+      reviews.filter((r) => r.opportunity_id === row.opportunity_id).length === 1
+    )
+      result.set(row.opportunity_id, {
+        id: row.id,
+        url: access.c.origin + "/api/proposal-options?id=" + row.id,
+        expires_at: new Date(row.expires).toISOString(),
+      });
+  }
+  return result;
+}
+
 export async function reviewProposalOptions(
   owner: string,
   id: string,
@@ -676,15 +734,8 @@ export async function reviewProposalOptions(
       );
       return { status: "cancelled", saved: false };
     }
-    let original: StoredProposalSnapshot;
-    try {
-      original = openPreview(
-        reviewKey(access, id, review.opportunity_id),
-        review.sealed,
-      ) as StoredProposalSnapshot;
-    } catch {
-      return stale;
-    }
+    const original = openComparison(access, id, review.opportunity_id, review.sealed);
+    if (!original) return stale;
     const opportunity = await proposalOpportunity(db, access, review.opportunity_id);
     if (!opportunity || !isDeepStrictEqual(original.opportunity, opportunity)) return stale;
     const rebuilt = await rebuildProposalSnapshot(db, access, opportunity, original);

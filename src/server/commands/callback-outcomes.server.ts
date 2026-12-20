@@ -60,12 +60,35 @@ export async function readActionOutcome(
     const taskId = await actionTask(owner, db, actionReference);
     if (!taskId) return { status: "unavailable" } as const;
     if (!verification) return actionAvailability(current, db, taskId);
-    // Verify this save, even after a subsequent correction or completion.
-    // The current task grants visibility but does not supply historical facts.
-    const saved = await queryOne<
-      Verification & Pick<StoredOutcome, "outcome" | "version"> & { result: unknown }
-    >(
-      `select r.id review_id, cr.id receipt, o.outcome, o.version, cr.result
+    const result = await savedActionOutcome(
+      db,
+      owner,
+      current.binding,
+      taskId,
+      actionReference,
+      verification,
+    );
+    if (!result || !(await linked(current, db, taskId, { history: true })).length)
+      return { status: "unavailable" } as const;
+    return result;
+  });
+}
+
+/** Caller must independently verify current task visibility, including completed work. */
+export async function savedActionOutcome(
+  db: Queryable,
+  owner: string,
+  binding: string,
+  taskId: string,
+  actionReference: string,
+  verification: Verification,
+): Promise<VerifiedOutcome | null> {
+  // Verify this save, even after a subsequent correction or completion.
+  // The current task grants visibility but does not supply historical facts.
+  const saved = await queryOne<
+    Verification & Pick<StoredOutcome, "outcome" | "version"> & { result: unknown }
+  >(
+    `select r.id review_id, cr.id receipt, o.outcome, o.version, cr.result
        from callback_outcome_reviews r
        join callback_outcomes o on o.review_id=r.id and o.task_id=r.task_id and o.actor_id=r.actor_id
        join command_receipts cr on cr.id=r.receipt_id and cr.actor_id=r.actor_id
@@ -73,24 +96,22 @@ export async function readActionOutcome(
          and cr.result->'outcome'=to_jsonb(o.outcome) and cr.result->'version'=to_jsonb(o.version)
        where r.actor_id=$1 and r.consent_digest=$2 and r.task_id=$3 and r.id=$4
          and r.receipt_id=$5 and r.state='saved'`,
-      [owner, current.binding, taskId, verification.review_id, verification.receipt, scope],
-      db,
-    );
-    const fields = savedFields.safeParse(saved?.result);
-    if (!saved || !fields.success || !(await linked(current, db, taskId, { history: true })).length)
-      return { status: "unavailable" } as const;
-    return {
-      status: "saved" as const,
-      receipt: saved.receipt,
-      review_id: saved.review_id,
-      action_reference: actionReference,
-      version: saved.version,
-      outcome: saved.outcome,
-      task_status: fields.data.status,
-      due: fields.data.due,
-      qualification_review: fields.data.qualification_review,
-    };
-  });
+    [owner, binding, taskId, verification.review_id, verification.receipt, scope],
+    db,
+  );
+  const fields = savedFields.safeParse(saved?.result);
+  if (!saved || !fields.success) return null;
+  return {
+    status: "saved" as const,
+    receipt: saved.receipt,
+    review_id: saved.review_id,
+    action_reference: actionReference,
+    version: saved.version,
+    outcome: saved.outcome,
+    task_status: fields.data.status,
+    due: fields.data.due,
+    qualification_review: fields.data.qualification_review,
+  };
 }
 
 export async function interestedConsultation(

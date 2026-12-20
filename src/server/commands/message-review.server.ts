@@ -46,6 +46,7 @@ async function check(
   campaignId: string,
   sessionId: string | null,
   why: Message["purpose"],
+  lock = true,
 ) {
   const choice = await pickCampaign(a, db, {
     campaign_id: campaignId,
@@ -53,7 +54,9 @@ async function check(
   });
   if (choice.choose || (choice.session?.id ?? null) !== sessionId) return unavailable();
   const s = choice.session;
-  await requirePilotCampaign(a.auth, campaignId, db, "prepare");
+  // pickCampaign already checks the current prepare grant. The browser also
+  // locks and rechecks it before making any change.
+  if (lock) await requirePilotCampaign(a.auth, campaignId, db, "prepare");
   if (s) {
     if (
       await queryOne(
@@ -173,6 +176,99 @@ type Result = {
 const savedFrom = `from campaign_message_reviews r join campaign_outreach_drafts d on d.id=r.draft_id and d.owner_id=r.owner_id and d.campaign_id=r.campaign_id
  join command_receipts cr on cr.id=r.receipt_id and cr.actor_id=r.owner_id and cr.scope='campaign.message.draft' and cr.idempotency_key=r.id::text and cr.result->>'id'=d.id::text and cr.result->>'version'=d.version::text
  where r.owner_id=$1 and r.client_digest=$2 and r.consent_digest=$3 and r.state='saved'`;
+type MessageReview = {
+  campaign_id: string;
+  session_id: string | null;
+  purpose: Message["purpose"];
+  sealed: string | null;
+  expires_at: string;
+};
+
+async function currentPreview(
+  a: Access,
+  db: Queryable,
+  id: string,
+  r: MessageReview,
+  lock: boolean,
+) {
+  if (!r.sealed) return unavailable();
+  const snap = sealedSchema.parse(openPreview(key(a, id), r.sealed));
+  const { copy } = snap;
+  const v = await check(a, db, r.campaign_id, r.session_id, r.purpose, lock);
+  if (
+    copy.id !== id ||
+    copy.audience.campaignId !== r.campaign_id ||
+    (copy.audience.sessionId ?? null) !== r.session_id ||
+    copy.audience.purpose !== r.purpose ||
+    copy.version !== v.version ||
+    snap.report !== v.report ||
+    v.time !== snap.time ||
+    v.timezone !== copy.timezone ||
+    snap.session !== v.session ||
+    snap.campaign !== v.campaign
+  )
+    return unavailable();
+  return { ...snap, summary: v.summary, expires: new Date(r.expires_at).getTime() };
+}
+
+export async function currentMessageReview(
+  a: Access,
+  db: Queryable,
+  campaign: string,
+  session: string | null,
+) {
+  const rows = await query<
+    MessageReview & { id: string; client_digest: string; consent_digest: string }
+  >(
+    `select id,campaign_id,session_id,purpose,sealed,expires_at,client_digest,consent_digest from campaign_message_reviews
+     where owner_id=$1 and campaign_id=$2 and session_id is not distinct from $3::uuid
+     and state='pending' and expires_at>clock_timestamp()`,
+    [a.c.owner, campaign, session],
+    db,
+  );
+  if (!rows.length) return null;
+  const [row] = rows;
+  if (rows.length !== 1 || row.client_digest !== a.c.client || row.consent_digest !== a.binding)
+    return unavailable();
+  await currentPreview(a, db, row.id, row, false);
+  return {
+    id: row.id,
+    purpose: row.purpose,
+    expires_at: new Date(row.expires_at).toISOString(),
+    url: a.c.origin + "/api/campaign-message-review?id=" + row.id,
+  };
+}
+
+export async function savedMessageReview(
+  a: Access,
+  db: Queryable,
+  id: string,
+  campaign: string,
+  session: string | null,
+) {
+  const row = await queryOne<{
+    version: number;
+    content: unknown;
+    receipt: string;
+    purpose: string;
+  }>(
+    `select d.version,d.content,cr.id receipt,r.purpose ${savedFrom}
+     and r.id=$4 and d.id=r.id and r.campaign_id=$5 and r.session_id is not distinct from $6::uuid`,
+    [a.c.owner, a.c.client, a.binding, id, campaign, session],
+    db,
+  );
+  if (!row) return null;
+  const parsed = draftSchema.safeParse(row.content);
+  if (!parsed.success) return null;
+  const { audience } = parsed.data;
+  return parsed.data.id === id &&
+    audience.campaignId === campaign &&
+    (audience.sessionId ?? null) === session &&
+    audience.purpose === row.purpose
+    ? { receipt: row.receipt, version: row.version, purpose: row.purpose }
+    : null;
+}
+
 export async function reviewMessages(
   owner: string,
   id: string,
@@ -216,23 +312,9 @@ export async function reviewMessages(
       );
       return { cancelled: true };
     }
-    const snap = sealedSchema.parse(openPreview(key(a, id), r.sealed));
+    const snap = await currentPreview(a, db, id, r, true);
     const { copy } = snap;
-    const v = await check(a, db, r.campaign_id, r.session_id, r.purpose);
-    if (
-      copy.id !== id ||
-      copy.audience.campaignId !== r.campaign_id ||
-      (copy.audience.sessionId ?? null) !== r.session_id ||
-      copy.audience.purpose !== r.purpose ||
-      copy.version !== v.version ||
-      snap.report !== v.report ||
-      v.time !== snap.time ||
-      v.timezone !== copy.timezone ||
-      snap.session !== v.session ||
-      snap.campaign !== v.campaign
-    )
-      return unavailable();
-    if (!action) return { ...snap, summary: v.summary, expires: new Date(r.expires_at).getTime() };
+    if (!action) return snap;
     if (action !== "save") return unavailable();
     const ticket = await claimCommandReceipt(db, {
       scope,

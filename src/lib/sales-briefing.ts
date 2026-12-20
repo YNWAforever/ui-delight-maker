@@ -73,7 +73,22 @@ export const salesEnabledBriefingInput = briefingInput.extend({
 
 export type Signal = {
   /** Internal evidence for the action catalogue only. */
-  sales_action?: { family?: string; stage: SalesActionStage; amount?: SalesActionAmount };
+  sales_action?: {
+    family?: string;
+    stage: SalesActionStage;
+    amount?: SalesActionAmount;
+    work?: {
+      source:
+        | "quote"
+        | "private_quotation"
+        | "engagement"
+        | "task"
+        | "callback"
+        | "lead"
+        | "campaign";
+      id: string;
+    };
+  };
   /** Recorded action timestamp when created is only the legacy briefing sort key. */
   action_evidence_at?: string;
   key: string;

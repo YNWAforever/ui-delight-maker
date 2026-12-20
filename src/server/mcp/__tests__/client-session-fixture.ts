@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { Pool, type PoolClient } from "pg";
+import { Pool, types, type PoolClient } from "pg";
 import { vi } from "vitest";
 import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
 import { briefingDay } from "@/lib/sales-briefing";
@@ -8,8 +8,41 @@ import type { Profile } from "@/lib/types";
 import { loadAuthorizationForProfile } from "@/server/auth/authorization.server";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import * as access from "../lead-draft-access.server";
+import * as database from "@/server/db/neon.server";
+import * as notifications from "@/server/repositories/notifications";
 
-export async function clientSessionPool() {
+// Keep the commands and reads on the same rollback-only PostgreSQL connection.
+export async function sessionTestTransaction(pool: Pool) {
+  const db = await pool.connect();
+  await db.query("begin isolation level repeatable read");
+  // Approval notifications normally enumerate unrelated profiles via the
+  // global pool. Keep the fixture self-contained.
+  vi.spyOn(notifications, "listApproverProfileIds").mockResolvedValue([]);
+  vi.spyOn(database, "transaction").mockImplementation((work) =>
+    work({
+      query: (text, values) =>
+        /^set transaction isolation/i.test(text)
+          ? Promise.resolve({ rows: [] })
+          : (db as database.Queryable).query(text, values),
+    }),
+  );
+  return db;
+}
+
+// Enforce the session's read-only contract in PostgreSQL, including calls
+// made through nested helpers. Roll back the local setting before the next command.
+export async function readOnlySession<T>(db: PoolClient, read: () => Promise<T>) {
+  await db.query("savepoint session_read");
+  try {
+    await db.query("set local transaction_read_only=on");
+    return await read();
+  } finally {
+    await db.query("rollback to savepoint session_read");
+    await db.query("release savepoint session_read");
+  }
+}
+
+export async function clientSessionPool(numeric = false) {
   const url = new URL(process.env.DATABASE_TEST_URL!);
   if (
     !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
@@ -17,7 +50,15 @@ export async function clientSessionPool() {
     url.search
   )
     throw new Error("Expected disposable loopback clientops_uat");
-  const pool = new Pool({ connectionString: url.href });
+  const pool = new Pool({
+    connectionString: url.href,
+    ...(numeric && {
+      types: {
+        getTypeParser: ((oid: number, format?: "text" | "binary") =>
+          oid === 1700 ? Number : types.getTypeParser(oid, format)) as typeof types.getTypeParser,
+      },
+    }),
+  });
   try {
     await runClientOpsMigrations(
       pool,

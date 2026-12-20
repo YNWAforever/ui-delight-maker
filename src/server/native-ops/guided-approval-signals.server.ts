@@ -292,7 +292,11 @@ export async function attachGuidedRevisionEvidence(
       if (!prepared && !batch?.ready.has(quote.quote_id)) {
         enriched.push({
           ...row,
-          sales_action: row.sales_action && { family, stage: "blocked_review" },
+          sales_action: row.sales_action && {
+            family,
+            stage: "blocked_review",
+            work: row.sales_action.work,
+          },
         });
         continue;
       }

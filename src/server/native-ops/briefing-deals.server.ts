@@ -174,6 +174,8 @@ export const draftSignals: Reader = async (ctx, _day, db, snapshot) => {
           sales_action: quotationAction(
             blockers.length ? "blocked_review" : "draft_review",
             row.id,
+            undefined,
+            { source: "lead", id: row.lead_id },
           ),
           kind: "quote",
           group: "my_actions",
@@ -237,6 +239,7 @@ export const draftSignals: Reader = async (ctx, _day, db, snapshot) => {
         waiting ? "manager_waiting" : pending ? "blocked_review" : "draft_review",
         row.brief_id,
         row,
+        { source: "private_quotation", id: row.id },
       ),
       kind: "review",
       priority: 2,
@@ -614,7 +617,12 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
           // Historical versions remain visible only in the detailed reader.
           ...(matchesDecision && verified.status === "issued"
             ? {}
-            : { sales_action: quotationAction("blocked_review", row.brief_id) }),
+            : {
+                sales_action: quotationAction("blocked_review", row.brief_id, undefined, {
+                  source: "quote",
+                  id: row.id,
+                }),
+              }),
           reason:
             matchesDecision && verified.status === "issued"
               ? "Historical quotation"
@@ -659,7 +667,10 @@ export const guidedDecisions: Reader = async (ctx, day, db, snapshot = briefingQ
             ? action("pdf_review")
             : pdfReady
               ? action("issuance_review")
-              : quotationAction("blocked_review", row.brief_id),
+              : quotationAction("blocked_review", row.brief_id, undefined, {
+                  source: "quote",
+                  id: row.id,
+                }),
       action_url: row.status === "rejected" ? rejectedActionUrl : quoteLink(row.id),
       decision: row.status,
       decision_receipt: row.receipt_id,
@@ -753,7 +764,12 @@ export const guidedRevisions: Reader = async (
       (replacement ? current?.updated_at : state.originalOutcome?.createdAt);
     if (state.status === "change_order_required") {
       signals.push({
-        ...(familyVisible && { sales_action: quotationAction("blocked_review", briefId) }),
+        ...(familyVisible && {
+          sales_action: quotationAction("blocked_review", briefId, undefined, {
+            source: "quote",
+            id: current.id,
+          }),
+        }),
         key: "quote:" + briefId + ":revision",
         kind: "quote",
         priority: 2,
