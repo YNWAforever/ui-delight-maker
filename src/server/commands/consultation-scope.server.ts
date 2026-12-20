@@ -1,4 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { visible } from "@/server/native-ops/briefing-access.server";
+import { isDeepStrictEqual } from "node:util";
+import {
+  checkCommercialReview,
+  consultationPreparationStep,
+  reviewLink,
+  reviewPreparation,
+  reviewStopped,
+  supersedeCommercialReview,
+} from "./review-guard.server";
 import { z } from "zod";
 import { missingScope, money, scopeSchema } from "@/lib/sales-scope";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
@@ -36,72 +46,89 @@ async function assertNoScope(db: Queryable, lead: string) {
     return unavailable();
 }
 
-export async function prepareConsultationScope(
-  owner: string,
-  raw: z.infer<typeof consultationScopeInput>,
-) {
-  if (!consultationScopesEnabled()) return unavailable();
-  const input = consultationScopeInput.parse(raw);
-  return transaction(async (db) => {
-    const source = await conversionScopeSource(owner, input.conversion_receipt, db);
-    await assertNoScope(db, source.lead.id);
-    const scope = scopeSchema.parse({
-      title: input.title,
-      objective: input.objective,
-      audience: input.audience ?? "",
-      timeline: input.timeline ?? "",
-      kpi: input.kpi ?? "",
-      budget: input.budget ?? null,
-      currency: input.currency,
-      exclusions: "Delivery and scheduling are outside this scope.",
-      dependencies:
-        "Confirm channel permission, audience and registration link before any outreach.",
-      deliverables: [
-        {
-          service: "WhatsApp invitation",
-          description: input.invitation,
-          quantity: 1,
-          rights: "",
-          kind: "included",
-        },
-        {
-          service: "WhatsApp reminder",
-          description: input.reminder,
-          quantity: 1,
-          rights: "",
-          kind: "included",
-        },
-      ],
-    });
-    const id = randomUUID();
-    await db.query(
-      `update consultation_scope_reviews set state='superseded',sealed=null
-      where lead_id=$1 and owner_id=$2 and state='pending'`,
-      [source.lead.id, owner],
-    );
-    const review = await queryOne<{ expires_at: string }>(
-      `insert into consultation_scope_reviews(id,owner_id,lead_id,conversion_receipt_id,consent_digest,sealed,expires_at)
+export const prepareConsultationScope = reviewPreparation(
+  async (owner: string, raw: z.infer<typeof consultationScopeInput>, request) => {
+    if (!consultationScopesEnabled()) return unavailable();
+    const input = consultationScopeInput.parse(raw);
+    return transaction(async (db) => {
+      const source = await conversionScopeSource(owner, input.conversion_receipt, db);
+      if (request && !visible(source.current.auth, "lead", source.lead.id)) return unavailable();
+      const scope = scopeSchema.parse({
+        title: input.title,
+        objective: input.objective,
+        audience: input.audience ?? "",
+        timeline: input.timeline ?? "",
+        kpi: input.kpi ?? "",
+        budget: input.budget ?? null,
+        currency: input.currency,
+        exclusions: "Delivery and scheduling are outside this scope.",
+        dependencies:
+          "Confirm channel permission, audience and registration link before any outreach.",
+        deliverables: [
+          {
+            service: "WhatsApp invitation",
+            description: input.invitation,
+            quantity: 1,
+            rights: "",
+            kind: "included",
+          },
+          {
+            service: "WhatsApp reminder",
+            description: input.reminder,
+            quantity: 1,
+            rights: "",
+            kind: "included",
+          },
+        ],
+      });
+      const fields = { stamp: source.stamp, company: source.lead.name, scope };
+      const choice =
+        request &&
+        (await checkCommercialReview(
+          db,
+          source.current,
+          request,
+          "scope",
+          source.lead.id,
+          consultationPreparationStep(owner, "scope", source.lead.id, input.conversion_receipt),
+          (pending) => {
+            const stored = sealed.parse(openPreview(key(source, pending.id), pending.sealed));
+            if (
+              pending.conversion_receipt_id !== input.conversion_receipt ||
+              stored.stamp !== source.stamp
+            )
+              return unavailable();
+            return isDeepStrictEqual(stored, fields);
+          },
+        ));
+      if (choice && !("id" in choice)) return choice;
+      await assertNoScope(db, source.lead.id);
+      const response = (id: string, expires: Date) => ({
+        ...reviewLink(source.current.c.origin, "/api/consultation-scope-review", id, expires),
+        blockers: missingScope(scope),
+      });
+      if (choice?.status === "reuse") return response(choice.id, choice.expires_at);
+      const id = choice?.id ?? randomUUID();
+      if (!(await supersedeCommercialReview(db, owner, "scope", source.lead.id, choice)))
+        return reviewStopped("gone");
+      const review = await queryOne<{ expires_at: Date }>(
+        `insert into consultation_scope_reviews(id,owner_id,lead_id,conversion_receipt_id,consent_digest,sealed,expires_at)
        values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '1 hour') returning expires_at`,
-      [
-        id,
-        owner,
-        source.lead.id,
-        input.conversion_receipt,
-        source.current.binding,
-        sealPreview(key(source, id), { stamp: source.stamp, company: source.lead.name, scope }),
-      ],
-      db,
-    );
-    if (!review) return unavailable();
-    return {
-      status: "awaiting_browser",
-      saved: false,
-      blockers: missingScope(scope),
-      review_url: source.current.c.origin + "/api/consultation-scope-review?id=" + id,
-      expires_at: review.expires_at,
-    };
-  });
-}
+        [
+          id,
+          owner,
+          source.lead.id,
+          input.conversion_receipt,
+          source.current.binding,
+          sealPreview(key(source, id), fields),
+        ],
+        db,
+      );
+      if (!review) return unavailable();
+      return response(id, review.expires_at);
+    });
+  },
+);
 
 export async function reviewConsultationScope(
   owner: string,

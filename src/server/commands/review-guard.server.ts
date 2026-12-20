@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
@@ -223,6 +223,13 @@ const reviewTables = {
   engagement: "sales_renewal_reviews",
   campaign: "campaign_message_reviews",
   quote: "guided_quote_approval_reviews",
+  comparison: "proposal_option_reviews",
+  promotion: "proposal_option_promotion_reviews",
+  outcome: "callback_outcome_reviews",
+  conversion: "consultation_conversion_reviews",
+  scope: "consultation_scope_reviews",
+  revision: "consultation_quote_reviews",
+  pricing: "consultation_quote_reviews",
 };
 const reviewKeys = {
   lead: "match_digest=$2",
@@ -231,8 +238,109 @@ const reviewKeys = {
   engagement: "engagement_id=$2",
   campaign: "campaign_id=$2 and session_id is not distinct from $3::uuid and purpose=$4",
   quote: "quote_id=$2",
+  comparison: "opportunity_id=$2",
+  promotion: "opportunity_id=$2",
+  outcome: "task_id=$2",
+  conversion: "task_id=$2",
+  scope: "lead_id=$2",
+  revision: "brief_id=$2 and kind='revision'",
+  pricing: "brief_id=$2 and kind='quote'",
 };
 type SlotKind = keyof typeof reviewTables;
+
+const commercialParents = {
+  comparison: "opportunity",
+  promotion: "opportunity",
+  outcome: "task",
+  conversion: "task",
+  scope: "lead",
+  revision: "brief",
+  pricing: "brief",
+} as const;
+type CommercialKind = keyof typeof commercialParents;
+
+// These workflows share parent types but have separate unique pending keys.
+// Keep the UUID available for the indexed lookup and authenticate the purpose.
+export function commercialReviewTarget(kind: CommercialKind, parentId: string) {
+  return {
+    parentKind: commercialParents[kind],
+    parentId,
+    purposeKey: createHash("sha256")
+      .update(JSON.stringify([kind, parentId]))
+      .digest("hex"),
+  };
+}
+
+function slotFor(claims: ReviewGuardClaims): SlotKind | null {
+  const { parentKind, parentId, purposeKey, sessionId } = claims;
+  if (parentKind === "campaign") return purposeKey ? "campaign" : null;
+  if (sessionId) return null;
+  if (purposeKey) {
+    if (!z.uuid().safeParse(parentId).success) return null;
+    for (const kind of Object.keys(commercialParents) as CommercialKind[]) {
+      if (
+        commercialParents[kind] === parentKind &&
+        commercialReviewTarget(kind, parentId).purposeKey === purposeKey
+      )
+        return kind;
+    }
+    return null;
+  }
+  switch (parentKind) {
+    case "lead":
+      return /^[a-f0-9]{64}$/.test(parentId) ? parentKind : null;
+    case "lead_draft":
+    case "campaign_brief":
+    case "engagement":
+    case "quote":
+      return parentKind;
+    default:
+      return null;
+  }
+}
+
+const consultationSteps = {
+  conversion: [
+    "prepare_consultation_conversion",
+    "outcome_receipt",
+    "Check the confirmed consultation for duplicates.",
+  ],
+  scope: ["prepare_consultation_scope", "conversion_receipt", "Prepare the consultation scope."],
+  revision: [
+    "prepare_consultation_scope_revision",
+    "scope_receipt",
+    "Review the revised consultation scope.",
+  ],
+  pricing: ["prepare_consultation_quote", "scope_receipt", "Prepare the consultation quotation."],
+} as const;
+
+// A confirmed callback leaves the open task directory. Its next specialist
+// step is identified by the verified receipt and, for pricing, current version.
+export function consultationPreparationStep(
+  owner: string,
+  kind: keyof typeof consultationSteps,
+  parentId: string,
+  receipt: string,
+  version?: number,
+) {
+  const [name, field, label] = consultationSteps[kind];
+  const reference = refFor(owner, "client-session:" + commercialParents[kind] + ":" + parentId);
+  return clientSessionStepKey(owner, reference, {
+    action: name,
+    label,
+    reason: "Confirmed consultation",
+    owner: "You",
+    due: null,
+    ...(version !== undefined && { expectation: { version } }),
+    call: { name, arguments: { [field]: receipt } },
+  });
+}
+
+const ownerColumn = (kind: SlotKind) => (kind === "outcome" ? "actor_id" : "owner_id");
+const reviewDeadline = (kind: SlotKind) =>
+  kind === "comparison" || kind === "promotion"
+    ? "least(expires_at,created_at+interval '60 minutes')"
+    : "expires_at";
 
 // An explicit replacement is a continuation of one live predecessor.
 // Its ID is a one-way, grant-bound link to that exact row. Independent
@@ -271,7 +379,9 @@ function observe(rows: SlotRow[]): ReviewObservation {
       : null;
   return {
     attempts: digest(rows),
-    terminal: digest(rows.filter((r) => ["cancelled", "saved", "confirmed"].includes(r.state))),
+    terminal: digest(
+      rows.filter((r) => ["cancelled", "saved", "confirmed", "expired"].includes(r.state)),
+    ),
   };
 }
 
@@ -284,8 +394,8 @@ async function readReviewSlot(
   const args: unknown[] = [claims.owner, claims.parentId];
   if (kind === "campaign") args.push(claims.sessionId ?? null, claims.purposeKey);
   const rows = await query<SlotRow>(
-    `select id,state,state='pending' and expires_at>clock_timestamp() live
-       from ${reviewTables[kind]} where owner_id=$1 and ${reviewKeys[kind]}
+    `select id,state,state='pending' and ${reviewDeadline(kind)}>clock_timestamp() live
+       from ${reviewTables[kind]} where ${ownerColumn(kind)}=$1 and ${reviewKeys[kind]}
        and expires_at >= $${args.length + 1} order by id`,
     [...args, new Date(issuedAt - guardLifetime)],
     db,
@@ -302,10 +412,10 @@ export async function sealReviewGuardForSnapshot(
 ): Promise<string | null> {
   const checked = claimsSchema.safeParse(claims);
   if (!checked.success || !bound(binding, checked.data) || !guardKey(binding)) return null;
-  const kind = checked.data.parentKind;
-  if (!Object.hasOwn(reviewTables, kind)) return null;
+  const kind = slotFor(checked.data);
+  if (!kind) return null;
   const issuedAt = Date.now();
-  const { currentId, rows } = await readReviewSlot(db, kind as SlotKind, checked.data, issuedAt);
+  const { currentId, rows } = await readReviewSlot(db, kind, checked.data, issuedAt);
   if (currentId !== checked.data.expectedReviewId) return null;
   return sealObserved(binding, checked.data, issuedAt, observe(rows));
 }
@@ -351,7 +461,7 @@ export async function reviewHistory(
 // plus a full guard lifetime after expiry, independent of insertion order.
 export async function cleanExpiredReviews(
   db: Queryable,
-  kind: Exclude<SlotKind, "quote">,
+  kind: Exclude<SlotKind, "quote" | CommercialKind>,
   owner: string,
 ) {
   const table = reviewTables[kind];
@@ -364,6 +474,125 @@ export async function cleanExpiredReviews(
        and state='pending' and expires_at<=clock_timestamp() and expires_at >= $2`,
     [owner, new Date(Date.now() - 2 * guardLifetime)],
   );
+}
+
+type CommercialRow = Pick<Pending, "id" | "expires_at" | "sealed" | "consent_digest"> & {
+  client_digest?: string;
+  outcome_receipt_id?: string;
+  conversion_receipt_id?: string;
+  scope_receipt_id?: string;
+  option_set_id?: string;
+  option_id?: string;
+  target_draft_id?: string | null;
+  target_digest?: string | null;
+};
+type CommercialChoice =
+  | Stopped
+  | { status: "reuse"; id: string; expires_at: Date }
+  | { status: "replace"; id: string; predecessor: string }
+  | { status: "create"; id: string };
+
+// The caller owns the parent lock. The callback path additionally locks and
+// revalidates the pending task evidence and caps the deadline at grant expiry.
+export async function decideCommercialReview(
+  db: Queryable,
+  a: Access,
+  request: ReviewRequest,
+  kind: CommercialKind,
+  parentId: string,
+  matchesStep: (step: string, pinned: boolean) => boolean | Promise<boolean>,
+  current: Pick<Pending, "id" | "expires_at"> | null,
+  identical: () => boolean,
+): Promise<CommercialChoice> {
+  const claims = await boundReviewGuard(a, request, commercialReviewTarget(kind, parentId));
+  if (!claims) return reviewStopped();
+  if (claims === "gone" || (!current && claims.expectedReviewId)) return reviewStopped("gone");
+  if (!(await matchesStep(claims.step, !!current && claims.expectedReviewId === current.id)))
+    return reviewStopped();
+  const currentReviewId = current?.id ?? null;
+  if ((await reviewHistory(db, a, kind, claims, currentReviewId)) === "changed")
+    return reviewStopped(current ? "conflict" : "gone");
+  const choice = reviewGuardDecision({
+    expectedReviewId: claims.expectedReviewId,
+    currentReviewId,
+    replaceReviewId: request.replaceReviewId,
+    identical: !!current && identical(),
+  });
+  switch (choice) {
+    case "conflict":
+    case "gone":
+      return reviewStopped(choice);
+    case "create":
+      return { status: choice, id: randomUUID() };
+    case "reuse":
+      return { status: choice, id: current!.id, expires_at: current!.expires_at };
+    case "replace":
+      return {
+        status: choice,
+        id: replacementReviewId(a, kind, current!.id),
+        predecessor: current!.id,
+      };
+  }
+}
+
+type PreviewKind = Exclude<CommercialKind, "outcome">;
+export async function checkCommercialReview(
+  db: Queryable,
+  a: Access,
+  request: ReviewRequest,
+  kind: PreviewKind,
+  parentId: string,
+  step: string,
+  identical: (current: CommercialRow) => boolean,
+  pinnedStep?: (current: CommercialRow) => string,
+) {
+  const current = await queryOne<CommercialRow>(
+    `select r.*, ${reviewDeadline(kind)} as expires_at from ${reviewTables[kind]} r
+     where owner_id=$1 and ${reviewKeys[kind]} and state='pending'
+       and ${reviewDeadline(kind)}>clock_timestamp() for update`,
+    [a.c.owner, parentId],
+    db,
+  );
+  if (
+    current &&
+    (current.consent_digest !== a.binding ||
+      ((kind === "comparison" || kind === "promotion") && current.client_digest !== a.c.client))
+  )
+    return reviewStopped();
+  return decideCommercialReview(
+    db,
+    a,
+    request,
+    kind,
+    parentId,
+    (key, pinned) => key === step || (pinned && key === pinnedStep?.(current!)),
+    current,
+    () => identical(current!),
+  );
+}
+
+// Standalone preparations retain their original supersession policy. For
+// guided creates only clear expired rows. A verified replacement must still
+// be live at the update, even if the deadline passed while waiting.
+export async function supersedeCommercialReview(
+  db: Queryable,
+  owner: string,
+  kind: PreviewKind,
+  parentId: string,
+  choice: Extract<CommercialChoice, { status: "replace" | "create" }> | null,
+) {
+  const predecessor = choice?.status === "replace" ? choice.predecessor : null;
+  const condition = !choice
+    ? ""
+    : predecessor
+      ? `and id=$3 and ${reviewDeadline(kind)}>clock_timestamp()`
+      : `and ${reviewDeadline(kind)}<=clock_timestamp()`;
+  const result = await db.query(
+    `update ${reviewTables[kind]} set state='superseded',sealed=null
+     where owner_id=$1 and ${reviewKeys[kind]} and state='pending' ${condition} returning id`,
+    predecessor ? [owner, parentId, predecessor] : [owner, parentId],
+  );
+  return !predecessor || result.rows.length === 1;
 }
 
 type PrivateTarget = Omit<Target, "step"> &

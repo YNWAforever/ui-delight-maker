@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { briefingDay } from "@/lib/sales-briefing";
+import { refFor } from "@/server/native-ops/briefing-access.server";
+import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
+import { decideCommercialReview, reviewPreparation, reviewStopped } from "./review-guard.server";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { outcomeInput } from "@/lib/callback-outcome";
@@ -13,6 +17,7 @@ import {
   access,
   actionAvailability,
   actionTask,
+  callbackNext,
   effectFor,
   key,
   linked,
@@ -134,6 +139,7 @@ export async function interestedConsultation(
   if (!record) return unavailable();
   const [row] = await linked(current, db, record.task_id, { lock });
   if (!row || row.version !== record.version || row.held) return unavailable();
+  if (lock) await lockOutcomeGrant(db, owner);
   return {
     current,
     row,
@@ -188,113 +194,234 @@ async function lockOutcomeGrant(db: Queryable, owner: string) {
   if (!grant) return unavailable();
 }
 
-export async function prepareOutcome(owner: string, input: z.infer<typeof prepareOutcomeInput>) {
-  return transaction(async (db) => {
-    const current = await access(owner, db);
-    await db.query("select pg_advisory_xact_lock(hashtext($1))", [scope + owner]);
-    const { action_reference } = input;
-    const guided = action_reference !== undefined;
-    // Resolve a standalone choice without locking unrelated sessions or taking
-    // a session lock ahead of the task. Only the exact, locked read may authorize a write.
-    let choice: LinkedTask | undefined;
-    if (!guided) {
-      const matches = (await linked(current, db, null, { resolveOnly: true })).filter(
-        (row) => reference(current, row) === input.reference,
-      );
-      if (matches.length !== 1) return unavailable();
-      choice = matches[0];
-    }
-    const taskId = guided ? await actionTask(owner, db, action_reference) : choice?.task_id;
-    if (!taskId) return unavailable();
-    await lockContactHolds(db);
-    const locked = await linked(current, db, taskId, { lock: true });
-    if (locked.length !== 1) return unavailable();
-    let [row] = locked;
-    if (guided && row.status === "done") return unavailable();
-    await lockOutcomeGrant(db, owner);
-    if (
-      reference(current, row) !== input.reference ||
-      (choice && choice.pending_id !== row.pending_id)
-    )
-      return unavailable();
-    effectFor(row, input, current.today);
-    const pendingId = row.pending_id;
-    if (pendingId) {
-      // A lock wait may outlast the pending review. Read the live sealed
-      // facts and the earlier deadline again before returning any link.
-      const pending = await queryOne<{ sealed: string; expires_at: string; deadline: Date }>(
-        `select r.sealed,r.expires_at::text,least(r.expires_at,g.expires_at) deadline
+function outcomeStep(
+  owner: string,
+  row: LinkedTask,
+  reference: string,
+  ref: string,
+  pending?: ReturnType<typeof reviewLink> & { id: string },
+) {
+  const base = { owner: "You", due: row.due, reason: "Consultation callback" };
+  const version = row.version + 1;
+  return clientSessionStepKey(
+    owner,
+    ref,
+    pending
+      ? {
+          ...base,
+          action: "callback_outcome",
+          expectation: { version, review_id: pending.id },
+          label: callbackNext({ status: "review", ...pending }),
+          link: {
+            label: "Record callback outcome",
+            audience: "you",
+            url: pending.review_url,
+            expires_at: pending.expires_at,
+          },
+        }
+      : {
+          ...base,
+          action: "prepare_callback_outcome",
+          expectation: { version },
+          label: callbackNext({ status: "ready", reference }),
+          call: {
+            name: "prepare_callback_outcome",
+            arguments: { action_reference: refFor(owner, "task:" + row.task_id), reference },
+          },
+        },
+  );
+}
+
+function matchesOutcomeStep(
+  db: Queryable,
+  current: Awaited<ReturnType<typeof access>>,
+  row: LinkedTask,
+  pending?: ReturnType<typeof reviewLink> & { id: string },
+) {
+  const owner = current.c.owner;
+  const task = refFor(owner, "client-session:callback:" + row.task_id);
+  const fresh = reference(current, row);
+  return async (step: string, pinned: boolean) => {
+    const matches = (ref: string) =>
+      step === outcomeStep(owner, row, fresh, ref) ||
+      (pinned && !!pending && step === outcomeStep(owner, row, fresh, ref, pending));
+    if (matches(task)) return true;
+    if (!row.deal_id && !row.project_id) return false;
+    // A ranked callback can be offered on the parent opportunity. Reapply
+    // directory ownership, project and subject checks before using that key.
+    const { loadClientSessionCatalog } =
+      await import("@/server/native-ops/client-session-directory.server");
+    const now = new Date().toISOString();
+    const catalog = await loadClientSessionCatalog(current.auth, db, {
+      ...briefingDay(now, current.timezone),
+      now,
+    });
+    const parent = catalog.nodes.get(task)?.parentReference;
+    return (
+      catalog.complete &&
+      !!parent &&
+      catalog.nodes.get(parent)?.locator.source === "deal" &&
+      matches(parent)
+    );
+  };
+}
+
+export const prepareOutcome = reviewPreparation(
+  async (owner: string, input: z.infer<typeof prepareOutcomeInput>, request) => {
+    return transaction(async (db) => {
+      const current = await access(owner, db);
+      await db.query("select pg_advisory_xact_lock(hashtext($1))", [scope + owner]);
+      const { action_reference } = input;
+      const guided = action_reference !== undefined;
+      if (request && !guided) return reviewStopped();
+      // Resolve a standalone choice without locking unrelated sessions or taking
+      // a session lock ahead of the task. Only the exact, locked read may authorize a write.
+      let choice: LinkedTask | undefined;
+      if (!guided) {
+        const matches = (await linked(current, db, null, { resolveOnly: true })).filter(
+          (row) => reference(current, row) === input.reference,
+        );
+        if (matches.length !== 1) return unavailable();
+        choice = matches[0];
+      }
+      const taskId = guided ? await actionTask(owner, db, action_reference) : choice?.task_id;
+      if (!taskId) return unavailable();
+      await lockContactHolds(db);
+      const locked = await linked(current, db, taskId, { lock: true });
+      if (locked.length !== 1) return unavailable();
+      let [row] = locked;
+      if (guided && row.status === "done") return unavailable();
+      await lockOutcomeGrant(db, owner);
+      if (
+        reference(current, row) !== input.reference ||
+        (choice && choice.pending_id !== row.pending_id)
+      )
+        return unavailable();
+      effectFor(row, input, current.today);
+      let id: string = randomUUID();
+      const pendingId = row.pending_id;
+      if (request && (!pendingId || !row.pending_valid)) {
+        const decision = await decideCommercialReview(
+          db,
+          current,
+          request,
+          "outcome",
+          taskId,
+          matchesOutcomeStep(db, current, row),
+          null,
+          () => false,
+        );
+        if (decision.status !== "create")
+          return reviewStopped(decision.status === "gone" ? "gone" : "conflict");
+        // Eligibility remains check_required until the existing expiry worker runs.
+        if (pendingId) return reviewStopped("gone");
+        id = decision.id;
+      } else if (pendingId) {
+        // A lock wait may outlast the pending review. Read the live sealed
+        // facts and the earlier deadline again before returning any link.
+        const pending = await queryOne<{ sealed: string; expires_at: string; deadline: Date }>(
+          `select r.sealed,r.expires_at::text,least(r.expires_at,g.expires_at) deadline
          from callback_outcome_reviews r join campaign_pilot_access g on g.profile_id=r.actor_id
          where r.id=$1 and r.task_id=$2 and r.actor_id=$3 and r.consent_digest=$4
            and r.state='pending' and g.can_reconcile
            and least(r.expires_at,g.expires_at)>clock_timestamp() for update of r`,
-        [pendingId, row.task_id, owner, current.binding],
-        db,
-      );
-      if (!pending) return unavailable();
-      if (!guided) {
-        // A first fallback permission has no row to lock. Take a fresh snapshot
-        // under the existing locks after waiting for the review, before replacing it.
-        const refreshed = await linked(current, db, taskId);
-        if (refreshed.length !== 1) return unavailable();
-        [row] = refreshed;
-        if (row.pending_id !== pendingId || reference(current, row) !== input.reference)
-          return unavailable();
-      }
-      const prior = openOutcome(current, row, pendingId, pending.sealed, current.today).input;
-      if (guided) {
-        const review = reviewLink(current, pendingId, pending.deadline);
-        if (prior.correct !== input.correct || !isDeepStrictEqual(prior.details, input.details))
+          [pendingId, row.task_id, owner, current.binding],
+          db,
+        );
+        if (!pending) return unavailable();
+        if (!guided || request) {
+          // A first fallback permission has no row to lock. Take a fresh snapshot
+          // under the existing locks after waiting for the review, before replacing it.
+          const refreshed = await linked(current, db, taskId);
+          if (refreshed.length !== 1) return unavailable();
+          [row] = refreshed;
+          if (row.pending_id !== pendingId || reference(current, row) !== input.reference)
+            return unavailable();
+        }
+        const prior = openOutcome(current, row, pendingId, pending.sealed, current.today).input;
+        if (request) {
+          const review = reviewLink(current, pendingId, pending.deadline);
+          const decision = await decideCommercialReview(
+            db,
+            current,
+            request,
+            "outcome",
+            taskId,
+            matchesOutcomeStep(db, current, row, { ...review, id: pendingId }),
+            { id: pendingId, expires_at: pending.deadline },
+            () =>
+              prior.correct === input.correct && isDeepStrictEqual(prior.details, input.details),
+          );
+          if (!("id" in decision)) return decision;
+          if (decision.status === "reuse")
+            return {
+              ...review,
+              review_id: pendingId,
+              status: "awaiting_browser" as const,
+              saved: false,
+            };
+          if (decision.status !== "replace") return reviewStopped();
+          id = decision.id;
+        } else if (guided) {
+          const review = reviewLink(current, pendingId, pending.deadline);
+          if (prior.correct !== input.correct || !isDeepStrictEqual(prior.details, input.details))
+            return {
+              ...review,
+              status: "review" as const,
+              saved: false,
+              next: "Inspect the existing review or cancel it before preparing different facts.",
+            };
           return {
             ...review,
-            status: "review" as const,
+            review_id: pendingId,
+            status: "awaiting_browser" as const,
             saved: false,
-            next: "Inspect the existing review or cancel it before preparing different facts.",
           };
-        return { ...review, status: "awaiting_browser" as const, saved: false };
-      }
-      // A standalone replacement is allowed only for the same live review
-      // observed during resolution, even if the wait crossed a deadline.
-      if (
-        !choice ||
-        choice.pending_sealed !== pending.sealed ||
-        choice.pending_expires_at !== pending.expires_at
-      )
-        return unavailable();
-      const replaced = await queryOne(
-        `update callback_outcome_reviews set state='superseded',sealed=null
+        }
+        // A standalone replacement is allowed only for the same live review
+        // observed during resolution, even if the wait crossed a deadline.
+        if (
+          !request &&
+          (!choice ||
+            choice.pending_sealed !== pending.sealed ||
+            choice.pending_expires_at !== pending.expires_at)
+        )
+          return unavailable();
+        const replaced = await queryOne(
+          `update callback_outcome_reviews set state='superseded',sealed=null
          where id=$1 and state='pending' and expires_at>clock_timestamp() returning id`,
-        [pendingId],
-        db,
-      );
-      if (!replaced) return unavailable();
-    }
-    const id = randomUUID();
-    const saved = await queryOne<{ expires_at: Date }>(
-      `insert into callback_outcome_reviews(id,task_id,actor_id,consent_digest,sealed,expires_at)
+          [pendingId],
+          db,
+        );
+        if (!replaced) return unavailable();
+      }
+      const saved = await queryOne<{ expires_at: Date }>(
+        `insert into callback_outcome_reviews(id,task_id,actor_id,consent_digest,sealed,expires_at)
        select $1,$2,$3,$4,$5,case when $6 then least(g.expires_at,clock_timestamp()+interval '1 hour')
          else clock_timestamp()+interval '1 hour' end
        from campaign_pilot_access g where g.profile_id=$3 and g.can_reconcile
          and g.expires_at>clock_timestamp() returning expires_at`,
-      [
-        id,
-        row.task_id,
-        owner,
-        current.binding,
-        sealPreview(key(current, id), { ...input, stamp: stamp(row) }),
-        guided,
-      ],
-      db,
-    );
-    if (!saved) return unavailable();
-    return {
-      status: "awaiting_browser",
-      saved: false,
-      review_url: current.c.origin + "/api/callback-outcome-review?id=" + id,
-      expires_at: guided ? new Date(saved.expires_at).toISOString() : saved.expires_at,
-    };
-  });
-}
+        [
+          id,
+          row.task_id,
+          owner,
+          current.binding,
+          sealPreview(key(current, id), { ...input, stamp: stamp(row) }),
+          guided,
+        ],
+        db,
+      );
+      if (!saved) return unavailable();
+      return {
+        status: "awaiting_browser",
+        saved: false,
+        review_id: id,
+        review_url: current.c.origin + "/api/callback-outcome-review?id=" + id,
+        expires_at: guided ? new Date(saved.expires_at).toISOString() : saved.expires_at,
+      };
+    });
+  },
+);
 
 export async function reviewOutcome(
   owner: string,

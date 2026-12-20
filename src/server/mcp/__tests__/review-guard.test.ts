@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   openReviewGuard,
+  commercialReviewTarget,
   reviewGuardDecision,
   sealReviewGuard,
   type ReviewGuardClaims,
@@ -46,6 +47,26 @@ describe("guided review decisions under the parent lock", () => {
 });
 
 describe("sealed review expectation", () => {
+  it("separates commercial slots sharing a physical parent and pins each purpose", () => {
+    const id = randomUUID();
+    const kinds = [
+      "comparison",
+      "promotion",
+      "outcome",
+      "conversion",
+      "scope",
+      "revision",
+      "pricing",
+    ] as const;
+    const keys = kinds.map((kind) => commercialReviewTarget(kind, id).purposeKey);
+    expect(new Set(keys).size).toBe(kinds.length);
+    for (const kind of kinds) {
+      const target = commercialReviewTarget(kind, id);
+      expect(target.purposeKey).toMatch(/^[a-f0-9]{64}$/);
+      expect(commercialReviewTarget(kind, id)).toEqual(target);
+      expect(commercialReviewTarget(kind, randomUUID()).purposeKey).not.toEqual(target.purposeKey);
+    }
+  });
   const identity = { owner: randomUUID(), client: "a".repeat(64), consent: "b".repeat(64) };
   const binding = { ...identity, key: "0f".repeat(32) };
   const claims: ReviewGuardClaims = {

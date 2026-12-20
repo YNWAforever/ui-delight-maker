@@ -232,6 +232,7 @@ describe.runIf(hasProposalDatabase)("proposal promotion", () => {
     expect(preview).toEqual({
       status: "preview",
       saved: false,
+      review_id: new URL(preview.review_url).searchParams.get("id"),
       review_url: expect.any(String),
       expires: expect.any(String),
       summary: {

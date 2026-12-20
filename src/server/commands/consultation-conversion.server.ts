@@ -1,4 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { visible } from "@/server/native-ops/briefing-access.server";
+import { requireResolvedCapability } from "@/server/auth/authorization.server";
+import { isDeepStrictEqual } from "node:util";
+import {
+  checkCommercialReview,
+  consultationPreparationStep,
+  reviewLink,
+  reviewPreparation,
+  reviewStopped,
+  supersedeCommercialReview,
+} from "./review-guard.server";
 import { z } from "zod";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { unavailable } from "@/server/repositories/campaign-sessions";
@@ -125,19 +136,71 @@ async function findMatch(context: Context, input: Input, db: Queryable) {
   };
 }
 
-export async function prepareConversion(owner: string, raw: Input) {
+export const prepareConversion = reviewPreparation(async (owner: string, raw: Input, request) => {
   if (!conversionEnabled()) return unavailable();
   const input = conversionInput.parse(raw);
   return transaction(async (db) => {
-    const context = await interestedConsultation(owner, input.outcome_receipt, db);
+    const context = await interestedConsultation(owner, input.outcome_receipt, db, !!request);
+    const { current, row } = context;
+    if (request) {
+      // Match the campaign and member checks in qualifyConsultation.
+      for (const [resourceType, resourceId] of [
+        ["campaign", row.campaign_id],
+        ["campaign_member", row.member_id],
+      ])
+        requireResolvedCapability(current.auth, "leads.create", {
+          resourceType,
+          resourceId,
+          ownerProfileId: owner,
+        });
+    }
     const match = await findMatch(context, input, db);
-    if (match.status !== "eligible") return { status: match.status, saved: false };
-    const id = randomUUID();
-    await db.query(
-      `update consultation_conversion_reviews set state='superseded',sealed=null
-      where task_id=$1 and owner_id=$2 and state='pending'`,
-      [context.row.task_id, owner],
-    );
+    if (
+      request &&
+      match.status === "eligible" &&
+      match.existing &&
+      !visible(current.auth, "lead", match.existing)
+    )
+      return unavailable();
+    const fields =
+      match.status === "eligible"
+        ? savedInput.parse({
+            ...input,
+            stamp: context.stamp,
+            person: match.person,
+            existing: match.existing,
+            companyLabel: match.companyLabel,
+          })
+        : null;
+    const choice =
+      request &&
+      (await checkCommercialReview(
+        db,
+        current,
+        request,
+        "conversion",
+        row.task_id,
+        consultationPreparationStep(owner, "conversion", row.task_id, input.outcome_receipt),
+        (pending) => {
+          const stored = savedInput.parse(openPreview(key(context, pending.id), pending.sealed));
+          if (
+            pending.outcome_receipt_id !== input.outcome_receipt ||
+            stored.stamp !== context.stamp
+          )
+            return unavailable();
+          return isDeepStrictEqual(stored, fields);
+        },
+      ));
+    if (choice && !("id" in choice)) return choice;
+    if (!fields) return { status: match.status, saved: false };
+    const response = (id: string, expires: Date) => ({
+      ...reviewLink(current.c.origin, "/api/consultation-conversion-review", id, expires),
+      decision: fields.existing ? "link" : "create",
+    });
+    if (choice?.status === "reuse") return response(choice.id, choice.expires_at);
+    const id = choice?.id ?? randomUUID();
+    if (!(await supersedeCommercialReview(db, owner, "conversion", row.task_id, choice)))
+      return reviewStopped("gone");
     const review = await queryOne<{ expires_at: Date }>(
       `insert into consultation_conversion_reviews(id,owner_id,task_id,outcome_receipt_id,consent_digest,sealed,expires_at)
        values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '1 hour') returning expires_at`,
@@ -147,29 +210,14 @@ export async function prepareConversion(owner: string, raw: Input) {
         context.row.task_id,
         input.outcome_receipt,
         context.current.binding,
-        sealPreview(
-          key(context, id),
-          savedInput.parse({
-            ...input,
-            stamp: context.stamp,
-            person: match.person,
-            existing: match.existing,
-            companyLabel: match.companyLabel,
-          }),
-        ),
+        sealPreview(key(context, id), fields),
       ],
       db,
     );
     if (!review) return unavailable();
-    return {
-      status: "awaiting_browser",
-      saved: false,
-      decision: match.existing ? "link" : "create",
-      expires_at: review.expires_at,
-      review_url: context.current.c.origin + "/api/consultation-conversion-review?id=" + id,
-    };
+    return response(id, review.expires_at);
   });
-}
+});
 
 export async function reviewConversion(
   owner: string,

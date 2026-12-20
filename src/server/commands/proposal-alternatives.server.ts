@@ -1,4 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
+import {
+  checkCommercialReview,
+  reviewPreparation,
+  reviewStopped,
+  supersedeCommercialReview,
+} from "./review-guard.server";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { evaluateAuthorization } from "@/lib/admin/policy";
@@ -498,50 +505,131 @@ function reviewKey(access: ProposalAccess, id: string, dealId: string) {
   ]);
 }
 
-export async function prepareProposalAlternatives(owner: string, raw: unknown) {
-  if (!proposalAlternativesEnabled()) return denied();
-  const input = proposalAlternativesInput.parse(raw);
-  return transaction(async (db) => {
-    const access = await proposalAccess(owner, db);
-    const candidates = await query<{ id: string }>(
-      `select d.id from deals d where d.owner=$1 and ${openDeal}`,
-      [owner],
-      db,
-    );
-    const matches = candidates.filter(
-      (deal) => reference(owner, deal.id) === input.opportunity_reference,
-    );
-    if (matches.length !== 1) return denied();
-    const opportunity = await proposalOpportunity(db, access, matches[0].id);
-    if (!opportunity || !matchesOpportunity(access.auth, opportunity, input)) return denied();
-    const optionIds = input.options.map(() => randomUUID());
-    const evidence = await snapshotEvidence(db, access.auth, [input]);
-    const snapshot = buildSnapshot(evidence, opportunity, input, optionIds);
-    if (!snapshot) return denied();
-    const id = randomUUID();
-    const sealed = sealPreview(reviewKey(access, id, opportunity.id), snapshot);
-    await db.query(
-      `update proposal_option_reviews set state='superseded',sealed=null
-       where owner_id=$1 and opportunity_id=$2 and state='pending'`,
-      [owner, opportunity.id],
-    );
-    const review = await queryOne<{ expires_at: string | Date }>(
-      `with prepared as (select clock_timestamp() as created)
+function comparisonStep(
+  owner: string,
+  opportunity: string,
+  version: number,
+  pending?: { id: string; expires_at: Date; origin: string },
+) {
+  const ref = refFor(owner, "client-session:opportunity:" + opportunity);
+  return clientSessionStepKey(
+    owner,
+    ref,
+    pending
+      ? {
+          action: "proposal_comparison",
+          owner: "You",
+          due: null,
+          label: "Review the proposed alternatives.",
+          reason: "Comparison awaiting confirmation",
+          expectation: { review_id: pending.id },
+          link: {
+            label: "Review proposal options",
+            audience: "you",
+            url: pending.origin + "/api/proposal-options?id=" + pending.id,
+            expires_at: new Date(pending.expires_at).toISOString(),
+          },
+        }
+      : {
+          action: "prepare_proposal_alternatives",
+          owner: "You",
+          due: null,
+          label: "Confirm the options and scope to compare.",
+          reason: "Open opportunity",
+          expectation: { version },
+          call: {
+            name: "prepare_proposal_alternatives",
+            arguments: { opportunity_reference: reference(owner, opportunity) },
+          },
+        },
+  );
+}
+
+export const prepareProposalAlternatives = reviewPreparation(
+  async (owner: string, raw: Record<string, unknown>, request) => {
+    if (!proposalAlternativesEnabled()) return denied();
+    const input = proposalAlternativesInput.parse(raw);
+    return transaction(async (db) => {
+      const access = await proposalAccess(owner, db);
+      const candidates = await query<{ id: string }>(
+        `select d.id from deals d where d.owner=$1 and ${openDeal}`,
+        [owner],
+        db,
+      );
+      const matches = candidates.filter(
+        (deal) => reference(owner, deal.id) === input.opportunity_reference,
+      );
+      if (matches.length !== 1) return denied();
+      const opportunity = await proposalOpportunity(db, access, matches[0].id);
+      if (!opportunity || !matchesOpportunity(access.auth, opportunity, input)) return denied();
+      const optionIds = input.options.map(() => randomUUID());
+      const evidence = await snapshotEvidence(db, access.auth, [input]);
+      const snapshot = buildSnapshot(evidence, opportunity, input, optionIds);
+      if (!snapshot) return denied();
+      const response = (id: string, expires: Date | string, content: StoredProposalSnapshot) => ({
+        status: "preview" as const,
+        saved: false as const,
+        review_id: id,
+        review_url: access.c.origin + "/api/proposal-options?id=" + id,
+        expires: new Date(expires).toISOString(),
+        snapshot: publicProposalSnapshot(content),
+      });
+      const history =
+        request &&
+        (await queryOne<{ version: number }>(
+          "select count(*)::int+1 as version from proposal_option_sets where owner_id=$1 and opportunity_id=$2",
+          [owner, opportunity.id],
+          db,
+        ));
+      const version = history?.version ?? 1;
+      let content = snapshot;
+      const choice =
+        request &&
+        (await checkCommercialReview(
+          db,
+          access,
+          request,
+          "comparison",
+          opportunity.id,
+          comparisonStep(owner, opportunity.id, version),
+          (row) => {
+            const stored = openComparison(access, row.id, opportunity.id, row.sealed);
+            if (!stored) return denied();
+            const prior = snapshotSource.parse(stored);
+            if (prior.options.length !== input.options.length) return false;
+            // Option UUIDs are assigned at preparation. Re-price with the original
+            // IDs so both the suggestion and every individual line must match.
+            const rebuilt = buildSnapshot(
+              evidence,
+              opportunity,
+              input,
+              prior.options.map((o) => o.option_id),
+            );
+            if (!rebuilt || !isDeepStrictEqual(stored, rebuilt)) return false;
+            content = rebuilt;
+            return true;
+          },
+          (row) =>
+            comparisonStep(owner, opportunity.id, version, { ...row, origin: access.c.origin }),
+        ));
+      if (choice && !("id" in choice)) return choice;
+      if (choice?.status === "reuse") return response(choice.id, choice.expires_at, content);
+      const id = choice?.id ?? randomUUID();
+      const sealed = sealPreview(reviewKey(access, id, opportunity.id), snapshot);
+      if (!(await supersedeCommercialReview(db, owner, "comparison", opportunity.id, choice)))
+        return reviewStopped("gone");
+      const review = await queryOne<{ expires_at: string | Date }>(
+        `with prepared as (select clock_timestamp() as created)
        insert into proposal_option_reviews(id,owner_id,opportunity_id,client_digest,consent_digest,sealed,created_at,expires_at)
        select $1,$2,$3,$4,$5,$6,created,created+interval '60 minutes' from prepared returning expires_at`,
-      [id, owner, opportunity.id, access.c.client, access.binding, sealed],
-      db,
-    );
-    if (!review) return denied();
-    return {
-      status: "preview" as const,
-      saved: false as const,
-      review_url: `${access.c.origin}/api/proposal-options?id=${id}`,
-      expires: new Date(review.expires_at).toISOString(),
-      snapshot: publicProposalSnapshot(snapshot),
-    };
-  });
-}
+        [id, owner, opportunity.id, access.c.client, access.binding, sealed],
+        db,
+      );
+      if (!review) return denied();
+      return response(id, review.expires_at, snapshot);
+    });
+  },
+);
 
 type SavedSet = {
   id: string;
