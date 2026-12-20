@@ -351,6 +351,7 @@ export async function verifyOperationsSalesStep(
   previousStep: ClientSessionStep,
   expected: ClientSessionExpectation,
   receipt?: string,
+  opportunityReference?: string,
 ): Promise<ClientSessionCheck> {
   const owner = ctx.actor.profileId;
   const no = { outcome: "unverified" } as const;
@@ -384,6 +385,11 @@ export async function verifyOperationsSalesStep(
       if (!task) return lost;
       if (work.kind === "callback") {
         if (refFor(owner, "client-session:callback:" + row.task_id) !== work.reference) return no;
+        if (
+          opportunityReference &&
+          !(await callbackOnOpportunity(ctx, db, day, task, opportunityReference))
+        )
+          return lost;
       } else {
         // The rolled-up step key binds the parent plus the exact pending
         // review or action selector. A changed deal cannot adopt that proof.

@@ -27,6 +27,11 @@ import {
 } from "@/server/commands/renewal-draft.server";
 import { readQuotationApprovalStatus } from "@/server/commands/quotation-approval-status.server";
 import {
+  guidedApprovalBatch,
+  approvalPreparationStep,
+} from "@/server/commands/guided-quote-approval.server";
+import { quotationEnabled } from "@/server/commands/quotation-draft.server";
+import {
   guidedApprovalEnabledFor,
   guidedApprovalReviewsAvailable,
 } from "./guided-approval-signals.server";
@@ -648,6 +653,39 @@ export async function readCommercialSalesEvidence(
   const facts = await workspaceFacts(ctx, db, day, nodes, directory, quotes);
   const proposals = await proposalTargets(ctx, db, nodes);
   const renewals = await renewalEvidence(ctx, db, day, nodes);
+  // Only a current draft winner can invite preparation. Reuse the browser
+  // workflow's batch readiness check before fingerprinting its reviewed terms.
+  const approvalIds =
+    guidedApprovalEnabledFor(owner) && quotationEnabled(ctx)
+      ? nodes.flatMap((n) =>
+          n.locator.source === "quote" &&
+          byQuote.get(n.locator.id)?.guided &&
+          index.get(n.reference)?.[0]?.signal.sales_action?.stage === "draft_review"
+            ? [n.locator.id]
+            : [],
+        )
+      : [];
+  const approvals = new Map<string, string>();
+  if (approvalIds.length) {
+    const { ready } = await guidedApprovalBatch(db, approvalIds, true);
+    if (ready.size) {
+      const digests = await query<{ quote_id: string; digest: string }>(
+        "select quote_id,digest from sales_quote_reviews where quote_id=any($1::uuid[])",
+        [[...ready]],
+        db,
+      );
+      for (const row of digests) approvals.set(row.quote_id, row.digest);
+    }
+  }
+  const choices = nodes.flatMap((n) =>
+    n.locator.source === "deal" &&
+    index.get(n.reference)?.[0]?.signal.sales_action?.stage === "proposal_choice_review"
+      ? [n.locator.id]
+      : [],
+  );
+  const comparisons = choices.length
+    ? await comparisonHistory(db, owner, choices)
+    : new Map<string, { latest: string }>();
   const accepted = can(ctx, "job_sheets.view")
     ? await ranking.snapshot.lifecycle!.accepted(
         quotes.filter((q) => q.status === "accepted" && authorizedJobs.has(q.id)),
@@ -803,7 +841,26 @@ export async function readCommercialSalesEvidence(
       default:
         continue;
     }
-    records.set(node.reference, sessionItem(owner, node, stage, offer, refs));
+    const item = sessionItem(owner, node, stage, offer, refs);
+    if (loc.source === "quote" && offer?.action === "quotation_revision")
+      item.revisionSourceId = byQuote.get(loc.id)?.issued_quote_id ?? undefined;
+    if (loc.source === "quote" && offer?.action === "accounting_handoff")
+      item.issuedVersionId = byQuote.get(loc.id)?.issued_version_id ?? undefined;
+    if (loc.source === "quote" && approvals.has(loc.id) && offer?.action === "read_only") {
+      const number = byQuote.get(loc.id)?.number;
+      if (number && /^Q[0-9]{5,16}(?:-[0-9a-z]{1,12})?$/i.test(number)) {
+        item.step = {
+          key: approvalPreparationStep(owner, loc.id, number, approvals.get(loc.id)!),
+          action: "prepare_quotation_draft",
+          owner: "You",
+          due: null,
+          label: "Prepare approval review",
+          reason: "Draft ready for manager review",
+          call: { name: "prepare_quotation_draft", arguments: { approval_quote_number: number } },
+        };
+      }
+    }
+    records.set(node.reference, item);
   }
 
   // Roll up only directory-proven relationships. Keep the complete order
@@ -836,7 +893,12 @@ export async function readCommercialSalesEvidence(
     );
     const focused = selected ?? fallback ?? current;
     const step = focused.step;
-    records.set(node.reference, sessionItem(owner, node, current.work.stage, step, ordered));
+    const projected = sessionItem(owner, node, current.work.stage, step, ordered);
+    if (focused !== current) projected.originReference = focused.work.reference;
+    if (step?.call?.arguments.approval_quote_number) projected.step = step;
+    if (loc.source === "deal" && step?.action === "proposal_comparison" && !step.link)
+      projected.optionSetId = comparisons.get(loc.id)?.latest;
+    records.set(node.reference, projected);
   }
   return { evidence: [...records.values()], rankedActionReferences, unavailable: [] };
 }
@@ -1020,7 +1082,12 @@ async function verifyRevision(
     [receipt, REVISION_SAVE_SCOPE, replacement.id, source.briefId, source.id, owner],
     db,
   );
-  return linked ? checked("Replacement quotation saved", saved.id, state.status, receipt) : no;
+  return linked
+    ? {
+        ...checked("Replacement quotation saved", saved.id, state.status, receipt),
+        savedReference: refFor(owner, "client-session:quotation:" + replacement.id),
+      }
+    : no;
 }
 
 async function verifyAccounting(
@@ -1031,6 +1098,7 @@ async function verifyAccounting(
   step: ClientSessionStep,
   version: number,
   receipt?: string,
+  parentReference?: string,
 ): Promise<ClientSessionCheck> {
   const owner = ctx.actor.profileId;
   const direct = work.kind === "quotation";
@@ -1081,6 +1149,21 @@ async function verifyAccounting(
     ],
     db,
   );
+  // In a session the exact child reference is sealed separately. Confirm
+  // the rolled-up parent against the receipt even after its deal is won.
+  if (parentReference) {
+    if (!renewal || renewal.deal_id !== quote.dealId) return lost;
+    const parent = catalog.nodes.get(parentReference)?.locator;
+    if (
+      parentReference !== refFor(owner, "client-session:opportunity:" + renewal.deal_id) &&
+      !(
+        parent?.source === "engagement" &&
+        parent.id === renewal.engagement_id &&
+        parent.clientId === quote.clientId
+      )
+    )
+      return lost;
+  }
   if (!direct) {
     if (!renewal || renewal.deal_id !== quote.dealId) return lost;
     if (work.kind === "opportunity") {
@@ -1115,6 +1198,7 @@ export async function verifyCommercialSalesStep(
   previousStep: ClientSessionStep,
   expected: ClientSessionExpectation,
   receipt?: string,
+  parentReference?: string,
 ): Promise<ClientSessionCheck> {
   if (!canUseSalesActionCentre(ctx)) return lost;
   const owner = ctx.actor.profileId;
@@ -1137,7 +1221,16 @@ export async function verifyCommercialSalesStep(
       Object.keys(expected).some((key) => key !== "version")
     )
       return no;
-    return verifyAccounting(ctx, db, catalog, work, previousStep, pin.version, receipt);
+    return verifyAccounting(
+      ctx,
+      db,
+      catalog,
+      work,
+      previousStep,
+      pin.version,
+      receipt,
+      parentReference,
+    );
   }
   const node = catalog.nodes.get(work.reference);
   if (!node || node.kind !== work.kind) return lost;

@@ -612,6 +612,19 @@ async function project(
       );
     }
   }
+  // A brief may have several rejected quotations. Only the verified,
+  // unique head of its history can be an automatic continuation.
+  for (const { item, draft } of rows.values()) {
+    if (!draft?.unique_position || draft.position !== 1 || !item.parentReference) continue;
+    const parent = rows.get(item.parentReference)?.item;
+    if (
+      parent?.locator.source === "brief" &&
+      parent.locator.id === draft.brief_id &&
+      !parent.step?.link &&
+      !parent.step?.call
+    )
+      parent.currentQuotation = item.work.reference;
+  }
   return rows;
 }
 
@@ -669,9 +682,14 @@ export async function verifyPrivateSalesStep(
     label: string,
     actual: string | null,
     resulting_stage: string,
+    savedReference = source.item.work.reference,
   ): ClientSessionCheck {
     if (!actual || (receipt !== undefined && receipt !== actual)) return unverified;
-    return { outcome: "verified", evidence: { label, receipt: actual, resulting_stage } };
+    return {
+      outcome: "verified",
+      evidence: { label, receipt: actual, resulting_stage },
+      ...(savedReference !== work.reference && { savedReference }),
+    };
   }
   const action = previousStep.action;
   if (action === "lead_draft" || action === "prepare_lead_draft") {
@@ -724,9 +742,14 @@ export async function verifyPrivateSalesStep(
       return unverified;
     const saved = match.item.locator;
     if (brief && saved.source === "brief")
-      return proof("Campaign brief saved", saved.receiptId, "saved");
+      return proof("Campaign brief saved", saved.receiptId, "saved", match.item.work.reference);
     if (!match.draft || (match.draft.status !== "draft" && !match.assigned)) return unavailable;
-    return proof("Private quotation saved", match.draft.receipt_id, match.item.work.stage);
+    return proof(
+      "Private quotation saved",
+      match.draft.receipt_id,
+      match.item.work.stage,
+      match.item.work.reference,
+    );
   }
   const q = source.draft;
   if (!q || q.review_id !== review || !pinned?.review_id) return unverified;
