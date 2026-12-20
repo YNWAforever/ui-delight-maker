@@ -312,6 +312,114 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("client session directory
     expect(c.nodes.has(ref("task", f.work))).toBe(false);
   });
 
+  it("checks the baseline lead across a renewal with no lead of its own", async () => {
+    const {
+      rows: [{ id: baselineLead }],
+    } = await db.query(
+      "insert into leads(assigned_to,account_id,company_name) values($1,$2,'Baseline enquiry') returning id",
+      [f.owner, f.account],
+    );
+    const {
+      rows: [{ id: baseline }],
+    } = await db.query(
+      "insert into quotes(number,created_by,account_id,client_id,lead_id,status) values('Q202698734',$1,$2,$3,$4,'accepted') returning id",
+      [f.owner, f.account, f.linked, baselineLead],
+    );
+    await db.query("update engagements set quote_id=$1,lead_id=null where id=$2", [
+      baseline,
+      f.renewal,
+    ]);
+    await db.query("update deals set lead_id=$1 where id=$2", [f.backed, f.next]);
+    await db.query("update tasks set lead_id=$1,deal_id=$2 where id=$3", [
+      f.backed,
+      f.next,
+      f.lone,
+    ]);
+
+    const conflict = await read();
+    const opportunity = ref("opportunity", f.next);
+    const renewal = ref("renewal", f.renewal);
+    const task = ref("task", f.lone);
+    expect(conflict.complete).toBe(true);
+    expect(conflict.nodes.get(renewal)).toMatchObject({
+      parentReference: ref("account", f.account),
+      locator: { baselineQuoteId: baseline, dealId: null },
+    });
+    const output = JSON.stringify([...conflict.nodes]);
+    for (const value of [opportunity, task, f.next, f.lone, "Winter extension"])
+      expect(output).not.toContain(value);
+
+    // With no lead on either intermediate record the task still conflicts.
+    await db.query("update deals set lead_id=null where id=$1", [f.next]);
+    const indirect = await read();
+    expect(indirect.nodes.get(renewal)?.parentReference).toBe(opportunity);
+    expect(JSON.stringify([...indirect.nodes])).not.toContain(task);
+
+    await db.query("update deals set lead_id=$1 where id=$2", [baselineLead, f.next]);
+    await db.query("update tasks set lead_id=$1 where id=$2", [baselineLead, f.lone]);
+    const agreed = await read();
+    expect(agreed.nodes.get(renewal)?.parentReference).toBe(opportunity);
+    expect(agreed.nodes.get(task)?.parentReference).toBe(opportunity);
+  });
+
+  it("excludes currency amounts in commercial suffixes from entire nodes", async () => {
+    const numbers = [
+      "Q202698733-EUR24000",
+      "Q202698734-jPy500",
+      "Q202698735-GBP99",
+      "Q202698736-CHF150",
+    ];
+    const { rows } = await db.query(
+      "insert into quotes(number,created_by,lead_id) select n,$1,$2 from unnest($3::text[]) n returning id",
+      [f.owner, f.lead, numbers],
+    );
+    await db.query("update job_sheets set job_number='JS-EUR-24000' where id=$1", [f.job]);
+    await db.query(
+      "insert into quotes(number,created_by,lead_id) values('Q202698737-R2',$1,$2),('Q202698738-UAT',$1,$2)",
+      [f.owner, f.lead],
+    );
+    const c = await read();
+    expect(c.complete).toBe(true);
+    for (const { id } of rows)
+      expect(c.nodes.get(ref("quotation", id))).toMatchObject({ title: "Quotation", aliases: [] });
+    expect(c.nodes.get(ref("job", f.job))).toMatchObject({
+      title: "J-ALONE",
+      aliases: ["J-ALONE"],
+    });
+    for (const number of ["Q202698737-R2", "Q202698738-UAT"])
+      expect(match(c, number).matches).toHaveLength(1);
+    const output = JSON.stringify([...c.nodes]);
+    for (const number of [...numbers, "JS-EUR-24000"]) {
+      expect(output).not.toContain(number.slice(number.indexOf("-") + 1));
+      expect(match(c, number).matches).toEqual([]);
+    }
+  });
+
+  it("keeps exact legacy job numbers while independently rejecting unsafe fields", async () => {
+    await db.query(
+      "update job_sheets set number='JS-FIX-001',job_number='JS-SEARCH-89' where id=$1",
+      [f.job],
+    );
+    const c = await read();
+    const job = ref("job", f.job);
+    expect(c.nodes.get(job)).toMatchObject({
+      title: "JS-SEARCH-89",
+      aliases: ["JS-SEARCH-89", "JS-FIX-001"],
+    });
+    for (const number of ["js-search-89", "JS-FIX-001"])
+      expect(match(c, number).matches).toEqual([job]);
+    expect(match(c, "JS-SEARCH").matches).toEqual([]);
+    await db.query("update job_sheets set job_number='JS-DEMO-001' where id=$1", [f.job]);
+    expect(match(await read(), "JS-DEMO-001").matches).toEqual([job]);
+    await db.query(
+      "update job_sheets set number='JS-100',job_number='JS-SEARCH-91234567' where id=$1",
+      [f.job],
+    );
+    const original = await read();
+    expect(original.nodes.get(job)).toMatchObject({ title: "JS-100", aliases: ["JS-100"] });
+    expect(JSON.stringify([...original.nodes])).not.toContain("JS-SEARCH-91234567");
+  });
+
   it("resolves both the assigned job code and original sheet number independently", async () => {
     await db.query(
       "update job_sheets set number='JS-2026-0073',job_number='00073-HK' where id=$1",

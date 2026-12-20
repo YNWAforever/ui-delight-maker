@@ -87,15 +87,25 @@ function label(value: string | null, fallback: string) {
   if (/@|https?:|www\.|\d[\d. ()-]{6,}\d|(?:HKD|USD|CNY|\$)\s*\d/i.test(text)) return fallback;
   return displayName(text, fallback);
 }
-// Generated numbers contain long digit sequences. Only accept those in known
-// commercial formats. Legacy letter codes have no numeric contact or price data.
+// Only generated document numbers may contain long digit sequences. Mixed
+// suffixes need a known revision or sheet series, never a free-form prefix.
 function quoteNumber(value: string | null) {
-  if (!value || !/^Q(?:[0-9]{5,16}(?:-[0-9a-z]{1,12})?|-[a-z]{1,24})$/i.test(value)) return null;
-  const suffix = value.split("-")[1];
-  return !suffix || label(suffix, "") ? value : null;
+  if (!value) return null;
+  const [number, suffix, extra] = value.split("-");
+  if (extra !== undefined) return null;
+  if (/^Q$/i.test(number))
+    return suffix !== undefined && /^[a-z]{1,24}$/i.test(suffix) ? value : null;
+  if (!/^Q\d{5,16}$/i.test(number)) return null;
+  return suffix === undefined || /^(?:[a-z]{1,12}|(?:R|V)?\d{1,7})$/i.test(suffix) ? value : null;
 }
 function jobNumber(value: string | null): value is string {
-  return !!value && /^(?:JS-\d{4}-\d{4,7}|\d{5}-[a-z]{2}|JS?-[a-z]{1,24})$/i.test(value);
+  if (!value) return false;
+  // Legacy sheet series use words and short serials. Reserve three-letter
+  // prefixes for currency codes except for the established FIX series.
+  return (
+    /^(?:JS-\d{4}-\d{4,7}|\d{5}-[a-z]{2}|JS?-[a-z]{1,24})$/i.test(value) ||
+    /^JS-(?:(?:FIX|[a-z]{4,24})-)?\d{1,7}$/i.test(value)
+  );
 }
 const clientStages = new Set(["not_started", "onboarding", "live", "stalled", "active"]);
 
@@ -425,10 +435,16 @@ export async function loadClientSessionCatalog(
     const renewals = new Map<string, Renewal>();
     const quotes = new Map<string, Quote>();
     function agreesWithDeal(deal: Deal, ...links: (Link | undefined)[]) {
+      const engagement = deal.renewal_engagement_id
+        ? renewals.get(deal.renewal_engagement_id)
+        : undefined;
+      // A renewal can omit the lead that is populated on its verified baseline.
+      const baseline = engagement?.quote_id ? quotes.get(engagement.quote_id) : undefined;
       return agree(
         deal,
         deal.quote_id ? quotes.get(deal.quote_id) : undefined,
-        deal.renewal_engagement_id ? renewals.get(deal.renewal_engagement_id) : undefined,
+        engagement,
+        baseline,
         ...links,
       );
     }
@@ -509,7 +525,7 @@ export async function loadClientSessionCatalog(
         if (
           t === undefined ||
           !visible(ctx, "deal", d.id) ||
-          !agree(d, q, e) ||
+          !agreesWithDeal(d) ||
           (d.contact_id && !visible(ctx, "account_contact", d.contact_id)) ||
           (d.source_campaign_id && !visible(ctx, "campaign", d.source_campaign_id)) ||
           (d.quote_id && (!q || subject(q) !== t || (q.deal_id && q.deal_id !== d.id))) ||
