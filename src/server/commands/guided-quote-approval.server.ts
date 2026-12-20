@@ -1444,7 +1444,14 @@ export async function prepareGuidedApprovalReview(
           (pending && !pending.expired && guardedApprovalId(access, pending) !== pending.id)
         )
           return blocked("conflict", "Recheck the selected quotation.");
-        if (await closedAfterIssue(db, "quote", claims))
+        if (
+          await closedAfterIssue(
+            db,
+            "quote",
+            claims,
+            pending && !pending.expired ? pending.id : null,
+          )
+        )
           return blocked(
             pending && !pending.expired ? "conflict" : "review_expired",
             "Recheck the selected quotation.",

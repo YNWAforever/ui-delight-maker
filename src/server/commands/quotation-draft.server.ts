@@ -241,6 +241,18 @@ async function quotationPreparationStep(db: Queryable, a: Access, offer: Offer) 
     [a.c.owner, offer.brief_id],
     db,
   );
+  if (rejected) {
+    // The rejected quotation is the focus of a revision. Its two resource
+    // scopes can be revoked independently of the source campaign brief.
+    for (const [resourceType, capability] of [
+      ["sales_quotation_draft", "quotes.view"],
+      ["private_quotation", "approvals.view"],
+    ] as const) {
+      const target = { resourceType, resourceId: rejected.id, ownerProfileId: a.c.owner };
+      requireResolvedCapability(a.auth, capability, target);
+      requireResolvedCapability(a.auth, "agents.run", target);
+    }
+  }
   const subject = rejected ? "quotation:private:" + rejected.id : "brief:" + offer.brief_id;
   return privatePreparationStep(
     a.c.owner,

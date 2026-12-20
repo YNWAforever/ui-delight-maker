@@ -13,14 +13,18 @@ import {
   leadPreparationStep,
 } from "@/server/commands/lead-draft.server";
 import { prepareCampaignBrief, reviewCampaignBrief } from "@/server/commands/campaign-brief.server";
-import { reviewQuotation } from "@/server/commands/quotation-draft.server";
+import { managerQuotation, reviewQuotation } from "@/server/commands/quotation-draft.server";
 import { reviewRenewalDraft } from "@/server/commands/renewal-draft.server";
 import { reviewMessages } from "@/server/commands/message-review.server";
 import { saveBrief } from "@/server/commands/sales-brief.server";
 import { saveSalesQuote } from "@/server/commands/sales-quote.server";
 import { campaignOperations } from "@/server/commands/campaign-operations.server";
 import { approvalPreparationStep } from "@/server/commands/guided-quote-approval.server";
-import { sealReviewGuard, type ReviewGuardClaims } from "@/server/commands/review-guard.server";
+import {
+  sealReviewGuard,
+  sealReviewGuardForSnapshot,
+  type ReviewGuardClaims,
+} from "@/server/commands/review-guard.server";
 import * as database from "@/server/db/neon.server";
 import { readCommercialSalesEvidence } from "@/server/native-ops/client-session-commercial.server";
 import * as access from "../lead-draft-access.server";
@@ -147,6 +151,26 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
       { purpose: "client-session-preview", expectedReviewId: null, ...target, ...identity },
     );
     if (!token) throw Error("Expected a sealed guard");
+    return token;
+  }
+  async function observedGuard(
+    target: Target,
+    connection = db,
+    expectedReviewId: string | null = null,
+  ) {
+    const { key, owner, client } = access.leadConfig()!;
+    const identity = { owner, client, consent: binding };
+    const token = await sealReviewGuardForSnapshot(
+      connection,
+      { ...identity, key },
+      {
+        purpose: "client-session-preview",
+        expectedReviewId,
+        ...target,
+        ...identity,
+      },
+    );
+    if (!token) throw Error("Expected the observed review slot");
     return token;
   }
   async function call(s: Scenario, args: Record<string, unknown>): Promise<Reply> {
@@ -389,6 +413,38 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
       expect(await rows(s)).toEqual(before);
     },
   );
+  it.each([
+    ["sales_quotation_draft", "quotes.view"],
+    ["sales_quotation_draft", "agents.run"],
+    ["private_quotation", "approvals.view"],
+    ["private_quotation", "agents.run"],
+  ])(
+    "C1 rejected revision rechecks %s %s after the guard was issued",
+    async (resource, capability) => {
+      const s = await quotationCase();
+      const original = await call(s, {});
+      const submitted = await reviewQuotation(f.owner, original.review_id, "submit");
+      const draft = submitted.quotationId!;
+      const { digest } = await managerQuotation(manager, draft);
+      await managerQuotation(manager, draft, { action: "reject", digest, notes: "Revise scope" });
+      const review_guard = await observedGuard({ ...s.target, step: await step(draft) });
+      const saved = await rows(s);
+      const before = await receipts();
+      await sql("savepoint before_deny");
+      await deny(capability, resource, draft);
+      expect((await guardedResult(s, review_guard)).status).toBe("unavailable");
+      expect(await rows(s)).toEqual(saved);
+      await sql("rollback to savepoint before_deny");
+      const revision = await call(s, { review_guard });
+      expect(revision.status).toBe("awaiting_browser");
+      const pending = await rows(s);
+      await deny(capability, resource, draft);
+      for (const extra of [{}, { ...s.change, replace_review_id: revision.review_id }])
+        expect((await guardedResult(s, review_guard, extra)).status).toBe("unavailable");
+      expect(await rows(s)).toEqual(pending);
+      expect(await receipts()).toEqual(before);
+    },
+  );
   it("advertises both optional fields on each preparation", async () => {
     const { tools } = await client.listTools();
     for (const name of [
@@ -406,6 +462,68 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     }
   });
   const scenarios = [leadCase, briefCase, quotationCase, renewalCase, messageCase];
+  it("I5 seals an empty snapshot after an invisible insert and rejects replay after cancellation", async () => {
+    const s = leadCase();
+    const actors = [f.owner, f.other.actor.profileId, f.restricted.actor.profileId, manager];
+    const reader = await pool.connect();
+    await db.query("commit");
+    try {
+      await db.query("begin");
+      const a = await observedGuard(s.target);
+      const first = await call(s, { review_guard: a });
+      const [inserted] = await rows(s);
+      await reader.query("begin isolation level repeatable read, read only");
+      const visible = await reader.query(
+        "select id from sales_lead_reviews where owner_id=$1 and match_digest=$2",
+        [f.owner, s.target.parentId],
+      );
+      expect(visible.rows).toHaveLength(0);
+      if (Date.now() <= inserted.created_at.getTime())
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      expect(Date.now()).toBeGreaterThan(inserted.created_at.getTime());
+      const b = await observedGuard(s.target, reader);
+      await reader.query("commit");
+      await db.query("commit");
+      await db.query("begin");
+      expect(await call(s, { review_guard: b })).toEqual(first);
+      await reviewLeadDraft(f.owner, first.review_id, "cancel");
+      await db.query("commit");
+      await db.query("begin");
+      expect((await call(s, { review_guard: b })).status).toBe("gone");
+      expect(await rows(s)).toMatchObject([{ state: "cancelled", id: first.review_id }]);
+      expect(await receipts()).toHaveLength(0);
+      expect((await call(s, { review_guard: await observedGuard(s.target) })).status).toBe(
+        "awaiting_browser",
+      );
+    } finally {
+      await reader.query("rollback");
+      reader.release();
+      await db.query("rollback");
+      await sql("delete from sales_lead_reviews where owner_id=$1", f.owner);
+      await sql("delete from profiles where id=any($1::text[])", actors);
+    }
+  });
+  it.each(scenarios.map((make) => ({ name: make.name, make })))(
+    "I5 $name reuses a replacement past its superseded predecessor deadline",
+    async ({ make }) => {
+      const s = await make(),
+        review_guard = await observedGuard(s.target);
+      const before = await receipts();
+      const first = await call(s, { review_guard });
+      const replace = { review_guard, ...s.change, replace_review_id: first.review_id };
+      const next = await call(s, replace);
+      expect(next.status).toBe("awaiting_browser");
+      await sql(
+        `update ${s.table} set expires_at=clock_timestamp()-interval '1 second' where id=$1 and state='superseded'`,
+        first.review_id,
+      );
+      const pending = await rows(s);
+      expect((await call(s, replace)).status).toBe("awaiting_browser");
+      expect(await call(s, { review_guard, ...s.change })).toEqual(next);
+      expect(await rows(s)).toEqual(pending);
+      expect(await receipts()).toEqual(before);
+    },
+  );
   const close = {
     lead: reviewLeadDraft,
     lead_draft: reviewCampaignBrief,
@@ -417,8 +535,8 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     "I5 $name cannot replay an empty expectation after cancellation or expiry",
     async ({ make }) => {
       const s = await make(),
-        token = guard(s.target),
-        peer = guard(s.target),
+        token = await observedGuard(s.target),
+        peer = await observedGuard(s.target),
         before = await receipts();
       const first = await call(s, { review_guard: token });
       expect((await call(s, { review_guard: peer })).review_id).toBe(first.review_id);
@@ -427,7 +545,7 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
         expect((await call(s, { review_guard })).status).toBe("gone");
       }
       expect(await rows(s)).toMatchObject([{ state: "cancelled", sealed: null }]);
-      const fresh = guard(s.target);
+      const fresh = await observedGuard(s.target);
       const second = await call(s, { review_guard: fresh });
       expect(second.status).toBe("awaiting_browser");
       expect(second.review_id).not.toBe(first.review_id);
@@ -436,7 +554,9 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
         second.review_id,
       );
       expect((await call(s, { review_guard: fresh })).status).toBe("gone");
-      expect((await call(s, { review_guard: guard(s.target) })).status).toBe("awaiting_browser");
+      expect((await call(s, { review_guard: await observedGuard(s.target) })).status).toBe(
+        "awaiting_browser",
+      );
       expect((await rows(s)).filter((r) => r.state === "pending")).toHaveLength(1);
       expect(await receipts()).toEqual(before);
     },
@@ -446,12 +566,27 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
       review_guard = guard(s.target);
     const first = await call(s, { review_guard });
     await sql(
-      "update sales_lead_reviews set expires_at=clock_timestamp()-interval '1 second' where id=$1",
+      "update sales_lead_reviews set created_at=clock_timestamp()-interval '65 minutes',expires_at=clock_timestamp()-interval '1 second' where id=$1",
       first.review_id,
     );
     await call(s, { company: "Another disposable company" });
     expect((await call(s, { review_guard })).status).toBe("gone");
     expect((await rows(s)).find((r) => r.id === first.review_id)?.sealed).toBeNull();
+  });
+  it("I5 only issues a snapshot guard when the observed pending identity matches the focus", async () => {
+    const s = leadCase();
+    const token = await observedGuard(s.target);
+    const first = await call(s, { review_guard: token });
+    await expect(observedGuard(s.target)).rejects.toThrow("Expected the observed review slot");
+    await expect(observedGuard(s.target, db, randomUUID())).rejects.toThrow(
+      "Expected the observed review slot",
+    );
+    const pin = await observedGuard(s.target, db, first.review_id);
+    expect(await call(s, { review_guard: pin })).toEqual(first);
+    await reviewLeadDraft(f.owner, first.review_id, "cancel");
+    const next = await call(s, { review_guard: await observedGuard(s.target) });
+    expect(next.review_id).not.toBe(first.review_id);
+    expect((await call(s, { review_guard: token })).status).toBe("conflict");
   });
   it.each(["lead", "renewal", "approval"])(
     "I5 returns gone for an aged-out %s guard without retained rows",
@@ -581,7 +716,7 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
       expect(first.expires_at).toBe(pending[0].expires_at.toISOString());
       const retry = await call(s, { review_guard });
       expect(retry).toEqual(first);
-      const pin = guard(s.target, { expectedReviewId: first.review_id });
+      const pin = await observedGuard(s.target, db, first.review_id);
       expect(await call(s, { review_guard: pin })).toEqual(first);
       if (s.target.parentKind !== "lead") {
         const focused = await step(s.target.sessionId ?? s.target.parentId, first.review_id);
@@ -789,6 +924,48 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     };
     return { s, q };
   }
+  it("I5 reuses an approval replacement past its superseded predecessor deadline", async () => {
+    const { s, q } = await approvalCase();
+    const review_guard = await observedGuard(s.target);
+    const before = await receipts();
+    // The database forbids editing an approval deadline. Give the first insert
+    // a short lifetime and wait for its real deadline after the replacement.
+    vi.mocked(database.transaction).mockImplementationOnce((work) =>
+      work({
+        query: (text, values) =>
+          (db as database.Queryable).query(
+            text.includes("insert into guided_quote_approval_reviews(")
+              ? text.replace("interval '30 minutes'", "interval '2 seconds'")
+              : text,
+            values,
+          ),
+      }),
+    );
+    const first = await call(s, { review_guard });
+    const other = (await f.actor("manager")).actor.profileId;
+    await sql(
+      "update sales_quote_reviewer_assignments set reviewer_id=$1 where quote_id=$2",
+      other,
+      q.id,
+    );
+    await sql("update profiles set manager_profile_id=$1 where id=$2", other, f.owner);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", other);
+    const replace = { review_guard, replace_review_id: first.review_id };
+    const next = await call(s, replace);
+    expect(next.status).toBe("awaiting_browser");
+    const [row] = await sql(
+      "select extract(epoch from expires_at-clock_timestamp()) remaining from guided_quote_approval_reviews where id=$1 and state='superseded'",
+      first.review_id,
+    );
+    expect(Number(row.remaining)).toBeGreaterThan(0);
+    expect(Number(row.remaining)).toBeLessThan(3);
+    await sql("select pg_sleep($1)", Number(row.remaining) + 0.01);
+    const pending = await rows(s);
+    expect((await call(s, replace)).status).toBe("awaiting_browser");
+    expect(await call(s, { review_guard })).toEqual(next);
+    expect(await rows(s)).toEqual(pending);
+    expect(await receipts()).toEqual(before);
+  });
   it("I5 binds an empty guard to the closed approval attempt", async () => {
     const { s } = await approvalCase();
     const review_guard = guard(s.target);
@@ -798,7 +975,9 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
       first.review_id,
     );
     expect((await call(s, { review_guard })).status).toBe("gone");
-    expect((await call(s, { review_guard: guard(s.target) })).status).toBe("awaiting_browser");
+    expect((await call(s, { review_guard: await observedGuard(s.target) })).status).toBe(
+      "awaiting_browser",
+    );
     expect((await rows(s)).map((r) => r.state).sort()).toEqual(["cancelled", "pending"]);
   });
   it("I6 refuses both reuse and replacement after approval consent rotates", async () => {
@@ -883,7 +1062,7 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
       const identical = race === "identical",
         revoking = race === "I2 revoke campaign grant";
       const s = await make(),
-        review_guard = guard(s.target);
+        review_guard = await observedGuard(s.target);
       const before = await receipts();
       const actors = [f.owner, f.other.actor.profileId, f.restricted.actor.profileId, manager];
       await db.query("commit");
