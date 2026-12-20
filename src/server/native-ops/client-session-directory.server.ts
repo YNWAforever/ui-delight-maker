@@ -785,12 +785,14 @@ async function buildCatalog(
       for (const task of tasks) {
         const row = details.get(task.id);
         const status = callbacks?.get(task.id)?.status;
+        // A saved outcome may itself have created the hold. The historical
+        // path already passed visibleOutcomeHistory and returns only whether
+        // the task still belongs to the selected opportunity.
         if (
           !row ||
-          task.restricted ||
           (!history &&
-            task.linked &&
-            (!status || status === "restricted" || status === "unavailable"))
+            (task.restricted ||
+              (task.linked && (!status || status === "restricted" || status === "unavailable"))))
         )
           continue;
         const t = subject(task, "delivery_finance");

@@ -179,6 +179,53 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("operations client sessio
       (await verify({ ...parent, work: (await item(sibling.id)).work }, saved.receipt, 1)).outcome,
     ).not.toBe("verified");
   });
+  it.each(["wrong_contact", "stop_contact"] as const)(
+    "verifies a held %s through its opportunity without reviving the callback",
+    async (outcome) => {
+      const task = await callback();
+      const [deal] = await sql(
+        "insert into deals(owner,name) values($1,'Workshop') returning id",
+        f.owner,
+      );
+      await sql("update tasks set deal_id=$1 where id=$2", deal.id, task);
+      const ready = await item(deal.id);
+      const { action_reference, reference } = ready.step!.call!.arguments;
+      const args = {
+        action_reference: String(action_reference),
+        reference: String(reference),
+        details: { outcome, summary: "Hold contact" },
+      };
+      const preview = await prepareOutcome(f.owner, args);
+      const direct = await item(task),
+        parent = await item(deal.id);
+      const review_id = reviewId(preview.review_url);
+      const saved = await reviewOutcome(f.owner, review_id, "save");
+      if (saved.kind !== "saved") throw Error("Missing held outcome");
+      expect(
+        await sql("select 1 from callback_contact_holds where review_id=$1", review_id),
+      ).not.toHaveLength(0);
+      expect((await verify(direct, saved.receipt, 1)).outcome).toBe("verified");
+      expect.soft((await verify(parent, saved.receipt, 1)).outcome).toBe("verified");
+      expect((await verify(parent, randomUUID(), 1)).outcome).not.toBe("verified");
+      const checkHidden = async () => {
+        const rows = (await read()).evidence;
+        expect(rows.some((e) => e.locator.id === task)).toBe(false);
+        const focused = rows.find((e) => e.locator.id === deal.id)!;
+        expect(focused.actionReferences).not.toContain(action_reference);
+        expect(focused.step?.link ?? focused.step?.call).toBeUndefined();
+      };
+      await checkHidden();
+      await sql("update tasks set status='open' where id=$1", task);
+      await checkHidden();
+      await expect(prepareOutcome(f.owner, args)).rejects.toThrow();
+      expect(
+        await sql(
+          "select 1 from callback_outcome_reviews where task_id=$1 and state='pending'",
+          task,
+        ),
+      ).toEqual([]);
+    },
+  );
   it("binds the exact outcome even after completion and never infers a new lead", async () => {
     const task = await callback();
     const refs = await readOperationsSalesEvidence(f.sales, db, f.day, await catalog());

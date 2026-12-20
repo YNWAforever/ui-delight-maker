@@ -55,7 +55,12 @@ import { can } from "./access.server";
 import { refFor, visible } from "./briefing-access.server";
 import { canUseSalesActionCentre, readRankedSalesActions } from "./briefing.server";
 import { belongs, clientDirectory, section, sourceRef } from "./client-360-access.server";
-import { approvedReplyCommitments, taskCommitmentDetail } from "./client-360-facts.server";
+import {
+  approvedReplyCommitments,
+  clientWorkScopes,
+  taskBelongsToClient,
+  taskCommitmentDetail,
+} from "./client-360-facts.server";
 import { visibleTasks } from "./briefing-inbox.server";
 import { readPrivateSalesEvidence } from "./client-session-private.server";
 import {
@@ -284,6 +289,7 @@ async function workspaceFacts(
   day: BriefingDay,
   nodes: Node[],
   directory: Awaited<ReturnType<typeof clientDirectory>>,
+  quotes: Parameters<typeof clientWorkScopes>[3],
 ) {
   const facts = new Map<string, Offer>();
   const owner = ctx.actor.profileId;
@@ -295,6 +301,15 @@ async function workspaceFacts(
   const tasks = authorizedTasks.size
     ? (await visibleTasks(ctx, db, null)).filter((t) => authorizedTasks.has(t.id))
     : [];
+  const relatedAccounts = new Set(
+    tasks.flatMap((t) => (t.deal_id || t.project_id ? t.accounts : [])),
+  );
+  const scopes = await clientWorkScopes(
+    ctx,
+    db,
+    directory.filter((t) => t.kind === "account" && relatedAccounts.has(t.id)),
+    quotes,
+  );
   const replies = nodes.some((n) => n.kind === "lead")
     ? await approvedReplyCommitments(ctx, db, day)
     : [];
@@ -321,7 +336,7 @@ async function workspaceFacts(
     const commitments: string[] = [];
     if (section(ctx, target, "delivery_finance")) {
       for (const t of tasks) {
-        if (!belongs(target, t)) continue;
+        if (!taskBelongsToClient(target, t, scopes.get(target.id))) continue;
         if (loc.source === "lead" && loc.id !== t.lead_id) continue;
         if (loc.source === "client" && loc.id !== t.client_id) continue;
         commitments.push(sourceRef(ctx, "Task", t.id) + " · " + taskCommitmentDetail(t));
@@ -630,7 +645,7 @@ export async function readCommercialSalesEvidence(
       actionReferences: (index.get(node.reference) ?? []).map((w) => w.row.reference),
     });
   }
-  const facts = await workspaceFacts(ctx, db, day, nodes, directory);
+  const facts = await workspaceFacts(ctx, db, day, nodes, directory, quotes);
   const proposals = await proposalTargets(ctx, db, nodes);
   const renewals = await renewalEvidence(ctx, db, day, nodes);
   const accepted = can(ctx, "job_sheets.view")
@@ -768,6 +783,8 @@ export async function readCommercialSalesEvidence(
         break;
       case "engagement": {
         const renewal = renewals.get(loc.id);
+        // Ranking chooses an action, not the lifecycle of the saved renewal.
+        if (renewal?.quote) stage = renewal.stage;
         if (
           winner &&
           !(
@@ -859,20 +876,37 @@ async function verifyFollowthrough(
     return checked("Manual send recorded by Sales", send.receipt_id, state.stage, receipt);
   }
   if (!latest || latest.receipt_id !== receipt) return no;
+  // A wrong contact closes the task. Later terminal outcomes (including
+  // corrections) have their own receipts but no active task to update.
+  // Trace only verified, task-free transitions back to the closing outcome.
   const outcome = await queryOne(
-    `select 1 from guided_quotation_outcomes o
-    join command_receipts c on c.id=o.receipt_id and c.actor_id=o.owner_id and c.scope=$6
-     and c.result->>'status'='recorded' and c.result->>'receiptId'=c.id::text and c.result->>'outcomeId'=o.id::text
-     and c.result->>'kind'=o.kind and (c.result->>'nextFollowUpDate') is not distinct from o.next_follow_up_date::text
-    left join guided_quotation_outcomes prior on prior.id=o.previous_outcome_id and prior.send_id=o.send_id and prior.owner_id=o.owner_id
-    where o.owner_id=$1 and o.quote_id=$2 and o.version_id=$3 and o.send_id=$4 and o.id=$5
-    and o.superseded_at is null and (case when o.previous_outcome_id is null then $7::uuid else prior.receipt_id end)=$8
-    and exists(select 1 from guided_quotation_followups f join tasks t on t.id=f.task_id and t.assigned_to=f.owner_id
-       where f.version_id=o.version_id and f.send_id=o.send_id and f.quote_id=o.quote_id and f.owner_id=o.owner_id
-         and f.last_outcome_id=o.id and (
-           ($9::text is null and f.state='completed' and f.closed_at is not null and t.status='done' and o.next_follow_up_date is null)
-           or (f.task_id::text=$9 and f.state='active' and t.status<>'done' and t.due_date=f.due_date and f.due_date=o.next_follow_up_date)))
-    and (c.result->>'followUpTaskId') is not distinct from $9::text`,
+    `with recursive verified as (
+      select o.id,o.previous_outcome_id,o.receipt_id,o.kind,o.is_correction,o.superseded_at,
+             o.next_follow_up_date,c.result->>'followUpTaskId' task_id
+      from guided_quotation_outcomes o
+      join command_receipts c on c.id=o.receipt_id and c.actor_id=o.owner_id and c.scope=$6
+       and c.result->>'status'='recorded' and c.result->>'receiptId'=c.id::text and c.result->>'outcomeId'=o.id::text
+       and c.result->>'kind'=o.kind and (c.result->>'nextFollowUpDate') is not distinct from o.next_follow_up_date::text
+      where o.owner_id=$1 and o.quote_id=$2 and o.version_id=$3 and o.send_id=$4 and o.brief_id=$10
+    ), closing as (
+      select * from verified where id=$5 and superseded_at is null and next_follow_up_date is null and task_id is null
+      union
+      select prior.* from closing child join verified prior on prior.id=child.previous_outcome_id
+      where prior.next_follow_up_date is null and prior.task_id is null and (
+        (child.is_correction and prior.superseded_at is not null) or
+        (not child.is_correction and prior.kind='wrong_contact' and prior.superseded_at is null))
+    )
+    select 1 from verified o
+    left join verified prior on prior.id=o.previous_outcome_id
+    join guided_quotation_followups f on f.owner_id=$1 and f.quote_id=$2 and f.version_id=$3 and f.send_id=$4 and f.brief_id=$10
+    join tasks t on t.id=f.task_id and t.assigned_to=f.owner_id
+    where o.id=$5 and o.superseded_at is null and o.task_id is not distinct from $9::text
+      and (case when o.previous_outcome_id is null then $7::uuid else prior.receipt_id end)=$8
+      and (
+        ($9::text is null and f.state='completed' and f.closed_at is not null and t.status='done'
+          and f.last_outcome_id in (select id from closing))
+        or (f.last_outcome_id=o.id and f.task_id::text=$9 and f.state='active'
+          and t.status<>'done' and t.due_date=f.due_date and f.due_date=o.next_follow_up_date))`,
     [
       owner,
       id,
@@ -883,6 +917,7 @@ async function verifyFollowthrough(
       send.receipt_id,
       pin.review_id,
       followup?.task_id ?? null,
+      quote.briefId,
     ],
     db,
   );

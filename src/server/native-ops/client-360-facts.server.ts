@@ -51,6 +51,129 @@ export async function approvedReplyCommitments(
 }
 const ref = (value: string | null, backup: string) =>
   value && /^[A-Z0-9_-]{1,64}$/i.test(value) ? value : backup;
+type Deal = Link &
+  Dated & {
+    account_id: string;
+    name: string;
+    stage: string;
+    status: string;
+    quote_id: string | null;
+    contact_id: string | null;
+    source_campaign_id: string | null;
+  };
+type WorkScope = {
+  current: Commercial;
+  activeQuotes: Set<string>;
+  deals: Deal[];
+  dealIds: Set<string>;
+  projectIds: Set<string>;
+};
+
+// Client 360 reads a single target. Sessions batch the same checks across
+// the accounts with related tasks in their authorized directory.
+export async function clientWorkScopes(
+  ctx: RequestAuthorization,
+  db: Queryable,
+  targets: Target[],
+  all: Commercial,
+) {
+  const actor = ctx.actor.profileId;
+  const scopes = new Map<string, WorkScope>();
+  const commercialAccounts: string[] = [],
+    deliveryAccounts: string[] = [];
+  const canContact = (id: string | null) => !id || visible(ctx, "account_contact", id);
+  for (const t of targets) {
+    const account = t.kind === "account" ? t.id : null;
+    const commercial = section(ctx, t, "commercial");
+    if (account && commercial) commercialAccounts.push(account);
+    if (account && section(ctx, t, "delivery_finance") && can(ctx, "engagements.view"))
+      deliveryAccounts.push(account);
+    const quotes = commercial
+      ? all.filter((q) => belongs(t, q) && (!q.contact_account || q.contact_account === account))
+      : [];
+    const current = quotes.filter(
+      (q) =>
+        (!q.accepted_quote_id || q.accepted_quote_id === q.id) &&
+        (!q.guided || !q.issued_version_id || q.issued_quote_id === q.id),
+    );
+
+    scopes.set(t.id, {
+      current,
+      activeQuotes: new Set(current.map((q) => q.id)),
+      deals: [],
+      dealIds: new Set(),
+      projectIds: new Set(),
+    });
+  }
+  const byAccount = new Map(targets.map((t) => [t.id, t]));
+  if (commercialAccounts.length) {
+    const deals = await query<Deal>(
+      `
+  select d.id,d.name,d.stage,d.status,d.updated_at as at,d.account_id,d.contact_id,d.lead_id,d.quote_id,d.source_campaign_id
+  from deals d left join campaigns c on c.id=d.source_campaign_id
+  where d.owner=$1 and d.account_id=any($2::uuid[])
+  and (d.source_campaign_id is null or c.owner=$1) order by d.updated_at desc,d.id`,
+      [actor, commercialAccounts],
+      db,
+    );
+    for (const d of deals) {
+      const t = byAccount.get(d.account_id)!;
+      const scope = scopes.get(d.account_id)!;
+      if (
+        !belongs(t, d) ||
+        !visible(ctx, "deal", d.id) ||
+        !canContact(d.contact_id) ||
+        (d.quote_id && !scope.activeQuotes.has(d.quote_id)) ||
+        (d.source_campaign_id && !visible(ctx, "campaign", d.source_campaign_id))
+      )
+        continue;
+      // Closed deals can still have active delivery work.
+      scope.deals.push(d);
+      scope.dealIds.add(d.id);
+    }
+  }
+  if (deliveryAccounts.length) {
+    const projects = await query<{
+      id: string;
+      account_id: string;
+      deal_id: string | null;
+      quote_id: string | null;
+      contact_id: string | null;
+    }>(
+      "select id,account_id,deal_id,quote_id,contact_id from projects where owner=$1 and account_id=any($2::uuid[])",
+      [actor, deliveryAccounts],
+      db,
+    );
+    for (const p of projects) {
+      const scope = scopes.get(p.account_id)!;
+      if (
+        visible(ctx, "project", p.id) &&
+        canContact(p.contact_id) &&
+        (!p.deal_id || scope.dealIds.has(p.deal_id)) &&
+        (!p.quote_id || scope.activeQuotes.has(p.quote_id))
+      )
+        scope.projectIds.add(p.id);
+    }
+  }
+  return scopes;
+}
+
+export function taskBelongsToClient(
+  t: Target,
+  r: Awaited<ReturnType<typeof visibleTasks>>[number],
+  scope: WorkScope | undefined,
+) {
+  const account = t.kind === "account" ? t.id : null;
+  if (
+    (r.project_id && !scope?.projectIds.has(r.project_id)) ||
+    (r.deal_id && !scope?.dealIds.has(r.deal_id)) ||
+    r.accounts.some((id) => id && id !== account)
+  )
+    return false;
+  if (r.account_id || r.lead_id || r.client_id) return belongs(t, r);
+  return !!(r.deal_id || r.project_id);
+}
+
 export async function clientFacts(
   ctx: RequestAuthorization,
   db: Queryable,
@@ -65,14 +188,8 @@ export async function clientFacts(
   const commercial = section(ctx, t, "commercial"),
     delivery = section(ctx, t, "delivery_finance"),
     activity = section(ctx, t, "activity");
-  const quotes = commercial
-    ? all.filter((q) => belongs(t, q) && (!q.contact_account || q.contact_account === account))
-    : [];
-  const current = quotes.filter(
-    (q) =>
-      (!q.accepted_quote_id || q.accepted_quote_id === q.id) &&
-      (!q.guided || !q.issued_version_id || q.issued_quote_id === q.id),
-  );
+  const scope = (await clientWorkScopes(ctx, db, [t], all)).get(t.id)!;
+  const { current, activeQuotes, projectIds } = scope;
   const result: ClientBrief = {
     ...t.choice,
     status: "brief",
@@ -103,41 +220,7 @@ export async function clientFacts(
   }
   const idLabel = (name: string, id: string) => sourceRef(ctx, name, id);
   const canContact = (id: string | null) => !id || visible(ctx, "account_contact", id);
-  const activeQuotes = new Set(current.map((q) => q.id));
-  const deals =
-    account && commercial
-      ? await query<
-          Link &
-            Dated & {
-              name: string;
-              stage: string;
-              status: string;
-              quote_id: string | null;
-              contact_id: string | null;
-              source_campaign_id: string | null;
-            }
-        >(
-          `
-  select d.id,d.name,d.stage,d.status,d.updated_at as at,d.account_id,d.contact_id,d.lead_id,d.quote_id,d.source_campaign_id
-  from deals d left join campaigns c on c.id=d.source_campaign_id
-  where d.owner=$1 and d.account_id=$2
-  and (d.source_campaign_id is null or c.owner=$1) order by d.updated_at desc,d.id`,
-          [actor, account],
-          db,
-        )
-      : [];
-  const dealIds = new Set<string>();
-  for (const d of deals) {
-    if (
-      !belongs(t, d) ||
-      !visible(ctx, "deal", d.id) ||
-      !canContact(d.contact_id) ||
-      (d.quote_id && !activeQuotes.has(d.quote_id)) ||
-      (d.source_campaign_id && !visible(ctx, "campaign", d.source_campaign_id))
-    )
-      continue;
-    // Closed deals can still have active delivery work.
-    dealIds.add(d.id);
+  for (const d of scope.deals) {
     if (d.status !== "open" || ["won", "lost"].includes(d.stage)) continue;
     result.opportunities.push({
       ...facts(idLabel("Opportunity", d.id), d.at, displayName(d.name, "Open opportunity")),
@@ -230,42 +313,10 @@ export async function clientFacts(
         throw err;
     }
   }
-  const projects =
-    account && delivery && can(ctx, "engagements.view")
-      ? await query<{
-          id: string;
-          deal_id: string | null;
-          quote_id: string | null;
-          contact_id: string | null;
-        }>(
-          "select id,deal_id,quote_id,contact_id from projects where owner=$1 and account_id=$2",
-          [actor, account],
-          db,
-        )
-      : [];
-  const projectIds = new Set(
-    projects
-      .filter(
-        (p) =>
-          visible(ctx, "project", p.id) &&
-          canContact(p.contact_id) &&
-          (!p.deal_id || dealIds.has(p.deal_id)) &&
-          (!p.quote_id || activeQuotes.has(p.quote_id)),
-      )
-      .map((p) => p.id),
-  );
   if (delivery && can(ctx, "tasks.view")) {
     const rows = await visibleTasks(ctx, db, null);
     for (const r of rows) {
-      if (
-        (r.project_id && !projectIds.has(r.project_id)) ||
-        (r.deal_id && !dealIds.has(r.deal_id)) ||
-        r.accounts.some((id) => id && id !== account)
-      )
-        continue;
-      if (r.account_id || r.lead_id || r.client_id) {
-        if (!belongs(t, r)) continue;
-      } else if (!r.deal_id && !r.project_id) continue;
+      if (!taskBelongsToClient(t, r, scope)) continue;
       result.commitments.push(facts(idLabel("Task", r.id), r.created, taskCommitmentDetail(r)));
     }
   }
