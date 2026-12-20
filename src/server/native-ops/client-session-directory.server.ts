@@ -28,7 +28,6 @@ import {
   type Target,
   type Link,
 } from "./client-360-access.server";
-import { renewalFindings } from "./renewal.server";
 import { canUseWorkforce } from "./workforce.server";
 
 type Saved = { receiptId: string; reviewId: string };
@@ -88,8 +87,24 @@ function label(value: string | null, fallback: string) {
   if (/@|https?:|www\.|\d[\d. ()-]{6,}\d|(?:HKD|USD|CNY|\$)\s*\d/i.test(text)) return fallback;
   return displayName(text, fallback);
 }
-function numberLabel(value: string | null) {
-  return value && /^[A-Za-z][A-Za-z0-9./_-]{1,63}$/.test(value) ? value : null;
+// Generated numbers contain long digit sequences. Only accept those in known
+// commercial formats. Legacy letter codes have no numeric contact or price data.
+function quoteNumber(value: string | null) {
+  if (!value || !/^Q(?:[0-9]{5,16}(?:-[0-9a-z]{1,12})?|-[a-z]{1,24})$/i.test(value)) return null;
+  const suffix = value.split("-")[1];
+  return !suffix || label(suffix, "") ? value : null;
+}
+function jobNumber(value: string | null): value is string {
+  return !!value && /^(?:JS-\d{4}-\d{4,7}|\d{5}-[a-z]{2}|JS?-[a-z]{1,24})$/i.test(value);
+}
+const clientStages = new Set(["not_started", "onboarding", "live", "stalled", "active"]);
+
+// A shared account proves scope, but cannot resolve two different populated
+// subjects. Check all linked records even when a middle record omits a field.
+function agree(...links: (Link | undefined)[]) {
+  return (["account_id", "client_id", "lead_id"] as const).every(
+    (key) => new Set(links.map((link) => link?.[key]).filter(Boolean)).size <= 1,
+  );
 }
 function compare(a: Node, b: Node) {
   return (
@@ -123,17 +138,16 @@ export function matchClientSessionCatalog(
     }
     return current && company(current) ? current : undefined;
   }
-  const isReference = (alias: string) => /^[a-f0-9]{24}$/i.test(alias);
-  const hasName = (n: Node, name: string) =>
-    !!name && [n.title, ...n.aliases].some((a) => !isReference(a) && normalize(a).includes(name));
-  const sameCompany = (n: Node, name: string) => {
+  function sameCompany(n: Node, name: string, partial = false) {
     const root = scope(n);
-    return !!root && hasName(root, name);
-  };
+    if (!root || !name) return false;
+    return [root.title, ...root.aliases].some((alias) => {
+      const normalized = normalize(alias);
+      return partial ? normalized.includes(name) : normalized === name;
+    });
+  }
   const exact = nodes.filter(
-    (n) =>
-      n.reference === key ||
-      n.aliases.some((a) => normalize(a) === key && (!company(n) || isReference(a))),
+    (n) => n.reference === key || (!company(n) && n.aliases.some((a) => normalize(a) === key)),
   );
   const eligible = (n: Node) =>
     byKind(n, options.hint) && (named === undefined || sameCompany(n, named));
@@ -151,7 +165,7 @@ export function matchClientSessionCatalog(
     (n) =>
       eligible(n) &&
       ((!["job", "quotation"].includes(n.kind) && normalize(n.title).includes(key)) ||
-        (!!options.hint && sameCompany(n, key))),
+        (!!options.hint && sameCompany(n, key, true))),
   );
   // A retained root and its descendants cannot occupy two continuation frames.
   const refs = new Set(direct.map((n) => n.reference));
@@ -201,9 +215,9 @@ export async function loadClientSessionCatalog(
   const owner = ctx.actor.profileId;
   const nodes = new Map<string, RecordNode>();
   let source = "clients";
+  // Only stable work references belong here. Ranked sales evidence owns current action references.
   const ref = (kind: ClientSessionKind, id: string) =>
     refFor(owner, "client-session:" + kind + ":" + id);
-  const action = (key: string) => refFor(owner, key);
   function add(
     kind: ClientSessionKind,
     locator: ClientSessionLocator,
@@ -275,10 +289,10 @@ export async function loadClientSessionCatalog(
             kind,
             { source: kind, id: row.id, accountId },
             name,
-            row.stage,
+            kind === "client" && !clientStages.has(row.stage) ? "unknown" : row.stage,
             row.updated,
             parent,
-            kind === "lead" ? [action("lead:" + row.id)] : [],
+            [],
             accountId ? "Account " + kind : "Standalone " + kind,
           );
         }
@@ -377,11 +391,9 @@ export async function loadClientSessionCatalog(
           where q.offer->>'brief_id'=q.brief_id::text and (q.offer->>'reviewer_id') is not distinct from q.reviewer_id
           and (q.status in ('draft','pending_manager') or exists(
             select 1 from command_receipts c where c.id=q.decision_receipt and c.actor_id=q.reviewer_id
-            and c.scope=$4 and c.idempotency_key=q.id::text and c.result->>'digest'=q.digest and c.result->>'status'=q.status))
-          order by q.created_at desc,q.id desc`,
+            and c.scope=$4 and c.idempotency_key=q.id::text and c.result->>'digest'=q.digest and c.result->>'status'=q.status))`,
             [owner, config.client, binding, "sales.quotation.decision", bindings],
           );
-          const latest = new Set<string>();
           for (const q of quotes) {
             const parent = ref("brief", q.brief_id);
             if (
@@ -390,8 +402,6 @@ export async function loadClientSessionCatalog(
               !permitted("private_quotation", q.id, "approvals.view")
             )
               continue;
-            const aliases = latest.has(parent) ? [] : [action("quote:" + q.brief_id + ":routing")];
-            latest.add(parent);
             add(
               "quotation",
               { source: "private_quotation", briefId: q.brief_id, ...savedIds(q) },
@@ -399,7 +409,6 @@ export async function loadClientSessionCatalog(
               q.status,
               q.created_at,
               parent,
-              aliases,
             );
           }
           source = "conversions";
@@ -413,7 +422,16 @@ export async function loadClientSessionCatalog(
     }
     const deals = new Map<string, Deal>();
     const open = new Map<string, string>();
+    const renewals = new Map<string, Renewal>();
     const quotes = new Map<string, Quote>();
+    function agreesWithDeal(deal: Deal, ...links: (Link | undefined)[]) {
+      return agree(
+        deal,
+        deal.quote_id ? quotes.get(deal.quote_id) : undefined,
+        deal.renewal_engagement_id ? renewals.get(deal.renewal_engagement_id) : undefined,
+        ...links,
+      );
+    }
     async function loadCommercialWork() {
       source = "quotations";
       const parents = new Map<string, string>();
@@ -459,7 +477,6 @@ export async function loadClientSessionCatalog(
       }
 
       source = "renewals";
-      const renewals = new Map<string, Renewal>();
       if (can(ctx, "engagements.view") && can(ctx, "accounts.view")) {
         const rows =
           await read<Renewal>(`select e.id,e.client_id,e.lead_id,e.quote_id,e.status,e.renewal_date::text due
@@ -470,7 +487,7 @@ export async function loadClientSessionCatalog(
           if (
             !t ||
             !visible(ctx, "engagement", e.id) ||
-            (e.quote_id && (!baseline || baseline.client_id !== e.client_id))
+            (e.quote_id && (!baseline || baseline.client_id !== e.client_id || !agree(e, baseline)))
           )
             continue;
           renewals.set(e.id, e);
@@ -487,11 +504,12 @@ export async function loadClientSessionCatalog(
         and (d.contact_id is null or (a.account_owner=$1 and (d.account_id is null or ac.account_id=d.account_id)))`);
       for (const d of rows) {
         const t = subject(d);
-        const q = d.quote_id && quotes.get(d.quote_id);
-        const e = d.renewal_engagement_id && renewals.get(d.renewal_engagement_id);
+        const q = d.quote_id ? quotes.get(d.quote_id) : undefined;
+        const e = d.renewal_engagement_id ? renewals.get(d.renewal_engagement_id) : undefined;
         if (
           t === undefined ||
           !visible(ctx, "deal", d.id) ||
+          !agree(d, q, e) ||
           (d.contact_id && !visible(ctx, "account_contact", d.contact_id)) ||
           (d.source_campaign_id && !visible(ctx, "campaign", d.source_campaign_id)) ||
           (d.quote_id && (!q || subject(q) !== t || (q.deal_id && q.deal_id !== d.id))) ||
@@ -507,8 +525,9 @@ export async function loadClientSessionCatalog(
       do {
         size = quotes.size + renewals.size + deals.size;
         for (const q of quotes.values()) {
+          const deal = q.deal_id && deals.get(q.deal_id);
           if (
-            (q.deal_id && !deals.has(q.deal_id)) ||
+            (q.deal_id && (!deal || !agreesWithDeal(deal, q))) ||
             quoteDeals.get(q.id) === null ||
             !validChain(q)
           )
@@ -535,7 +554,6 @@ export async function loadClientSessionCatalog(
           d.stage,
           d.updated_at,
           t ? root(t) : null,
-          [action("proposal-opportunity:" + d.id)],
         );
         open.set(d.id, node.reference);
         if (d.renewal_engagement_id) renewalDeals.set(d.renewal_engagement_id, d.id);
@@ -558,23 +576,14 @@ export async function loadClientSessionCatalog(
           dealId ? open.get(dealId)! : root(subject(e)!),
         );
       }
-      if (renewals.size) {
-        for (const finding of await renewalFindings(ctx, db, day.date))
-          nodes
-            .get(ref("renewal", finding.subjectId))
-            ?.aliases.push(action("engagement:" + finding.evidence));
-      }
-
       source = "quotations";
-      const replaced = new Set<string>();
       for (const q of quotes.values()) {
         const t = subject(q);
         const reverse = quoteDeals.get(q.id);
         const dealId = q.deal_id ?? (reverse && deals.has(reverse) ? reverse : null);
         const conversion = conversions.get(q.id);
         const parentQuoteId = parents.get(q.id) ?? null;
-        if (parentQuoteId) replaced.add(parentQuoteId);
-        const number = numberLabel(q.number);
+        const number = quoteNumber(q.number);
         const aliases = number ? [number] : [];
         let parent = (dealId && open.get(dealId)) || (t ? root(t) : null);
         const locator: ClientSessionLocator = {
@@ -589,29 +598,13 @@ export async function loadClientSessionCatalog(
         };
         if (conversion && q.lead_id === conversion.lead_id) {
           const from = ref("quotation", "private:" + conversion.draft_id);
-          aliases.push(from, ...nodes.get(from)!.aliases);
+          aliases.push(from);
           nodes.delete(from);
           locator.privateQuoteId = conversion.draft_id;
           locator.campaignBriefId = conversion.briefId;
           parent = ref("brief", conversion.briefId);
         }
         add("quotation", locator, number ?? "Quotation", q.status, q.updated_at, parent, aliases);
-      }
-      // ownedQuotes is newest first. Never route one action to two versions.
-      const routed = new Set<string>();
-      for (const q of quotes.values()) {
-        const node = nodes.get(ref("quotation", q.id));
-        const family = q.brief_id ?? q.id;
-        if (
-          !node ||
-          routed.has(family) ||
-          replaced.has(q.id) ||
-          (q.accepted_quote_id && q.accepted_quote_id !== q.id) ||
-          (q.guided && q.issued_version_id && q.issued_quote_id !== q.id)
-        )
-          continue;
-        node.aliases.push(action("quote:" + family + ":routing"));
-        routed.add(family);
       }
     }
     async function loadJobs() {
@@ -621,11 +614,12 @@ export async function loadClientSessionCatalog(
           id: string;
           quote_id: string;
           number: string;
+          job_number: string | null;
           status: string;
           updated_at: string;
           accepted_quote_version_id: string;
         }>(`
-        select j.id,j.quote_id,coalesce(j.job_number,j.number) number,j.status,j.updated_at,j.accepted_quote_version_id
+        select j.id,j.quote_id,j.job_number,j.number,j.status,j.updated_at,j.accepted_quote_version_id
         from job_sheets j join quotes q on q.id=j.quote_id and q.created_by=$1 and q.status='accepted'
         join quote_versions v on v.id=q.accepted_version_id and v.quote_id=q.id and v.reason='accepted'
         where j.sales_owner=$1 and j.accepted_quote_version_id=v.id
@@ -642,7 +636,7 @@ export async function loadClientSessionCatalog(
             !visible(ctx, "job_sheet", j.id)
           )
             continue;
-          const number = numberLabel(j.number);
+          const numbers = [...new Set([j.job_number, j.number].filter(jobNumber))];
           add(
             "job",
             {
@@ -651,11 +645,11 @@ export async function loadClientSessionCatalog(
               quoteId: j.quote_id,
               acceptedVersionId: j.accepted_quote_version_id,
             },
-            number ?? "Job",
+            numbers[0] ?? "Job",
             j.status,
             j.updated_at,
             parent,
-            number ? [number] : [],
+            numbers,
           );
         }
       }
@@ -754,13 +748,13 @@ export async function loadClientSessionCatalog(
         const projectQuote = row.project_quote
           ? nodes.get(ref("quotation", row.project_quote))
           : null;
-        const projectSubject = row.project_quote
-          ? subject(quotes.get(row.project_quote) ?? {})
-          : null;
+        const projectLink = row.project_quote ? quotes.get(row.project_quote) : undefined;
+        const projectSubject = projectLink ? subject(projectLink) : null;
         const linkedAccount = [...accounts][0];
         if (
           projectQuote &&
-          ((linkedAccount && projectSubject !== accountsById.get(linkedAccount)) ||
+          (!agree(task, projectLink) ||
+            (linkedAccount && projectSubject !== accountsById.get(linkedAccount)) ||
             (t && t !== projectSubject))
         )
           continue;
@@ -783,6 +777,7 @@ export async function loadClientSessionCatalog(
         if (
           dealId &&
           (!deal ||
+            !agreesWithDeal(deal, task, projectLink) ||
             (t && subject(deal) !== t) ||
             (linkedAccount && subject(deal) !== accountsById.get(linkedAccount)) ||
             (projectQuote && subject(deal) !== projectSubject))
@@ -790,7 +785,7 @@ export async function loadClientSessionCatalog(
           continue;
         const parent =
           (dealId && open.get(dealId)) || projectQuote?.reference || (t ? root(t) : null);
-        const code = action(task.id).slice(0, 6).toUpperCase();
+        const code = refFor(owner, task.id).slice(0, 6).toUpperCase();
         const kind = task.callback ? "callback" : "task";
         const title = task.callback ? "Consultation callback" : label(row.title, "Follow-up task");
         add(
@@ -800,7 +795,7 @@ export async function loadClientSessionCatalog(
           task.status,
           task.due ?? task.created,
           parent,
-          [code, action("task:" + task.id)],
+          [code],
           title + " · " + code,
         );
       }

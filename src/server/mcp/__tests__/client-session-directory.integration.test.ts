@@ -205,7 +205,199 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("client session directory
     expect(match(changed, source).matches).toEqual([]);
   });
 
-  it("matches literal safe titles, full task actions beyond 50 and colliding display codes", async () => {
+  it("requires a whole company alias for an exact reference even when another name is a suffix", async () => {
+    await db.query("update clients set company_name='Alpine Trading' where id=$1", [f.linked]);
+    await db.query("update accounts set name='Pine Trading' where id=$1", [f.second]);
+    const c = await read();
+    expect(match(c, "Q-CURRENT", { namedClient: "Pine Trading" })).toEqual({
+      matches: [],
+      conflict: "named_client",
+    });
+    expect(match(c, ref("quotation", f.replacement), { namedClient: "ＰＩＮＥ trading" })).toEqual({
+      matches: [],
+      conflict: "named_client",
+    });
+    expect(match(c, "Q-CURRENT", { namedClient: "  ＡLPINE   trading " }).matches).toEqual([
+      ref("quotation", f.replacement),
+    ]);
+    expect(match(c, "pine trad").matches).toEqual([
+      ref("account", f.second),
+      ref("client", f.linked),
+    ]);
+  });
+
+  it("rejects a reverse quotation and task links across different leads of one account", async () => {
+    const {
+      rows: [{ id: otherLead }],
+    } = await db.query(
+      "insert into leads(assigned_to,account_id,company_name) values($1,$2,'Second enquiry') returning id",
+      [f.owner, f.account],
+    );
+    const {
+      rows: [{ id: quote }],
+    } = await db.query(
+      "insert into quotes(number,created_by,account_id,lead_id) values('Q202698731',$1,$2,$3) returning id",
+      [f.owner, f.account, otherLead],
+    );
+    const {
+      rows: [{ id: reverse }],
+    } = await db.query(
+      "insert into deals(name,owner,account_id,lead_id,quote_id) values('Mismatched deal',$1,$2,$3,$4) returning id",
+      [f.owner, f.account, f.backed, quote],
+    );
+    const {
+      rows: [{ id: project }],
+    } = await db.query(
+      "insert into projects(owner,account_id,quote_id,name) values($1,$2,$3,'Lead project') returning id",
+      [f.owner, f.account, quote],
+    );
+    await db.query("update tasks set project_id=$1,lead_id=$2 where id=$3", [
+      project,
+      f.backed,
+      f.lone,
+    ]);
+    const {
+      rows: [{ id: direct }],
+    } = await db.query(
+      "insert into deals(name,owner,account_id,lead_id) values('Direct opportunity',$1,$2,$3) returning id",
+      [f.owner, f.account, otherLead],
+    );
+    await db.query("update tasks set lead_id=$1,deal_id=$2 where id=$3", [
+      f.backed,
+      direct,
+      f.work,
+    ]);
+    const c = await read();
+    expect(c.complete).toBe(true);
+    expect(c.nodes.get(ref("quotation", quote))?.parentReference).toBe(ref("account", f.account));
+    for (const id of [reverse, f.work, f.lone])
+      expect(JSON.stringify([...c.nodes])).not.toContain(id);
+    await db.query("update deals set lead_id=$1 where id=$2", [otherLead, reverse]);
+    await db.query("update tasks set lead_id=$1 where id=any($2::uuid[])", [
+      otherLead,
+      [f.work, f.lone],
+    ]);
+    const agreed = await read();
+    expect(agreed.nodes.get(ref("quotation", quote))?.parentReference).toBe(
+      ref("opportunity", reverse),
+    );
+    expect(agreed.nodes.get(ref("task", f.lone))?.parentReference).toBe(
+      ref("opportunity", reverse),
+    );
+    expect(agreed.nodes.get(ref("task", f.work))?.parentReference).toBe(ref("opportunity", direct));
+  });
+
+  it("requires client agreement with the project quote even through a deal under the same account", async () => {
+    const {
+      rows: [{ id: secondClient }],
+    } = await db.query(
+      "insert into clients(company_name,account_id,account_owner) values('Other division',$1,$2) returning id",
+      [f.account, f.owner],
+    );
+    await db.query("update tasks set client_id=$1 where id=$2", [secondClient, f.work]);
+    const {
+      rows: [{ id: project }],
+    } = await db.query(
+      "insert into projects(owner,account_id,quote_id,name) values($1,$2,$3,'Division project') returning id",
+      [f.owner, f.account, f.replacement],
+    );
+    await db.query("update tasks set project_id=$1,client_id=$2 where id=$3", [
+      project,
+      secondClient,
+      f.lone,
+    ]);
+    const c = await read();
+    expect(c.complete).toBe(true);
+    expect(c.nodes.has(ref("task", f.lone))).toBe(false);
+    expect(c.nodes.has(ref("task", f.work))).toBe(false);
+  });
+
+  it("resolves both the assigned job code and original sheet number independently", async () => {
+    await db.query(
+      "update job_sheets set number='JS-2026-0073',job_number='00073-HK' where id=$1",
+      [f.job],
+    );
+    const c = await read();
+    for (const number of ["00073-hk", "JS-2026-0073"])
+      expect(match(c, number).matches).toEqual([ref("job", f.job)]);
+    expect(match(c, "00073").matches).toEqual([]);
+    expect(c.nodes.get(ref("job", f.job))?.title).toBe("00073-HK");
+    await db.query("update job_sheets set number='Tel-91234567' where id=$1", [f.job]);
+    const assignedOnly = await read();
+    expect(match(assignedOnly, "00073-HK").matches).toEqual([ref("job", f.job)]);
+    expect(JSON.stringify([...assignedOnly.nodes])).not.toContain("Tel-91234567");
+  });
+
+  it("keeps unsafe numbers and free-form client stages out of every projected field", async () => {
+    await db.query(
+      "update clients set onboarding_status='private.person@example.invalid' where id=$1",
+      [f.linked],
+    );
+    await db.query("update job_sheets set job_number='Tel-91234567' where id=$1", [f.job]);
+    await db.query(
+      "insert into quotes(number,created_by,lead_id) values('HKD24000',$1,$2),('Q-HKD24000',$1,$2),('Q202698732',$1,$2),('Q202698733-HKD24000',$1,$2)",
+      [f.owner, f.lead],
+    );
+    const c = await read();
+    expect(c.complete).toBe(true);
+    for (const value of ["HKD24000", "Tel-91234567", "private.person@example.invalid"]) {
+      expect(JSON.stringify([...c.nodes])).not.toContain(value);
+      expect(match(c, value).matches).toEqual([]);
+    }
+    expect(c.nodes.get(ref("client", f.linked))?.stage).toBe("unknown");
+    expect(match(c, "J-ALONE").matches).toEqual([ref("job", f.job)]);
+    expect(match(c, "Q202698732").matches).toHaveLength(1);
+  });
+
+  it("never assigns current action aliases to work or promotes history when the newest draft is denied", async () => {
+    const {
+      rows: [{ id: history }],
+    } = await db.query(
+      `
+      with original as (
+        select q.*,r.client_digest,r.consent_digest,gen_random_uuid() prior,gen_random_uuid() review,
+          encode(sha256(convert_to(q.offer::text,'UTF8')),'hex') digest
+        from sales_quotation_drafts q join sales_quotation_reviews r on r.id=q.review_id where q.id=$1
+      ), review as (
+        insert into sales_quotation_reviews(id,owner_id,brief_id,client_digest,consent_digest,state,expires_at)
+        select review,owner_id,brief_id,client_digest,consent_digest,'saved',now() from original returning id
+      ), receipt as (
+        insert into command_receipts(scope,actor_id,idempotency_key,request_hash,result)
+        select 'sales.quotation.draft',owner_id,review::text,digest,jsonb_build_object('id',prior,'digest',digest) from original returning id
+      ), decision as (
+        insert into command_receipts(scope,actor_id,idempotency_key,request_hash,result)
+        select 'sales.quotation.decision',reviewer_id,prior::text,digest,jsonb_build_object('status','rejected','digest',digest) from original returning id
+      )
+      insert into sales_quotation_drafts(id,owner_id,brief_id,review_id,receipt_id,offer,reviewer_id,status,decision_receipt,submitted_at,decision_at,created_at,notes)
+        select o.prior,o.owner_id,o.brief_id,r.id,c.id,o.offer,o.reviewer_id,'rejected',d.id,now(),now(),o.created_at-interval '1 day','Earlier review'
+        from original o,review r,receipt c,decision d returning id`,
+      [f.privateQuotes[0]],
+    );
+    f.sales.overrides.push({
+      profileId: f.owner,
+      capability: "quotes.view",
+      effect: "deny",
+      resourceType: "sales_quotation_draft",
+      resourceId: f.privateQuotes[0],
+    });
+    const c = await read();
+    expect(c.nodes.has(ref("quotation", "private:" + f.privateQuotes[0]))).toBe(false);
+    expect(c.nodes.get(ref("quotation", "private:" + history))?.aliases).toEqual([]);
+    const opaque = [...c.nodes.values()]
+      .flatMap((n) => n.aliases)
+      .filter((a) => /^[a-f0-9]{24}$/i.test(a));
+    expect(opaque).toEqual([ref("quotation", "private:" + f.privateQuotes[1])]);
+    for (const key of [
+      "task:" + f.lone,
+      "lead:" + f.lead,
+      "proposal-opportunity:" + f.first,
+      "quote:" + f.briefs[0] + ":routing",
+      "quote:" + f.replacement + ":routing",
+    ])
+      expect(match(c, refFor(f.owner, key)).matches).toEqual([]);
+  });
+
+  it("matches literal safe titles, stable task references beyond 50 and colliding display codes", async () => {
     const c = await read();
     expect(match(c, "[a+b]").matches).toEqual([ref("opportunity", f.first)]);
     expect(match(c, "Cafe\u0301    LAUNCH").matches).toEqual([ref("brief", f.briefs[0])]);
@@ -230,7 +422,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("client session directory
       ]);
       expect(JSON.stringify(display)).not.toContain(value);
     }
-    const late = refFor(f.owner, "task:" + f.tasks[50]);
+    const late = ref("task", f.tasks[50]);
     expect(match(c, late).matches).toEqual([ref("task", f.tasks[50])]);
     expect(match(c, late, { namedClient: "Orchid" })).toEqual({
       matches: [],
@@ -244,7 +436,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("client session directory
     expect(match({ ...c, nodes: collision }, code).matches.sort()).toEqual(
       [other.reference, ref("task", f.lone)].sort(),
     );
-    expect(match({ ...c, nodes: collision }, refFor(f.owner, "task:" + f.shared)).matches).toEqual([
+    expect(match({ ...c, nodes: collision }, ref("task", f.shared)).matches).toEqual([
       other.reference,
     ]);
   });
