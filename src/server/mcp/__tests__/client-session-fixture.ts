@@ -39,7 +39,7 @@ export const binding = "a".repeat(64);
 const legacy = "b".repeat(64);
 const clientDigest = "c".repeat(64);
 
-export async function clientSessionFixture(db: PoolClient) {
+export async function clientSessionActors(db: PoolClient) {
   async function actor(role: Profile["role"]) {
     const id = randomUUID();
     const { rows } = await db.query<Profile>(
@@ -80,6 +80,12 @@ export async function clientSessionFixture(db: PoolClient) {
   vi.spyOn(access, "leadConsent").mockResolvedValue(binding);
   const now = new Date().toISOString();
   const day = { ...briefingDay(now, "Asia/Singapore"), now };
+  return { sales, other, restricted, owner, day, actor };
+}
+
+export async function clientSessionFixture(db: PoolClient) {
+  const { sales, other, restricted, owner, day, actor } = await clientSessionActors(db);
+  const now = day.now;
   const sql = async (text: string, ...params: unknown[]) => (await db.query(text, params)).rows;
   const account = randomUUID(),
     second = randomUUID(),
