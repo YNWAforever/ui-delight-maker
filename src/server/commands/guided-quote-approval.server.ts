@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { checkedReviewGuard, reviewGuardDecision, type ReviewRequest } from "./review-guard.server";
+import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
 import { AdminError } from "@/lib/admin/errors";
 import { OperationError } from "@/lib/operations/errors";
 import { scopeSchema, type Scope } from "@/lib/sales-scope";
@@ -12,6 +15,7 @@ import {
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
 import { draftAccess } from "./lead-draft.server";
+import { quotationEnabled } from "./quotation-draft.server";
 import {
   GUIDED_DECISION_SCOPE,
   guidedManagerReviewUrl,
@@ -1295,9 +1299,21 @@ async function evidencePermission(
   return evidence;
 }
 
+export function approvalPreparationStep(owner: string, id: string, number: string, digest: string) {
+  return clientSessionStepKey(owner, refFor(owner, "client-session:quotation:" + id), {
+    action: "prepare_quotation_draft",
+    owner: "You",
+    due: null,
+    label: "Prepare approval review",
+    reason: digest,
+    call: { name: "prepare_quotation_draft", arguments: { approval_quote_number: number } },
+  });
+}
+
 export async function prepareGuidedApprovalReview(
   owner: string,
   quoteId: string,
+  request?: ReviewRequest | null,
 ): Promise<GuidedApprovalReviewResult> {
   if (!guidedApprovalSubmissionEnabled()) return flagDisabled();
   try {
@@ -1306,6 +1322,7 @@ export async function prepareGuidedApprovalReview(
       if (!quote || quote.created_by !== owner) return unavailable();
       const access = await writeAccess(owner, db);
       if (!access || !quoteReadAllowed(access.auth, owner, quote)) return unavailable();
+      if (request && !quotationEnabled(access.auth)) return unavailable();
       if (!quote.sales_brief_id) {
         return blocked(
           "not_guided",
@@ -1324,6 +1341,7 @@ export async function prepareGuidedApprovalReview(
 
       const confirmed = await confirmedReviewForQuote(db, owner, quote.id);
       if (confirmed) {
+        if (request) return blocked("review_expired", "Recheck the selected quotation.");
         if (!(await linkApprovalPermission(db, access.auth, confirmed))) return unavailable();
         const view = await reviewView(db, confirmed, access.auth);
         if (view) return { state: "review", review: view };
@@ -1362,13 +1380,39 @@ export async function prepareGuidedApprovalReview(
       await db.query("select id from profiles where id=$1 for share", [evidence.reviewer.id]);
 
       const pending = await pendingReviewForQuote(db, owner, quote.id, true);
+      const identical =
+        !!pending &&
+        !pending.expired &&
+        pending.reviewer_id === evidence.reviewer.id &&
+        pending.brief_version === brief.version &&
+        pending.snapshot_digest === evidence.digest;
+      if (request) {
+        const claims = await checkedReviewGuard(access, request, {
+          parentKind: "quote",
+          parentId: quote.id,
+          step: approvalPreparationStep(
+            owner,
+            quote.id,
+            evidence.summary.quoteNumber,
+            evidence.digest,
+          ),
+        });
+        const choice = claims
+          ? reviewGuardDecision({
+              expectedReviewId: claims.expectedReviewId,
+              currentReviewId: pending && !pending.expired ? pending.id : null,
+              replaceReviewId: request.replaceReviewId,
+              identical,
+            })
+          : "conflict";
+        if (choice === "gone" || choice === "conflict")
+          return blocked(
+            choice === "gone" ? "review_expired" : "conflict",
+            "Recheck the selected quotation.",
+          );
+      }
       if (pending) {
-        if (
-          !pending.expired &&
-          pending.reviewer_id === evidence.reviewer.id &&
-          pending.brief_version === brief.version &&
-          pending.snapshot_digest === evidence.digest
-        ) {
+        if (identical) {
           const view = await reviewView(db, pending, access.auth, {
             summary: evidence.summary,
             quoteStatus: quote.status,

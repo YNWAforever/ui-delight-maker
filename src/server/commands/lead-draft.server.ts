@@ -1,4 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
+import { reviewPreparation, checkPendingReview, reviewLink } from "./review-guard.server";
+import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
 import { previewKey, sealPreview, openPreview } from "./draft-preview.server";
 import { z } from "zod";
 import { CreateLeadSchema } from "@/lib/operations/input-schemas";
@@ -89,16 +92,47 @@ async function checkNew(db: Queryable, owner: string, f: Input) {
   );
   if (existing) return denied();
 }
-export async function prepareLeadDraft(owner: string, input: Input) {
+export function leadMatchDigest(key: string, owner: string, company: string) {
+  return createHmac("sha256", Buffer.from(key, "hex"))
+    .update(JSON.stringify(["lead-company", owner, asCompany(company).toLowerCase()]))
+    .digest("hex");
+}
+export function leadPreparationStep(owner: string, match: string) {
+  return clientSessionStepKey(owner, refFor(owner, "client-session:lead:" + match), {
+    action: "prepare_lead_draft",
+    owner: "You",
+    due: null,
+    label: "Prepare a private lead draft",
+    reason: "Confirm the enquiry and next step.",
+    call: { name: "prepare_lead_draft", arguments: {} },
+  });
+}
+
+export const prepareLeadDraft = reviewPreparation(async (owner: string, input: Input, request) => {
   const fields = draftInput.parse(input);
   fields.company = asCompany(fields.company);
   return transaction(async (db) => {
     const { c, binding } = await draftAccess(owner, db);
+    const match = leadMatchDigest(c.key, owner, fields.company);
+    const response = (id: string, expires: Date) => ({
+      ...reviewLink(c.origin, "/api/lead-draft-review", id, expires),
+      message:
+        "Show the exact review_url as a clickable Review lead draft link. Only the salesperson can save this private draft in their browser. Do not open or submit the link. No active lead or outreach.",
+    });
+    const pending =
+      request &&
+      (await checkPendingReview(
+        db,
+        { c, binding },
+        request,
+        { parentKind: "lead", parentId: match, step: leadPreparationStep(owner, match) },
+        (id) => cipherKey(c, id, binding),
+        () => fields,
+      ));
+    if (pending && pending.status !== "reuse") return pending;
     await checkNew(db, owner, fields);
+    if (pending) return response(pending.id, pending.expires_at);
     const id = randomUUID();
-    const match = createHmac("sha256", Buffer.from(c.key, "hex"))
-      .update(JSON.stringify(["lead-company", owner, fields.company.toLowerCase()]))
-      .digest("hex");
     await db.query(
       "delete from sales_lead_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
       [owner],
@@ -114,16 +148,9 @@ export async function prepareLeadDraft(owner: string, input: Input) {
       db,
     );
     if (!row) return denied();
-    return {
-      status: "awaiting_browser",
-      saved: false,
-      expires_at: row.expires_at,
-      review_url: c.origin + "/api/lead-draft-review?id=" + id,
-      message:
-        "Show the exact review_url as a clickable Review lead draft link. Only the salesperson can save this private draft in their browser. Do not open or submit the link. No active lead or outreach.",
-    };
+    return response(id, row.expires_at);
   });
-}
+});
 type Review = { fields?: Input; expires?: number; receipt?: string; cancelled?: boolean };
 export async function reviewLeadDraft(
   owner: string,

@@ -1,4 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
+import {
+  reviewPreparation,
+  checkPendingReview,
+  reviewLink,
+  reviewStopped,
+} from "./review-guard.server";
+import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
+import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import {
   addLocalDays,
@@ -995,101 +1004,141 @@ function reviewKey(a: Access, id: string, engagementId: string) {
   ]);
 }
 
-export async function prepareRenewalDraft(owner: string, raw: unknown) {
-  const input = renewalDraftInput.parse(raw);
-  return transaction(async (db) => {
-    const a = await renewalAccess(owner, db);
-    if (hasRenewalPricingExceptions(input) && !renewalExceptionsEnabled())
-      return {
-        status: "blocked" as const,
-        saved: false,
-        reason: "exceptions_disabled" as const,
-        message: "Flexible renewal pricing is disabled on this UAT environment.",
-      };
-    const existingDeal = await openOpportunity(db, input.engagement_id);
-    if (existingDeal) {
-      const existing = await savedDraft(db, a, "d.deal_id=$4", existingDeal.id);
-      if (existing)
-        return {
-          ...existing,
-          status: "existing" as const,
-          saved: true,
-          message:
-            "A saved renewal draft already exists for this engagement. Use list_my_renewal_drafts and open its quotation link.",
-        };
-      throw new Error("An open renewal opportunity already exists for this engagement.");
-    }
-    const now = new Date();
-    let proposal: Proposal;
-    try {
-      proposal = await buildProposal(db, a.auth, input, now);
-    } catch (error) {
-      if (error instanceof ProposalBlocked)
+function renewalPreparationStep(owner: string, proposal: Proposal) {
+  const id = proposal.engagement_id;
+  const baseline = proposal.baseline.status === "verified" ? proposal.baseline.quote_id : null;
+  return clientSessionStepKey(owner, refFor(owner, "client-session:renewal:" + id), {
+    owner: "You",
+    due: proposal.renewal_date,
+    action: "prepare_renewal_draft",
+    label: "Confirm the renewal goal, scope and rates.",
+    reason: baseline
+      ? "Accepted baseline verified."
+      : "No verified baseline. Confirm current rates.",
+    call: {
+      name: "prepare_renewal_draft",
+      arguments: { engagement_id: id, ...(baseline && { baseline_quote_id: baseline }) },
+    },
+  });
+}
+
+export const prepareRenewalDraft = reviewPreparation(
+  async (owner: string, raw: z.input<typeof renewalDraftInput>, request) => {
+    const input = renewalDraftInput.parse(raw);
+    return transaction(async (db) => {
+      const a = await renewalAccess(owner, db);
+      if (hasRenewalPricingExceptions(input) && !renewalExceptionsEnabled())
         return {
           status: "blocked" as const,
           saved: false,
-          reason: error.code,
-          message: error.message,
+          reason: "exceptions_disabled" as const,
+          message: "Flexible renewal pricing is disabled on this UAT environment.",
         };
-      throw error;
-    }
-    if (await duplicateTitle(db, proposal.client_id, proposal.title))
-      return {
-        status: "blocked" as const,
-        saved: false,
-        reason: "duplicate_title" as const,
+      const existingDeal = await openOpportunity(db, input.engagement_id);
+      if (existingDeal) {
+        if (request) return reviewStopped("gone");
+        const existing = await savedDraft(db, a, "d.deal_id=$4", existingDeal.id);
+        if (existing)
+          return {
+            ...existing,
+            status: "existing" as const,
+            saved: true,
+            message:
+              "A saved renewal draft already exists for this engagement. Use list_my_renewal_drafts and open its quotation link.",
+          };
+        throw new Error("An open renewal opportunity already exists for this engagement.");
+      }
+      const now = new Date();
+      let proposal: Proposal;
+      try {
+        proposal = await buildProposal(db, a.auth, input, now);
+      } catch (error) {
+        if (error instanceof ProposalBlocked)
+          return {
+            status: "blocked" as const,
+            saved: false,
+            reason: error.code,
+            message: error.message,
+          };
+        throw error;
+      }
+      if (await duplicateTitle(db, proposal.client_id, proposal.title))
+        return {
+          status: "blocked" as const,
+          saved: false,
+          reason: "duplicate_title" as const,
+          message:
+            "A sales brief with this title already exists for this client. Choose a distinct renewal title.",
+        };
+      const response = (id: string, expires: Date) => ({
+        ...reviewLink(a.c.origin, "/api/renewal-review", id, expires),
+        preview: proposalSummary(proposal),
+        opportunity_preview: {
+          stage: "proposal",
+          probability: 0,
+          expected_close_date: proposal.renewal_date,
+          value: proposal.total,
+          currency: proposal.currency,
+        },
         message:
-          "A sales brief with this title already exists for this client. Choose a distinct renewal title.",
-      };
-    const id = randomUUID();
-    const sealed = sealPreview(reviewKey(a, id, proposal.engagement_id), {
-      input,
-      proposal,
-      prepared_at: now.toISOString(),
-    });
-    await db.query(
-      "delete from sales_renewal_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
-      [owner],
-    );
-    await db.query(
-      "update sales_renewal_reviews set state='superseded',sealed=null where owner_id=$1 and engagement_id=$2 and state='pending'",
-      [owner, proposal.engagement_id],
-    );
-    const row = await queryOne<{ expires_at: Date }>(
-      `insert into sales_renewal_reviews(
+          "Show the exact review_url as **Review renewal draft**. Only the signed-in salesperson can confirm it in the browser. Nothing was saved to opportunities or quotations yet.",
+      });
+      if (request) {
+        const pending = await checkPendingReview(
+          db,
+          a,
+          request,
+          {
+            parentKind: "engagement",
+            parentId: proposal.engagement_id,
+            due: proposal.renewal_date,
+            step: renewalPreparationStep(owner, proposal),
+          },
+          (id) => reviewKey(a, id, proposal.engagement_id),
+          (_id, stored) => {
+            // Both timestamps originate in the same call. Preserve that instant but
+            // compare today's rebuilt local date, validity, source hash and terms.
+            const { prepared_at } = z.object({ prepared_at: z.iso.datetime() }).parse(stored);
+            return { input, proposal: { ...proposal, prepared_at }, prepared_at };
+          },
+        );
+        if (pending)
+          return pending.status === "reuse" ? response(pending.id, pending.expires_at) : pending;
+      }
+      const id = randomUUID();
+      const sealed = sealPreview(reviewKey(a, id, proposal.engagement_id), {
+        input,
+        proposal,
+        prepared_at: now.toISOString(),
+      });
+      await db.query(
+        "delete from sales_renewal_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
+        [owner],
+      );
+      await db.query(
+        "update sales_renewal_reviews set state='superseded',sealed=null where owner_id=$1 and engagement_id=$2 and state='pending'",
+        [owner, proposal.engagement_id],
+      );
+      const row = await queryOne<{ expires_at: Date }>(
+        `insert into sales_renewal_reviews(
          id,owner_id,engagement_id,baseline_quote_id,client_digest,consent_digest,sealed,expires_at
        ) values($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '60 minutes') returning expires_at`,
-      [
-        id,
-        owner,
-        proposal.engagement_id,
-        proposal.baseline.status === "verified" ? String(proposal.baseline.quote_id) : null,
-        a.c.client,
-        a.binding,
-        sealed,
-      ],
-      db,
-    );
-    if (!row) denied();
-    return {
-      status: "awaiting_browser" as const,
-      saved: false,
-      review_id: id,
-      review_url: `${a.c.origin}/api/renewal-review?id=${id}`,
-      expires_at: row.expires_at,
-      preview: proposalSummary(proposal),
-      opportunity_preview: {
-        stage: "proposal",
-        probability: 0,
-        expected_close_date: proposal.renewal_date,
-        value: proposal.total,
-        currency: proposal.currency,
-      },
-      message:
-        "Show the exact review_url as **Review renewal draft**. Only the signed-in salesperson can confirm it in the browser. Nothing was saved to opportunities or quotations yet.",
-    };
-  });
-}
+        [
+          id,
+          owner,
+          proposal.engagement_id,
+          proposal.baseline.status === "verified" ? String(proposal.baseline.quote_id) : null,
+          a.c.client,
+          a.binding,
+          sealed,
+        ],
+        db,
+      );
+      if (!row) denied();
+      return response(id, row.expires_at);
+    });
+  },
+);
 
 type PendingRenewal = {
   id: string;

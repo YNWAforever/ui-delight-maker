@@ -1,3 +1,9 @@
+import {
+  reviewGuardFields,
+  reviewRequest,
+  reviewStopped,
+  type ReviewRequest,
+} from "@/server/commands/review-guard.server";
 import { handoffEnabled, salesHandoff } from "@/server/commands/quotation-handoff.server";
 import { officialStatus } from "@/server/commands/official-quotation.server";
 import {
@@ -27,8 +33,13 @@ const approvalQuoteNumber = z
   .describe(
     "Exact owned current quotation number for a guided approval review, for example Q202600001.",
   );
-const approvalPrepareInput = z.strictObject({ approval_quote_number: approvalQuoteNumber });
+const approvalPrepareInput = z.strictObject({
+  approval_quote_number: approvalQuoteNumber,
+  ...reviewGuardFields,
+});
+const campaignInput = quotationInput.safeExtend(reviewGuardFields);
 const prepareInputSchema = z.strictObject({
+  ...reviewGuardFields,
   ...quotationInput.partial().shape,
   approval_quote_number: approvalQuoteNumber.optional(),
 });
@@ -43,7 +54,12 @@ const guidedApprovalPrepareDescription =
   "For a verified manager decision, report its separate decision_receipt and share saved reviewer_notes privately for changes_requested. " +
   "An error or timeout leaves the outcome unverified. Recheck the exact quotation before reporting a save outcome. " +
   "Sales and the assigned manager use separate browser sign-ins. Keep approval separate from issuance and sending. Never open the links, submit or decide approval.";
-async function prepareApprovalReview(ctx: McpToolContext, owner: string, quoteNumber: string) {
+async function prepareApprovalReview(
+  ctx: McpToolContext,
+  owner: string,
+  quoteNumber: string,
+  request: ReviewRequest | null,
+) {
   if (!leadReader(ctx) || !guidedApprovalSubmissionEnabled())
     return {
       status: "blocked" as const,
@@ -70,7 +86,15 @@ async function prepareApprovalReview(ctx: McpToolContext, owner: string, quoteNu
       reason: "review_unavailable" as const,
       message: "This approval review is unavailable. Check the quotation and your current access.",
     };
-  return preparedGuidedApprovalResult(await prepareGuidedApprovalReview(owner, current.id));
+  const prepared = await prepareGuidedApprovalReview(owner, current.id, request);
+  if (request && prepared.state === "blocked") {
+    if (prepared.reason === "conflict") return reviewStopped();
+    if (prepared.reason === "review_expired") return reviewStopped("gone");
+  }
+  const response = preparedGuidedApprovalResult(prepared);
+  return prepared.state === "review" && prepared.review.state === "pending"
+    ? { ...response, review_id: prepared.review.reviewId }
+    : response;
 }
 export const isQuotationTool = (name: unknown) =>
   name === prepare ||
@@ -134,17 +158,22 @@ export function registerQuotationTools(server: McpServer, ctx: McpToolContext) {
       description: approvalPreparation
         ? guidedApprovalPrepareDescription
         : campaignPrepareDescription,
-      inputSchema: approvalPreparation ? prepareInputSchema : quotationInput,
+      inputSchema: approvalPreparation ? prepareInputSchema : campaignInput,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async (args: Record<string, unknown>) =>
       result(async () => {
         if (approvalPreparation && Object.hasOwn(args, "approval_quote_number")) {
-          const input = approvalPrepareInput.parse(args);
-          return prepareApprovalReview(ctx, owner, input.approval_quote_number);
+          const { approval_quote_number, ...fields } = approvalPrepareInput.parse(args);
+          return prepareApprovalReview(
+            ctx,
+            owner,
+            approval_quote_number,
+            reviewRequest(fields, ctx),
+          );
         }
-        const input = quotationInput.parse(args);
-        return prepareQuotation(owner, input);
+        const input = campaignInput.parse(args);
+        return prepareQuotation(owner, input, ctx);
       }),
   );
   server.registerTool(

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { reviewPreparation, checkPendingReview, reviewLink } from "./review-guard.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
 import { z } from "zod";
 import { money, calculateSalesOffer, type Scope } from "@/lib/sales-scope";
 import type { Profile } from "@/lib/types";
@@ -10,7 +12,11 @@ import {
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
 import { draftAccess, reviewText } from "./lead-draft.server";
-import { campaignBriefAllowed, quotationSource } from "./campaign-brief.server";
+import {
+  campaignBriefAllowed,
+  quotationSource,
+  privatePreparationStep,
+} from "./campaign-brief.server";
 import { salesCatalog } from "./sales-quote.server";
 import { denied } from "./sales-brief.server";
 import { previewKey, openPreview, sealPreview } from "./draft-preview.server";
@@ -222,14 +228,57 @@ async function noCurrent(db: Queryable, owner: string, brief: string) {
   )
     return denied();
 }
-export async function prepareQuotation(owner: string, raw: Proposal) {
+async function quotationPreparationStep(db: Queryable, a: Access, offer: Offer) {
+  // Revisions are focused on the latest rejected private quotation instead
+  // of the original brief. That reference changes after a second rejection.
+  const rejected = await queryOne<{ id: string }>(
+    "select id from sales_quotation_drafts where owner_id=$1 and brief_id=$2 and status='rejected' order by decision_at desc,id limit 1",
+    [a.c.owner, offer.brief_id],
+    db,
+  );
+  const subject = rejected ? "quotation:private:" + rejected.id : "brief:" + offer.brief_id;
+  return privatePreparationStep(
+    a.c.owner,
+    refFor(a.c.owner, "client-session:" + subject),
+    "quotation",
+    offer.campaign_receipt,
+  );
+}
+
+export const prepareQuotation = reviewPreparation(async (owner: string, raw: Proposal, request) => {
   const input = quotationInput.parse(raw);
   return transaction(async (db) => {
     const a = await access(db, owner);
     const offer = await price(db, a, input);
     const id = randomUUID(),
       brief = offer.brief_id;
+    const response = (id: string, expires: Date) => ({
+      ...reviewLink(a.c.origin, "/api/quotation-review", id, expires),
+      company: offer.company,
+      title: offer.title,
+      currency: offer.currency,
+      total: offer.total,
+      reviewer: offer.reviewer,
+      message:
+        "Show the exact review_url as Review quotation. The signed-in salesperson can save a private draft or request manager review. Never open the link or approve. This is UAT only. No issue, send, acceptance or job.",
+    });
+    const pending =
+      request &&
+      (await checkPendingReview(
+        db,
+        a,
+        request,
+        {
+          parentKind: "campaign_brief",
+          parentId: brief,
+          step: await quotationPreparationStep(db, a, offer),
+        },
+        (id) => key(a, id, brief),
+        () => ({ input, offer }),
+      ));
+    if (pending && pending.status !== "reuse") return pending;
     await noCurrent(db, owner, brief);
+    if (pending) return response(pending.id, pending.expires_at);
     await db.query(
       "delete from sales_quotation_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
       [owner],
@@ -245,21 +294,9 @@ export async function prepareQuotation(owner: string, raw: Proposal) {
       db,
     );
     if (!row) return denied();
-    return {
-      status: "awaiting_browser",
-      saved: false,
-      company: offer.company,
-      title: offer.title,
-      currency: offer.currency,
-      total: offer.total,
-      reviewer: offer.reviewer,
-      expires_at: row.expires_at,
-      review_url: a.c.origin + "/api/quotation-review?id=" + id,
-      message:
-        "Show the exact review_url as Review quotation. The signed-in salesperson can save a private draft or request manager review. Never open the link or approve. This is UAT only. No issue, send, acceptance or job.",
-    };
+    return response(id, row.expires_at);
   });
-}
+});
 
 export function officialEnabled() {
   return (

@@ -1,3 +1,4 @@
+import { reviewGuardFields } from "@/server/commands/review-guard.server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { renewalDraftInput } from "@/lib/renewal-draft";
@@ -51,14 +52,14 @@ export function registerRenewalDraftTools(server: McpServer, ctx: McpToolContext
       title: "Prepare a private renewal draft for browser confirmation",
       description:
         "Use one exact engagement_id from plan_renewal. Base the brief on that preview and current ClientOps evidence. Supply the goal, title, objective, audience, KPI, timeline, exclusions, dependencies, usage rights, payment terms, validity days and planning budget in one currency. Select only current active rates from plan_renewal.available_rates with positive integer quantities and a clear description per line. Each explicit line defaults to pricing mode standard. Only when the salesperson explicitly requests and confirms a proposal, use either pricing mode custom_unit_price with a positive unit_price and reason, or pricing mode discount with a percentage above zero and below 100 plus reason. Never invent an exception or reason. The reason is internal review evidence. For renew with lines omitted, the server uses verified standard baseline rates; historical custom or discounted rates never roll forward automatically. Returns the exact review_url as Review renewal draft together with pricing exceptions, totals and budget position. Only the signed-in salesperson can confirm it in their browser. This call writes a private expiring review only. After confirmation, use list_my_renewal_drafts to verify the saved renewal draft, opportunity and quotation draft; manager approval and later controls remain separate.",
-      inputSchema: renewalDraftInput,
+      inputSchema: renewalDraftInput.safeExtend(reviewGuardFields),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
         openWorldHint: false,
       },
     },
-    async (args) => result(() => prepareRenewalDraft(owner, args)),
+    async (args) => result(() => prepareRenewalDraft(owner, args, ctx)),
   );
   server.registerTool(
     list,

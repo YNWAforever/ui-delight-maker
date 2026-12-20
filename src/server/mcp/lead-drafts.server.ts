@@ -1,3 +1,4 @@
+import { reviewGuardFields } from "@/server/commands/review-guard.server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
@@ -31,10 +32,10 @@ export function registerLeadTools(server: McpServer, ctx: McpToolContext) {
       title: "Prepare a private lead draft",
       description:
         "Prepare a ten-minute private browser review with company, source, enquiry, next_step and explicitly supplied contact details. Use only the returned review_url. Never open or submit it. Only the signed-in salesperson can save a draft. Creates no active lead and sends nothing.",
-      inputSchema: draftInput,
+      inputSchema: draftInput.safeExtend(reviewGuardFields),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => reply(() => prepareLeadDraft(owner, args)),
+    async (args) => reply(() => prepareLeadDraft(owner, args, ctx)),
   );
   server.registerTool(
     listTool,

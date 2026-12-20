@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { reviewPreparation, checkPendingReview, reviewLink } from "./review-guard.server";
+import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
 import { z } from "zod";
 import { transaction, query, queryOne, type Queryable } from "@/server/db/neon.server";
 import {
@@ -93,49 +96,92 @@ async function fresh(db: Queryable, owner: string, draft: string, title: string)
 function key(a: Access, id: string, draft: string) {
   return previewKey(a.c.key, ["campaign-brief-v1", a.c.owner, a.c.client, a.binding, id, draft]);
 }
-export async function prepareCampaignBrief(owner: string, raw: Input) {
-  const input = briefFields.parse(raw);
-  input.title = input.title.replace(/\s+/g, " ");
-  return transaction(async (db) => {
-    const a = await access(owner, db);
-    const { id: draft, ...context } = await source(db, a, { receipt: input.lead_receipt });
-    await fresh(db, owner, draft, input.title);
-    const fields = snapshot.parse({ ...input, ...context });
-    const id = randomUUID();
-    await db.query(
-      "delete from sales_campaign_brief_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
-      [owner],
-    );
-    await db.query(
-      "update sales_campaign_brief_reviews set state='superseded',sealed=null where owner_id=$1 and draft_id=$2 and state='pending'",
-      [owner, draft],
-    );
-    const row = await queryOne<{ expires_at: Date }>(
-      `insert into sales_campaign_brief_reviews(id,owner_id,draft_id,client_digest,consent_digest,sealed,expires_at)
-    values($1,$2,$3,$4,$5,$6,clock_timestamp()+make_interval(mins => $7::int)) returning expires_at`,
-      [
-        id,
-        owner,
-        draft,
-        a.c.client,
-        a.binding,
-        sealPreview(key(a, id, draft), fields),
-        reviewMinutes,
-      ],
-      db,
-    );
-    if (!row) return denied();
-    return {
-      status: "awaiting_browser",
-      saved: false,
-      company: fields.company,
-      title: fields.title,
-      expires_at: row.expires_at,
-      review_url: a.c.origin + "/api/campaign-brief-review?id=" + id,
-      message: `Show the exact review_url as a clickable Review campaign brief link. The signed-in salesperson has ${reviewMinutes} minutes to save the private brief. Use expires_at for the exact deadline. Never open it yourself. This does not activate a lead, schedule or send messages, or create a quote.`,
-    };
+// Match the preparation offer before a pending browser link takes its
+// place. A lost response can retry that original offer.
+export function privatePreparationStep(
+  owner: string,
+  reference: string,
+  kind: "brief" | "quotation",
+  receipt: string,
+) {
+  const brief = kind === "brief";
+  const name = brief ? "prepare_campaign_brief" : "prepare_quotation_draft";
+  return clientSessionStepKey(owner, reference, {
+    action: name,
+    owner: "You",
+    due: null,
+    label: brief ? "Prepare a campaign brief" : "Prepare a quotation",
+    reason: brief
+      ? "What is the campaign objective?"
+      : "Which business unit should price this brief?",
+    call: { name, arguments: brief ? { lead_receipt: receipt } : { campaign_receipt: receipt } },
   });
 }
+
+export const prepareCampaignBrief = reviewPreparation(
+  async (owner: string, raw: Input, request) => {
+    const input = briefFields.parse(raw);
+    input.title = input.title.replace(/\s+/g, " ");
+    return transaction(async (db) => {
+      const a = await access(owner, db);
+      const { id: draft, ...context } = await source(db, a, { receipt: input.lead_receipt });
+      const fields = snapshot.parse({ ...input, ...context });
+      const response = (id: string, expires: Date) => ({
+        ...reviewLink(a.c.origin, "/api/campaign-brief-review", id, expires),
+        company: fields.company,
+        title: fields.title,
+        message: `Show the exact review_url as a clickable Review campaign brief link. The signed-in salesperson has ${reviewMinutes} minutes to save the private brief. Use expires_at for the exact deadline. Never open it yourself. This does not activate a lead, schedule or send messages, or create a quote.`,
+      });
+      const pending =
+        request &&
+        (await checkPendingReview(
+          db,
+          a,
+          request,
+          {
+            parentKind: "lead_draft",
+            parentId: draft,
+            step: privatePreparationStep(
+              owner,
+              refFor(owner, "client-session:lead_draft:" + draft),
+              "brief",
+              context.lead_receipt,
+            ),
+          },
+          (id) => key(a, id, draft),
+          () => fields,
+        ));
+      if (pending && pending.status !== "reuse") return pending;
+      await fresh(db, owner, draft, input.title);
+      if (pending) return response(pending.id, pending.expires_at);
+      const id = randomUUID();
+      await db.query(
+        "delete from sales_campaign_brief_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
+        [owner],
+      );
+      await db.query(
+        "update sales_campaign_brief_reviews set state='superseded',sealed=null where owner_id=$1 and draft_id=$2 and state='pending'",
+        [owner, draft],
+      );
+      const row = await queryOne<{ expires_at: Date }>(
+        `insert into sales_campaign_brief_reviews(id,owner_id,draft_id,client_digest,consent_digest,sealed,expires_at)
+    values($1,$2,$3,$4,$5,$6,clock_timestamp()+make_interval(mins => $7::int)) returning expires_at`,
+        [
+          id,
+          owner,
+          draft,
+          a.c.client,
+          a.binding,
+          sealPreview(key(a, id, draft), fields),
+          reviewMinutes,
+        ],
+        db,
+      );
+      if (!row) return denied();
+      return response(id, row.expires_at);
+    });
+  },
+);
 
 // Private quotation drafts must resolve the original tenant, consent and both receipts.
 export async function quotationSource(db: Queryable, a: Access, receipt: string) {
