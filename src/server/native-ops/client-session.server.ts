@@ -17,9 +17,7 @@ import {
 } from "@/lib/client-sessions";
 import {
   bindClientSessionAfterCheck,
-  clientSessionFrameLimit,
   clientSessionPage,
-  clientSessionRowLimit,
   reduceClientSession,
   type ClientSessionNode,
   type ClientSessionState,
@@ -692,6 +690,19 @@ function moves(state: ClientSessionState, pin?: Pin): Result["moves"] {
   return [...actions, "refresh", "find"];
 }
 
+// A proved save survives the loss of its navigation history. Never offer
+// a different workflow or an unusable continuation in that case.
+function finishSave(calendar: Calendar, check: ClientSessionCheck): Result {
+  return {
+    ...empty(
+      calendar,
+      "verified",
+      "The save is verified. Start a fresh lookup or return to the Daily Guide.",
+    ),
+    evidence: check.evidence,
+  };
+}
+
 async function respond(
   snapshot: Snapshot,
   calendar: Calendar,
@@ -702,6 +713,7 @@ async function respond(
   const { index, binding } = snapshot;
   const { state, page } = turn;
   if (!state.frames.length) {
+    if (check) return finishSave(calendar, check);
     if (turn.notice?.includes("narrow")) return empty(calendar, "choose", turn.notice);
     return unavailable(calendar);
   }
@@ -729,7 +741,7 @@ async function respond(
     if (step) context.pin = verificationPin(binding.owner, sourceOf(item, index), step);
   }
   const continuation = seal(binding, bound, context);
-  if (!continuation) return restart(calendar);
+  if (!continuation) return check ? finishSave(calendar, check) : restart(calendar);
   return {
     ...calendar,
     status: check ? "verified" : item ? "focused" : "choose",
@@ -745,76 +757,79 @@ async function respond(
       : turn.notice && { notice: turn.notice }),
     ...(check && {
       evidence: check.evidence,
-      notice: step
-        ? "The save is verified. Check the current step for this work."
-        : "The save is verified. Choose what to open next.",
+      notice:
+        check.notice ??
+        (step
+          ? "The save is verified. Check the current step for this work."
+          : "The save is verified. Choose what to open next."),
     }),
   };
 }
 
-// Deals ordinarily expose one ranked action. Only a materialized path
-// through a saved renewal may descend from the deal into that engagement.
-function resumeRenewal(index: Index, parent: string, child: string) {
-  const opportunity = index.items.get(parent)?.locator;
-  const engagement = index.items.get(child)?.locator;
-  if (
-    opportunity?.source !== "deal" ||
-    engagement?.source !== "engagement" ||
-    opportunity.engagementId !== engagement.id ||
-    engagement.dealId !== opportunity.id ||
-    !index.nodes[parent]?.children.includes(child)
-  )
-    return false;
-  index.nodes[parent] = { ...index.nodes[parent], expandable: true, children: [child] };
-  return true;
+// A deal normally exposes one ranked action. A materialized path may
+// descend into its exact renewal or quotation. Reprove the relationship
+// on every turn without making unrelated project children selectable.
+function navigationNodes(index: Index, frames: ClientSessionState["frames"]) {
+  const nodes = { ...index.nodes };
+  for (const frame of frames) {
+    const { parent, options } = frame;
+    if (!parent || options.length !== 1) continue;
+    const opportunity = index.items.get(parent)?.locator;
+    const item = index.items.get(options[0]);
+    if (
+      opportunity?.source !== "deal" ||
+      !item ||
+      item.parentReference !== parent ||
+      !nodes[parent].children.includes(options[0])
+    )
+      continue;
+    const child = item.locator;
+    if (
+      (child.source === "quote" ||
+        (child.source === "engagement" && opportunity.engagementId === child.id)) &&
+      child.dealId === opportunity.id
+    )
+      nodes[parent] = { ...nodes[parent], expandable: true, children: options };
+  }
+  return nodes;
 }
 
-// A specialist may prove a new child, a replacement sibling, or a changed
-// parent. Keep the original choices and let the reducer revalidate every
-// retained edge and step-specific skip before binding the new focus.
+// Rebuild the selected path from the verified successor upward. Keep
+// choices only at their own parent level. This handles both insertion of
+// an opportunity on renewal and its removal on Accounting acceptance.
 function followSave(state: ClientSessionState, index: Index, matches: string[], saved: string) {
-  const { nodes, items } = index;
-  const original = state.focus!.reference;
-  const frames = state.frames.map((frame) => ({ ...frame, options: [...frame.options] }));
-  const room = () =>
-    frames.length < clientSessionFrameLimit &&
-    frames.reduce((total, f) => total + f.options.length, 0) < clientSessionRowLimit;
-  const final = frames.at(-1)!;
-  const opportunity = items.get(original)?.parentReference;
-  if (
-    original === saved &&
-    final.parent &&
-    opportunity &&
-    final.parent !== opportunity &&
-    nodes[final.parent]?.children.includes(opportunity) &&
-    room() &&
-    resumeRenewal(index, opportunity, original)
-  ) {
-    final.options = final.options.map((ref) => (ref === original ? opportunity : ref));
-    frames.push({ parent: opportunity, options: [original], page: 0 });
+  const { items } = index;
+  const selected = state.frames.map(
+    (_, i) => state.frames[i + 1]?.parent ?? state.focus!.reference,
+  );
+  const target = items.get(saved)?.currentQuotation ?? saved;
+  const path = [saved];
+  while (path[0] !== selected[0]) {
+    const parent = items.get(path[0])?.parentReference;
+    if (!parent || path.includes(parent)) break;
+    path.unshift(parent);
   }
-  let current = original;
-  for (const target of [saved, items.get(saved)?.currentQuotation]) {
-    if (!target || target === current) continue;
-    const parent = nodes[current];
-    const last = frames.at(-1)!;
-    if (parent?.expandable && parent.children.includes(target) && room()) {
-      frames.push({ parent: current, options: [target], page: 0 });
-    } else {
-      // A replacement takes the predecessor's slot. Its old number is
-      // retired by the focused turn. Do not add any other new arrivals.
-      last.options = last.options.map((ref) => (ref === current ? target : ref));
-      if (!last.parent) matches = [...matches.filter((ref) => ref !== current), target];
-    }
-    current = target;
-  }
-  const focus = { reference: current, step: nodes[current].step! };
-  const turn = reduceClientSession(
+  // A direct replacement or conversion can retire the original root.
+  // Start at the specialist's saved reference, never an unseen ancestor.
+  if (path[0] !== selected[0]) path.splice(0, path.length - 1);
+  if (target !== saved) path.push(target);
+  const frames = path.map((ref, i) => {
+    const parent = i ? path[i - 1] : undefined;
+    const prior = state.frames.findIndex((frame) => frame.parent === parent);
+    if (prior < 0) return { parent, options: [ref], page: 0 };
+    const frame = state.frames[prior];
+    if (frame.options.includes(ref)) return frame;
+    return { ...frame, options: frame.options.map((id) => (id === selected[prior] ? ref : id)) };
+  });
+  const nodes = navigationNodes(index, frames);
+  const focus = { reference: target, step: nodes[target].step! };
+  // Let the reducer check real edges, discard stale siblings and enforce
+  // both bounds. Overflow retires the history, never the verified receipt.
+  return reduceClientSession(
     { ...state, frames, focus },
-    { nodes, matches },
+    { nodes, matches: matches.includes(path[0]) ? matches : [...matches, path[0]] },
     { move: "recheck" },
   );
-  return turn;
 }
 
 async function navigate(
@@ -850,21 +865,37 @@ async function navigate(
   }
   if (!previous) return restart(calendar);
   const { state, context } = previous;
-  for (const frame of state.frames) {
-    if (frame.parent && frame.options.length === 1)
-      resumeRenewal(index, frame.parent, frame.options[0]);
-  }
+
   const focus = state.focus;
   const original = state.frames[0].options;
-  const { lookup, companies } = context;
+  const { lookup, companies, pin } = context;
+  // Accounting closes the opportunity in the acceptance transaction.
+  // Only its pinned, still-authorized quotation can establish company
+  // scope here. The specialist must still prove the closed deal and job.
+  const quote =
+    pin?.source === "quote" && pin.action === "accounting_handoff"
+      ? items.get(pin.origin)?.locator
+      : undefined;
+  const closedDeal =
+    move === "verify" &&
+    focus &&
+    !items.has(focus.reference) &&
+    quote?.source === "quote" &&
+    quote.dealId &&
+    pin?.parent === focus.reference &&
+    refFor(owner, "client-session:opportunity:" + quote.dealId) === focus.reference
+      ? focus.reference
+      : undefined;
   const inScope = (ref: string) => {
     if (!lookup?.company) return true;
     const historical =
       move === "verify" &&
-      ref === context.pin?.origin &&
+      ref === pin?.origin &&
       !items.has(ref) &&
-      (context.pin.source === "callback" || context.pin.source === "private_quotation");
-    const root = companyRoot(catalog, historical && context.pin?.parent ? context.pin.parent : ref);
+      (pin.source === "callback" || pin.source === "private_quotation");
+    const scopeRef =
+      ref === closedDeal ? pin!.origin : historical && pin?.parent ? pin.parent : ref;
+    const root = companyRoot(catalog, scopeRef);
     if (
       !root ||
       !companies ||
@@ -885,7 +916,10 @@ async function navigate(
     move === "refresh" && !focus && state.frames.length === 1 && context.lookup
       ? refreshMatches(owner, context.lookup, prior, catalog, ranked)
       : prior;
-  const fresh = { nodes, matches: roots.filter((id) => items.has(id) && inScope(id)) };
+  const fresh = {
+    nodes: navigationNodes(index, state.frames),
+    matches: roots.filter((id) => items.has(id) && inScope(id)),
+  };
 
   if (move === "verify") {
     if (!focus) return restart(calendar);
@@ -893,7 +927,7 @@ async function navigate(
     if (check.outcome === "unavailable") return unavailable(calendar);
     if (check.outcome !== "verified" || !check.evidence) {
       const current = items.get(focus.reference);
-      if (!current && context.pin?.source !== "callback") return unavailable(calendar);
+      if (!current && !closedDeal && pin?.source !== "callback") return unavailable(calendar);
       return {
         ...empty(
           calendar,
@@ -905,18 +939,18 @@ async function navigate(
         moves: context.pin ? ["verify", "recheck", "find"] : ["recheck", "find"],
       };
     }
-    if (!items.has(focus.reference) && !check.savedReference) {
-      // A completed callback or won deal can leave the open directory. The
-      // specialist has authorized the exact historical save independently.
-      return {
-        ...empty(calendar, "verified", "The save is verified. Choose what to open next."),
-        evidence: check.evidence,
-      };
-    }
     const next = check.savedReference ?? focus.reference;
-    if (!items.has(next) || !inScope(next)) return unavailable(calendar);
+    if (!items.has(next) || !inScope(next)) return finishSave(calendar, check);
+    if (check.verifiedOptionSetId && check.verifiedOptionSetId !== items.get(next)?.optionSetId) {
+      const choices = reduceClientSession({ ...state, focus: null }, fresh, { move: "recheck" });
+      return respond(snapshot, calendar, choices, lookup, {
+        ...check,
+        notice:
+          "The earlier comparison was saved. The current comparison changed. Please choose again.",
+      });
+    }
     const turn = followSave(state, index, fresh.matches, next);
-    if (!turn.focus || !inScope(turn.focus)) return unavailable(calendar);
+    if (!turn.focus || !inScope(turn.focus)) return finishSave(calendar, check);
     return respond(snapshot, calendar, turn, context.lookup, check);
   }
   if (focus && !items.has(focus.reference)) return unavailable(calendar);

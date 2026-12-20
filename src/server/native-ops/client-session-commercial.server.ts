@@ -1287,7 +1287,15 @@ export async function verifyCommercialSalesStep(
           const history = (await comparisonHistory(db, owner, [loc.id])).get(loc.id);
           if (!history || history.version !== pin?.version || history.latest !== set.id) return no;
         }
-        return checked("Proposal comparison saved", set.receipt_id, "comparison_saved", receipt);
+        const proof = checked(
+          "Proposal comparison saved",
+          set.receipt_id,
+          "comparison_saved",
+          receipt,
+        );
+        // An exact pending review can still prove an earlier save. Only
+        // that comparison may supply the automatic promotion invitation.
+        return proof.outcome === "verified" ? { ...proof, verifiedOptionSetId: set.id } : proof;
       }
       if (!pin?.review_id) return no;
       const promotion = await readSavedPromotion(db, access, review);

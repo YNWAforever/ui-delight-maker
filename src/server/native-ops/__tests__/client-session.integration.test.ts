@@ -31,6 +31,18 @@ import {
   reviewQuotation,
   managerQuotation,
 } from "@/server/commands/quotation-draft.server";
+import { decideGuidedQuote } from "@/server/commands/guided-quote-decision.server";
+import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.server";
+import { guidedQuotationIssue } from "@/server/commands/guided-quotation-issue.server";
+import {
+  recordManualSend,
+  recordQuotationOutcome,
+} from "@/server/commands/guided-quotation-followthrough.server";
+import {
+  revisionState,
+  saveGuidedRevision,
+} from "@/server/commands/guided-quotation-revision.server";
+import { acceptVerifiedRenewal } from "@/server/commands/renewal-acceptance.server";
 import { saveBrief } from "@/server/commands/sales-brief.server";
 import { saveSalesQuote } from "@/server/commands/sales-quote.server";
 import {
@@ -528,7 +540,7 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     }
   });
 
-  it("keeps historical brief proof separate from the later quotation and its manager submission", async () => {
+  async function privateQuotationReview() {
     const { owner } = actor;
     const manager = (await actor.actor("manager")).actor.profileId;
     await sql("update profiles set manager_profile_id=$1 where id=$2", manager, owner);
@@ -583,6 +595,56 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
         },
       ],
     });
+    return { owner, historical, quote };
+  }
+
+  it("retains Back at 95 references and retires history at 96 without losing a private quotation save", async () => {
+    const { owner, quote } = await privateQuotationReview();
+    // One draft and 93 standalone tasks on the root list, then its single
+    // brief. Another matching task takes the second selection to the bound.
+    await sql(
+      "insert into tasks(title,assigned_to) select 'Historical sample task '||i,$1 from generate_series(1,93) i",
+      owner,
+    );
+    const at95 = await turn(await find("Historical sample"), "select", 1);
+    await sql(
+      "insert into tasks(title,assigned_to) values('Historical sample task extra',$1)",
+      owner,
+    );
+    const at96 = await turn(await find("Historical sample"), "select", 1);
+    for (const page of [at95, at96]) {
+      expect(page.focus?.kind).toBe("brief");
+      expect(page.step?.expectation?.review_id).toBe(quote.review_id);
+    }
+    const saved = await reviewQuotation(owner, quote.review_id, "save");
+    const request = { move: "verify", expected_review_id: quote.review_id, receipt: saved.receipt };
+    const first = await read({ ...request, continuation: at95.continuation });
+    expect(first.status).toBe("verified");
+    expect(first.evidence?.receipt).toBe(saved.receipt);
+    expect(first.focus?.kind).toBe("quotation");
+    expect(first.step?.action).toBe("quotation_submission");
+    expect((await turn(first, "back")).choices[0].kind).toBe("brief");
+    const mismatch = await read({
+      ...request,
+      continuation: at96.continuation,
+      receipt: randomUUID(),
+    });
+    expect(mismatch.status).toBe("unverified");
+    expect(mismatch.focus?.reference).toBe(at96.focus!.reference);
+    expect(mismatch.continuation === at96.continuation).toBe(true);
+    expect(mismatch.step).toBeNull();
+    const full = await read({ ...request, continuation: mismatch.continuation });
+    expect(full.status).toBe("verified");
+    expect(full.evidence).toEqual(first.evidence);
+    expect(full.continuation).toBeNull();
+    expect(full.choices).toEqual([]);
+    expect(full.step).toBeNull();
+    expect(full.moves).toEqual(["find"]);
+    expect(full.notice).toMatch(/fresh|find|look up/i);
+  });
+
+  it("keeps historical brief proof separate from the later quotation and its manager submission", async () => {
+    const { owner, historical, quote } = await privateQuotationReview();
     const pending = await find("Historical webinar");
     const draft = await reviewQuotation(owner, quote.review_id, "save");
     const request = {
@@ -599,7 +661,10 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     await reviewQuotation(owner, quote.review_id, "submit");
     const result = await read(historical);
     expect(result.status).toBe("verified");
-    expect(result.evidence).toMatchObject({ receipt: confirmed.receipt, resulting_stage: "saved" });
+    expect(result.evidence).toMatchObject({
+      receipt: historical.receipt,
+      resulting_stage: "saved",
+    });
     expect(result.focus?.kind).toBe("quotation");
     expect(result.step?.owner).toBe("Manager");
     expect(result.step?.call).toBeUndefined();
@@ -965,6 +1030,205 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     }
   });
 
+  async function sentRenewal() {
+    const manager = (await actor.actor("manager")).actor.profileId;
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", manager);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_SIGNER", "ab".repeat(32));
+    flags([
+      "RENEWAL_PLANNER",
+      "RENEWAL_DRAFTS",
+      "RENEWAL_FOLLOWTHROUGH",
+      "DEAL_FOLLOW_UP",
+      "QUOTATION_QUOTE_PILOT",
+      "GUIDED_QUOTE_DECISIONS",
+      "GUIDED_APPROVAL_SUBMISSION",
+    ]);
+    const { engagement, rate } = await renewalFixture();
+    flags([
+      "GUIDED_QUOTE_PDFS",
+      "GUIDED_QUOTE_ISSUANCE",
+      "QUOTE_FOLLOWTHROUGH",
+      "OFFICIAL_QUOTATIONS",
+      "GUIDED_QUOTE_REVISIONS",
+    ]);
+    const page = await find("Pier");
+    const selected = await turn(
+      page,
+      "select",
+      page.choices.findIndex((c) => c.kind === "renewal") + 1,
+    );
+    const preview = await prepareRenewal(engagement, rate);
+    const saved = await reviewRenewalDraft(actor.owner, preview.review_id, "save");
+    if (saved.status !== "saved") throw Error("Missing renewal");
+    const nested = await read({
+      move: "verify",
+      continuation: selected.continuation,
+      expected_review_id: preview.review_id,
+      receipt: saved.receipt,
+    });
+    expect(nested.focus?.kind).toBe("renewal");
+    const id = saved.quotation.quote_id;
+    await sql("update quotes set created_at=now()-interval '2 minutes' where id=$1", id);
+    const owner = actor.owner;
+    const approvalPreview = await prepareGuidedApprovalReview(owner, id);
+    if (approvalPreview.state !== "review") throw Error("No approval review");
+    const confirmed = await confirmGuidedApprovalReview(owner, approvalPreview.review.reviewId);
+    if (confirmed.state !== "review" || !confirmed.review.receipt)
+      throw Error("Missing submission");
+    const receipt = confirmed.review.receipt;
+    const [approval] = await sql(
+      "select row_version from human_approvals where id=$1",
+      receipt.approvalId,
+    );
+    const result = await decideGuidedQuote({
+      actor: manager,
+      approvalId: receipt.approvalId,
+      decision: "approve",
+      expectedVersion: approval.row_version,
+      expectedDigest: receipt.digest,
+      notes: "Local decision for session testing",
+    });
+    const expires = Date.now() + 3500000;
+    const pdf = await guidedQuotationPdf(owner, id, { digest: receipt.digest, expires });
+    await sql(
+      "insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason) values($1,$2,$3,$4,$5,'Local issue')",
+      owner,
+      id,
+      result.receiptId,
+      pdf.receipt,
+      manager,
+    );
+    const ready = await guidedQuotationIssue(owner, id);
+    if (ready.status !== "ready") throw Error("Missing grant");
+    const issued = await guidedQuotationIssue(owner, id, { digest: ready.digest, expires });
+    if (issued.status !== "issued") throw Error("Missing issued version");
+    const review = { digest: issued.reviewDigest, expires };
+    const sent = await recordManualSend(owner, id, {
+      review,
+      channel: "email",
+      reportedSentAt: new Date().toISOString(),
+      followUpDate: actor.day.date,
+      expectedSendId: "none",
+      idempotencyKey: randomUUID(),
+    });
+    return {
+      issued,
+      review,
+      expectedSendId: sent.sendId,
+      id,
+      nested,
+      deal: refFor(actor.owner, "client-session:opportunity:" + saved.opportunity.deal_id),
+    };
+  }
+
+  it("verifies named and unscoped Accounting after closure and removes only the closed opportunity from renewal navigation", async () => {
+    const { id, deal, issued, review, expectedSendId, nested } = await sentRenewal();
+    await recordQuotationOutcome(actor.owner, id, {
+      review,
+      expectedSendId,
+      expectedOutcomeId: "none",
+      kind: "client_indicated_acceptance",
+      idempotencyKey: randomUUID(),
+    });
+    const direct = await find(deal);
+    const named = await read({ selector: deal, named_client: "Pier" });
+    const renewal = await turn(nested, "recheck");
+    for (const page of [direct, named, renewal])
+      expect(page.step?.action).toBe("accounting_handoff");
+    const accepted = await acceptVerifiedRenewal(actor.restricted, {
+      quoteId: id,
+      issuedVersionId: issued.versionId,
+      evidence: { kind: "signed_document", reference: "Local signed renewal" },
+    });
+    const request = {
+      move: "verify",
+      expected_version: issued.version,
+      receipt: accepted.receiptId,
+    };
+    for (const page of [direct, named, renewal]) {
+      const wrong = await read({
+        ...request,
+        continuation: page.continuation,
+        receipt: randomUUID(),
+      });
+      expect.soft(wrong.status).toBe("unverified");
+      expect.soft(wrong.continuation === page.continuation).toBe(true);
+      expect.soft(wrong.evidence).toBeUndefined();
+      expect.soft(wrong.step).toBeNull();
+      const result = await read({ ...request, continuation: page.continuation });
+      expect.soft(result.status).toBe("verified");
+      expect.soft(result.evidence?.receipt).toBe(accepted.receiptId);
+      if (page === renewal) {
+        expect.soft(result.focus?.reference).toBe(nested.focus?.reference);
+        if (result.continuation) {
+          const again = await turn(result, "recheck");
+          expect(again.focus?.reference).toBe(nested.focus?.reference);
+          const back = await turn(again, "back");
+          expect(back.choices.map((c) => c.kind)).toEqual(["account"]);
+        } else expect.fail("Expected retained account history");
+      }
+    }
+    // The quote remains authorized but neither the original account nor
+    // its client alias may be substituted by a different named scope.
+    await sql("update accounts set name='Changed company' where account_owner=$1", actor.owner);
+    await sql(
+      "update clients set company_name='Changed company' where account_owner=$1",
+      actor.owner,
+    );
+    empty(await read({ ...request, continuation: named.continuation }), "unavailable");
+  });
+
+  it("follows a replacement quotation under the selected account and opportunity and preserves Back", async () => {
+    const { id, review, expectedSendId, deal } = await sentRenewal();
+    await recordQuotationOutcome(actor.owner, id, {
+      review,
+      kind: "changes_requested",
+      summary: "Adjust schedule",
+      expectedSendId,
+      expectedOutcomeId: "none",
+      idempotencyKey: randomUUID(),
+    });
+    const account = await find("Pier");
+    const page = await turn(
+      account,
+      "select",
+      account.choices.findIndex((c) => c.reference === deal) + 1,
+    );
+    expect(page.focus?.reference).toBe(deal);
+    expect(page.step?.action).toBe("quotation_revision");
+    const state = await revisionState(actor.owner, id);
+    if (!state.seed) throw Error("Missing revision");
+    const revised = await saveGuidedRevision(
+      actor.owner,
+      id,
+      { ...state.seed, scope: { ...state.seed.scope, timeline: "Three weeks" } },
+      { expectedState: state.binding, idempotencyKey: randomUUID() },
+    );
+    const current = await revisionState(actor.owner, id);
+    if (!current.savedReceipt) throw Error("Missing replacement receipt");
+    const saved = { id: revised.quoteId, receipt: current.savedReceipt.id };
+    const request = {
+      move: "verify",
+      continuation: page.continuation,
+      expected_review_id: page.step!.expectation!.review_id,
+      receipt: saved.receipt,
+    };
+    const wrong = await read({ ...request, receipt: randomUUID() });
+    expect(wrong.status).toBe("unverified");
+    expect(wrong.focus?.reference).toBe(deal);
+    expect(wrong.continuation === page.continuation).toBe(true);
+    const result = await read(request);
+    expect(result.status).toBe("verified");
+    expect(result.evidence?.receipt).toBe(saved.receipt);
+    expect(result.focus?.reference).toBe(
+      refFor(actor.owner, "client-session:quotation:" + saved.id),
+    );
+    const again = await turn(result, "recheck");
+    expect(again.focus?.reference).toBe(result.focus!.reference);
+    const back = await turn(again, "back");
+    expect(back.choices.map((c) => c.reference)).toEqual(account.choices.map((c) => c.reference));
+  });
+
   async function proposalFixture() {
     const dealId = randomUUID(),
       lead = randomUUID(),
@@ -1033,26 +1297,68 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     };
     return { dealId, input };
   }
+  function separateComparisonTime() {
+    vi.mocked(database.transaction).mockImplementationOnce((work) =>
+      work({
+        query: (text, params) =>
+          (db as database.Queryable).query(
+            text.includes("insert into proposal_option_sets(")
+              ? text
+                  .replace("proposal_option_sets(", "proposal_option_sets(created_at,")
+                  .replace("values(", "values(statement_timestamp(),")
+              : text,
+            params,
+          ),
+      }),
+    );
+  }
+  it("keeps the exact pending comparison receipt without offering a different saved set", async () => {
+    reader();
+    flags(["PROPOSAL_ALTERNATIVES"]);
+    const { input } = await proposalFixture();
+    const first = await prepareProposalAlternatives(actor.owner, input);
+    const pending = await find("Winter launch");
+    expect(pending.step?.action).toBe("proposal_comparison");
+    expect(pending.step?.expectation?.review_id).toBe(first.review_id);
+    const a = await reviewProposalOptions(actor.owner, first.review_id, "save");
+    if (a.status !== "saved") throw Error("Missing first comparison");
+    const verify = {
+      move: "verify",
+      continuation: pending.continuation,
+      expected_review_id: first.review_id,
+      receipt: a.receipt,
+    };
+    const same = await read(verify);
+    expect(same.status).toBe("verified");
+    expect(same.step?.call?.arguments.option_set_id).toBe(a.option_set_id);
+    const second = await prepareProposalAlternatives(actor.owner, {
+      ...input,
+      title: "Another comparison",
+    });
+    separateComparisonTime();
+    const b = await reviewProposalOptions(actor.owner, second.review_id, "save");
+    if (b.status !== "saved") throw Error("Missing second comparison");
+    const wrong = await read({ ...verify, receipt: b.receipt });
+    expect(wrong.status).toBe("unverified");
+    expect(wrong.continuation === pending.continuation).toBe(true);
+    expect(wrong.step).toBeNull();
+    const historical = await read(verify);
+    expect(historical.status).toBe("verified");
+    expect(historical.evidence?.receipt).toBe(a.receipt);
+    expect(historical.step?.call?.name).toBeUndefined();
+    expect(historical.step).toBeNull();
+    expect(historical.notice).toMatch(/choose|select/i);
+    expect(historical.moves).toContain("select");
+    const selected = await turn(historical, "select", 1);
+    expect(selected.step?.call?.arguments.option_set_id).toBe(b.option_set_id);
+  });
   it("binds the saved option set to the displayed slot, skip, focus and promotion guard", async () => {
     const ctx = reader();
     flags(["PROPOSAL_ALTERNATIVES"]);
     const { input } = await proposalFixture();
     async function save(title: string, later = false) {
       const preview = await prepareProposalAlternatives(actor.owner, { ...input, title });
-      if (later)
-        vi.mocked(database.transaction).mockImplementationOnce((work) =>
-          work({
-            query: (text, params) =>
-              (db as database.Queryable).query(
-                text.includes("insert into proposal_option_sets(")
-                  ? text
-                      .replace("proposal_option_sets(", "proposal_option_sets(created_at,")
-                      .replace("values(", "values(statement_timestamp(),")
-                  : text,
-                params,
-              ),
-          }),
-        );
+      if (later) separateComparisonTime();
       const set = await reviewProposalOptions(actor.owner, preview.review_id, "save");
       if (set.status !== "saved") throw Error("Expected saved options");
       return { option_set_id: set.option_set_id, option_id: set.snapshot.options[0].option_id };

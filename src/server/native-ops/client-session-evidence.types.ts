@@ -26,5 +26,6 @@ export type ClientSessionCheck = {
   outcome: "verified" | "unverified" | "unavailable";
   evidence?: NonNullable<ClientSessionResult["evidence"]>;
   savedReference?: string;
+  verifiedOptionSetId?: string;
   notice?: string;
 };
