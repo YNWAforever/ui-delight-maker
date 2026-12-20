@@ -13,6 +13,7 @@ type Frame = {
 
 export type ClientSessionState = {
   frames: Frame[];
+  stalePositions?: true;
   // Each membership is "reference:step", so a new step is eligible again.
   skipped: string[];
   focus: {
@@ -63,12 +64,20 @@ export function reduceClientSession(
 ): Turn {
   const { matches, nodes } = fresh;
   const known = (ref: string) => Object.hasOwn(nodes, ref);
-  const valid = (refs: readonly string[]) =>
-    new Set(refs).size === refs.length && refs.every(known);
   const state = emptyState();
   const { frames } = state;
+  const retained = new Set<string>();
   const skipped = new Set(move === "find" ? [] : previous?.skipped);
   const oldFocus = previous?.focus;
+
+  function retain(options: readonly string[]): string | undefined {
+    if (retained.size + options.length > clientSessionRowLimit) return narrow;
+    if (!options.length || frames.length >= clientSessionFrameLimit) return unavailable;
+    for (const ref of options) {
+      if (!known(ref) || retained.has(ref)) return unavailable;
+      retained.add(ref);
+    }
+  }
 
   function finish(focus: ClientSessionState["focus"], notice?: string): Turn {
     const refs = new Set(frames.flatMap((frame) => frame.options));
@@ -77,22 +86,16 @@ export function reduceClientSession(
       return refs.has(ref) && nodes[ref].step === step;
     });
     state.focus = focus;
-    const page = focus || !frames.length ? [] : clientSessionPage(frames.at(-1)!);
+    const page =
+      focus || state.stalePositions || !frames.length ? [] : clientSessionPage(frames.at(-1)!);
     return { state, page, focus: focus?.reference ?? null, ...(notice && { notice }) };
   }
 
   function offer(reference: string): Turn {
     const node = nodes[reference];
     if (node.expandable && node.children.length) {
-      if (node.children.length > clientSessionRowLimit) return restart(narrow);
-      if (
-        frames.length >= clientSessionFrameLimit ||
-        !valid(node.children) ||
-        frames.some(({ parent }) => parent && node.children.includes(parent)) ||
-        node.children.includes(reference)
-      ) {
-        return restart(unavailable);
-      }
+      const failure = retain(node.children);
+      if (failure) return restart(failure);
       frames.push({ options: [...node.children], page: 0, parent: reference });
       return node.children.length === 1 ? offer(node.children[0]) : finish(null);
     }
@@ -102,8 +105,8 @@ export function reduceClientSession(
   }
 
   if (move === "find") {
-    if (matches.length > clientSessionRowLimit) return restart(narrow);
-    if (!matches.length || !valid(matches)) return restart(unavailable);
+    const failure = retain(matches);
+    if (failure) return restart(failure);
     frames.push({ options: [...matches], page: 0 });
     return matches.length === 1 ? offer(matches[0]) : finish(null);
   }
@@ -128,8 +131,8 @@ export function reduceClientSession(
     const options = refresh
       ? [...current]
       : prior.options.filter((id) => current.includes(id) && known(id));
-    if (options.length > clientSessionRowLimit) return restart(narrow);
-    if (!options.length || !valid(options)) return restart(unavailable);
+    const failure = retain(options);
+    if (failure) return restart(failure);
     const anchor =
       prior === last
         ? (oldFocus?.reference ?? selected)
@@ -143,6 +146,10 @@ export function reduceClientSession(
   }
 
   const frame = frames.at(-1)!;
+  if ((previous.stalePositions && move !== "refresh") || (move === "select" && oldFocus)) {
+    state.stalePositions = true;
+    return finish(null, "Refresh the choices and choose again before using a number.");
+  }
   const more = (frame.page + 1) * pageSize < frame.options.length;
   if (move === "back") {
     if (frames.length > 1) frames.pop();
@@ -150,12 +157,16 @@ export function reduceClientSession(
     return finish(null);
   }
   if (move === "more") {
-    if (more) frame.page++;
+    // Compaction can move the first unseen row onto a page with previously shown rows.
+    const shown = new Set(last.options.slice(0, (last.page + 1) * pageSize));
+    const firstUnseen = frame.options.findIndex((ref) => !shown.has(ref));
+    if (firstUnseen >= 0) {
+      frame.page = Math.floor(firstUnseen / pageSize);
+      if (firstUnseen % pageSize !== 0) return finish(null, chooseAgain);
+    }
     return finish(null);
   }
   if (move === "select") {
-    if (oldFocus)
-      return finish(null, "Refresh the choices and choose again before using a number.");
     if (!selected || !frame.options.includes(selected)) return finish(null, chooseAgain);
     return offer(selected);
   }

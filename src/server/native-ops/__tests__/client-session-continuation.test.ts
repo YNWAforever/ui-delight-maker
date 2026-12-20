@@ -114,6 +114,39 @@ describe("sealed client session", () => {
     expect(openClientSession(binding, payload(large))).toBeNull();
   });
 
+  it("round-trips the refresh requirement without allowing a simultaneous focus", () => {
+    const stale = { ...state, focus: null, stalePositions: true as const };
+    const token = sealClientSession(binding, stale);
+    expect(token).toBeTypeOf("string");
+    expect(openClientSession(binding, token!)).toEqual(stale);
+    const invalid = { ...stale, focus };
+    expect(sealClientSession(binding, invalid)).toBeNull();
+    expect(openClientSession(binding, payload(invalid))).toBeNull();
+  });
+
+  it.each(["seal", "open"])("enforces aggregate size and uniqueness on %s", (boundary) => {
+    const nested = (options: string[]) => ({
+      frames: [
+        { options: [a, b], page: 0 },
+        { parent: a, options, page: 0 },
+      ],
+      focus: null,
+      skipped: [],
+    });
+    const children = Array.from({ length: 94 }, (_, i) => i.toString(16).padStart(24, "0"));
+    const full = nested(children);
+    expect(openClientSession(binding, sealClientSession(binding, full)!)).toEqual(full);
+    for (const invalid of [nested([b, c]), nested([...children, c])]) {
+      const token = payload(invalid);
+      expect(token.length).toBeLessThan(16_384);
+      const rejected =
+        boundary === "seal"
+          ? sealClientSession(binding, invalid) === null
+          : openClientSession(binding, token) === null;
+      expect.soft(rejected, "invalid child count " + invalid.frames[1].options.length).toBe(true);
+    }
+  });
+
   it("rejects invalid or extra private state at both boundaries", () => {
     const frame = state.frames[0];
     for (const invalid of [

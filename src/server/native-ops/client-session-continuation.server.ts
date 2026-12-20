@@ -61,9 +61,8 @@ const frame = z.strictObject({
 const stateSchema = z
   .strictObject({
     frames: z.array(frame).max(clientSessionFrameLimit),
-    skipped: z
-      .array(z.string().regex(/^[a-f0-9]{24}:[a-f0-9]{24}$/))
-      .max(clientSessionFrameLimit * clientSessionRowLimit),
+    stalePositions: z.literal(true).optional(),
+    skipped: z.array(z.string().regex(/^[a-f0-9]{24}:[a-f0-9]{24}$/)).max(clientSessionRowLimit),
     focus: z
       .strictObject({
         reference,
@@ -72,17 +71,17 @@ const stateSchema = z
       })
       .nullable(),
   })
-  .refine(({ frames, skipped, focus }) => {
+  .refine(({ frames, skipped, focus, stalePositions }) => {
+    if (stalePositions && (focus || !frames.length)) return false;
     const known = new Set<string>();
-    const parents = new Set<string>();
     let page: string[] = [];
     for (const { options, page: index, parent } of frames) {
-      if (parent === undefined ? known.size > 0 : !page.includes(parent) || parents.has(parent))
-        return false;
-      if (parent) parents.add(parent);
-      if (new Set(options).size !== options.length || options.some((ref) => parents.has(ref)))
-        return false;
-      for (const ref of options) known.add(ref);
+      if (parent === undefined ? known.size > 0 : !page.includes(parent)) return false;
+      if (known.size + options.length > clientSessionRowLimit) return false;
+      for (const ref of options) {
+        if (known.has(ref)) return false;
+        known.add(ref);
+      }
       page = clientSessionPage({ options, page: index });
       if (!page.length) return false;
     }

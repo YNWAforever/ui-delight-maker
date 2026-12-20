@@ -132,6 +132,54 @@ describe("client session navigation", () => {
     }
   });
 
+  it("limits expansion and refresh to 96 distinct references across the retained frames", () => {
+    const fresh = snapshot(97);
+    fresh.matches = [a, b];
+    const children = Array.from({ length: 94 }, (_, i) => ref(i + 3));
+    fresh.nodes[a] = { expandable: true, children, step: null };
+    const root = turn(fresh).state;
+    const expanded = turn(fresh, root, "select", 1);
+    expect(expanded.page).toEqual([c, d, e]);
+    for (const invalid of [
+      [...children, ref(97)],
+      [b, c],
+    ]) {
+      fresh.nodes[a] = { ...fresh.nodes[a], children: invalid };
+      for (const result of [
+        turn(fresh, root, "select", 1),
+        turn(fresh, expanded.state, "refresh"),
+      ]) {
+        expect(result.page).toEqual([]);
+        expect(result.state.frames).toEqual([]);
+        expect(result.focus).toBeNull();
+        if (invalid.length === 95) expect(result.notice).toMatch(/narrow/i);
+      }
+    }
+  });
+
+  it("rejects expansion beyond an already full root", () => {
+    const fresh = snapshot(97);
+    fresh.matches.pop();
+    fresh.nodes[a] = { expandable: true, children: [ref(97)], step: null };
+    const result = turn(fresh, turn(fresh).state, "select", 1);
+    expect(result.focus).toBeNull();
+    expect(result.notice).toMatch(/narrow/i);
+  });
+
+  it("reissues choices when removal before more would skip the first unseen row", () => {
+    const fresh = snapshot(6);
+    const first = turn(fresh);
+    expect(first.page).toEqual([a, b, c]);
+    fresh.matches.shift();
+    delete fresh.nodes[a];
+    const changed = turn(fresh, first.state, "more");
+    expect(changed.notice).toMatch(/choose again/i);
+    expect(changed.focus).toBeNull();
+    expect(changed.page).toEqual([b, c, d]);
+    expect(turn(fresh, changed.state, "select", 3).focus).toBe(d);
+    expect(turn(fresh, changed.state, "more").page).toEqual([e, f]);
+  });
+
   it("uses the original numbered slots through insertion and never transfers a missing slot", () => {
     const state = turn(snapshot(4)).state;
     const inserted = { ...snapshot(5), matches: [e, a, b, c, d] };
@@ -173,7 +221,17 @@ describe("client session navigation", () => {
     expect(next.state.skipped).toHaveLength(1);
     const stale = turn(fresh, next.state, "select", 3);
     expect(stale.notice).toMatch(/refresh/i);
-    expect(stale.focus).not.toBe(c);
+    const repeated = turn(fresh, stale.state, "select", 3);
+    expect(repeated.focus).toBeNull();
+    for (const rejected of [stale, repeated]) {
+      expect(rejected.notice).toMatch(/refresh/i);
+      expect(rejected.page).toEqual([]);
+      expect(rejected.state.focus).toBeNull();
+      expect(rejected.state.skipped).toEqual(next.state.skipped);
+    }
+    const refreshed = turn(fresh, repeated.state, "refresh");
+    expect(refreshed.page).toEqual([a, b, c]);
+    expect(turn(fresh, refreshed.state, "select", 3).focus).toBe(c);
     const last = turn(fresh, next.state, "skip");
     expect(last.focus).toBe(c);
     const exhausted = turn(fresh, last.state, "skip");
