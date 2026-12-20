@@ -338,37 +338,38 @@ function summaryFor({ snapshot, option: selected, destination }: Promotion) {
   };
 }
 
+// The option is a later Sales decision, but the saved comparison is part
+// of the selected work. The reader and locked command must pin the same set.
+export function promotionPreparationStep(owner: string, opportunity: string, set: string) {
+  return clientSessionStepKey(owner, refFor(owner, "client-session:opportunity:" + opportunity), {
+    action: "proposal_comparison",
+    owner: "You",
+    due: null,
+    label: "Review the saved comparison and choose an option.",
+    reason: "Saved comparison awaiting your choice",
+    call: { name: "prepare_proposal_option_promotion", arguments: { option_set_id: set } },
+  });
+}
+
 function promotionStep(
   owner: string,
   opportunity: string,
-  pending?: { id: string; expires_at: Date; origin: string },
+  pending: { id: string; expires_at: Date; origin: string },
 ) {
-  return clientSessionStepKey(
-    owner,
-    refFor(owner, "client-session:opportunity:" + opportunity),
-    pending
-      ? {
-          action: "proposal_promotion",
-          owner: "You",
-          due: null,
-          label: "Confirm the chosen option in your browser.",
-          reason: "Option confirmation awaiting your browser review",
-          expectation: { review_id: pending.id },
-          link: {
-            label: "Continue option confirmation",
-            audience: "you",
-            url: pending.origin + "/api/proposal-option-promotion?id=" + pending.id,
-            expires_at: new Date(pending.expires_at).toISOString(),
-          },
-        }
-      : {
-          action: "proposal_comparison",
-          owner: "You",
-          due: null,
-          label: "Review the saved comparison and choose an option.",
-          reason: "Saved comparison awaiting your choice",
-        },
-  );
+  return clientSessionStepKey(owner, refFor(owner, "client-session:opportunity:" + opportunity), {
+    action: "proposal_promotion",
+    owner: "You",
+    due: null,
+    label: "Confirm the chosen option in your browser.",
+    reason: "Option confirmation awaiting your browser review",
+    expectation: { review_id: pending.id },
+    link: {
+      label: "Continue option confirmation",
+      audience: "you",
+      url: pending.origin + "/api/proposal-option-promotion?id=" + pending.id,
+      expires_at: new Date(pending.expires_at).toISOString(),
+    },
+  });
 }
 
 export const prepareProposalOptionPromotion = reviewPreparation(
@@ -384,6 +385,16 @@ export const prepareProposalOptionPromotion = reviewPreparation(
         if (!current || !proposalAlternativesEnabled()) return blocked;
         const { snapshot, destination } = current;
         const deal = snapshot.opportunity.id;
+        if (request) {
+          // The owner and opportunity are locked. Compare before any review
+          // reuse, replacement or insertion, including a replay of an old guard.
+          const latest = await queryOne<{ id: string }>(
+            "select id from proposal_option_sets where owner_id=$1 and opportunity_id=$2 order by created_at desc,id desc limit 1",
+            [owner, deal],
+            db,
+          );
+          if (latest?.id !== selection.option_set_id) return reviewStopped();
+        }
         const response = (id: string, expires: Date | string) => ({
           status: "preview" as const,
           saved: false as const,
@@ -400,8 +411,9 @@ export const prepareProposalOptionPromotion = reviewPreparation(
             request,
             "promotion",
             deal,
-            promotionStep(owner, deal),
+            promotionPreparationStep(owner, deal, selection.option_set_id),
             (row) => {
+              if (row.option_set_id !== selection.option_set_id) return "stale";
               const prior = promotionInput.parse({
                 option_set_id: row.option_set_id,
                 option_id: row.option_id,

@@ -20,7 +20,17 @@ import { prepareCampaignBrief, reviewCampaignBrief } from "@/server/commands/cam
 import { openReviewGuard } from "@/server/commands/review-guard.server";
 import { linkHistoricalCallback } from "@/server/commands/campaign-callbacks.server";
 import { prepareOutcome, reviewOutcome } from "@/server/commands/callback-outcomes.server";
-import { prepareQuotation, reviewQuotation } from "@/server/commands/quotation-draft.server";
+import { prepareRenewalDraft, reviewRenewalDraft } from "@/server/commands/renewal-draft.server";
+import {
+  prepareProposalAlternatives,
+  reviewProposalOptions,
+} from "@/server/commands/proposal-alternatives.server";
+import { prepareProposalOptionPromotion } from "@/server/commands/proposal-option-promotion.server";
+import {
+  prepareQuotation,
+  reviewQuotation,
+  managerQuotation,
+} from "@/server/commands/quotation-draft.server";
 import { saveBrief } from "@/server/commands/sales-brief.server";
 import { saveSalesQuote } from "@/server/commands/sales-quote.server";
 import {
@@ -315,7 +325,9 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
       "SALES_PILOT",
     ]) {
       vi.stubEnv("CLIENTOPS_" + flag, "TRUE");
-      empty(await turn(page, "refresh"), "unavailable");
+      const disabled = await turn(page, "refresh");
+      empty(disabled, "restart");
+      expect(disabled.moves).toEqual(["find"]);
       flags([flag]);
     }
     vi.mocked(access.leadConsent).mockResolvedValueOnce("");
@@ -402,7 +414,19 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
       next_step: "Agree scope",
     });
     const lead = await reviewLeadDraft(owner, review_id, "save");
-    const page = await find("Disposable Pier");
+    for (const company of ["Disposable Bay", "Disposable Port"]) {
+      const draft = await prepareLeadDraft(owner, {
+        company,
+        source: "email",
+        enquiry: "Private plan",
+        next_step: "Agree scope",
+      });
+      await reviewLeadDraft(owner, draft.review_id, "save");
+    }
+    const original = await find("Disposable");
+    expect(original.choices).toHaveLength(3);
+    const page = await turn(await turn(original, "select", 1), "skip");
+    expect(page.focus?.title).toBe("Disposable Pier");
     expect(page.step?.call).toMatchObject({
       name: "prepare_campaign_brief",
       arguments: { lead_receipt: lead.receipt },
@@ -459,6 +483,8 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     });
     empty(failed, "incomplete");
     expect(failed.continuation).toBe(pending.continuation);
+    const priorList = await turn(failed, "back");
+    expect(priorList.choices.map((c) => c.title)).toEqual(original.choices.map((c) => c.title));
     const next = await read(request);
     expect(next).toMatchObject({
       status: "verified",
@@ -482,6 +508,11 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
       step: next.step!.key,
     });
     expect((await turn(next, "recheck")).focus).toEqual(next.focus);
+    const back = await turn(next, "back");
+    expect(back.choices.map((c) => c.title)).toEqual(original.choices.map((c) => c.title));
+    const afterSkip = await turn(await turn(back, "select", 3), "skip");
+    expect(afterSkip.focus?.title).not.toBe("Disposable Bay");
+    expect(afterSkip.focus?.reference).toBe(next.focus?.reference);
     expect((await read(request)).evidence).toEqual(next.evidence);
     const changed = await turn(pending, "recheck");
     expect(changed.notice).toMatch(/changed/i);
@@ -605,6 +636,12 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
       },
     });
     const advice = await find("Plan 1", deps(0));
+    expect(advice.notice).toMatch(/Next/);
+    expect(advice.moves).not.toContain("verify");
+    const again = await turn(advice, "recheck", undefined, deps(0));
+    expect(again.focus).toEqual(advice.focus);
+    expect(again.notice).toMatch(/Next/);
+    expect(again.evidence).toBeUndefined();
     const request = { move: "verify", expected_version: 1, receipt: actor.owner };
     const copy = await read({ ...request, continuation: advice.continuation }, deps(1));
     expect(copy.status).toBe("unverified");
@@ -727,6 +764,10 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     expect((await read(rolled)).status).toBe("verified");
     await sql("update tasks set deal_id=null where id=$1", task);
     empty(await read(rolled), "unavailable");
+    const moved = await read(request);
+    expect(moved.status).toBe("unverified");
+    expect(moved.step).toBeNull();
+    expect(moved.evidence).toBeUndefined();
   });
 
   async function draft(label: string, manager: string) {
@@ -785,6 +826,381 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     );
     return { ...saved, reference: refFor(owner, "quote:" + brief.id + ":routing") };
   }
+
+  it("revalidates a named account on focused, numbered and refreshed root selections", async () => {
+    const id = await projects(2);
+    const [{ id: other }] = await sql(
+      "insert into accounts(name,account_owner) values('Other Harbour',$1) returning id",
+      actor.owner,
+    );
+    const scope = { named_client: "Test Harbour", hint: "opportunity" };
+    const page = await read({ ...scope, selector: "Plan" });
+    const direct = await read({ ...scope, selector: "Plan 1" });
+    expect(direct.focus?.title).toBe("Plan 1");
+    expect((await turn(direct, "recheck")).focus).toEqual(direct.focus);
+    const selected = await turn(page, "select", 1);
+    await sql("update deals set account_id=$1 where account_id=$2", other, id);
+    for (const result of [
+      await turn(direct, "recheck"),
+      await turn(selected, "refresh"),
+      await turn(page, "refresh"),
+      await turn(page, "select", 1),
+      await turn(page, "more"),
+    ])
+      empty(result, "unavailable");
+    await sql("update accounts set name='Former Harbour' where id=$1", id);
+    await sql("update accounts set name='Test Harbour' where id=$1", other);
+    empty(await turn(direct, "recheck"), "unavailable");
+    expect((await read({ ...scope, selector: "Plan 1" })).status).toBe("focused");
+  });
+
+  async function renewalFixture() {
+    const account = randomUUID(),
+      client = randomUUID(),
+      engagement = randomUUID(),
+      product = randomUUID(),
+      rate = randomUUID();
+    await sql(
+      "insert into accounts(id,name,account_owner) values($1,'Pier',$2)",
+      account,
+      actor.owner,
+    );
+    await sql(
+      "insert into clients(id,company_name,account_owner,account_id) values($1,'Pier',$2,$3)",
+      client,
+      actor.owner,
+      account,
+    );
+    await sql(
+      "insert into products(id,name,billing_type) values($1,'Support','retainer')",
+      product,
+    );
+    await sql(
+      "insert into engagements(id,client_id,product_id,owner,value,billing_period,renewal_date,status) values($1,$2,$3,$4,2000,'monthly',current_date+180,'active')",
+      engagement,
+      client,
+      product,
+      actor.owner,
+    );
+    await sql(
+      "insert into pricing_templates(id,service,currency,unit_price,active) values($1,'Pier service','HKD',500,true)",
+      rate,
+    );
+    return { account, client, engagement, rate };
+  }
+  async function prepareRenewal(engagement: string, rate: string) {
+    const preview = await prepareRenewalDraft(actor.owner, {
+      engagement_id: engagement,
+      goal: "renew",
+      title: "Pier renewal",
+      objective: "Renew support",
+      audience: "Existing clients",
+      kpi: "One report",
+      timeline: "Monthly",
+      exclusions: "Ads",
+      dependencies: "Access",
+      rights: "Internal use",
+      payment_terms: "Monthly in advance",
+      valid_days: 30,
+      planned_budget: 3000,
+      lines: [{ rate_id: rate, quantity: 1, description: "Pier support" }],
+    });
+    if (preview.status !== "awaiting_browser") throw Error("Expected renewal preview");
+    return preview;
+  }
+  it("verifies the renewal through its new opportunity and offers the exact saved quotation", async () => {
+    const manager = (await actor.actor("manager")).actor.profileId;
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", manager);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_SIGNER", "ab".repeat(32));
+    flags([
+      "RENEWAL_PLANNER",
+      "RENEWAL_DRAFTS",
+      "RENEWAL_FOLLOWTHROUGH",
+      "DEAL_FOLLOW_UP",
+      "QUOTATION_QUOTE_PILOT",
+      "GUIDED_QUOTE_DECISIONS",
+      "GUIDED_APPROVAL_SUBMISSION",
+    ]);
+    const { engagement, rate } = await renewalFixture();
+    const reference = refFor(actor.owner, "client-session:renewal:" + engagement);
+    const start = await find(reference);
+    expect(start.step?.call?.name).toBe("prepare_renewal_draft");
+    const account = await find("Pier");
+    const nested = await turn(
+      account,
+      "select",
+      account.choices.findIndex((c) => c.kind === "renewal") + 1,
+    );
+    expect(nested.focus?.reference).toBe(reference);
+    const preview = await prepareRenewal(engagement, rate);
+    const pending = await turn(start, "recheck");
+    expect(pending.step?.expectation?.review_id).toBe(preview.review_id);
+    const saved = await reviewRenewalDraft(actor.owner, preview.review_id, "save");
+    if (saved.status !== "saved") throw Error("Expected renewal save");
+    for (const page of [start, pending, nested]) {
+      const request = {
+        move: "verify",
+        continuation: page.continuation,
+        expected_review_id: preview.review_id,
+        receipt: saved.receipt,
+      };
+      expect((await read({ ...request, receipt: randomUUID() })).status).toBe("unverified");
+      const current = await read(request);
+      expect(current.status).toBe("verified");
+      expect(current.evidence?.receipt).toBe(saved.receipt);
+      expect(current.focus?.reference).toBe(reference);
+      expect(current.step?.call?.name).toBe("prepare_quotation_draft");
+      expect(
+        openReviewGuard(
+          { ...access.leadConfig()!, consent: binding },
+          String(current.step?.call?.arguments.review_guard),
+        )?.parentId,
+      ).toBe(saved.quotation.quote_id);
+      if (page === nested) {
+        const again = await turn(current, "recheck");
+        expect(again.focus?.reference).toBe(reference);
+        const back = await turn(again, "back");
+        expect(back.choices.map((c) => c.kind)).toEqual(["client", "opportunity"]);
+      }
+    }
+  });
+
+  async function proposalFixture() {
+    const dealId = randomUUID(),
+      lead = randomUUID(),
+      rateId = randomUUID();
+    await sql(
+      "insert into leads(id,company_name,assigned_to,source) values($1,'Harbour Retail',$2,'email')",
+      lead,
+      actor.owner,
+    );
+    await sql(
+      "insert into deals(id,owner,lead_id,name,stage,probability,value,expected_close_date) values($1,$2,$3,'Winter launch','qualified',40,400,'2099-02-01')",
+      dealId,
+      actor.owner,
+      lead,
+    );
+    await sql(
+      "insert into pricing_templates(id,service,currency,unit_price,active) values($1,'Session artwork','HKD',100.01,true)",
+      rateId,
+    );
+    const [{ id: templateId }] = await sql(
+      "select id from quote_templates where active and business_unit='fimmick' limit 1",
+    );
+    const line = {
+      rate_id: rateId,
+      quantity: 1,
+      description: "Launch artwork",
+      rights: "Owned channels",
+    };
+    const input = {
+      opportunity_reference: refFor(actor.owner, "proposal-opportunity:" + dealId),
+      title: "Winter campaign " + dealId.slice(0, 8),
+      objective: "Generate retail enquiries",
+      audience: "Local shoppers",
+      kpi: "80 enquiries",
+      template_id: templateId,
+      currency: "HKD",
+      planned_budget: 150,
+      payment_terms: "Net 30",
+      valid_until: "2099-01-31",
+      preference: "within_budget",
+      options: [
+        {
+          name: "Launch",
+          summary: "One launch visual",
+          timeline: "One week",
+          dependencies: "Approved copy",
+          exclusions: "Photography",
+          deliverables: [{ ...line, pricing: { mode: "standard" } }],
+        },
+        {
+          name: "Launch and follow-up",
+          summary: "Two campaign visuals",
+          timeline: "Two weeks",
+          dependencies: "Product images",
+          exclusions: "Paid media",
+          deliverables: [
+            {
+              ...line,
+              quantity: 2,
+              description: "Launch and reminder artwork",
+              pricing: { mode: "discount", discount: 12.5, reason: "Reuse approved layout" },
+            },
+          ],
+        },
+      ],
+    };
+    return { dealId, input };
+  }
+  it("binds the saved option set to the displayed slot, skip, focus and promotion guard", async () => {
+    const ctx = reader();
+    flags(["PROPOSAL_ALTERNATIVES"]);
+    const { input } = await proposalFixture();
+    async function save(title: string, later = false) {
+      const preview = await prepareProposalAlternatives(actor.owner, { ...input, title });
+      if (later)
+        vi.mocked(database.transaction).mockImplementationOnce((work) =>
+          work({
+            query: (text, params) =>
+              (db as database.Queryable).query(
+                text.includes("insert into proposal_option_sets(")
+                  ? text
+                      .replace("proposal_option_sets(", "proposal_option_sets(created_at,")
+                      .replace("values(", "values(statement_timestamp(),")
+                  : text,
+                params,
+              ),
+          }),
+        );
+      const set = await reviewProposalOptions(actor.owner, preview.review_id, "save");
+      if (set.status !== "saved") throw Error("Expected saved options");
+      return { option_set_id: set.option_set_id, option_id: set.snapshot.options[0].option_id };
+    }
+    const first = await save("First comparison");
+    const current = await find("Winter launch");
+    const args = current.step?.call?.arguments;
+    expect(args?.option_set_id).toBe(first.option_set_id);
+    const unchanged = await turn(current, "recheck");
+    expect(unchanged.step?.key).toBe(current.step?.key);
+    expect(unchanged.step?.call?.arguments.option_set_id).toBe(first.option_set_id);
+    const guard = String(args!.review_guard);
+    await sql("insert into deals(owner,name) values($1,'Winter project')", actor.owner);
+    const choices = await find("Winter");
+    expect(choices.choices[0].title).toBe("Winter launch");
+    const next = await turn(await turn(choices, "select", 1), "skip");
+    expect(next.focus?.title).toBe("Winter project");
+    expect((await turn(next, "skip")).focus).toBeNull();
+    // Model a second browser request without updating immutable saved sets.
+    const second = await save("Second comparison", true);
+    const changed = await turn(current, "recheck");
+    expect.soft(changed.notice).toMatch(/changed|again/i);
+    expect.soft(!!changed.step?.call).toBe(false);
+    expect.soft((await turn(choices, "select", 1)).status).toBe("choose");
+    expect.soft((await turn(next, "skip")).focus?.title).toBe("Winter launch");
+    const fresh = await find("Winter launch");
+    expect.soft(fresh.step?.key).not.toBe(current.step?.key);
+    expect(fresh.step?.call?.arguments.option_set_id).toBe(second.option_set_id);
+    const attempt = (selection: typeof first, review_guard: string) =>
+      prepareProposalOptionPromotion(actor.owner, { ...selection, review_guard }, ctx);
+    for (const selection of [first, second]) {
+      const outcome = await attempt(selection, guard);
+      expect.soft(outcome.status).not.toBe("preview");
+    }
+    expect((await attempt(second, String(fresh.step?.call?.arguments.review_guard))).status).toBe(
+      "preview",
+    );
+  });
+
+  it("withholds promotion when the latest comparison no longer matches current consent", async () => {
+    reader();
+    flags(["PROPOSAL_ALTERNATIVES"]);
+    const { input } = await proposalFixture();
+    const preview = await prepareProposalAlternatives(actor.owner, input);
+    expect((await reviewProposalOptions(actor.owner, preview.review_id, "save")).status).toBe(
+      "saved",
+    );
+    expect((await find("Winter launch")).step?.call?.name).toBe(
+      "prepare_proposal_option_promotion",
+    );
+    vi.mocked(access.leadConsent).mockResolvedValue("d".repeat(64));
+    expect((await find("Winter launch")).step?.call?.name).toBeUndefined();
+  });
+
+  it("rechecks a private revision through the rejected quote and its expanded brief", async () => {
+    const ctx = reader();
+    const { owner } = actor;
+    const manager = (await actor.actor("manager")).actor.profileId;
+    await sql("update profiles set manager_profile_id=$1 where id=$2", manager, owner);
+    const lead = await prepareLeadDraft(owner, {
+      company: "Historical sample",
+      source: "email",
+      enquiry: "Test",
+      next_step: "Plan",
+    });
+    const saved = await reviewLeadDraft(owner, lead.review_id, "save");
+    const brief = await prepareCampaignBrief(owner, {
+      lead_receipt: saved.receipt!,
+      title: "Historical webinar",
+      objective: "Registrations",
+      audience: "Subscribers",
+      deliverables: "One invitation",
+      timeline: "January",
+      kpis: "Attendance",
+      budget: "Unknown",
+      email_subject: "Invitation",
+      email_body: "Register here",
+      whatsapp_message: "Join us",
+      reminders: "One",
+      registration_plan: "Form",
+      attendance_plan: "Check in",
+      open_questions: "Date",
+    });
+    const confirmed = await reviewCampaignBrief(owner, brief.review_id, "save");
+    const fields = {
+      campaign_receipt: confirmed.receipt!,
+      business_unit: "fimmick",
+      currency: "HKD",
+      valid_days: 30,
+      payment_terms: "On delivery",
+      rights: "One event",
+      exclusions: "No sending",
+      lines: [
+        {
+          service: "Copy",
+          description: "Invitation",
+          quantity: 1,
+          unit_price: 3000,
+          discount: 0,
+          reason: "secretPricing",
+        },
+      ],
+    };
+    const initial = await prepareQuotation(owner, fields);
+    const original = await reviewQuotation(owner, initial.review_id, "submit");
+    const { digest } = await managerQuotation(manager, original.quotationId!);
+    await managerQuotation(manager, original.quotationId!, {
+      digest,
+      action: "reject",
+      notes: "Revise",
+    });
+    const direct = await find(
+      refFor(owner, "client-session:quotation:private:" + original.quotationId),
+    );
+    const expanded = await find("Historical webinar");
+    expect(expanded.focus?.reference).toBe(direct.focus?.reference);
+    const preview = await prepareQuotation(
+      owner,
+      { ...fields, review_guard: String(direct.step?.call?.arguments.review_guard) },
+      ctx,
+    );
+    if (!("review_id" in preview)) throw Error("Expected guarded revision");
+    const checked = [];
+    for (const page of [direct, expanded]) {
+      const current = await turn(page, "recheck");
+      expect.soft(current.status).toBe("focused");
+      expect.soft(current.step?.expectation?.review_id).toBe(preview.review_id);
+      expect.soft(current.step?.link?.url === preview.review_url).toBe(true);
+      expect.soft(current.step?.call?.name).toBeUndefined();
+      checked.push(current);
+    }
+    const savedRevision = await reviewQuotation(owner, preview.review_id, "save");
+    for (const page of checked) {
+      const request = {
+        move: "verify",
+        continuation: page.continuation,
+        expected_review_id: preview.review_id,
+        receipt: savedRevision.receipt,
+      };
+      expect((await read({ ...request, receipt: original.receipt })).status).toBe("unverified");
+      const current = await read(request);
+      expect(current.status).toBe("verified");
+      expect(current.focus?.reference).toBe(
+        refFor(owner, "client-session:quotation:private:" + savedRevision.quotationId),
+      );
+      expect(current.step?.action).toBe("quotation_submission");
+    }
+  });
 
   it("uses the actual submission fingerprint and never gives the salesperson a manager decision", async () => {
     const { owner } = actor;

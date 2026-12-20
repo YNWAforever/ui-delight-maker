@@ -618,12 +618,25 @@ async function project(
     if (!draft?.unique_position || draft.position !== 1 || !item.parentReference) continue;
     const parent = rows.get(item.parentReference)?.item;
     if (
-      parent?.locator.source === "brief" &&
-      parent.locator.id === draft.brief_id &&
-      !parent.step?.link &&
-      !parent.step?.call
+      parent?.locator.source !== "brief" ||
+      parent.locator.id !== draft.brief_id ||
+      parent.step?.call
     )
-      parent.currentQuotation = item.work.reference;
+      continue;
+    if (parent.step?.link) {
+      // A revision review occupies the brief's pending slot. Only its
+      // unique immediate predecessor may follow the validated preview.
+      if (
+        draft.status !== "rejected" ||
+        parent.step.action !== "prepare_quotation_draft" ||
+        !parent.step.expectation?.review_id
+      )
+        continue;
+      item.step = parent.step;
+      item.work.stage = "awaiting_browser";
+      item.work.next_owner = parent.step.owner;
+    }
+    parent.currentQuotation = item.work.reference;
   }
   return rows;
 }

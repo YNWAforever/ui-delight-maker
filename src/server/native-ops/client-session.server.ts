@@ -17,7 +17,9 @@ import {
 } from "@/lib/client-sessions";
 import {
   bindClientSessionAfterCheck,
+  clientSessionFrameLimit,
   clientSessionPage,
+  clientSessionRowLimit,
   reduceClientSession,
   type ClientSessionNode,
   type ClientSessionState,
@@ -173,11 +175,12 @@ type Pin = {
   source: ClientSessionLocator["source"];
   kind: ClientSessionWork["kind"];
   parent: string | null;
+  renewalClient?: string;
   privateStage?: string;
   purpose?: string;
 };
 type Lookup = { hash: string; size: number; hint?: ClientSessionHint; company?: string };
-type Context = { page: string[]; pin?: Pin; lookup?: Lookup };
+type Context = { page: string[]; pin?: Pin; lookup?: Lookup; companies?: string[] };
 type Previous = { state: ClientSessionState; context: Context };
 
 function seal(binding: Binding, state: ClientSessionState, context: Context) {
@@ -214,6 +217,12 @@ function lookupFor(owner: string, input: Input): Lookup {
   };
 }
 
+function companyRoot(catalog: ClientSessionCatalog, reference: string) {
+  let node = catalog.nodes.get(reference);
+  while (node?.parentReference) node = catalog.nodes.get(node.parentReference);
+  return node;
+}
+
 // Recover a literal search only from still-authorized labels. A fingerprint
 // lets refresh include new arrivals without retaining search text or titles.
 function refreshMatches(
@@ -226,9 +235,8 @@ function refreshMatches(
   for (const ref of prior) {
     const node = catalog.nodes.get(ref);
     if (!node) continue;
-    let root = node;
-    while (root.parentReference && catalog.nodes.has(root.parentReference))
-      root = catalog.nodes.get(root.parentReference)!;
+    const root = companyRoot(catalog, ref);
+    if (!root) continue;
     const names = [root.title, ...root.aliases].map(normalize);
     const namedClient = lookup.company && names.find((n) => refFor(owner, n) === lookup.company);
     if (lookup.company && !namedClient) continue;
@@ -295,7 +303,7 @@ function index(catalog: ClientSessionCatalog, ranked: ClientSessionRankedEvidenc
     if (quote && !children.includes(quote)) throw Error("Missing current quotation");
     nodes[ref] = {
       children: quote ? [quote] : children,
-      expandable: !pending && (node.expandable || !!quote),
+      expandable: !!quote || (!pending && node.expandable),
       step:
         item.step?.key ??
         refFor(owner, JSON.stringify([ref, item.work.stage, item.work.next_owner])),
@@ -397,7 +405,9 @@ function validLink(origin: Item, day: BriefingDay) {
     case "campaign_brief":
       return loc.source === "lead_draft" && route("campaign-brief-review");
     case "prepare_quotation_draft":
-      return loc.source === "brief" && route("quotation-review");
+      return (
+        (loc.source === "brief" || loc.source === "private_quotation") && route("quotation-review")
+      );
     case "quotation_submission":
       return route(
         loc.source === "private_quotation" ? "quotation-review" : "guided-quote-submission",
@@ -456,6 +466,7 @@ function validLink(origin: Item, day: BriefingDay) {
 }
 
 type Snapshot = {
+  catalog: ClientSessionCatalog;
   auth: RequestAuthorization;
   db: Queryable;
   day: BriefingDay;
@@ -527,7 +538,7 @@ async function offer(snapshot: Snapshot, item: Item): Promise<Step | null> {
   };
 }
 
-function verificationPin(origin: Item, step: Step): Pin | undefined {
+function verificationPin(owner: string, origin: Item, step: Step): Pin | undefined {
   // A choice of option, or an approval preparation, needs the resulting
   // pending review on a recheck before it can prove a promotion/submission.
   if (
@@ -543,6 +554,9 @@ function verificationPin(origin: Item, step: Step): Pin | undefined {
     action: step.action,
     origin: origin.work.reference,
     source: origin.locator.source,
+    ...(origin.locator.source === "engagement" && {
+      renewalClient: refFor(owner, "client-session:client:" + origin.locator.clientId),
+    }),
     ...(origin.locator.source === "private_quotation" && { privateStage: origin.work.stage }),
     kind: origin.work.kind,
     parent: origin.parentReference,
@@ -575,12 +589,23 @@ async function verify(
   const conversion = !item && pin.source === "private_quotation";
   const historicalCallback = pin.source === "callback";
   const accounting = pin.action === "accounting_handoff";
+  // A renewal save creates the parent opportunity. Only the renewal
+  // verifier may prove that transition against the saved review and quote.
+  const renewal =
+    pin.source === "engagement" &&
+    item?.locator.source === "engagement" &&
+    !!item.locator.dealId &&
+    pin.renewalClient ===
+      refFor(auth.actor.profileId, "client-session:client:" + item.locator.clientId) &&
+    (pin.action === "renewal_draft" || pin.action === "prepare_renewal_draft") &&
+    item.parentReference ===
+      refFor(auth.actor.profileId, "client-session:opportunity:" + item.locator.dealId);
   if (!item && !historicalCallback && !conversion) return lost;
   if (
     item &&
     (item.locator.source !== pin.source ||
       item.work.kind !== pin.kind ||
-      (item.parentReference !== pin.parent && !accounting))
+      (item.parentReference !== pin.parent && !accounting && !renewal))
   )
     return lost;
   if (rolled && !historicalCallback && !accounting) {
@@ -639,7 +664,7 @@ async function verify(
       step,
       expected,
       input.receipt,
-      rolled ? focus.reference : undefined,
+      historicalCallback ? { parent: rolled ? focus.reference : pin.parent, rolled } : undefined,
     );
   }
   return deps.verifyCommercialSalesStep(
@@ -686,6 +711,12 @@ async function respond(
     lookup,
     page: page.map((r) => slot(binding.owner, index.items.get(r)!)),
   };
+  // Pin each root option to its verified company. Equal names and aliases
+  // cannot stand in for that relationship on a later turn.
+  if (lookup?.company)
+    context.companies = state.frames[0].options.map(
+      (ref) => companyRoot(snapshot.catalog, ref)!.reference,
+    );
   let bound = state;
   if (item && state.focus) {
     const focus = {
@@ -695,7 +726,7 @@ async function respond(
     };
     bound = bindClientSessionAfterCheck(state, focus);
     if (!step?.expectation && bound.focus) delete bound.focus.expectation;
-    if (step) context.pin = verificationPin(sourceOf(item, index), step);
+    if (step) context.pin = verificationPin(binding.owner, sourceOf(item, index), step);
   }
   const continuation = seal(binding, bound, context);
   if (!continuation) return restart(calendar);
@@ -707,7 +738,11 @@ async function respond(
     focus: item ? display(item.work) : null,
     step,
     moves: moves(bound, context.pin),
-    ...(turn.notice && { notice: turn.notice }),
+    ...(step?.action === "read_only"
+      ? {
+          notice: [turn.notice, "Say Next when you want to continue."].filter(Boolean).join(" "),
+        }
+      : turn.notice && { notice: turn.notice }),
     ...(check && {
       evidence: check.evidence,
       notice: step
@@ -717,15 +752,79 @@ async function respond(
   };
 }
 
+// Deals ordinarily expose one ranked action. Only a materialized path
+// through a saved renewal may descend from the deal into that engagement.
+function resumeRenewal(index: Index, parent: string, child: string) {
+  const opportunity = index.items.get(parent)?.locator;
+  const engagement = index.items.get(child)?.locator;
+  if (
+    opportunity?.source !== "deal" ||
+    engagement?.source !== "engagement" ||
+    opportunity.engagementId !== engagement.id ||
+    engagement.dealId !== opportunity.id ||
+    !index.nodes[parent]?.children.includes(child)
+  )
+    return false;
+  index.nodes[parent] = { ...index.nodes[parent], expandable: true, children: [child] };
+  return true;
+}
+
+// A specialist may prove a new child, a replacement sibling, or a changed
+// parent. Keep the original choices and let the reducer revalidate every
+// retained edge and step-specific skip before binding the new focus.
+function followSave(state: ClientSessionState, index: Index, matches: string[], saved: string) {
+  const { nodes, items } = index;
+  const original = state.focus!.reference;
+  const frames = state.frames.map((frame) => ({ ...frame, options: [...frame.options] }));
+  const room = () =>
+    frames.length < clientSessionFrameLimit &&
+    frames.reduce((total, f) => total + f.options.length, 0) < clientSessionRowLimit;
+  const final = frames.at(-1)!;
+  const opportunity = items.get(original)?.parentReference;
+  if (
+    original === saved &&
+    final.parent &&
+    opportunity &&
+    final.parent !== opportunity &&
+    nodes[final.parent]?.children.includes(opportunity) &&
+    room() &&
+    resumeRenewal(index, opportunity, original)
+  ) {
+    final.options = final.options.map((ref) => (ref === original ? opportunity : ref));
+    frames.push({ parent: opportunity, options: [original], page: 0 });
+  }
+  let current = original;
+  for (const target of [saved, items.get(saved)?.currentQuotation]) {
+    if (!target || target === current) continue;
+    const parent = nodes[current];
+    const last = frames.at(-1)!;
+    if (parent?.expandable && parent.children.includes(target) && room()) {
+      frames.push({ parent: current, options: [target], page: 0 });
+    } else {
+      // A replacement takes the predecessor's slot. Its old number is
+      // retired by the focused turn. Do not add any other new arrivals.
+      last.options = last.options.map((ref) => (ref === current ? target : ref));
+      if (!last.parent) matches = [...matches.filter((ref) => ref !== current), target];
+    }
+    current = target;
+  }
+  const focus = { reference: current, step: nodes[current].step! };
+  const turn = reduceClientSession(
+    { ...state, frames, focus },
+    { nodes, matches },
+    { move: "recheck" },
+  );
+  return turn;
+}
+
 async function navigate(
   snapshot: Snapshot,
   calendar: Calendar,
-  catalog: ClientSessionCatalog,
   ranked: ClientSessionRankedEvidence,
   input: Input,
   previous: Previous | null,
 ): Promise<Result> {
-  const { binding, index } = snapshot;
+  const { binding, index, catalog } = snapshot;
   const { nodes, items } = index;
   const owner = binding.owner;
   const { move, position } = input;
@@ -751,13 +850,42 @@ async function navigate(
   }
   if (!previous) return restart(calendar);
   const { state, context } = previous;
+  for (const frame of state.frames) {
+    if (frame.parent && frame.options.length === 1)
+      resumeRenewal(index, frame.parent, frame.options[0]);
+  }
   const focus = state.focus;
-  const prior = state.frames[0].options;
+  const original = state.frames[0].options;
+  const { lookup, companies } = context;
+  const inScope = (ref: string) => {
+    if (!lookup?.company) return true;
+    const historical =
+      move === "verify" &&
+      ref === context.pin?.origin &&
+      !items.has(ref) &&
+      (context.pin.source === "callback" || context.pin.source === "private_quotation");
+    const root = companyRoot(catalog, historical && context.pin?.parent ? context.pin.parent : ref);
+    if (
+      !root ||
+      !companies ||
+      ![root.title, ...root.aliases].some(
+        (name) => refFor(owner, normalize(name)) === lookup.company,
+      )
+    )
+      return false;
+    const i = original.indexOf(ref);
+    return i >= 0 ? companies[i] === root.reference : companies.includes(root.reference);
+  };
+  const prior = original.filter(inScope);
+  if (lookup?.company) {
+    const anchor = state.frames[1]?.parent ?? focus?.reference;
+    if (!prior.length || (anchor && !prior.includes(anchor))) return unavailable(calendar);
+  }
   const roots =
     move === "refresh" && !focus && state.frames.length === 1 && context.lookup
       ? refreshMatches(owner, context.lookup, prior, catalog, ranked)
       : prior;
-  const fresh = { nodes, matches: roots.filter((id) => items.has(id)) };
+  const fresh = { nodes, matches: roots.filter((id) => items.has(id) && inScope(id)) };
 
   if (move === "verify") {
     if (!focus) return restart(calendar);
@@ -785,20 +913,27 @@ async function navigate(
         evidence: check.evidence,
       };
     }
-    const next = check.savedReference;
-    if (next && next !== focus.reference) {
-      if (!items.has(next)) return unavailable(calendar);
-      // Only a verifier-proven association may replace the focused work.
-      const direct = reduceClientSession(null, { nodes, matches: [next] }, { move: "find" });
-      if (direct.focus !== next && direct.focus !== items.get(next)?.currentQuotation)
-        return unavailable(calendar);
-      return respond(snapshot, calendar, direct, undefined, check);
-    }
-    const turn = reduceClientSession(state, fresh, { move: "recheck" });
-    if (!turn.focus || turn.focus !== focus.reference) return unavailable(calendar);
+    const next = check.savedReference ?? focus.reference;
+    if (!items.has(next) || !inScope(next)) return unavailable(calendar);
+    const turn = followSave(state, index, fresh.matches, next);
+    if (!turn.focus || !inScope(turn.focus)) return unavailable(calendar);
     return respond(snapshot, calendar, turn, context.lookup, check);
   }
   if (focus && !items.has(focus.reference)) return unavailable(calendar);
+  if (
+    focus &&
+    items.get(focus.reference)?.optionSetId &&
+    nodes[focus.reference].step !== focus.step &&
+    (move === "refresh" || move === "recheck" || move === "skip")
+  ) {
+    const updated = reduceClientSession({ ...state, focus: null }, fresh, { move: "recheck" });
+    return respond(
+      snapshot,
+      calendar,
+      { ...updated, notice: "The comparison changed. Please choose again." },
+      lookup,
+    );
+  }
   if (move === "select" && position && !focus && !state.stalePositions) {
     const original = clientSessionPage(state.frames.at(-1)!)[position - 1];
     const current = items.get(original);
@@ -829,7 +964,8 @@ export async function getClientSession(
     timezone: "",
   };
   const config = leadConfig();
-  if (!config || !canUseClientSession(ctx)) return unavailable(calendar);
+  if (!config || !clientSessionsEnabled()) return restart(calendar);
+  if (!canUseClientSession(ctx)) return unavailable(calendar);
   // An explicit find starts a new conversation, even if a caller echoed
   // the previous opaque continuation. No other foreign fields are accepted.
   if (
@@ -926,9 +1062,8 @@ export async function getClientSession(
     const current = index(catalog, ranked, owner);
     source = input.move === "verify" ? "reviews" : "commercial";
     return navigate(
-      { auth, db, day, binding, index: current, deps },
+      { auth, db, day, binding, index: current, deps, catalog },
       calendar,
-      catalog,
       ranked,
       input,
       previous,

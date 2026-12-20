@@ -15,10 +15,14 @@ import {
   proposalAccess,
   proposalAlternativesEnabled,
   proposalOptionSet,
+  readProposalSnapshotCandidates,
   readProposalOpportunities,
   requireProposalCapabilities,
 } from "@/server/commands/proposal-alternatives.server";
-import { readSavedPromotion } from "@/server/commands/proposal-option-promotion.server";
+import {
+  promotionPreparationStep,
+  readSavedPromotion,
+} from "@/server/commands/proposal-option-promotion.server";
 import { getSalesWorkspace, salesEnabled } from "@/server/commands/sales-brief.server";
 import {
   readRenewalDrafts,
@@ -407,13 +411,20 @@ async function comparisonHistory(db: Queryable, owner: string, ids: string[]) {
   return new Map(rows.map((row) => [row.opportunity_id, row]));
 }
 
-async function proposalTargets(ctx: RequestAuthorization, db: Queryable, nodes: Node[]) {
+async function proposalTargets(
+  ctx: RequestAuthorization,
+  db: Queryable,
+  nodes: Node[],
+  choices: Set<string>,
+) {
   const offers = new Map<string, Offer>();
-  if (!proposalAlternativesEnabled() || leadConfig()?.owner !== ctx.actor.profileId) return offers;
+  const sets = new Map<string, string>();
+  if (!proposalAlternativesEnabled() || leadConfig()?.owner !== ctx.actor.profileId)
+    return { offers, sets };
   const ids = nodes.flatMap((n) =>
     n.locator.source === "deal" && !n.locator.engagementId ? [n.locator.id] : [],
   );
-  if (!ids.length) return offers;
+  if (!ids.length) return { offers, sets };
   try {
     requireProposalCapabilities(ctx);
     const targets = await readProposalOpportunities(db, ctx, ids);
@@ -425,6 +436,13 @@ async function proposalTargets(ctx: RequestAuthorization, db: Queryable, nodes: 
       owner,
       targets.map((deal) => deal.id),
     );
+    // Choose latest before testing consent and subject. A denied newer
+    // comparison cannot cause an older eligible set to resurface.
+    const latest = [...history].flatMap(([id, row]) => (choices.has(id) ? [row.latest] : []));
+    for (const candidate of await readProposalSnapshotCandidates(db, access, latest)) {
+      if (history.get(candidate.opportunity.id)?.latest === candidate.key)
+        sets.set(candidate.opportunity.id, candidate.key);
+    }
     for (const deal of targets) {
       const review = pending.get(deal.id);
       if (review)
@@ -456,9 +474,9 @@ async function proposalTargets(ctx: RequestAuthorization, db: Queryable, nodes: 
           },
         });
     }
-    return offers;
+    return { offers, sets };
   } catch (error) {
-    if (deniedAccess(error)) return offers;
+    if (deniedAccess(error)) return { offers, sets };
     throw error;
   }
 }
@@ -651,7 +669,15 @@ export async function readCommercialSalesEvidence(
     });
   }
   const facts = await workspaceFacts(ctx, db, day, nodes, directory, quotes);
-  const proposals = await proposalTargets(ctx, db, nodes);
+  const choices = new Set(
+    nodes.flatMap((n) =>
+      n.locator.source === "deal" &&
+      index.get(n.reference)?.[0]?.signal.sales_action?.stage === "proposal_choice_review"
+        ? [n.locator.id]
+        : [],
+    ),
+  );
+  const { offers: proposals, sets } = await proposalTargets(ctx, db, nodes, choices);
   const renewals = await renewalEvidence(ctx, db, day, nodes);
   // Only a current draft winner can invite preparation. Reuse the browser
   // workflow's batch readiness check before fingerprinting its reviewed terms.
@@ -677,15 +703,6 @@ export async function readCommercialSalesEvidence(
       for (const row of digests) approvals.set(row.quote_id, row.digest);
     }
   }
-  const choices = nodes.flatMap((n) =>
-    n.locator.source === "deal" &&
-    index.get(n.reference)?.[0]?.signal.sales_action?.stage === "proposal_choice_review"
-      ? [n.locator.id]
-      : [],
-  );
-  const comparisons = choices.length
-    ? await comparisonHistory(db, owner, choices)
-    : new Map<string, { latest: string }>();
   const accepted = can(ctx, "job_sheets.view")
     ? await ranking.snapshot.lifecycle!.accepted(
         quotes.filter((q) => q.status === "accepted" && authorizedJobs.has(q.id)),
@@ -896,8 +913,15 @@ export async function readCommercialSalesEvidence(
     const projected = sessionItem(owner, node, current.work.stage, step, ordered);
     if (focused !== current) projected.originReference = focused.work.reference;
     if (step?.call?.arguments.approval_quote_number) projected.step = step;
-    if (loc.source === "deal" && step?.action === "proposal_comparison" && !step.link)
-      projected.optionSetId = comparisons.get(loc.id)?.latest;
+    if (loc.source === "deal" && step?.action === "proposal_comparison" && !step.link) {
+      const set = sets.get(loc.id);
+      if (set) {
+        projected.optionSetId = set;
+        projected.step = { ...step, key: promotionPreparationStep(owner, loc.id, set) };
+      } else {
+        projected.step = null;
+      }
+    }
     records.set(node.reference, projected);
   }
   return { evidence: [...records.values()], rankedActionReferences, unavailable: [] };
