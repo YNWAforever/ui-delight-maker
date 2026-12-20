@@ -872,18 +872,16 @@ async function navigate(
   // Accounting closes the opportunity in the acceptance transaction.
   // Only its pinned, still-authorized quotation can establish company
   // scope here. The specialist must still prove the closed deal and job.
-  const quote =
-    pin?.source === "quote" && pin.action === "accounting_handoff"
-      ? items.get(pin.origin)?.locator
-      : undefined;
-  // Accounting proves the pinned quotation's deal. An engagement can
-  // outlive that deal and already belong to a different open renewal.
+  const accountingHandoff = pin?.source === "quote" && pin.action === "accounting_handoff";
+  const quote = accountingHandoff ? items.get(pin.origin)?.locator : undefined;
+  // The engagement can outlive its deal. Without the pinned quotation
+  // we cannot tell whether its current action still belongs to that deal.
   const focused = focus && items.get(focus.reference);
-  const renewalChanged =
-    quote?.source === "quote" &&
+  const staleRenewal =
+    accountingHandoff &&
     focused?.locator.source === "engagement" &&
-    focused.locator.dealId !== null &&
-    focused.locator.dealId !== quote.dealId;
+    (quote?.source !== "quote" ||
+      (focused.locator.dealId !== null && focused.locator.dealId !== quote.dealId));
   const closedDeal =
     move === "verify" &&
     focus &&
@@ -941,12 +939,12 @@ async function navigate(
           "unverified",
           "This save could not be verified. Check the review and browser receipt.",
         ),
-        focus: focused && !renewalChanged ? display(focused.work) : null,
+        focus: focused && !staleRenewal ? display(focused.work) : null,
         continuation: input.continuation!,
         moves: context.pin ? ["verify", "recheck", "find"] : ["recheck", "find"],
       };
     }
-    if (renewalChanged) return finishSave(calendar, check);
+    if (staleRenewal) return finishSave(calendar, check);
     const next = check.savedReference ?? focus.reference;
     if (!items.has(next) || !inScope(next)) return finishSave(calendar, check);
     if (check.verifiedOptionSetId && check.verifiedOptionSetId !== items.get(next)?.optionSetId) {
@@ -961,7 +959,7 @@ async function navigate(
     if (!turn.focus || !inScope(turn.focus)) return finishSave(calendar, check);
     return respond(snapshot, calendar, turn, context.lookup, check);
   }
-  if (renewalChanged) return restart(calendar);
+  if (staleRenewal) return restart(calendar);
   if (focus && !items.has(focus.reference)) return unavailable(calendar);
   if (
     focus &&

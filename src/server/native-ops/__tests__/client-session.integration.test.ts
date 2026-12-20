@@ -1191,10 +1191,13 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
       idempotencyKey: randomUUID(),
     });
     const handoff = await turn(nested, "recheck");
-    expect(handoff.focus?.reference).toBe(
-      refFor(actor.owner, "client-session:renewal:" + engagement),
-    );
+    const renewal = refFor(actor.owner, "client-session:renewal:" + engagement);
+    expect(handoff.focus?.reference).toBe(renewal);
     expect(handoff.step?.action).toBe("accounting_handoff");
+    // A direct lookup has no opportunity frame to invalidate when the deal closes.
+    const direct = await find(renewal);
+    expect(direct.focus?.reference).toBe(renewal);
+    expect((await turn(direct, "recheck")).step?.action).toBe("accounting_handoff");
     const accepted = await acceptVerifiedRenewal(actor.restricted, {
       quoteId: id,
       issuedVersionId: issued.versionId,
@@ -1239,6 +1242,23 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     expect(historical.moves).toEqual(["find"]);
     expect(historical.notice).toMatch(/fresh lookup/i);
     empty(await turn(handoff, "recheck"), "restart");
+
+    // Revoke the agent's access to just the original quotation. The engagement
+    // and its new deal are still actionable, but only from a fresh selection.
+    await sql(
+      "insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by) values($1,'agents.run','deny','quote',$2,'Original quotation revoked',$3)",
+      actor.owner,
+      id,
+      actor.restricted.actor.profileId,
+    );
+    empty(await read({ ...request, continuation: direct.continuation }), "unavailable");
+    const stale = await turn(direct, "recheck");
+    expect(stale.step?.call?.name).toBeUndefined();
+    empty(stale, "restart");
+    expect(stale.moves).toEqual(["find"]);
+    const current = await find(renewal);
+    expect(current.focus?.reference).toBe(renewal);
+    expect(current.step?.call?.name).toBe("prepare_quotation_draft");
 
     const account = await find("Pier");
     const position = account.choices.findIndex((c) => c.reference === freshDeal) + 1;
