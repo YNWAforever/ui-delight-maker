@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool, PoolClient } from "pg";
+import { AdminError } from "@/lib/admin/errors";
 import type { ClientSessionResult } from "@/lib/client-sessions";
 import { readCommercialSalesEvidence } from "../client-session-commercial.server";
 import { refFor } from "../briefing-access.server";
@@ -347,6 +348,8 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     }
     vi.mocked(access.leadConsent).mockResolvedValueOnce("");
     empty(await turn(page, "recheck"), "unavailable");
+    vi.mocked(access.leadConsent).mockRejectedValueOnce(new AdminError("FORBIDDEN", "hiddenMemo"));
+    empty(await turn(page, "recheck"), "unavailable");
     vi.mocked(access.leadConsent).mockResolvedValueOnce("b".repeat(64));
     empty(await turn(page, "recheck"), "restart");
     await sql(
@@ -358,6 +361,60 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     await sql("update profiles set status='suspended' where id=$1", actor.owner);
     empty(await turn(page, "back"), "unavailable");
   });
+
+  it("never echoes a tampered continuation when the connection is unavailable", async () => {
+    await projects(5);
+    const page = await find("Test Harbour");
+    vi.mocked(database.transaction).mockRejectedValue(Error("connection unavailable"));
+    for (const continuation of ["bad", "x" + page.continuation, page.continuation!.slice(0, -3)])
+      empty(await read({ move: "more", continuation }), "restart");
+  });
+
+  it.each(["connection failure", "connection timeout", "profile failure", "consent failure"])(
+    "preserves the pending move after %s",
+    async (failure) => {
+      await projects(5);
+      const page = await find("Test Harbour");
+      expect(page.continuation).toEqual(expect.any(String));
+      const transaction = vi.mocked(database.transaction);
+      const error = Error("hiddenMemo");
+      let failed: ClientSessionResult;
+      if (failure === "connection timeout") {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        let started!: () => void;
+        const acquiring = new Promise<void>((resolve) => {
+          started = resolve;
+        });
+        transaction.mockImplementationOnce(() => {
+          started();
+          return new Promise<never>(() => {});
+        });
+        const pending = turn(page, "more");
+        await acquiring;
+        await vi.advanceTimersByTimeAsync(19000);
+        failed = await pending;
+        vi.useRealTimers();
+      } else {
+        if (failure === "connection failure") transaction.mockRejectedValueOnce(error);
+        if (failure === "profile failure")
+          vi.spyOn(database, "queryOne").mockRejectedValueOnce(error);
+        if (failure === "consent failure")
+          vi.mocked(access.leadConsent).mockRejectedValueOnce(error);
+        failed = await turn(page, "more");
+      }
+      empty(failed, "incomplete");
+      expect(failed.moves).toEqual(["retry"]);
+      expect(failed.unavailable_sources).toEqual([
+        failure === "consent failure" ? "consent" : "profile",
+      ]);
+      expect(JSON.stringify(failed)).not.toMatch(
+        /hiddenMemo|Test Harbour|Plan [1-5]|"link"|"call"/,
+      );
+      expect(failed.continuation).toBe(page.continuation);
+      const resumed = await turn(failed, "more");
+      expect(resumed.choices.map((choice) => choice.title)).toEqual(["Plan 4", "Plan 5"]);
+    },
+  );
 
   it("names failed sources without disclosing partial rows, preserving exactly the retry position", async () => {
     await projects(5);

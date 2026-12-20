@@ -4,6 +4,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Pool, PoolClient } from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { toolArgumentDigest } from "@/lib/tool-call-digest";
 import { clientSessionMoves, type ClientSessionResult } from "@/lib/client-sessions";
 import { mcpToolsForContext, type McpToolContext } from "@/lib/mcp/tools.server";
 import { reviewCampaignBrief } from "@/server/commands/campaign-brief.server";
@@ -12,7 +13,7 @@ import { openReviewGuard } from "@/server/commands/review-guard.server";
 import * as database from "@/server/db/neon.server";
 import * as access from "../lead-draft-access.server";
 import { CALLBACK_RESOURCE } from "../callback-oauth.server";
-import { createMcpServer, handleMcpRequest } from "../protocol.server";
+import { createMcpServer, handleMcpRequest, type McpToolCallRecord } from "../protocol.server";
 import {
   binding,
   clientSessionActors,
@@ -284,7 +285,11 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("client sessions over MCP", () =
     });
   });
 
-  async function httpCall(name: string, args: Record<string, unknown>) {
+  async function httpCall(
+    name: string,
+    args: Record<string, unknown>,
+    records?: McpToolCallRecord[],
+  ) {
     const { authorization } = ctx;
     const response = await handleMcpRequest(
       new Request("http://localhost/api/mcp", {
@@ -298,6 +303,7 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("client sessions over MCP", () =
         }),
       }),
       {
+        recordToolCall: async (record) => records?.push(record),
         resolveToken: async () => null,
         resolveOAuthToken: async () => ({
           authorization,
@@ -313,6 +319,37 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("client sessions over MCP", () =
     expect(response.status).toBe(200);
     return (await response.json()).result;
   }
+
+  it("keeps session arguments out of the protocol audit for lookup and verification", async () => {
+    const records: McpToolCallRecord[] = [];
+    await db.query("insert into accounts(id,name,account_owner) values($1,$2,$3)", [
+      randomUUID(),
+      lookup.selector,
+      actors.owner,
+    ]);
+    const found = await readOnlySession(db, () => httpCall(session, lookup, records));
+    const { continuation } = JSON.parse(found.content[0].text);
+    expect(continuation).toEqual(expect.any(String));
+    const reviewId = randomUUID();
+    const verify = { move: "verify", continuation, expected_review_id: reviewId };
+    const result = await readOnlySession(db, () => httpCall(session, verify, records));
+    expect(result.isError).not.toBe(true);
+    expect(records).toHaveLength(2);
+    for (const value of [reviewId, lookup.selector, continuation])
+      expect(JSON.stringify(records)).not.toContain(value);
+    for (const record of records) {
+      expect(record).toMatchObject({
+        profileId: actors.owner,
+        tool: session,
+        status: "ok",
+        errorCode: null,
+        argsDigest: toolArgumentDigest("mcp", session, {}).sha256,
+        argsKeys: [],
+        targetIds: [],
+      });
+      expect(record.durationMs).toBeGreaterThanOrEqual(0);
+    }
+  });
 
   it("reserves 20s for the registered read and returns no partial data on the inner deadline", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

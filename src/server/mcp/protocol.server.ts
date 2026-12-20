@@ -396,7 +396,10 @@ async function recordToolCall(
   // raw values never reach the audit record or the trace writer.
   const args = isRecord(params) && "arguments" in params ? params.arguments : undefined;
   const privateCall =
-    tool === useCard || isSalesReviewTool(tool) || isQuotationApprovalStatusTool(tool);
+    tool === useCard ||
+    tool === "get_client_session" ||
+    isSalesReviewTool(tool) ||
+    isQuotationApprovalStatusTool(tool);
   const digest = toolArgumentDigest("mcp", tool, privateCall ? {} : args);
   const known =
     privateCall ||

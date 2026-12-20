@@ -189,16 +189,16 @@ function seal(binding: Binding, state: ClientSessionState, context: Context) {
   return result.length <= clientSessionTokenLimit ? result : null;
 }
 
-function open(binding: Binding, continuation: string): Previous | null {
+// Authenticate the entire turn before a connection failure can echo it.
+// Opening the state still requires fresh consent and the profile calendar.
+function openTurn(secret: string, continuation: string) {
   const [token, extra, ...rest] = continuation.split(".");
   if (!extra || rest.length || Buffer.from(extra, "base64url").toString("base64url") !== extra)
     return null;
-  const state = openClientSession(binding, token);
-  if (!state) return null;
   try {
-    const key = previewKey(binding.key, ["client-session-turn-v1", token]);
+    const key = previewKey(secret, ["client-session-turn-v1", token]);
     const context = openPreview(key, extra) as Context;
-    return { state, context };
+    return { token, context };
   } catch {
     return null;
   }
@@ -1022,10 +1022,12 @@ export async function getClientSession(
   const parsed = clientSessionInput.safeParse(raw);
   if (!parsed.success) return restart(calendar);
   const input = parsed.data;
+  const good = input.continuation ?? null;
+  const turn = good ? openTurn(config.key, good) : null;
+  if (good && !turn) return restart(calendar);
   const deps = { ...readers, ...overrides };
   const { owner, client, key } = config;
   let source = "profile";
-  let good: string | null = null;
   function incomplete(names: readonly string[] = []): Result {
     const safeNames = names.filter((name) => categories.has(name));
     return {
@@ -1076,9 +1078,9 @@ export async function getClientSession(
       date: day.date,
       zone: day.zone,
     };
-    const previous = input.continuation ? open(binding, input.continuation) : null;
+    const state = turn && openClientSession(binding, turn.token);
+    const previous = turn && state ? { state, context: turn.context } : null;
     if (input.move !== "find" && !previous) return restart(calendar);
-    good = input.continuation ?? null;
     source = "directory";
     const catalog = await deps.loadClientSessionCatalog(auth, db, day);
     if (!catalog.complete || catalog.unavailable.length) return incomplete(catalog.unavailable);
