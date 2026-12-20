@@ -12,11 +12,17 @@ import { canPreview } from "./access.server";
 import { guard } from "./repository.server";
 import { campaignPlan } from "./campaign.server";
 import { handoffPlan, ownedQuotes } from "./handoff.server";
+import { canUseSalesActionCentre } from "./briefing.server";
 
-function authorize(
-  ctx: RequestAuthorization,
-  kind: AssistantType | "briefing" | "client360" | "callback" | "renewal",
-) {
+type WorkforceKind =
+  | AssistantType
+  | "briefing"
+  | "client360"
+  | "clientSession"
+  | "callback"
+  | "renewal";
+
+function authorize(ctx: RequestAuthorization, kind: WorkforceKind) {
   if (!nativeCutover()) unavailable();
   guard(ctx, "agents.run");
   if (kind === "briefing") return;
@@ -31,9 +37,10 @@ function authorize(
       requireResolvedCapability(ctx, capability, {});
     return;
   }
-  if (kind === "client360") {
+  if (kind === "client360" || kind === "clientSession") {
     if (!salesEnabled()) unavailable();
     requireResolvedCapability(ctx, "leads.view", {});
+    if (kind === "clientSession" && !canUseSalesActionCentre(ctx)) unavailable();
     return;
   }
   if (kind === "renewal") {
@@ -52,10 +59,7 @@ function authorize(
   }
 }
 // Discovery and execution share the same current capabilities. Row decisions remain server-side.
-export function canUseWorkforce(
-  ctx: RequestAuthorization,
-  kind: AssistantType | "briefing" | "client360" | "callback" | "renewal",
-) {
+export function canUseWorkforce(ctx: RequestAuthorization, kind: WorkforceKind) {
   try {
     authorize(ctx, kind);
     return true;

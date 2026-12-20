@@ -688,6 +688,7 @@ export async function handleMcpRequest(request: Request, deps: McpProtocolDeps):
           (tool.oauthReadOnly === "briefing" ||
             tool.oauthReadOnly === "handoff" ||
             tool.oauthReadOnly === "client360" ||
+            tool.oauthReadOnly === "clientSession" ||
             tool.oauthReadOnly === "callback" ||
             tool.oauthReadOnly === "renewal") &&
           tool.definition.name === params.name,
