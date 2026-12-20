@@ -248,11 +248,31 @@ export async function callbackOnOpportunity(
   );
 }
 
+// Commands recheck the same client, deal and project relationships after
+// locking their parents. A verified callback can already be complete when
+// a consultation uses it. Keep that row private to this authorization read.
+export async function reviewRelationships(
+  ctx: RequestAuthorization,
+  db: Queryable,
+  task?: LinkedTask,
+) {
+  const catalog = await buildCatalog(
+    ctx,
+    db,
+    { zone: ctx.session.profile.timezone || "Asia/Singapore" },
+    task,
+    true,
+  );
+  if (!catalog.complete) throw Error("Review relationships unavailable");
+  return catalog.nodes;
+}
+
 async function buildCatalog(
   ctx: RequestAuthorization,
   db: Queryable,
-  day: BriefingDay,
+  day: Pick<BriefingDay, "zone">,
   history?: LinkedTask,
+  reviewOnly = false,
 ): Promise<ClientSessionCatalog> {
   const owner = ctx.actor.profileId;
   const nodes = new Map<string, RecordNode>();
@@ -778,6 +798,7 @@ async function buildCatalog(
       left join account_contacts pc on pc.id=p.contact_id
       left join accounts pa on pa.id=pc.account_id
       where t.assigned_to=$1 and t.id=any($2::uuid[])
+      ${reviewOnly ? "and not exists(select 1 from guided_quotation_followups gf where gf.task_id=t.id)" : ""}
       and (p.contact_id is null or (pa.account_owner=$1 and pc.account_id=p.account_id))`,
         [owner, tasks.map((t) => t.id)],
       );
@@ -865,11 +886,13 @@ async function buildCatalog(
         );
       }
     }
-    await loadPrivateWork();
+    if (!reviewOnly) await loadPrivateWork();
     await loadCommercialWork();
-    await loadJobs();
-    await loadCampaigns();
-    await loadTasks();
+    if (!reviewOnly) {
+      await loadJobs();
+      await loadCampaigns();
+    }
+    if (!reviewOnly || history) await loadTasks();
     for (const node of nodes.values()) {
       if (node.parentReference) nodes.get(node.parentReference)!.children.push(node.reference);
     }

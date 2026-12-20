@@ -18,6 +18,7 @@ import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
 import {
   canEdit,
   proposalAccess,
+  requireProposalReviewScope,
   proposalAlternativesEnabled,
   proposalDraftEligibleSql,
   proposalOpportunity,
@@ -376,16 +377,11 @@ export const prepareProposalOptionPromotion = reviewPreparation(
     const selection = parsed.data;
     try {
       return await transaction(async (db) => {
+        if (request) await db.query("set transaction isolation level read committed");
         const access = await proposalAccess(owner, db);
         const current = await currentPromotion(db, access, selection);
         if (!current || !proposalAlternativesEnabled()) return blocked;
         const { snapshot, destination } = current;
-        if (
-          request &&
-          destination.mode === "update" &&
-          !visible(access.auth, "sales_brief", destination.brief_id)
-        )
-          return blocked;
         const deal = snapshot.opportunity.id;
         const response = (id: string, expires: Date | string) => ({
           status: "preview" as const,
@@ -410,17 +406,33 @@ export const prepareProposalOptionPromotion = reviewPreparation(
                 option_id: row.option_id,
               });
               const original = openPreview(promotionKey(access, row.id, prior), row.sealed);
+              // Explicit consent to change the chosen option cannot authorize
+              // overwriting an independently edited or redirected draft.
+              if (
+                row.target_draft_id !==
+                  (destination.mode === "update" ? destination.quote_id : null) ||
+                row.target_digest !== (destination.mode === "update" ? destination.digest : null) ||
+                !original ||
+                typeof original !== "object" ||
+                !("destination" in original) ||
+                !isDeepStrictEqual(original.destination, destination)
+              )
+                return "stale";
               return (
                 isDeepStrictEqual(prior, selection) &&
-                row.target_draft_id ===
-                  (destination.mode === "update" ? destination.quote_id : null) &&
-                row.target_digest === (destination.mode === "update" ? destination.digest : null) &&
                 isDeepStrictEqual(original, { snapshot, destination })
               );
             },
             (row) => promotionStep(owner, deal, { ...row, origin: access.c.origin }),
           ));
         if (choice && !("id" in choice)) return choice;
+        if (request)
+          await requireProposalReviewScope(
+            db,
+            access,
+            snapshot.opportunity,
+            destination.mode === "update" ? destination : undefined,
+          );
         if (choice?.status === "reuse") return response(choice.id, choice.expires_at);
         const id = choice?.id ?? randomUUID();
         const sealed = sealPreview(promotionKey(access, id, selection), { snapshot, destination });

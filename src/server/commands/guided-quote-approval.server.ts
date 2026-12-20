@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  checkedReviewGuard,
+  boundReviewGuard,
   replacementReviewId,
   reviewHistory,
   reviewGuardDecision,
@@ -1350,6 +1350,25 @@ export function approvalPreparationStep(owner: string, id: string, number: strin
   });
 }
 
+function approvalSubmissionStep(access: Access, review: ReviewRow, summary: GuidedApprovalSummary) {
+  const { owner, origin } = access.c;
+  return clientSessionStepKey(owner, refFor(owner, "client-session:quotation:" + review.quote_id), {
+    action: "quotation_submission",
+    owner: "You",
+    due: null,
+    label: "Review and submit for manager approval.",
+    reason: "Draft ready for manager review",
+    amount: { currency: summary.currency, value: summary.total },
+    expectation: { review_id: review.id },
+    link: {
+      label: "Review and submit for approval",
+      audience: "you",
+      url: origin + "/api/guided-quote-submission?id=" + review.id,
+      expires_at: iso(review.expires_at),
+    },
+  });
+}
+
 export async function prepareGuidedApprovalReview(
   owner: string,
   quoteId: string,
@@ -1358,6 +1377,7 @@ export async function prepareGuidedApprovalReview(
   if (!guidedApprovalSubmissionEnabled()) return flagDisabled();
   try {
     return await transaction(async (db) => {
+      if (request) await db.query("set transaction isolation level read committed");
       const quote = await loadQuote(db, quoteId, true);
       if (!quote || quote.created_by !== owner) return unavailable();
       const access = await writeAccess(owner, db);
@@ -1427,19 +1447,31 @@ export async function prepareGuidedApprovalReview(
         pending.brief_version === brief.version &&
         pending.snapshot_digest === evidence.digest;
       if (request) {
-        const claims = await checkedReviewGuard(access, request, {
+        const claims = await boundReviewGuard(access, request, {
           parentKind: "quote",
           parentId: quote.id,
-          step: approvalPreparationStep(
-            owner,
-            quote.id,
-            evidence.summary.quoteNumber,
-            evidence.digest,
-          ),
         });
         if (claims === "gone") return blocked("review_expired", "Recheck the selected quotation.");
         if (!claims) return blocked("conflict", "Recheck the selected quotation.");
         const live = pending && !pending.expired ? pending : null;
+        if (!live && claims.expectedReviewId)
+          return blocked("review_expired", "Recheck the selected quotation.");
+        // A submission link authenticates only its exact, unchanged pending
+        // review. Only a fresh preparation step can change the evidence.
+        if (
+          claims.step !==
+            approvalPreparationStep(
+              owner,
+              quote.id,
+              evidence.summary.quoteNumber,
+              evidence.digest,
+            ) &&
+          (!live ||
+            claims.expectedReviewId !== live.id ||
+            !identical ||
+            claims.step !== approvalSubmissionStep(access, live, evidence.summary))
+        )
+          return blocked("conflict", "Recheck the selected quotation.");
         const history = await reviewHistory(db, access, "quote", claims, live?.id ?? null);
         if (history === "changed")
           return blocked(live ? "conflict" : "review_expired", "Recheck the selected quotation.");

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { briefingDay } from "@/lib/sales-briefing";
+import { requireResolvedCapability } from "@/server/auth/authorization.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
 import { decideCommercialReview, reviewPreparation, reviewStopped } from "./review-guard.server";
@@ -185,13 +185,55 @@ export async function listOutcomeTasks(owner: string, receipt?: string) {
 
 // Acquire the grant last, after linked() locks the session and campaign.
 // FOR SHARE blocks revocation through commit but cannot stop time passing.
-async function lockOutcomeGrant(db: Queryable, owner: string) {
+export async function lockOutcomeGrant(db: Queryable, owner: string) {
   const grant = await queryOne(
     "select 1 from campaign_pilot_access where profile_id=$1 and can_reconcile and expires_at>clock_timestamp() for share",
     [owner],
     db,
   );
   if (!grant) return unavailable();
+}
+
+// The task, campaign, grant and any consultation parent and pending row
+// must already be locked. A new override or first fallback permission can
+// commit while waiting for those rows. Re-read on the same read-committed
+// connection and require the original evidence to still be exact.
+export async function recheckCallbackScope(
+  db: Queryable,
+  current: Awaited<ReturnType<typeof access>>,
+  row: LinkedTask,
+  leadId?: string | null,
+) {
+  const owner = current.c.owner;
+  const fresh = await access(owner, db);
+  if (fresh.binding !== current.binding || fresh.today !== current.today) return unavailable();
+  const [verified] = await linked(fresh, db, row.task_id, { lock: true });
+  if (
+    !verified ||
+    verified.held ||
+    verified.pending_id !== row.pending_id ||
+    stamp(verified) !== stamp(row)
+  )
+    return unavailable();
+  const { reviewRelationships } =
+    await import("@/server/native-ops/client-session-directory.server");
+  const nodes = await reviewRelationships(fresh.auth, db, verified);
+  const task = nodes.get(refFor(owner, "client-session:callback:" + row.task_id));
+  if (task?.locator.source !== "callback") return unavailable();
+  if (leadId) {
+    if (nodes.get(refFor(owner, "client-session:lead:" + leadId))?.locator.source !== "lead")
+      return unavailable();
+    requireResolvedCapability(fresh.auth, "leads.update", {
+      resourceType: "lead",
+      resourceId: leadId,
+      ownerProfileId: owner,
+    });
+  }
+  const parent = task.parentReference;
+  return {
+    auth: fresh.auth,
+    opportunity: parent && nodes.get(parent)?.locator.source === "deal" ? parent : null,
+  };
 }
 
 function outcomeStep(
@@ -245,30 +287,15 @@ function matchesOutcomeStep(
     const matches = (ref: string) =>
       step === outcomeStep(owner, row, fresh, ref) ||
       (pinned && !!pending && step === outcomeStep(owner, row, fresh, ref, pending));
-    if (matches(task)) return true;
-    if (!row.deal_id && !row.project_id) return false;
-    // A ranked callback can be offered on the parent opportunity. Reapply
-    // directory ownership, project and subject checks before using that key.
-    const { loadClientSessionCatalog } =
-      await import("@/server/native-ops/client-session-directory.server");
-    const now = new Date().toISOString();
-    const catalog = await loadClientSessionCatalog(current.auth, db, {
-      ...briefingDay(now, current.timezone),
-      now,
-    });
-    const parent = catalog.nodes.get(task)?.parentReference;
-    return (
-      catalog.complete &&
-      !!parent &&
-      catalog.nodes.get(parent)?.locator.source === "deal" &&
-      matches(parent)
-    );
+    const { opportunity } = await recheckCallbackScope(db, current, row);
+    return matches(task) || (!!opportunity && matches(opportunity));
   };
 }
 
 export const prepareOutcome = reviewPreparation(
   async (owner: string, input: z.infer<typeof prepareOutcomeInput>, request) => {
     return transaction(async (db) => {
+      if (request) await db.query("set transaction isolation level read committed");
       const current = await access(owner, db);
       await db.query("select pg_advisory_xact_lock(hashtext($1))", [scope + owner]);
       const { action_reference } = input;
@@ -329,7 +356,7 @@ export const prepareOutcome = reviewPreparation(
           db,
         );
         if (!pending) return unavailable();
-        if (!guided || request) {
+        if (!guided) {
           // A first fallback permission has no row to lock. Take a fresh snapshot
           // under the existing locks after waiting for the review, before replacing it.
           const refreshed = await linked(current, db, taskId);
@@ -353,6 +380,7 @@ export const prepareOutcome = reviewPreparation(
               prior.correct === input.correct && isDeepStrictEqual(prior.details, input.details),
           );
           if (!("id" in decision)) return decision;
+          await lockOutcomeGrant(db, owner);
           if (decision.status === "reuse")
             return {
               ...review,
@@ -412,6 +440,7 @@ export const prepareOutcome = reviewPreparation(
         db,
       );
       if (!saved) return unavailable();
+      if (request) await lockOutcomeGrant(db, owner);
       return {
         status: "awaiting_browser",
         saved: false,

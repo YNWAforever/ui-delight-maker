@@ -145,16 +145,43 @@ async function ownedOpportunities(
     [access.auth.actor.profileId, ids],
     db,
   );
-  return rows.filter((row) => {
-    const accountId = row.account_id ?? row.lead_account_id;
-    const subjectId = row.lead_id ?? row.client_id;
-    return (
-      subjectId &&
-      canEdit(access, "deal", row.id) &&
-      (!accountId || canEdit(access, "account", accountId)) &&
-      canEdit(access, row.subject_type, subjectId)
-    );
-  });
+  return rows.filter((row) => editableOpportunity(access, row));
+}
+
+function editableOpportunity(access: Pick<ProposalAccess, "auth">, row: ProposalOpportunity) {
+  const accountId = row.account_id ?? row.lead_account_id;
+  const subjectId = row.lead_id ?? row.client_id;
+  return (
+    subjectId &&
+    canEdit(access, "deal", row.id) &&
+    (!accountId || canEdit(access, "account", accountId)) &&
+    canEdit(access, row.subject_type, subjectId)
+  );
+}
+
+// NO KEY UPDATE on the profile does not block a new scoped denial.
+// Reload after the deal, destination, catalogue and pending review locks.
+export async function requireProposalReviewScope(
+  db: Queryable,
+  access: ProposalAccess,
+  deal: ProposalOpportunity,
+  destination?: { quote_id: string; brief_id: string },
+) {
+  const fresh = await proposalAccess(access.c.owner, db);
+  if (fresh.binding !== access.binding || !editableOpportunity(fresh, deal)) return denied();
+  const { reviewRelationships } =
+    await import("@/server/native-ops/client-session-directory.server");
+  const nodes = await reviewRelationships(fresh.auth, db);
+  const node = (kind: string, id: string) =>
+    nodes.get(refFor(fresh.c.owner, "client-session:" + kind + ":" + id));
+  if (node("opportunity", deal.id)?.locator.source !== "deal") return denied();
+  if (
+    destination &&
+    (!canEdit(fresh, "quote", destination.quote_id) ||
+      !visible(fresh.auth, "sales_brief", destination.brief_id) ||
+      node("quotation", destination.quote_id)?.locator.source !== "quote")
+  )
+    return denied();
 }
 
 export async function proposalOpportunity(db: Queryable, access: ProposalAccess, id: string) {
@@ -550,6 +577,7 @@ export const prepareProposalAlternatives = reviewPreparation(
     if (!proposalAlternativesEnabled()) return denied();
     const input = proposalAlternativesInput.parse(raw);
     return transaction(async (db) => {
+      if (request) await db.query("set transaction isolation level read committed");
       const access = await proposalAccess(owner, db);
       const candidates = await query<{ id: string }>(
         `select d.id from deals d where d.owner=$1 and ${openDeal}`,
@@ -613,6 +641,7 @@ export const prepareProposalAlternatives = reviewPreparation(
             comparisonStep(owner, opportunity.id, version, { ...row, origin: access.c.origin }),
         ));
       if (choice && !("id" in choice)) return choice;
+      if (request) await requireProposalReviewScope(db, access, opportunity);
       if (choice?.status === "reuse") return response(choice.id, choice.expires_at, content);
       const id = choice?.id ?? randomUUID();
       const sealed = sealPreview(reviewKey(access, id, opportunity.id), snapshot);

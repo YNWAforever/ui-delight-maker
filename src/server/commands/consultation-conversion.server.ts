@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { visible } from "@/server/native-ops/briefing-access.server";
 import { requireResolvedCapability } from "@/server/auth/authorization.server";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -13,7 +12,11 @@ import {
 import { z } from "zod";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { unavailable } from "@/server/repositories/campaign-sessions";
-import { interestedConsultation } from "./callback-outcomes.server";
+import {
+  interestedConsultation,
+  lockOutcomeGrant,
+  recheckCallbackScope,
+} from "./callback-outcomes.server";
 import { previewKey, openPreview, sealPreview } from "./draft-preview.server";
 import { qualifyConsultation, resolveSubject } from "./sales-brief.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
@@ -140,28 +143,10 @@ export const prepareConversion = reviewPreparation(async (owner: string, raw: In
   if (!conversionEnabled()) return unavailable();
   const input = conversionInput.parse(raw);
   return transaction(async (db) => {
+    if (request) await db.query("set transaction isolation level read committed");
     const context = await interestedConsultation(owner, input.outcome_receipt, db, !!request);
     const { current, row } = context;
-    if (request) {
-      // Match the campaign and member checks in qualifyConsultation.
-      for (const [resourceType, resourceId] of [
-        ["campaign", row.campaign_id],
-        ["campaign_member", row.member_id],
-      ])
-        requireResolvedCapability(current.auth, "leads.create", {
-          resourceType,
-          resourceId,
-          ownerProfileId: owner,
-        });
-    }
     const match = await findMatch(context, input, db);
-    if (
-      request &&
-      match.status === "eligible" &&
-      match.existing &&
-      !visible(current.auth, "lead", match.existing)
-    )
-      return unavailable();
     const fields =
       match.status === "eligible"
         ? savedInput.parse({
@@ -192,6 +177,20 @@ export const prepareConversion = reviewPreparation(async (owner: string, raw: In
         },
       ));
     if (choice && !("id" in choice)) return choice;
+    if (request) {
+      const { auth } = await recheckCallbackScope(db, current, row, fields?.existing);
+      // Match the campaign and member checks in qualifyConsultation.
+      for (const [resourceType, resourceId] of [
+        ["campaign", row.campaign_id],
+        ["campaign_member", row.member_id],
+      ])
+        requireResolvedCapability(auth, "leads.create", {
+          resourceType,
+          resourceId,
+          ownerProfileId: owner,
+        });
+      await lockOutcomeGrant(db, owner);
+    }
     if (!fields) return { status: match.status, saved: false };
     const response = (id: string, expires: Date) => ({
       ...reviewLink(current.c.origin, "/api/consultation-conversion-review", id, expires),
@@ -215,6 +214,7 @@ export const prepareConversion = reviewPreparation(async (owner: string, raw: In
       db,
     );
     if (!review) return unavailable();
+    if (request) await lockOutcomeGrant(db, owner);
     return response(id, review.expires_at);
   });
 });

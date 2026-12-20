@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { visible } from "@/server/native-ops/briefing-access.server";
+import { lockOutcomeGrant, recheckCallbackScope } from "./callback-outcomes.server";
 import { isDeepStrictEqual } from "node:util";
 import {
   checkCommercialReview,
@@ -215,20 +216,8 @@ export const prepareConsultationPricing = reviewPreparation(
   async (owner: string, raw: Proposal, guard) => {
     const request = proposal.parse(raw);
     return transaction(async (db) => {
+      if (guard) await db.query("set transaction isolation level read committed");
       const s = await sourceFor(owner, request.input.scope_receipt, db);
-      if (guard) {
-        if (
-          !visible(s.current.auth, "lead", s.lead.id) ||
-          !visible(s.current.auth, "sales_brief", s.brief.id)
-        )
-          return unavailable();
-        if (request.kind === "quote")
-          requireResolvedCapability(s.current.auth, "quotes.create", {
-            resourceType: "sales_brief",
-            resourceId: s.brief.id,
-            ownerProfileId: owner,
-          });
-      }
       const initialId = randomUUID();
       const result = await preview(s, request, initialId, db);
       // The quote draft carries its review UUID as the future command receipt
@@ -273,6 +262,20 @@ export const prepareConsultationPricing = reviewPreparation(
           },
         ));
       if (choice && !("id" in choice)) return choice;
+      if (guard) {
+        const { auth } = await recheckCallbackScope(db, s.current, s.row, s.lead.id);
+        if (!visible(auth, "sales_brief", s.brief.id)) return unavailable();
+        requireResolvedCapability(auth, "quotes.view", {});
+        if (request.kind === "quote") {
+          requireResolvedCapability(auth, "quotes.create", {});
+          requireResolvedCapability(auth, "quotes.create", {
+            resourceType: "sales_brief",
+            resourceId: s.brief.id,
+            ownerProfileId: owner,
+          });
+        }
+        await lockOutcomeGrant(db, owner);
+      }
       if (result.status !== "preview") return result;
       const response = (id: string, expires: Date) => ({
         ...reviewLink(s.current.c.origin, "/api/consultation-quote-review", id, expires),
@@ -302,6 +305,7 @@ export const prepareConsultationPricing = reviewPreparation(
         db,
       );
       if (!review) return unavailable();
+      if (guard) await lockOutcomeGrant(db, owner);
       return response(id, review.expires_at);
     });
   },

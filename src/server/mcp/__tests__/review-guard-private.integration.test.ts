@@ -1100,16 +1100,21 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
   }
   function shortApprovalDeadline() {
     // The database forbids editing an approval deadline, so shorten the first insert.
+    // Keep the rollback fixture's isolation handling. Its transaction already
+    // contains the setup reads when the preparation command starts.
+    const fixture = vi.mocked(database.transaction).getMockImplementation()!;
     vi.mocked(database.transaction).mockImplementationOnce((work) =>
-      work({
-        query: (text, values) =>
-          (db as database.Queryable).query(
-            text.includes("insert into guided_quote_approval_reviews(")
-              ? text.replace("interval '30 minutes'", "interval '2 seconds'")
-              : text,
-            values,
-          ),
-      }),
+      fixture((connection) =>
+        work({
+          query: (text, values) =>
+            connection.query(
+              text.includes("insert into guided_quote_approval_reviews(")
+                ? text.replace("interval '30 minutes'", "interval '2 seconds'")
+                : text,
+              values,
+            ),
+        }),
+      ),
     );
   }
   it("R3 expired approval guard cannot reuse or replace a fresh approval", async () => {

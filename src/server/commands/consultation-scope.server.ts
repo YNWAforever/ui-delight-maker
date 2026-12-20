@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { visible } from "@/server/native-ops/briefing-access.server";
+import { lockOutcomeGrant, recheckCallbackScope } from "./callback-outcomes.server";
 import { isDeepStrictEqual } from "node:util";
 import {
   checkCommercialReview,
@@ -51,8 +51,8 @@ export const prepareConsultationScope = reviewPreparation(
     if (!consultationScopesEnabled()) return unavailable();
     const input = consultationScopeInput.parse(raw);
     return transaction(async (db) => {
+      if (request) await db.query("set transaction isolation level read committed");
       const source = await conversionScopeSource(owner, input.conversion_receipt, db);
-      if (request && !visible(source.current.auth, "lead", source.lead.id)) return unavailable();
       const scope = scopeSchema.parse({
         title: input.title,
         objective: input.objective,
@@ -103,6 +103,10 @@ export const prepareConsultationScope = reviewPreparation(
         ));
       if (choice && !("id" in choice)) return choice;
       await assertNoScope(db, source.lead.id);
+      if (request) {
+        await recheckCallbackScope(db, source.current, source.row, source.lead.id);
+        await lockOutcomeGrant(db, owner);
+      }
       const response = (id: string, expires: Date) => ({
         ...reviewLink(source.current.c.origin, "/api/consultation-scope-review", id, expires),
         blockers: missingScope(scope),
@@ -125,6 +129,7 @@ export const prepareConsultationScope = reviewPreparation(
         db,
       );
       if (!review) return unavailable();
+      if (request) await lockOutcomeGrant(db, owner);
       return response(id, review.expires_at);
     });
   },

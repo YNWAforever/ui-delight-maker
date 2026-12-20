@@ -502,7 +502,7 @@ export async function decideCommercialReview(
   parentId: string,
   matchesStep: (step: string, pinned: boolean) => boolean | Promise<boolean>,
   current: Pick<Pending, "id" | "expires_at"> | null,
-  identical: () => boolean,
+  compare: () => boolean | "stale",
 ): Promise<CommercialChoice> {
   const claims = await boundReviewGuard(a, request, commercialReviewTarget(kind, parentId));
   if (!claims) return reviewStopped();
@@ -512,11 +512,13 @@ export async function decideCommercialReview(
   const currentReviewId = current?.id ?? null;
   if ((await reviewHistory(db, a, kind, claims, currentReviewId)) === "changed")
     return reviewStopped(current ? "conflict" : "gone");
+  const identical = !!current && compare();
+  if (identical === "stale") return reviewStopped();
   const choice = reviewGuardDecision({
     expectedReviewId: claims.expectedReviewId,
     currentReviewId,
     replaceReviewId: request.replaceReviewId,
-    identical: !!current && identical(),
+    identical,
   });
   switch (choice) {
     case "conflict":
@@ -543,7 +545,7 @@ export async function checkCommercialReview(
   kind: PreviewKind,
   parentId: string,
   step: string,
-  identical: (current: CommercialRow) => boolean,
+  compare: (current: CommercialRow) => boolean | "stale",
   pinnedStep?: (current: CommercialRow) => string,
 ) {
   const current = await queryOne<CommercialRow>(
@@ -567,7 +569,7 @@ export async function checkCommercialReview(
     parentId,
     (key, pinned) => key === step || (pinned && key === pinnedStep?.(current!)),
     current,
-    () => identical(current!),
+    () => compare(current!),
   );
 }
 

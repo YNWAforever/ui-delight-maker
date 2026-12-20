@@ -213,7 +213,10 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
   const receipts = () =>
     sql("select id from command_receipts where actor_id=$1 order by id", f.owner);
   const idOf = (result: Reply) => new URL(result.review_url).searchParams.get("id")!;
-  async function proposal(kind: "comparison" | "promotion"): Promise<Case> {
+  async function proposal(
+    kind: "comparison" | "promotion",
+    links?: { account: string; contact: string; campaign: string },
+  ): Promise<Case> {
     const id = randomUUID(),
       lead = randomUUID(),
       rate_id = randomUUID();
@@ -233,6 +236,16 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
       rate_id,
       "Artwork " + id,
     );
+    if (links) {
+      await sql("update leads set account_id=$2 where id=$1", lead, links.account);
+      await sql(
+        "update deals set account_id=$2,contact_id=$3,source_campaign_id=$4 where id=$1",
+        id,
+        links.account,
+        links.contact,
+        links.campaign,
+      );
+    }
     const [{ template_id }] = await sql(
       "select id template_id from quote_templates where active and business_unit='fimmick' limit 1",
     );
@@ -652,7 +665,240 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
     }
     expect(await rows(s)).toEqual(original);
   });
-  it("rejects a change to a promotion destination and rechecks its brief visibility", async () => {
+  async function denyResource(capability: string, type: string, id: string) {
+    await sql(
+      "insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by) values($1,$2,'deny',$3,$4,'Guard regression',$5)",
+      f.owner,
+      capability,
+      type,
+      id,
+      manager,
+    );
+  }
+  async function ownedAccount() {
+    const [a] = await sql(
+      "insert into accounts(name,account_owner) values($1,$2) returning id",
+      "Disposable " + randomUUID(),
+      f.owner,
+    );
+    return a.id as string;
+  }
+  async function expectRefused(s: Case, args: Record<string, unknown>) {
+    const result = await client.callTool({ name: name(s), arguments: { ...s.fields, ...args } });
+    if (result.isError) {
+      expect((result.content as { text: string }[])[0].text).toMatch(
+        /^(Review unavailable|Could not verify this proposal)/,
+      );
+    } else {
+      const reply = JSON.parse((result.content as { text: string }[])[0].text);
+      expect(["blocked", "conflict", "gone"]).toContain(reply.status);
+      expect(reply).not.toHaveProperty("review_id");
+      expect(reply).not.toHaveProperty("review_url");
+      expect(reply).not.toHaveProperty("snapshot");
+    }
+  }
+  for (const kind of ["comparison", "promotion"] as const) {
+    it.each(["campaign", "account_contact", "commercial"])(
+      "C1 " + kind + " refuses revoked %s on create, reuse and replacement",
+      async (resource) => {
+        const account = await ownedAccount();
+        const [campaign] = await sql(
+          "insert into campaigns(name,type,status,owner) values('Disposable','webinar','active',$1) returning id",
+          f.owner,
+        );
+        const [contact] = await sql(
+          "insert into account_contacts(account_id,name) values($1,'Disposable') returning id",
+          account,
+        );
+        const s = await proposal(kind, { account, contact: contact.id, campaign: campaign.id });
+        const guard = await issue(s);
+        const revoke = () =>
+          resource === "commercial"
+            ? denyResource("engagements.view", "account", account)
+            : denyResource(
+                "agents.run",
+                resource,
+                resource === "campaign" ? campaign.id : contact.id,
+              );
+        await sql("savepoint authorized");
+        await revoke();
+        await expectRefused(s, guard);
+        expect(await rows(s)).toHaveLength(0);
+        await sql("rollback to authorized");
+        const first = await call(s, guard);
+        expect(first.status).toBe("preview");
+        const before = await rows(s);
+        await revoke();
+        await expectRefused(s, guard);
+        await expectRefused(s, { ...guard, ...s.change, replace_review_id: first.review_id });
+        expect(await rows(s)).toEqual(before);
+      },
+    );
+  }
+
+  it.each([
+    "project owner",
+    "conflicting opportunity",
+    "delivery section",
+    "rolled-up project owner",
+  ])("C2 rejects callback access lost through %s", async (change) => {
+    const s = await callback(),
+      account = await ownedAccount();
+    const [deal, other] = await sql(
+      "insert into deals(owner,name,account_id) values($1,'Launch',$2),($1,'Other',$2) returning id",
+      f.owner,
+      account,
+    );
+    const [project] = await sql(
+      "insert into projects(owner,account_id,name,deal_id) values($1,$2,'Delivery',$3) returning id",
+      f.owner,
+      account,
+      deal.id,
+    );
+    await sql(
+      "update tasks set account_id=$2,project_id=$3,deal_id=$4 where id=$1",
+      s.id,
+      account,
+      project.id,
+      deal.id,
+    );
+    const guard = await issue(s, null, change.startsWith("rolled") ? deal.id : undefined);
+    const first = await call(s, guard);
+    expect(first.status).toBe("awaiting_browser");
+    const original = await rows(s);
+    if (change === "delivery section") await denyResource("job_sheets.view", "account", account);
+    else if (change === "conflicting opportunity")
+      await sql("update projects set deal_id=$2 where id=$1", project.id, other.id);
+    else await sql("update projects set owner=$2 where id=$1", project.id, f.other.actor.profileId);
+    await expectRefused(s, guard);
+    await expectRefused(s, { ...guard, ...s.change, replace_review_id: first.review_id });
+    expect(await rows(s)).toEqual(original);
+  });
+
+  it.each(["conversion", "scope", "revision", "pricing"] as const)(
+    "C2 enforces the completed callback project for %s",
+    async (kind) => {
+      const s = await scenario(kind),
+        account = await ownedAccount();
+      const [project] = await sql(
+        "insert into projects(owner,account_id,name) values($1,$2,'Delivery') returning id",
+        f.owner,
+        account,
+      );
+      await sql("update tasks set project_id=$2 where assigned_to=$1", f.owner, project.id);
+      const guard = await issue(s);
+      const first = await call(s, guard);
+      expect(first.status).toBe("awaiting_browser");
+      const original = await rows(s);
+      await sql("update projects set owner=$2 where id=$1", project.id, f.other.actor.profileId);
+      await expectRefused(s, guard);
+      await expectRefused(s, { ...guard, ...s.change, replace_review_id: first.review_id });
+      expect(await rows(s)).toEqual(original);
+    },
+  );
+  it.each(["conversion", "scope", "revision", "pricing"] as const)(
+    "C2 checks linked lead contact and account ownership for %s",
+    async (kind) => {
+      const s = await scenario(kind),
+        account = await ownedAccount();
+      const [contact] = await sql(
+        "insert into account_contacts(account_id,name) values($1,'Disposable') returning id",
+        account,
+      );
+      if (kind === "conversion") {
+        await sql(
+          `insert into leads(company_name,assigned_to,contact_email,contact_name,source,account_id,contact_id)
+        select $1,$2,p.email,p.display_name,'event',$3,$4 from campaign_private_people p join callback_task_links l on l.member_id=p.member_id where l.actor_id=$2`,
+          s.fields.company,
+          f.owner,
+          account,
+          contact.id,
+        );
+      } else
+        await sql(
+          "update leads set account_id=$2,contact_id=$3 where assigned_to=$1",
+          f.owner,
+          account,
+          contact.id,
+        );
+      const guard = await issue(s);
+      const first = await call(s, guard);
+      expect(first.status).toBe("awaiting_browser");
+      const original = await rows(s);
+      await sql("savepoint linked_lead");
+      await denyResource("agents.run", "account_contact", contact.id);
+      await expectRefused(s, guard);
+      await expectRefused(s, { ...guard, ...s.change, replace_review_id: first.review_id });
+      await sql("rollback to linked_lead");
+      await sql(
+        "update accounts set account_owner=$2 where id=$1",
+        account,
+        f.other.actor.profileId,
+      );
+      await expectRefused(s, guard);
+      expect(await rows(s)).toEqual(original);
+    },
+  );
+  it("I5 reuses the reader's exact pinned submission link only with current approval evidence", async () => {
+    vi.stubEnv("CLIENTOPS_DEAL_FOLLOW_UP", "true");
+    const { s, input } = await approval(),
+      guard = await issue(s);
+    const first = await call(s, guard);
+    const pin = await readOnlySession(db, async () => {
+      const step = await projected(s.id);
+      expect(step.action).toBe("quotation_submission");
+      expect(step.expectation?.review_id).toBe(first.review_id);
+      expect(step.link?.url).toBe(first.approval_review_url);
+      const { key, ...actor } = identity();
+      const review_guard = await sealReviewGuardForSnapshot(
+        db,
+        { ...actor, key },
+        {
+          ...actor,
+          purpose: "client-session-preview",
+          parentKind: "quote",
+          parentId: s.id,
+          expectedReviewId: first.review_id,
+          step: step.key,
+        },
+      );
+      if (!review_guard) throw Error("Missing submission guard");
+      return { review_guard };
+    });
+    expect((await call(s, pin)).status).toBe("awaiting_browser");
+    expect(await call(s, pin)).toEqual(first);
+    const before = await rows(s);
+    const { key, ...actor } = identity();
+    const step = (await projected(s.id)).key;
+    const rotated = { ...actor, consent: "e".repeat(64) };
+    vi.mocked(access.leadConsent).mockResolvedValue(rotated.consent);
+    const rotatedGuard = await readOnlySession(db, () =>
+      sealReviewGuardForSnapshot(
+        db,
+        { ...rotated, key },
+        {
+          ...rotated,
+          purpose: "client-session-preview",
+          parentKind: "quote",
+          parentId: s.id,
+          expectedReviewId: first.review_id,
+          step,
+        },
+      ),
+    );
+    stopped(await call(s, { review_guard: rotatedGuard, replace_review_id: first.review_id }));
+    vi.mocked(access.leadConsent).mockResolvedValue(binding);
+    await saveSalesQuote(f.sales, {
+      ...input,
+      previousId: s.id,
+      previousDigest: s.digest,
+      receiptId: randomUUID(),
+      paymentTerms: "90 days",
+    });
+    stopped(await call(s, { ...pin, replace_review_id: first.review_id }));
+    expect(await rows(s)).toEqual(before);
+  });
+  it("I1 rejects a change to a promotion destination and rechecks its brief visibility", async () => {
     const s = await proposal("promotion"),
       guard = await issue(s);
     const first = await call(s, guard);
@@ -676,8 +922,14 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
       saved.quote_id,
     );
     stopped(await call(s, pin));
+    await expectRefused(s, { ...pin, ...s.change, replace_review_id: next.review_id });
     expect(await rows(s)).toEqual(original);
     await sql("rollback to savepoint edited_quote");
+    await sql("savepoint same_version");
+    const replacement = await call(s, { ...pin, ...s.change, replace_review_id: next.review_id });
+    expect(replacement.status).toBe("preview");
+    expect(replacement.review_id).not.toBe(next.review_id);
+    await sql("rollback to same_version");
     await sql(
       "insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by) values($1,'quotes.view','deny','sales_brief',$2,'Disposable revocation',$3)",
       f.owner,
@@ -935,6 +1187,154 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
       const replacement = await call(updated, { ...pin, replace_review_id: first.review_id });
       expect(replacement.status).toBe("awaiting_browser");
       expect(replacement.review_id).not.toBe(first.review_id);
+    },
+  );
+  // Wait for PostgreSQL to report the actual blocked backend before changing
+  // any evidence. A repeatable-read default catches stale authorization reloads.
+  async function blockedPreparation(
+    s: Case,
+    args: Record<string, unknown>,
+    lock: string,
+    id: string,
+    change: () => Promise<void>,
+  ) {
+    const original = await rows(s),
+      before = await receipts();
+    await db.query("commit");
+    const worker = await pool.connect();
+    try {
+      const {
+        rows: [{ pid }],
+      } = await worker.query("select pg_backend_pid() pid");
+      vi.mocked(database.transaction).mockImplementationOnce(async (work) => {
+        await worker.query("begin isolation level repeatable read");
+        try {
+          const result = await work(worker);
+          await worker.query("commit");
+          return result;
+        } catch (error) {
+          await worker.query("rollback");
+          throw error;
+        }
+      });
+      await db.query("begin");
+      await sql(lock, id);
+      const result = client.callTool({ name: name(s), arguments: { ...s.fields, ...args } });
+      try {
+        await vi.waitFor(
+          async () => {
+            const [r] = await sql("select pg_backend_pid()=any(pg_blocking_pids($1)) blocked", pid);
+            expect(r.blocked).toBe(true);
+          },
+          { timeout: 5000, interval: 15 },
+        );
+        await change();
+      } finally {
+        await db.query("commit");
+        await result;
+      }
+      const reply = await result;
+      expect(reply.isError).toBe(true);
+      expect((reply.content as { text: string }[])[0].text).toMatch(
+        /^(Review unavailable|Could not verify this proposal)/,
+      );
+      expect(await rows(s)).toEqual(original);
+      expect(await receipts()).toEqual(before);
+    } finally {
+      worker.release();
+      await db.query("rollback");
+      await sql(
+        `update ${table(s)} set state='cancelled',sealed=null where ${s.kind === "outcome" ? "actor_id" : "owner_id"}=$1 and state='pending'`,
+        f.owner,
+      );
+      await sql("delete from campaign_pilot_access where profile_id=$1", f.owner);
+      if (s.kind === "comparison")
+        await sql("update pricing_templates set active=false where service=$1", "Artwork " + s.id);
+    }
+  }
+  it.each(["create", "reuse", "replace"])(
+    "I2 expires campaign access during the scope lead lock before %s",
+    async (mode) => {
+      const s = await scenario("scope"),
+        guard = await issue(s);
+      const first = mode === "create" ? null : await call(s, guard);
+      const args =
+        mode === "replace" ? { ...guard, ...s.change, replace_review_id: first!.review_id } : guard;
+      await sql(
+        "update campaign_pilot_access set expires_at=clock_timestamp()+interval '2 seconds' where profile_id=$1",
+        f.owner,
+      );
+      await blockedPreparation(
+        s,
+        args,
+        "select id from leads where id=$1 for update",
+        s.id,
+        async () => {
+          const [grant] = await sql(
+            "select expires_at>clock_timestamp() live from campaign_pilot_access where profile_id=$1",
+            f.owner,
+          );
+          expect(grant.live).toBe(true);
+          await sql(
+            "select pg_sleep(greatest(0,extract(epoch from expires_at-clock_timestamp()))) from campaign_pilot_access where profile_id=$1",
+            f.owner,
+          );
+          const [after] = await sql(
+            "select expires_at<=clock_timestamp() expired from campaign_pilot_access where profile_id=$1",
+            f.owner,
+          );
+          expect(after.expired).toBe(true);
+        },
+      );
+    },
+  );
+  it("I3 rejects a first WhatsApp fallback committed while empty callback preparation waits for the grant", async () => {
+    const s = await callback();
+    const phone = "test-" + randomUUID();
+    await sql("update campaign_members set raw_phone=$1 where follow_up_owner=$2", phone, f.owner);
+    const guard = await issue(s);
+    try {
+      await blockedPreparation(
+        s,
+        guard,
+        "select profile_id from campaign_pilot_access where profile_id=$1 for update",
+        f.owner,
+        async () => {
+          await sql(
+            "insert into campaign_channel_permissions(endpoint,channel,purpose,permitted,source) values($1,'whatsapp','outreach',true,'test')",
+            phone,
+          );
+        },
+      );
+    } finally {
+      await sql(
+        "delete from campaign_channel_permissions where endpoint=$1 and source='test'",
+        phone,
+      );
+    }
+  });
+  it.each([
+    ["comparison", "deals", "accounts.update", "deal", false],
+    ["comparison", "deals", "accounts.update", "deal", true],
+    ["outcome", "tasks", "tasks.update", "task", false],
+    ["outcome", "tasks", "tasks.update", "task", true],
+    ["scope", "leads", "leads.update", "lead", true],
+    ["pricing", "sales_briefs", "quotes.view", "sales_brief", true],
+  ] as const)(
+    "I4 reloads %s access after waiting on %s when %s is denied on %s (replace %s)",
+    async (kind, parent, capability, type, replace) => {
+      const s = await scenario(kind),
+        guard = await issue(s);
+      const args = replace
+        ? { ...guard, ...s.change, replace_review_id: (await call(s, guard)).review_id }
+        : guard;
+      await blockedPreparation(
+        s,
+        args,
+        `select id from ${parent} where id=$1 for update`,
+        s.id,
+        () => denyResource(capability, type, s.id),
+      );
     },
   );
   // These parents must be committed to be visible to both workers. Proposal and
