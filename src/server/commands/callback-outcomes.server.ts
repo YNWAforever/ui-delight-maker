@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { requireResolvedCapability } from "@/server/auth/authorization.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
-import { decideCommercialReview, reviewPreparation, reviewStopped } from "./review-guard.server";
+import {
+  decideCommercialReview,
+  reviewPreparation,
+  reviewStillLive,
+  reviewStopped,
+} from "./review-guard.server";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { outcomeInput } from "@/lib/callback-outcome";
@@ -381,13 +386,16 @@ export const prepareOutcome = reviewPreparation(
           );
           if (!("id" in decision)) return decision;
           await lockOutcomeGrant(db, owner);
-          if (decision.status === "reuse")
+          if (decision.status === "reuse") {
+            if (!(await reviewStillLive(db, owner, "outcome", taskId, pendingId)))
+              return reviewStopped("gone");
             return {
               ...review,
               review_id: pendingId,
               status: "awaiting_browser" as const,
               saved: false,
             };
+          }
           if (decision.status !== "replace") return reviewStopped();
           id = decision.id;
         } else if (guided) {

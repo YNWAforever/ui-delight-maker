@@ -3,6 +3,7 @@ import { lockOutcomeGrant, recheckCallbackScope } from "./callback-outcomes.serv
 import { isDeepStrictEqual } from "node:util";
 import {
   checkCommercialReview,
+  reviewStillLive,
   consultationPreparationStep,
   reviewLink,
   reviewPreparation,
@@ -111,7 +112,11 @@ export const prepareConsultationScope = reviewPreparation(
         ...reviewLink(source.current.c.origin, "/api/consultation-scope-review", id, expires),
         blockers: missingScope(scope),
       });
-      if (choice?.status === "reuse") return response(choice.id, choice.expires_at);
+      if (choice?.status === "reuse") {
+        if (!(await reviewStillLive(db, owner, "scope", source.lead.id, choice.id)))
+          return reviewStopped("gone");
+        return response(choice.id, choice.expires_at);
+      }
       const id = choice?.id ?? randomUUID();
       if (!(await supersedeCommercialReview(db, owner, "scope", source.lead.id, choice)))
         return reviewStopped("gone");

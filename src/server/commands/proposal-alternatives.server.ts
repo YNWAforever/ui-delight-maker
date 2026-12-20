@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
 import {
   checkCommercialReview,
+  reviewStillLive,
   reviewPreparation,
   reviewStopped,
   supersedeCommercialReview,
@@ -642,7 +643,11 @@ export const prepareProposalAlternatives = reviewPreparation(
         ));
       if (choice && !("id" in choice)) return choice;
       if (request) await requireProposalReviewScope(db, access, opportunity);
-      if (choice?.status === "reuse") return response(choice.id, choice.expires_at, content);
+      if (choice?.status === "reuse") {
+        if (!(await reviewStillLive(db, owner, "comparison", opportunity.id, choice.id)))
+          return reviewStopped("gone");
+        return response(choice.id, choice.expires_at, content);
+      }
       const id = choice?.id ?? randomUUID();
       const sealed = sealPreview(reviewKey(access, id, opportunity.id), snapshot);
       if (!(await supersedeCommercialReview(db, owner, "comparison", opportunity.id, choice)))

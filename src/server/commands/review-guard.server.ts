@@ -537,6 +537,26 @@ export async function decideCommercialReview(
   }
 }
 
+// The row lock fixes the review's identity and contents, not the clock.
+// Check the exact row again after authorization and relationship reads.
+// Replacement paths check the deadline in the superseding UPDATE itself.
+export async function reviewStillLive(
+  db: Queryable,
+  owner: string,
+  kind: CommercialKind | "quote",
+  parentId: string,
+  id: string,
+) {
+  const needsGrant = kind !== "quote" && kind !== "comparison" && kind !== "promotion";
+  return !!(await queryOne(
+    `select 1 from ${reviewTables[kind]} where ${ownerColumn(kind)}=$1 and ${reviewKeys[kind]}
+      and id=$3 and state='pending' and ${reviewDeadline(kind)}>clock_timestamp()
+      ${needsGrant ? "and exists(select 1 from campaign_pilot_access where profile_id=$1 and can_reconcile and expires_at>clock_timestamp())" : ""}`,
+    [owner, parentId, id],
+    db,
+  ));
+}
+
 type PreviewKind = Exclude<CommercialKind, "outcome">;
 export async function checkCommercialReview(
   db: Queryable,

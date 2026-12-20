@@ -6,6 +6,7 @@ import type { Pool, PoolClient } from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
 import { loadClientSessionCatalog } from "@/server/native-ops/client-session-directory.server";
+import * as directory from "@/server/native-ops/client-session-directory.server";
 import { readCommercialSalesEvidence } from "@/server/native-ops/client-session-commercial.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { linkHistoricalCallback } from "@/server/commands/campaign-callbacks.server";
@@ -1234,17 +1235,23 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
         await result;
       }
       const reply = await result;
-      expect(reply.isError).toBe(true);
-      expect((reply.content as { text: string }[])[0].text).toMatch(
-        /^(Review unavailable|Could not verify this proposal)/,
-      );
+      const text = (reply.content as { text: string }[])[0].text;
+      if (s.kind === "quote") {
+        expect(reply.isError).not.toBe(true);
+        const result = JSON.parse(text);
+        expect(result.status).toBe("conflict");
+        stopped(result);
+      } else {
+        expect(reply.isError).toBe(true);
+        expect(text).toMatch(/^(Review unavailable|Could not verify this proposal)/);
+      }
       expect(await rows(s)).toEqual(original);
       expect(await receipts()).toEqual(before);
     } finally {
       worker.release();
       await db.query("rollback");
       await sql(
-        `update ${table(s)} set state='cancelled',sealed=null where ${s.kind === "outcome" ? "actor_id" : "owner_id"}=$1 and state='pending'`,
+        `update ${table(s)} set state='cancelled'${s.kind === "quote" ? "" : ",sealed=null"} where ${s.kind === "outcome" ? "actor_id" : "owner_id"}=$1 and state='pending'`,
         f.owner,
       );
       await sql("delete from campaign_pilot_access where profile_id=$1", f.owner);
@@ -1252,6 +1259,154 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
         await sql("update pricing_templates set active=false where service=$1", "Artwork " + s.id);
     }
   }
+  it.each(["create", "reuse"])(
+    "R2 I5 refuses approval %s when the manager is suspended during the reviewer lock",
+    async (mode) => {
+      const { s } = await approval(),
+        guard = await issue(s);
+      if (mode === "reuse") expect((await call(s, guard)).status).toBe("awaiting_browser");
+      await blockedPreparation(
+        s,
+        guard,
+        "select id from profiles where id=$1 for update",
+        manager,
+        async () => {
+          await sql("update profiles set status='suspended' where id=$1", manager);
+        },
+      );
+    },
+  );
+
+  it.each(["comparison", "promotion", "conversion", "scope", "revision", "pricing"] as const)(
+    "R2 refuses %s reuse when the effective deadline passes inside the relationship read",
+    async (kind) => {
+      const s = await scenario(kind),
+        guard = await issue(s);
+      const fixture = vi.mocked(database.transaction).getMockImplementation()!;
+      // The proposal deadline is immutable and capped at created_at + 60m.
+      // Leave the stored expiry later so the test exercises that cap.
+      vi.mocked(database.transaction).mockImplementationOnce((work) =>
+        fixture((connection) =>
+          work({
+            query: (statement, values) =>
+              connection.query(
+                statement.includes("insert into " + table(s))
+                  ? statement
+                      .replace(
+                        "created,created+interval '60 minutes'",
+                        "created-interval '59 minutes 57 seconds',created+interval '60 minutes'",
+                      )
+                      .replace("interval '1 hour'", "interval '3 seconds'")
+                  : statement,
+                values,
+              ),
+          }),
+        ),
+      );
+      const first = await call(s, guard),
+        original = await rows(s),
+        before = await receipts();
+      expect(first.status).toBe(preview(s));
+      const deadline =
+        kind === "comparison" || kind === "promotion"
+          ? "created_at+interval '60 minutes'"
+          : "expires_at";
+      const read = directory.reviewRelationships;
+      let crossed = false;
+      vi.spyOn(directory, "reviewRelationships").mockImplementationOnce(async (...args) => {
+        const nodes = await read(...args);
+        const [row] = await sql(
+          `select ${deadline}>clock_timestamp() live from ${table(s)} where id=$1`,
+          first.review_id,
+        );
+        if (!row.live) throw Error("Deadline already passed before the barrier");
+        await sql(
+          `select pg_sleep(greatest(0,extract(epoch from ${deadline}-clock_timestamp()))) from ${table(s)} where id=$1`,
+          first.review_id,
+        );
+        const [after] = await sql(
+          `select ${deadline}<=clock_timestamp() expired from ${table(s)} where id=$1`,
+          first.review_id,
+        );
+        crossed = after.expired;
+        return nodes;
+      });
+      const reply = await call(s, guard);
+      expect(crossed).toBe(true);
+      expect(reply.status).toBe("gone");
+      stopped(reply, "gone");
+      expect(await rows(s)).toEqual(original);
+      expect(await receipts()).toEqual(before);
+    },
+  );
+
+  it("R2 I2 rolls back the inserted scope and its supersession if the locked grant expires during insertion", async () => {
+    const s = await scenario("scope"),
+      guard = await issue(s);
+    const first = await call(s, guard),
+      original = await rows(s),
+      before = await receipts();
+    const fixture = vi.mocked(database.transaction).getMockImplementation()!;
+    let inserted = false,
+      expired = false,
+      rolledBack = false;
+    await sql(
+      "update campaign_pilot_access set expires_at=clock_timestamp()+interval '3 seconds' where profile_id=$1",
+      f.owner,
+    );
+    vi.mocked(database.transaction).mockImplementationOnce((work) =>
+      fixture(async (connection) => {
+        // The fixture already owns the outer transaction. Roll back the command
+        // savepoint on throw, just as the normal transaction boundary does.
+        await db.query("savepoint guarded_scope");
+        try {
+          const result = await work({
+            async query<T>(statement: string, values?: readonly unknown[]) {
+              const out = await connection.query<T>(statement, values);
+              if (statement.includes("insert into consultation_scope_reviews")) {
+                const during = await rows(s);
+                const [grant] = await sql(
+                  "select expires_at>clock_timestamp() live from campaign_pilot_access where profile_id=$1",
+                  f.owner,
+                );
+                inserted =
+                  grant.live &&
+                  during.length === 2 &&
+                  during.some((r) => r.id === first.review_id && r.state === "superseded") &&
+                  during.some((r) => r.id !== first.review_id && r.state === "pending");
+                await sql(
+                  "select pg_sleep(greatest(0,extract(epoch from expires_at-clock_timestamp()))) from campaign_pilot_access where profile_id=$1",
+                  f.owner,
+                );
+                const [after] = await sql(
+                  "select expires_at<=clock_timestamp() expired from campaign_pilot_access where profile_id=$1",
+                  f.owner,
+                );
+                expired = after.expired;
+              }
+              return out;
+            },
+          });
+          await db.query("release savepoint guarded_scope");
+          return result;
+        } catch (error) {
+          await db.query("rollback to savepoint guarded_scope");
+          rolledBack = true;
+          throw error;
+        }
+      }),
+    );
+    await expect(
+      call(s, { ...guard, ...s.change, replace_review_id: first.review_id }),
+    ).rejects.toThrow("Preparation refused");
+    expect({ inserted, expired, rolledBack }).toEqual({
+      inserted: true,
+      expired: true,
+      rolledBack: true,
+    });
+    expect(await rows(s)).toEqual(original);
+    expect(await receipts()).toEqual(before);
+  });
   it.each(["create", "reuse", "replace"])(
     "I2 expires campaign access during the scope lead lock before %s",
     async (mode) => {

@@ -3,6 +3,7 @@ import { requireResolvedCapability } from "@/server/auth/authorization.server";
 import { isDeepStrictEqual } from "node:util";
 import {
   checkCommercialReview,
+  reviewStillLive,
   consultationPreparationStep,
   reviewLink,
   reviewPreparation,
@@ -196,7 +197,11 @@ export const prepareConversion = reviewPreparation(async (owner: string, raw: In
       ...reviewLink(current.c.origin, "/api/consultation-conversion-review", id, expires),
       decision: fields.existing ? "link" : "create",
     });
-    if (choice?.status === "reuse") return response(choice.id, choice.expires_at);
+    if (choice?.status === "reuse") {
+      if (!(await reviewStillLive(db, owner, "conversion", row.task_id, choice.id)))
+        return reviewStopped("gone");
+      return response(choice.id, choice.expires_at);
+    }
     const id = choice?.id ?? randomUUID();
     if (!(await supersedeCommercialReview(db, owner, "conversion", row.task_id, choice)))
       return reviewStopped("gone");

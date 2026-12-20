@@ -1,9 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import type { McpToolContext } from "@/lib/mcp/tools.server";
+import { leadConfig } from "@/server/mcp/lead-draft-access.server";
+import { sealReviewGuardForSnapshot } from "@/server/commands/review-guard.server";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool, PoolClient } from "pg";
 import type { Queryable } from "@/server/db/neon.server";
 import { transaction } from "@/server/db/neon.server";
 import {
+  binding,
   clientSessionActors,
   clientSessionPool,
   readOnlySession,
@@ -22,6 +26,7 @@ import { getSalesActionCentre, getSalesGuide, getBriefing } from "../briefing.se
 import { saveBrief } from "@/server/commands/sales-brief.server";
 import { saveSalesQuote } from "@/server/commands/sales-quote.server";
 import {
+  approvalPreparationStep,
   confirmGuidedApprovalReview,
   prepareGuidedApprovalReview,
 } from "@/server/commands/guided-quote-approval.server";
@@ -352,6 +357,98 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
     expect((await verify(pending, approvalResult.receiptId)).outcome).not.toBe("verified");
   });
 
+  // Exercise the actual ranked reader. A saved replacement and the two
+  // renewal parents can all have a different fingerprint from the quote.
+  it.each(["replacement", "opportunity", "engagement"] as const)(
+    "R2 I5 accepts the verified %s submission focus",
+    async (kind) => {
+      const { owner, sales } = f;
+      const clientId = "disposable-reader";
+      vi.stubEnv(
+        "CLIENTOPS_LEAD_DRAFT_CLIENT",
+        createHash("sha256").update(clientId).digest("hex"),
+      );
+      const ctx: McpToolContext = {
+        authorization: sales,
+        session: sales.session,
+        credential: { kind: "oauth", clientId },
+        tokenName: "fixture",
+        scopes: ["read"],
+      };
+      let quote: string, focus: string;
+      if (kind === "replacement") {
+        const { first } = await replacement();
+        quote = focus = first.id;
+      } else {
+        const { engagement, rate } = await renewalFixture();
+        const preview = await prepareRenewal(engagement, rate);
+        const saved = await reviewRenewalDraft(owner, preview.review_id, "save");
+        if (saved.status !== "saved") throw Error("Missing saved renewal");
+        quote = saved.quotation.quote_id;
+        focus = kind === "engagement" ? engagement : saved.opportunity.deal_id;
+      }
+      const { key, client } = leadConfig()!;
+      const actor = { owner, client, consent: binding };
+      const issue = (expectedReviewId: string | null) =>
+        readOnlySession(db, async () => {
+          const [{ number, digest }] = await sql(
+            "select q.number,r.digest from quotes q join sales_quote_reviews r on r.quote_id=q.id where q.id=$1",
+            quote,
+          );
+          let step = approvalPreparationStep(owner, quote, number, digest);
+          if (expectedReviewId) {
+            const result = await readCommercialSalesEvidence(sales, db, f.day, await catalog());
+            expect(result.unavailable).toEqual([]);
+            const projected = result.evidence.find((e) => e.locator.id === focus)?.step;
+            expect(projected?.action).toBe("quotation_submission");
+            expect(projected?.expectation?.review_id).toBe(expectedReviewId);
+            if (kind === "replacement")
+              expect(projected?.reason).toBe("Replacement draft saved by Sales");
+            else
+              expect(projected?.key).not.toBe(
+                result.evidence.find((e) => e.locator.id === quote)?.step?.key,
+              );
+            step = projected!.key;
+          }
+          const token = await sealReviewGuardForSnapshot(
+            db,
+            { key, ...actor },
+            {
+              ...actor,
+              purpose: "client-session-preview",
+              parentKind: "quote",
+              parentId: quote,
+              step,
+              expectedReviewId,
+            },
+          );
+          if (!token) throw Error("Missing approval guard");
+          return { token, ctx };
+        });
+      const prepared = await prepareGuidedApprovalReview(owner, quote, await issue(null));
+      if (prepared.state !== "review") throw Error("Missing guarded approval: " + prepared.reason);
+      const pin = await issue(prepared.review.reviewId);
+      const retried = await prepareGuidedApprovalReview(owner, quote, pin);
+      expect(retried.state).toBe("review");
+      expect(retried).toEqual(prepared);
+      if (kind !== "replacement") {
+        const [deal] = await sql(
+          "select deal_id from sales_renewal_drafts where quote_id=$1",
+          quote,
+        );
+        await sql(
+          "insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by) values($1,'agents.run','deny','deal',$2,'Parent revoked',$3)",
+          owner,
+          deal.deal_id,
+          manager,
+        );
+        expect((await prepareGuidedApprovalReview(owner, quote, pin)).state).toBe("blocked");
+      }
+      expect(
+        await sql("select id,state from guided_quote_approval_reviews where quote_id=$1", quote),
+      ).toEqual([{ id: prepared.review.reviewId, state: "pending" }]);
+    },
+  );
   it("I9 reports absent guided approval storage instead of exposing an ordinary draft", async () => {
     const q = await draft("storage");
     await prepareGuidedApprovalReview(f.owner, q.id);

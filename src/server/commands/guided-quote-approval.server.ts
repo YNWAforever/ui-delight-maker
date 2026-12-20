@@ -3,6 +3,7 @@ import {
   boundReviewGuard,
   replacementReviewId,
   reviewHistory,
+  reviewStillLive,
   reviewGuardDecision,
   type ReviewRequest,
 } from "./review-guard.server";
@@ -12,7 +13,7 @@ import { refFor } from "@/server/native-ops/briefing-access.server";
 import { AdminError } from "@/lib/admin/errors";
 import { OperationError } from "@/lib/operations/errors";
 import { scopeSchema, type Scope } from "@/lib/sales-scope";
-import { localDay } from "@/lib/sales-briefing";
+import { briefingDay, localDay } from "@/lib/sales-briefing";
 import type { Profile, QuoteStatus } from "@/lib/types";
 import {
   loadProfileAuthorizations,
@@ -1350,23 +1351,36 @@ export function approvalPreparationStep(owner: string, id: string, number: strin
   });
 }
 
-function approvalSubmissionStep(access: Access, review: ReviewRow, summary: GuidedApprovalSummary) {
-  const { owner, origin } = access.c;
-  return clientSessionStepKey(owner, refFor(owner, "client-session:quotation:" + review.quote_id), {
-    action: "quotation_submission",
-    owner: "You",
-    due: null,
-    label: "Review and submit for manager approval.",
-    reason: "Draft ready for manager review",
-    amount: { currency: summary.currency, value: summary.total },
-    expectation: { review_id: review.id },
-    link: {
-      label: "Review and submit for approval",
-      audience: "you",
-      url: origin + "/api/guided-quote-submission?id=" + review.id,
-      expires_at: iso(review.expires_at),
-    },
-  });
+// Use the reader's actual ranked focus. A replacement carries its own
+// reason, and rolling the same link up to a parent changes the step key.
+async function matchesSubmissionFocus(
+  db: Queryable,
+  access: Access,
+  review: ReviewRow,
+  key: string,
+) {
+  const { loadClientSessionCatalog } =
+    await import("@/server/native-ops/client-session-directory.server");
+  const { readCommercialSalesEvidence } =
+    await import("@/server/native-ops/client-session-commercial.server");
+  const now = new Date().toISOString();
+  const day = { ...briefingDay(now, access.auth.session.profile.timezone), now };
+  const catalog = await loadClientSessionCatalog(access.auth, db, day);
+  if (!catalog.complete) return false;
+  const result = await readCommercialSalesEvidence(access.auth, db, day, catalog);
+  return (
+    !result.unavailable.length &&
+    result.evidence.some(
+      ({ locator, step }) =>
+        ((locator.source === "quote" && locator.id === review.quote_id) ||
+          locator.source === "deal" ||
+          locator.source === "engagement") &&
+        step?.action === "quotation_submission" &&
+        step.key === key &&
+        step.expectation?.review_id === review.id &&
+        step.link?.expires_at === iso(review.expires_at),
+    )
+  );
 }
 
 export async function prepareGuidedApprovalReview(
@@ -1438,6 +1452,11 @@ export async function prepareGuidedApprovalReview(
       );
       if (!evidence.ok) return evidence;
       await db.query("select id from profiles where id=$1 for share", [evidence.reviewer.id]);
+      const lockedReviewer = await guidedApprovalReviewer(db, owner, quote.id);
+      if (!lockedReviewer || lockedReviewer.id !== evidence.reviewer.id)
+        return request
+          ? blocked("conflict", "Recheck the selected quotation.")
+          : reviewerUnavailable();
 
       const pending = await pendingReviewForQuote(db, owner, quote.id, true);
       const identical =
@@ -1469,7 +1488,7 @@ export async function prepareGuidedApprovalReview(
           (!live ||
             claims.expectedReviewId !== live.id ||
             !identical ||
-            claims.step !== approvalSubmissionStep(access, live, evidence.summary))
+            !(await matchesSubmissionFocus(db, access, live, claims.step)))
         )
           return blocked("conflict", "Recheck the selected quotation.");
         const history = await reviewHistory(db, access, "quote", claims, live?.id ?? null);
@@ -1497,13 +1516,19 @@ export async function prepareGuidedApprovalReview(
             summary: evidence.summary,
             quoteStatus: quote.status,
           });
+          if (request && !(await reviewStillLive(db, owner, "quote", quote.id, pending.id)))
+            return blocked("review_expired", "Recheck the selected quotation.");
           if (view) return { state: "review", review: view };
           throw new Error("Pending approval review evidence is unavailable");
         }
-        await db.query(
-          "update guided_quote_approval_reviews set state='superseded' where id=$1 and state='pending'",
+        const replacing = request && !pending.expired;
+        const superseded = await db.query(
+          `update guided_quote_approval_reviews set state='superseded' where id=$1 and state='pending'
+           ${replacing ? "and expires_at>clock_timestamp()" : ""} returning id`,
           [pending.id],
         );
+        if (replacing && !superseded.rows.length)
+          return blocked("review_expired", "Recheck the selected quotation.");
       }
 
       const createdAt = request ? new Date() : null;

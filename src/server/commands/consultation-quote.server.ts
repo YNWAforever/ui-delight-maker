@@ -4,6 +4,7 @@ import { lockOutcomeGrant, recheckCallbackScope } from "./callback-outcomes.serv
 import { isDeepStrictEqual } from "node:util";
 import {
   checkCommercialReview,
+  reviewStillLive,
   consultationPreparationStep,
   reviewLink,
   reviewPreparation,
@@ -281,7 +282,11 @@ export const prepareConsultationPricing = reviewPreparation(
         ...reviewLink(s.current.c.origin, "/api/consultation-quote-review", id, expires),
         kind: request.kind,
       });
-      if (choice?.status === "reuse") return response(choice.id, choice.expires_at);
+      if (choice?.status === "reuse") {
+        if (!(await reviewStillLive(db, owner, kind, s.brief.id, choice.id)))
+          return reviewStopped("gone");
+        return response(choice.id, choice.expires_at);
+      }
       const id = choice?.id ?? initialId;
       if (!(await supersedeCommercialReview(db, owner, kind, s.brief.id, choice)))
         return reviewStopped("gone");

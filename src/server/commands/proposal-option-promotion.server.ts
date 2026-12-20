@@ -10,6 +10,7 @@ import { refFor, visible } from "@/server/native-ops/briefing-access.server";
 import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
 import {
   checkCommercialReview,
+  reviewStillLive,
   reviewPreparation,
   reviewStopped,
   supersedeCommercialReview,
@@ -433,7 +434,11 @@ export const prepareProposalOptionPromotion = reviewPreparation(
             snapshot.opportunity,
             destination.mode === "update" ? destination : undefined,
           );
-        if (choice?.status === "reuse") return response(choice.id, choice.expires_at);
+        if (choice?.status === "reuse") {
+          if (!(await reviewStillLive(db, owner, "promotion", deal, choice.id)))
+            return reviewStopped("gone");
+          return response(choice.id, choice.expires_at);
+        }
         const id = choice?.id ?? randomUUID();
         const sealed = sealPreview(promotionKey(access, id, selection), { snapshot, destination });
         if (!(await supersedeCommercialReview(db, owner, "promotion", deal, choice)))
