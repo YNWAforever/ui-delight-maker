@@ -876,6 +876,14 @@ async function navigate(
     pin?.source === "quote" && pin.action === "accounting_handoff"
       ? items.get(pin.origin)?.locator
       : undefined;
+  // Accounting proves the pinned quotation's deal. An engagement can
+  // outlive that deal and already belong to a different open renewal.
+  const focused = focus && items.get(focus.reference);
+  const renewalChanged =
+    quote?.source === "quote" &&
+    focused?.locator.source === "engagement" &&
+    focused.locator.dealId !== null &&
+    focused.locator.dealId !== quote.dealId;
   const closedDeal =
     move === "verify" &&
     focus &&
@@ -926,19 +934,19 @@ async function navigate(
     const check = context.pin ? await verify(snapshot, focus, context.pin, input) : unverified;
     if (check.outcome === "unavailable") return unavailable(calendar);
     if (check.outcome !== "verified" || !check.evidence) {
-      const current = items.get(focus.reference);
-      if (!current && !closedDeal && pin?.source !== "callback") return unavailable(calendar);
+      if (!focused && !closedDeal && pin?.source !== "callback") return unavailable(calendar);
       return {
         ...empty(
           calendar,
           "unverified",
           "This save could not be verified. Check the review and browser receipt.",
         ),
-        focus: current ? display(current.work) : null,
+        focus: focused && !renewalChanged ? display(focused.work) : null,
         continuation: input.continuation!,
         moves: context.pin ? ["verify", "recheck", "find"] : ["recheck", "find"],
       };
     }
+    if (renewalChanged) return finishSave(calendar, check);
     const next = check.savedReference ?? focus.reference;
     if (!items.has(next) || !inScope(next)) return finishSave(calendar, check);
     if (check.verifiedOptionSetId && check.verifiedOptionSetId !== items.get(next)?.optionSetId) {
@@ -953,6 +961,7 @@ async function navigate(
     if (!turn.focus || !inScope(turn.focus)) return finishSave(calendar, check);
     return respond(snapshot, calendar, turn, context.lookup, check);
   }
+  if (renewalChanged) return restart(calendar);
   if (focus && !items.has(focus.reference)) return unavailable(calendar);
   if (
     focus &&

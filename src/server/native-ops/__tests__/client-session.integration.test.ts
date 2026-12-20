@@ -953,11 +953,11 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     );
     return { account, client, engagement, rate };
   }
-  async function prepareRenewal(engagement: string, rate: string) {
+  async function prepareRenewal(engagement: string, rate: string, title = "Pier renewal") {
     const preview = await prepareRenewalDraft(actor.owner, {
       engagement_id: engagement,
       goal: "renew",
-      title: "Pier renewal",
+      title,
       objective: "Renew support",
       audience: "Existing clients",
       kpi: "One report",
@@ -1117,6 +1117,8 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
       expectedSendId: sent.sendId,
       id,
       nested,
+      engagement,
+      rate,
       deal: refFor(actor.owner, "client-session:opportunity:" + saved.opportunity.deal_id),
     };
   }
@@ -1176,6 +1178,80 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
       actor.owner,
     );
     empty(await read({ ...request, continuation: named.continuation }), "unavailable");
+  });
+
+  it("keeps Accounting evidence on the closed deal when the nested engagement has a newer opportunity", async () => {
+    const { id, review, expectedSendId, nested, engagement, rate, issued, deal } =
+      await sentRenewal();
+    await recordQuotationOutcome(actor.owner, id, {
+      review,
+      expectedSendId,
+      expectedOutcomeId: "none",
+      kind: "client_indicated_acceptance",
+      idempotencyKey: randomUUID(),
+    });
+    const handoff = await turn(nested, "recheck");
+    expect(handoff.focus?.reference).toBe(
+      refFor(actor.owner, "client-session:renewal:" + engagement),
+    );
+    expect(handoff.step?.action).toBe("accounting_handoff");
+    const accepted = await acceptVerifiedRenewal(actor.restricted, {
+      quoteId: id,
+      issuedVersionId: issued.versionId,
+      evidence: { kind: "signed_document", reference: "Local first renewal" },
+    });
+
+    // The original deal is won. Save a distinct open deal for this same
+    // engagement before Sales returns to the original Accounting handoff.
+    const preview = await prepareRenewal(engagement, rate, "Pier next period");
+    const later = await reviewRenewalDraft(actor.owner, preview.review_id, "save");
+    if (later.status !== "saved") throw Error("Expected a second saved renewal");
+    const freshDeal = refFor(
+      actor.owner,
+      "client-session:opportunity:" + later.opportunity.deal_id,
+    );
+    expect(freshDeal).not.toBe(deal);
+    const request = {
+      move: "verify",
+      continuation: handoff.continuation,
+      expected_version: issued.version,
+      receipt: accepted.receiptId,
+    };
+    const wrong = await read({ ...request, receipt: later.receipt });
+    expect(wrong.status).toBe("unverified");
+    expect(wrong.focus).toBeNull();
+    expect(wrong.step).toBeNull();
+    expect(wrong.evidence).toBeUndefined();
+    expect(wrong.continuation === handoff.continuation).toBe(true);
+
+    const historical = await read(request);
+    expect(historical.status).toBe("verified");
+    expect(historical.evidence).toEqual({
+      label: "Client acceptance verified by Accounting",
+      resulting_stage: "acceptance_verified",
+      receipt: accepted.receiptId,
+    });
+    expect(historical.step?.call?.name).toBeUndefined();
+    expect(historical.step).toBeNull();
+    expect(historical.focus).toBeNull();
+    expect(historical.choices).toEqual([]);
+    expect(historical.continuation).toBeNull();
+    expect(historical.moves).toEqual(["find"]);
+    expect(historical.notice).toMatch(/fresh lookup/i);
+    empty(await turn(handoff, "recheck"), "restart");
+
+    const account = await find("Pier");
+    const position = account.choices.findIndex((c) => c.reference === freshDeal) + 1;
+    expect(position).toBeGreaterThan(0);
+    const fresh = await turn(account, "select", position);
+    expect(fresh.focus?.reference).toBe(freshDeal);
+    expect(fresh.step?.call?.name).toBe("prepare_quotation_draft");
+    expect(
+      openReviewGuard(
+        { ...access.leadConfig()!, consent: binding },
+        String(fresh.step?.call?.arguments.review_guard),
+      )?.parentId,
+    ).toBe(later.quotation.quote_id);
   });
 
   it("follows a replacement quotation under the selected account and opportunity and preserves Back", async () => {
