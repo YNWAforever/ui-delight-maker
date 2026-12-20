@@ -100,11 +100,11 @@ function quoteNumber(value: string | null) {
 }
 function jobNumber(value: string | null): value is string {
   if (!value) return false;
-  // Legacy sheet series use words and short serials. Reserve three-letter
-  // prefixes for currency codes except for the established FIX series.
+  // Only established sheet series may pair a word with a serial number.
+  // An arbitrary prefix can turn pricing or contact text into a search alias.
   return (
     /^(?:JS-\d{4}-\d{4,7}|\d{5}-[a-z]{2}|JS?-[a-z]{1,24})$/i.test(value) ||
-    /^JS-(?:(?:FIX|[a-z]{4,24})-)?\d{1,7}$/i.test(value)
+    /^JS-(?:(?:SEARCH|DEMO|FIX)-)?\d{1,7}$/i.test(value)
   );
 }
 const clientStages = new Set(["not_started", "onboarding", "live", "stalled", "active"]);

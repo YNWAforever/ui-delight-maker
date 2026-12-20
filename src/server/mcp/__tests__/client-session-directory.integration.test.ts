@@ -420,6 +420,27 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("client session directory
     expect(JSON.stringify([...original.nodes])).not.toContain("JS-SEARCH-91234567");
   });
 
+  it.each([
+    ["JS-PRICE-24000", "JS-EUROS-24000"],
+    ["JS-PHONE-1234567", "JS-TEL-91234567"],
+    ["JS-EUR-24000", "JS-HKD-24000"],
+    ["JS-SEARCH-91234567", "JS-DEMO-91234567"],
+  ])("excludes unsafe job numbers %s and %s from the whole catalog", async (sheet, assigned) => {
+    await db.query("update job_sheets set number=$1,job_number=$2 where id=$3", [
+      sheet,
+      assigned,
+      f.job,
+    ]);
+    const c = await read();
+    expect(c.complete).toBe(true);
+    expect(c.nodes.get(ref("job", f.job))).toMatchObject({ title: "Job", aliases: [] });
+    const output = JSON.stringify([...c.nodes]);
+    for (const value of [sheet, assigned]) {
+      expect(output).not.toContain(value);
+      expect(match(c, value).matches).toEqual([]);
+    }
+  });
+
   it("resolves both the assigned job code and original sheet number independently", async () => {
     await db.query(
       "update job_sheets set number='JS-2026-0073',job_number='00073-HK' where id=$1",
