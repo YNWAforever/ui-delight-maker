@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
-import { queryOne, type Queryable } from "@/server/db/neon.server";
+import { query, queryOne, type Queryable } from "@/server/db/neon.server";
 import {
   clientSessionStepKey,
   type ClientSessionBinding,
@@ -233,8 +234,47 @@ const reviewKeys = {
 };
 type SlotKind = keyof typeof reviewTables;
 
-// Hash IDs visible in the reader snapshot. Creation time does not establish
-// visibility. The fixed lookback is a retention boundary and never advances on retry.
+// An explicit replacement is a continuation of one live predecessor.
+// Its ID is a one-way, grant-bound link to that exact row. Independent
+// preparations never use this derivation, even if cleanup supersedes a row.
+export function replacementReviewId(a: Access, kind: SlotKind, predecessor: string) {
+  const bytes = previewKey(a.c.key, [
+    "review-replacement-v1",
+    kind,
+    a.c.owner,
+    a.c.client,
+    a.binding,
+    predecessor,
+  ]).subarray(0, 16);
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = bytes.toString("hex");
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join("-");
+}
+
+type SlotRow = { id: string; state: string; live: boolean };
+
+// Preserve the v3 observation format: SHA-256 of sorted comma-separated
+// UUIDs, with null for the empty set. Keep only the fingerprints in the seal.
+function observe(rows: SlotRow[]): ReviewObservation {
+  const digest = (items: SlotRow[]) =>
+    items.length
+      ? createHash("sha256")
+          .update(items.map((r) => r.id).join(","))
+          .digest("hex")
+      : null;
+  return {
+    attempts: digest(rows),
+    terminal: digest(rows.filter((r) => ["cancelled", "saved", "confirmed"].includes(r.state))),
+  };
+}
+
 async function readReviewSlot(
   db: Queryable,
   kind: SlotKind,
@@ -243,19 +283,14 @@ async function readReviewSlot(
 ) {
   const args: unknown[] = [claims.owner, claims.parentId];
   if (kind === "campaign") args.push(claims.sessionId ?? null, claims.purposeKey);
-  const result = await queryOne<ReviewObservation & { current_id: string | null }>(
-    `select
-       encode(sha256(convert_to(string_agg(id::text,',' order by id),'UTF8')),'hex') attempts,
-       encode(sha256(convert_to(string_agg(id::text,',' order by id)
-         filter(where state in ('cancelled','saved','confirmed')),'UTF8')),'hex') terminal,
-       max(id::text) filter(where state='pending' and expires_at>clock_timestamp()) current_id
-     from ${reviewTables[kind]} where owner_id=$1 and ${reviewKeys[kind]}
-       and expires_at >= $${args.length + 1}`,
+  const rows = await query<SlotRow>(
+    `select id,state,state='pending' and expires_at>clock_timestamp() live
+       from ${reviewTables[kind]} where owner_id=$1 and ${reviewKeys[kind]}
+       and expires_at >= $${args.length + 1} order by id`,
     [...args, new Date(issuedAt - guardLifetime)],
     db,
   );
-  if (!result) throw Error("Review history unavailable");
-  return result;
+  return { rows, currentId: rows.find((row) => row.live)?.id ?? null };
 }
 
 // Issue on the same read-only snapshot as the authorized focus. Only opaque
@@ -270,32 +305,46 @@ export async function sealReviewGuardForSnapshot(
   const kind = checked.data.parentKind;
   if (!Object.hasOwn(reviewTables, kind)) return null;
   const issuedAt = Date.now();
-  const { current_id, ...observed } = await readReviewSlot(
-    db,
-    kind as SlotKind,
-    checked.data,
-    issuedAt,
-  );
-  if (current_id !== checked.data.expectedReviewId) return null;
-  return sealObserved(binding, checked.data, issuedAt, observed);
+  const { currentId, rows } = await readReviewSlot(db, kind as SlotKind, checked.data, issuedAt);
+  if (currentId !== checked.data.expectedReviewId) return null;
+  return sealObserved(binding, checked.data, issuedAt, observe(rows));
 }
 
-// Under the parent lock, a now-empty slot must still have the same attempts.
-// A live winning review can be retried or explicitly replaced. Its superseded
-// predecessors never become terminal events when their old deadlines pass.
-export async function closedAfterIssue(
+// The only changes allowed since an empty snapshot are a winner and
+// its deliberate live replacements. A new preparation after expiry has
+// no predecessor link, so the expired generation stays in the comparison.
+export async function reviewHistory(
   db: Queryable,
+  a: Access,
   kind: SlotKind,
   claims: ReviewGuardClaims & { issuedAt: number; observed: ReviewObservation },
   currentReviewId: string | null,
 ) {
-  if (claims.expectedReviewId) return false;
   const slot = await readReviewSlot(db, kind, claims, claims.issuedAt);
-  return (
-    slot.current_id !== currentReviewId ||
-    slot.terminal !== claims.observed.terminal ||
-    (!currentReviewId && slot.attempts !== claims.observed.attempts)
-  );
+  if (slot.currentId !== currentReviewId) return "changed";
+  const predecessors = new Map<string, string>();
+  if (currentReviewId) {
+    for (const row of slot.rows) {
+      if (row.state === "superseded")
+        predecessors.set(replacementReviewId(a, kind, row.id), row.id);
+    }
+  }
+  const chain = new Set<string>();
+  let id: string | undefined = currentReviewId ?? undefined;
+  while (id) {
+    if (chain.has(id)) return "changed";
+    chain.add(id);
+    id = predecessors.get(id);
+  }
+  if (!claims.expectedReviewId) {
+    const before = observe(slot.rows.filter((row) => !chain.has(row.id)));
+    if (
+      before.attempts !== claims.observed.attempts ||
+      before.terminal !== claims.observed.terminal
+    )
+      return "changed";
+  }
+  return chain.size > 1 ? "replacement" : "unchanged";
 }
 
 // Clear ciphertext on the existing schedule. Keep metadata for one lookback
@@ -400,7 +449,12 @@ export async function checkPendingReview(
   target: PrivateTarget,
   key: (id: string) => Buffer,
   expected: (id: string, stored: unknown) => unknown,
-): Promise<Stopped | { status: "reuse"; id: string; expires_at: Date } | null> {
+): Promise<
+  | Stopped
+  | { status: "reuse"; id: string; expires_at: Date }
+  | { status: "replace"; id: string }
+  | null
+> {
   const claims = await boundReviewGuard(a, request, target);
   if (!claims) return reviewStopped();
   if (claims === "gone") return reviewStopped("gone");
@@ -424,7 +478,7 @@ export async function checkPendingReview(
     )
       return reviewStopped();
   }
-  if (await closedAfterIssue(db, target.parentKind, claims, current?.id ?? null))
+  if ((await reviewHistory(db, a, target.parentKind, claims, current?.id ?? null)) === "changed")
     return reviewStopped(current ? "conflict" : "gone");
   let identical = false;
   if (current) {
@@ -449,6 +503,8 @@ export async function checkPendingReview(
     identical,
   });
   if (choice === "gone" || choice === "conflict") return reviewStopped(choice);
+  if (choice === "replace" && current)
+    return { status: "replace", id: replacementReviewId(a, target.parentKind, current.id) };
   if (choice === "reuse" && current)
     return { status: "reuse", id: current.id, expires_at: current.expires_at };
   return null;

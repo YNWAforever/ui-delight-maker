@@ -1104,7 +1104,7 @@ export const prepareRenewalDraft = reviewPreparation(
             return { input, proposal: { ...proposal, prepared_at }, prepared_at };
           },
         ));
-      if (pending && pending.status !== "reuse") return pending;
+      if (pending && !("id" in pending)) return pending;
       if (request && (await openOpportunity(db, input.engagement_id))) return reviewStopped("gone");
       if (await duplicateTitle(db, proposal.client_id, proposal.title))
         return {
@@ -1127,8 +1127,8 @@ export const prepareRenewalDraft = reviewPreparation(
         message:
           "Show the exact review_url as **Review renewal draft**. Only the signed-in salesperson can confirm it in the browser. Nothing was saved to opportunities or quotations yet.",
       });
-      if (pending) return response(pending.id, pending.expires_at);
-      const id = randomUUID();
+      if (pending?.status === "reuse") return response(pending.id, pending.expires_at);
+      const id = pending?.id ?? randomUUID();
       const sealed = sealPreview(reviewKey(a, id, proposal.engagement_id), {
         input,
         proposal,

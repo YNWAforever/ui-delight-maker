@@ -134,10 +134,10 @@ export const prepareLeadDraft = reviewPreparation(async (owner: string, input: I
         (id) => cipherKey(c, id, binding),
         () => fields,
       ));
-    if (pending && pending.status !== "reuse") return pending;
+    if (pending && !("id" in pending)) return pending;
     await checkNew(db, owner, fields);
-    if (pending) return response(pending.id, pending.expires_at);
-    const id = randomUUID();
+    if (pending?.status === "reuse") return response(pending.id, pending.expires_at);
+    const id = pending?.id ?? randomUUID();
     await cleanExpiredReviews(db, "lead", owner);
     await db.query(
       "update sales_lead_reviews set state='superseded',sealed=null where owner_id=$1 and match_digest=$2 and state='pending'",

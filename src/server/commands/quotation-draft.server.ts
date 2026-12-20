@@ -267,8 +267,7 @@ export const prepareQuotation = reviewPreparation(async (owner: string, raw: Pro
   return transaction(async (db) => {
     const a = await access(db, owner);
     const offer = await price(db, a, input, !!request);
-    const id = randomUUID(),
-      brief = offer.brief_id;
+    const brief = offer.brief_id;
     const response = (id: string, expires: Date) => ({
       ...reviewLink(a.c.origin, "/api/quotation-review", id, expires),
       company: offer.company,
@@ -293,9 +292,10 @@ export const prepareQuotation = reviewPreparation(async (owner: string, raw: Pro
         (id) => key(a, id, brief),
         () => ({ input, offer }),
       ));
-    if (pending && pending.status !== "reuse") return pending;
+    if (pending && !("id" in pending)) return pending;
     await noCurrent(db, owner, brief);
-    if (pending) return response(pending.id, pending.expires_at);
+    if (pending?.status === "reuse") return response(pending.id, pending.expires_at);
+    const id = pending?.id ?? randomUUID();
     await cleanExpiredReviews(db, "campaign_brief", owner);
     await db.query(
       "update sales_quotation_reviews set state='superseded',sealed=null where owner_id=$1 and brief_id=$2 and state='pending'",

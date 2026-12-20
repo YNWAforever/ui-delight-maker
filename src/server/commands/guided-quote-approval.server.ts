@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   checkedReviewGuard,
-  closedAfterIssue,
+  replacementReviewId,
+  reviewHistory,
   reviewGuardDecision,
   type ReviewRequest,
 } from "./review-guard.server";
@@ -1437,25 +1438,15 @@ export async function prepareGuidedApprovalReview(
           ),
         });
         if (claims === "gone") return blocked("review_expired", "Recheck the selected quotation.");
-        // An unmarked standalone review and one from a previous consent
-        // are both unproven. Neither may be reused or replaced by a guard.
-        if (
-          !claims ||
-          (pending && !pending.expired && guardedApprovalId(access, pending) !== pending.id)
-        )
+        if (!claims) return blocked("conflict", "Recheck the selected quotation.");
+        const live = pending && !pending.expired ? pending : null;
+        const history = await reviewHistory(db, access, "quote", claims, live?.id ?? null);
+        if (history === "changed")
+          return blocked(live ? "conflict" : "review_expired", "Recheck the selected quotation.");
+        // The immutable row must prove the current grant, either through its
+        // original approval ID or a verified replacement of this quote's review.
+        if (live && history !== "replacement" && guardedApprovalId(access, live) !== live.id)
           return blocked("conflict", "Recheck the selected quotation.");
-        if (
-          await closedAfterIssue(
-            db,
-            "quote",
-            claims,
-            pending && !pending.expired ? pending.id : null,
-          )
-        )
-          return blocked(
-            pending && !pending.expired ? "conflict" : "review_expired",
-            "Recheck the selected quotation.",
-          );
         const choice = reviewGuardDecision({
           expectedReviewId: claims.expectedReviewId,
           currentReviewId: pending && !pending.expired ? pending.id : null,
@@ -1484,15 +1475,18 @@ export async function prepareGuidedApprovalReview(
       }
 
       const createdAt = request ? new Date() : null;
-      const reviewId = createdAt
-        ? guardedApprovalId(access, {
-            quote_id: quote.id,
-            reviewer_id: evidence.reviewer.id,
-            brief_version: brief.version,
-            snapshot_digest: evidence.digest,
-            created_at: createdAt,
-          })
-        : randomUUID();
+      const reviewId =
+        request && pending && !pending.expired
+          ? replacementReviewId(access, "quote", pending.id)
+          : createdAt
+            ? guardedApprovalId(access, {
+                quote_id: quote.id,
+                reviewer_id: evidence.reviewer.id,
+                brief_version: brief.version,
+                snapshot_digest: evidence.digest,
+                created_at: createdAt,
+              })
+            : randomUUID();
       const inserted = await queryOne<ReviewRow>(
         `insert into guided_quote_approval_reviews(
            id,owner_id,quote_id,reviewer_id,brief_version,snapshot_digest,created_at,expires_at

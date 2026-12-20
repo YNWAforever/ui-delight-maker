@@ -462,6 +462,54 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     }
   });
   const scenarios = [leadCase, briefCase, quotationCase, renewalCase, messageCase];
+  it.each(scenarios.map((make) => ({ name: make.name, make })))(
+    "R3 expired $name guard stays gone after independent preparation",
+    async ({ make }) => {
+      const s = await make(),
+        before = await receipts();
+      const expired = await observedGuard(s.target);
+      const first = await call(s, { review_guard: expired });
+      await sql(
+        `update ${s.table} set expires_at=clock_timestamp()-interval '1 second' where id=$1`,
+        first.review_id,
+      );
+      expect((await call(s, { review_guard: expired })).status).toBe("gone");
+      const fresh = await observedGuard(s.target),
+        peer = await observedGuard(s.target);
+      const winner = await call(s, { review_guard: fresh });
+      expect(winner.status).toBe("awaiting_browser");
+      expect(winner.review_id).not.toBe(first.review_id);
+      const pending = await rows(s);
+      for (const extra of [{}, { ...s.change, replace_review_id: winner.review_id }]) {
+        const rejected = await call(s, { review_guard: expired, ...extra });
+        expect.soft(["gone", "conflict"]).toContain(rejected.status);
+        expect.soft(Object.keys(rejected).sort()).toEqual(["message", "status"]);
+      }
+      expect((await rows(s)).map((r) => r.state).sort()).toEqual(["pending", "superseded"]);
+      expect(await rows(s)).toEqual(pending);
+      expect(await call(s, { review_guard: fresh })).toEqual(winner);
+      expect(await call(s, { review_guard: peer })).toEqual(winner);
+      const replacement = await call(s, {
+        review_guard: fresh,
+        ...s.change,
+        replace_review_id: winner.review_id,
+      });
+      expect(replacement.status).toBe("awaiting_browser");
+      expect(await call(s, { review_guard: peer, ...s.change })).toEqual(replacement);
+      expect(["gone", "conflict"]).toContain(
+        (await call(s, { review_guard: expired, ...s.change })).status,
+      );
+      const pin = await observedGuard(s.target, db, replacement.review_id);
+      const second = await call(s, { review_guard: pin, replace_review_id: replacement.review_id });
+      expect(second.status).toBe("awaiting_browser");
+      expect(await call(s, { review_guard: fresh })).toEqual(second);
+      expect(await call(s, { review_guard: peer })).toEqual(second);
+      expect(["gone", "conflict"]).toContain((await call(s, { review_guard: expired })).status);
+      await close[s.target.parentKind as keyof typeof close](f.owner, second.review_id, "cancel");
+      expect((await call(s, { review_guard: fresh })).status).toBe("gone");
+      expect(await receipts()).toEqual(before);
+    },
+  );
   it("I5 seals an empty snapshot after an invisible insert and rejects replay after cancellation", async () => {
     const s = leadCase();
     const actors = [f.owner, f.other.actor.profileId, f.restricted.actor.profileId, manager];
@@ -924,12 +972,8 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     };
     return { s, q };
   }
-  it("I5 reuses an approval replacement past its superseded predecessor deadline", async () => {
-    const { s, q } = await approvalCase();
-    const review_guard = await observedGuard(s.target);
-    const before = await receipts();
-    // The database forbids editing an approval deadline. Give the first insert
-    // a short lifetime and wait for its real deadline after the replacement.
+  function shortApprovalDeadline() {
+    // The database forbids editing an approval deadline, so shorten the first insert.
     vi.mocked(database.transaction).mockImplementationOnce((work) =>
       work({
         query: (text, values) =>
@@ -941,6 +985,58 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
           ),
       }),
     );
+  }
+  it("R3 expired approval guard cannot reuse or replace a fresh approval", async () => {
+    const { s, q } = await approvalCase(),
+      before = await receipts();
+    const expired = await observedGuard(s.target);
+    shortApprovalDeadline();
+    const first = await call(s, { review_guard: expired });
+    const [row] = await sql(
+      "select extract(epoch from expires_at-clock_timestamp()) remaining from guided_quote_approval_reviews where id=$1",
+      first.review_id,
+    );
+    expect(Number(row.remaining)).toBeLessThan(3);
+    await sql("select pg_sleep($1)", Number(row.remaining) + 0.01);
+    expect((await call(s, { review_guard: expired })).status).toBe("gone");
+    const fresh = await observedGuard(s.target),
+      peer = await observedGuard(s.target);
+    const winner = await call(s, { review_guard: fresh });
+    expect(winner.status).toBe("awaiting_browser");
+    const original = await rows(s);
+    const retry = await call(s, { review_guard: expired });
+    expect.soft(["gone", "conflict"]).toContain(retry.status);
+    expect.soft(Object.keys(retry).sort()).toEqual(["message", "status"]);
+    expect(await call(s, { review_guard: fresh })).toEqual(winner);
+    expect(await call(s, { review_guard: peer })).toEqual(winner);
+    const other = (await f.actor("manager")).actor.profileId;
+    await sql(
+      "update sales_quote_reviewer_assignments set reviewer_id=$1 where quote_id=$2",
+      other,
+      q.id,
+    );
+    await sql("update profiles set manager_profile_id=$1 where id=$2", other, f.owner);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", other);
+    const rejected = await call(s, { review_guard: expired, replace_review_id: winner.review_id });
+    expect(["conflict", "gone"]).toContain(rejected.status);
+    expect(await rows(s)).toEqual(original);
+    const replacement = await call(s, { review_guard: fresh, replace_review_id: winner.review_id });
+    expect(replacement.status).toBe("awaiting_browser");
+    expect(await call(s, { review_guard: peer })).toEqual(replacement);
+    expect(["gone", "conflict"]).toContain((await call(s, { review_guard: expired })).status);
+    const pin = await observedGuard(s.target, db, replacement.review_id);
+    expect(await call(s, { review_guard: pin })).toEqual(replacement);
+    const consent = "e".repeat(64);
+    vi.mocked(access.leadConsent).mockResolvedValue(consent);
+    const rotated = guard(s.target, { consent, expectedReviewId: replacement.review_id });
+    expect((await call(s, { review_guard: rotated })).status).toBe("conflict");
+    expect(await receipts()).toEqual(before);
+  });
+  it("I5 reuses an approval replacement past its superseded predecessor deadline", async () => {
+    const { s, q } = await approvalCase();
+    const review_guard = await observedGuard(s.target);
+    const before = await receipts();
+    shortApprovalDeadline();
     const first = await call(s, { review_guard });
     const other = (await f.actor("manager")).actor.profileId;
     await sql(
@@ -1056,7 +1152,7 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
   for (const make of scenarios) {
     it.each(
       make === messageCase
-        ? ["identical", "different", "I2 revoke campaign grant"]
+        ? ["identical", "different", "I2 revoke campaign grant", "R3 pause before owner lock"]
         : ["identical", "different"],
     )(make.name + " serializes two waiting preparations, %s", async (race) => {
       const identical = race === "identical",
@@ -1086,6 +1182,29 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
         }
       });
       try {
+        if (race === "R3 pause before owner lock") {
+          // Pause the delayed command after acquiring a real PostgreSQL snapshot
+          // in the consent read, before draftAccess locks the sales profile.
+          let created: string | undefined;
+          vi.mocked(access.leadConsent).mockImplementationOnce(async (owner, connection) => {
+            await connection.query("select pg_current_snapshot()");
+            const first = await call(s, { review_guard });
+            created = first.review_id;
+            await reviewMessages(owner, created, "cancel");
+            return binding;
+          });
+          const delayed = await call(s, { review_guard });
+          expect(pids.size).toBeGreaterThanOrEqual(2);
+          expect(created).toBeTruthy();
+          expect(delayed.status).toBe("gone");
+          expect(await rows(s)).toMatchObject([{ id: created, state: "cancelled", sealed: null }]);
+          const fresh = await observedGuard(s.target);
+          const next = await call(s, { review_guard: fresh });
+          expect(next.status).toBe("awaiting_browser");
+          expect(await call(s, { review_guard: fresh })).toEqual(next);
+          expect(await receipts()).toEqual(before);
+          return;
+        }
         // A third connection holds the actual owner lock shared by every command.
         await db.query("begin");
         await sql("select id from profiles where id=$1 for update", f.owner);

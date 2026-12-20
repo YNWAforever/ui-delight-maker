@@ -179,10 +179,10 @@ export const prepareCampaignBrief = reviewPreparation(
           (id) => key(a, id, draft),
           () => fields,
         ));
-      if (pending && pending.status !== "reuse") return pending;
+      if (pending && !("id" in pending)) return pending;
       await fresh(db, owner, draft, input.title);
-      if (pending) return response(pending.id, pending.expires_at);
-      const id = randomUUID();
+      if (pending?.status === "reuse") return response(pending.id, pending.expires_at);
+      const id = pending?.id ?? randomUUID();
       await cleanExpiredReviews(db, "lead_draft", owner);
       await db.query(
         "update sales_campaign_brief_reviews set state='superseded',sealed=null where owner_id=$1 and draft_id=$2 and state='pending'",
