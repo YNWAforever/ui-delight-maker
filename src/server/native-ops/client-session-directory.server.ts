@@ -7,7 +7,10 @@ import { localDay, type BriefingDay } from "@/lib/sales-briefing";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { query, type Queryable } from "@/server/db/neon.server";
 import { campaignBriefAllowed, verifiedBriefSql } from "@/server/commands/campaign-brief.server";
-import { readCallbackAvailability } from "@/server/commands/callback-eligibility.server";
+import {
+  readCallbackAvailability,
+  type LinkedTask,
+} from "@/server/commands/callback-eligibility.server";
 import { savedLeadBindings } from "@/server/commands/lead-draft.server";
 import { quotationEnabled, saved } from "@/server/commands/quotation-draft.server";
 import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
@@ -87,6 +90,7 @@ function label(value: string | null, fallback: string) {
   if (/@|https?:|www\.|\d[\d. ()-]{6,}\d|(?:HKD|USD|CNY|\$)\s*\d/i.test(text)) return fallback;
   return displayName(text, fallback);
 }
+export { label as clientSessionLabel };
 // Only generated document numbers may contain long digit sequences. Mixed
 // suffixes need a known revision or sheet series, never a free-form prefix.
 function quoteNumber(value: string | null) {
@@ -221,6 +225,34 @@ export async function loadClientSessionCatalog(
   ctx: RequestAuthorization,
   db: Queryable,
   day: BriefingDay,
+): Promise<ClientSessionCatalog> {
+  return buildCatalog(ctx, db, day);
+}
+
+// Verification only. Reapply the directory's full relationship checks to a
+// single reauthorized historical callback without making it discoverable.
+export async function callbackOnOpportunity(
+  ctx: RequestAuthorization,
+  db: Queryable,
+  day: BriefingDay,
+  history: LinkedTask,
+  reference: string,
+) {
+  const catalog = await buildCatalog(ctx, db, day, history);
+  if (!catalog.complete) throw Error("Client session sources incomplete");
+  const task = catalog.nodes.get(
+    refFor(ctx.actor.profileId, "client-session:callback:" + history.task_id),
+  );
+  return (
+    task?.parentReference === reference && catalog.nodes.get(reference)?.locator.source === "deal"
+  );
+}
+
+async function buildCatalog(
+  ctx: RequestAuthorization,
+  db: Queryable,
+  day: BriefingDay,
+  history?: LinkedTask,
 ): Promise<ClientSessionCatalog> {
   const owner = ctx.actor.profileId;
   const nodes = new Map<string, RecordNode>();
@@ -713,12 +745,25 @@ export async function loadClientSessionCatalog(
     }
     async function loadTasks() {
       source = "tasks";
-      const tasks = await visibleTasks(ctx, db, null);
-      const callbacks = await readCallbackAvailability(
-        ctx,
-        db,
-        tasks.filter((t) => t.linked).map((t) => t.id),
-      );
+      const tasks = history
+        ? [
+            {
+              ...history,
+              id: history.task_id,
+              linked: true,
+              callback: true,
+              restricted: history.held,
+              created: null,
+            },
+          ]
+        : await visibleTasks(ctx, db, null);
+      const callbacks = history
+        ? null
+        : await readCallbackAvailability(
+            ctx,
+            db,
+            tasks.filter((t) => t.linked).map((t) => t.id),
+          );
       const titles = await read<{
         id: string;
         title: string;
@@ -739,11 +784,13 @@ export async function loadClientSessionCatalog(
       const details = new Map(titles.map((r) => [r.id, r]));
       for (const task of tasks) {
         const row = details.get(task.id);
-        const status = callbacks.get(task.id)?.status;
+        const status = callbacks?.get(task.id)?.status;
         if (
           !row ||
           task.restricted ||
-          (task.linked && (!status || status === "restricted" || status === "unavailable"))
+          (!history &&
+            task.linked &&
+            (!status || status === "restricted" || status === "unavailable"))
         )
           continue;
         const t = subject(task, "delivery_finance");

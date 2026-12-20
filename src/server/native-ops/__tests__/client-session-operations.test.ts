@@ -142,6 +142,43 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("operations client sessio
       ),
     );
   }
+  it("I3 verifies a completed callback on the original opportunity only while its link still holds", async () => {
+    const task = await callback();
+    const [deal, sibling] = await sql(
+      "insert into deals(owner,name) values($1,'Launch'),($1,'Other launch') returning id",
+      f.owner,
+    );
+    await sql("update tasks set deal_id=$1 where id=$2", deal.id, task);
+    const ready = await item(deal.id);
+    expect(ready.step?.action).toBe("prepare_callback_outcome");
+    const pending = await prepare(task, true);
+    const parent = await item(deal.id);
+    expect(parent.step?.link?.url).toBe(pending.step!.link!.url);
+    const review_id = pending.step!.expectation!.review_id!;
+    const saved = await reviewOutcome(f.owner, review_id, "save");
+    if (saved.kind !== "saved") throw Error("Expected saved outcome");
+    expect.soft((await verify(parent, saved.receipt, 1)).outcome).toBe("verified");
+    expect
+      .soft(
+        (
+          await verifyOperationsSalesStep(
+            f.sales,
+            db,
+            f.day,
+            ready.work,
+            ready.step!,
+            { review_id, version: 1 },
+            saved.receipt,
+          )
+        ).outcome,
+      )
+      .toBe("verified");
+    await sql("update tasks set deal_id=$1 where id=$2", sibling.id, task);
+    expect((await verify(parent, saved.receipt, 1)).outcome).not.toBe("verified");
+    expect(
+      (await verify({ ...parent, work: (await item(sibling.id)).work }, saved.receipt, 1)).outcome,
+    ).not.toBe("verified");
+  });
   it("binds the exact outcome even after completion and never infers a new lead", async () => {
     const task = await callback();
     const refs = await readOperationsSalesEvidence(f.sales, db, f.day, await catalog());

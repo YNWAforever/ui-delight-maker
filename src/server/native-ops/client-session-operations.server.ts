@@ -1,5 +1,6 @@
 import {
   loadClientSessionCatalog,
+  callbackOnOpportunity,
   type ClientSessionCatalog,
   type ClientSessionDirectoryNode as Node,
 } from "./client-session-directory.server";
@@ -365,7 +366,7 @@ export async function verifyOperationsSalesStep(
     return no;
   try {
     if (
-      work.kind === "callback" &&
+      (work.kind === "callback" || work.kind === "opportunity") &&
       (action === "callback_outcome" || action === "prepare_callback_outcome")
     ) {
       // Completed callbacks leave the open directory. Resolve the saved review
@@ -378,10 +379,21 @@ export async function verifyOperationsSalesStep(
         [owner, review],
         db,
       );
-      if (!row || refFor(owner, "client-session:callback:" + row.task_id) !== work.reference)
-        return no;
+      if (!row) return no;
       const task = await visibleOutcomeHistory(ctx, db, row.task_id);
       if (!task) return lost;
+      if (work.kind === "callback") {
+        if (refFor(owner, "client-session:callback:" + row.task_id) !== work.reference) return no;
+      } else {
+        // The rolled-up step key binds the parent plus the exact pending
+        // review or action selector. A changed deal cannot adopt that proof.
+        if (
+          previousStep.key !== clientSessionStepKey(owner, work.reference, previousStep) ||
+          (!pin.review_id && !previousStep.call) ||
+          !(await callbackOnOpportunity(ctx, db, day, task, work.reference))
+        )
+          return lost;
+      }
       const reference = refFor(owner, "task:" + row.task_id);
       if (previousStep.call && previousStep.call.arguments.action_reference !== reference)
         return no;

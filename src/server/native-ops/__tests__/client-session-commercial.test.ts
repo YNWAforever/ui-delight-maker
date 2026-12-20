@@ -45,6 +45,7 @@ import {
   revisionState,
   saveGuidedRevision,
 } from "@/server/commands/guided-quotation-revision.server";
+import { acceptVerifiedRenewal } from "@/server/commands/renewal-acceptance.server";
 import { acceptQuoteCommand } from "@/server/commands/quote-lifecycle.server";
 
 describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessions", () => {
@@ -169,6 +170,273 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
     );
     return { ...saved, reference: refFor(owner, "quote:" + brief.id + ":routing") };
   }
+  async function submit(id: string) {
+    const preview = await prepareGuidedApprovalReview(f.owner, id);
+    if (preview.state !== "review") throw Error("No approval review");
+    const confirmed = await confirmGuidedApprovalReview(f.owner, preview.review.reviewId);
+    if (confirmed.state !== "review" || !confirmed.review.receipt)
+      throw Error("Missing submission");
+    return confirmed.review.receipt;
+  }
+
+  async function decide(id: string, decision: "approve" | "reject") {
+    const receipt = await submit(id);
+    const [approval] = await sql(
+      "select row_version from human_approvals where id=$1",
+      receipt.approvalId,
+    );
+    const result = await decideGuidedQuote({
+      actor: manager,
+      approvalId: receipt.approvalId,
+      decision,
+      expectedVersion: approval.row_version,
+      expectedDigest: receipt.digest,
+      notes: "Local decision for session testing",
+    });
+    return { receipt, result };
+  }
+
+  async function issueAndSend(id: string) {
+    const owner = f.owner;
+    const { receipt, result } = await decide(id, "approve");
+    const expires = Date.now() + 3500000;
+    const pdf = await guidedQuotationPdf(owner, id, { digest: receipt.digest, expires });
+    await sql(
+      "insert into guided_quotation_issue_grants(owner_id,quote_id,decision_receipt,pdf_receipt,granted_by,reason) values($1,$2,$3,$4,$5,'Local issue')",
+      owner,
+      id,
+      result.receiptId,
+      pdf.receipt,
+      manager,
+    );
+    const ready = await guidedQuotationIssue(owner, id);
+    if (ready.status !== "ready") throw Error("Missing grant");
+    const issued = await guidedQuotationIssue(owner, id, { digest: ready.digest, expires });
+    if (issued.status !== "issued") throw Error("Missing issued version");
+    const review = { digest: issued.reviewDigest, expires };
+    const sent = await recordManualSend(owner, id, {
+      review,
+      channel: "email",
+      reportedSentAt: new Date().toISOString(),
+      followUpDate: f.day.date,
+      expectedSendId: "none",
+      idempotencyKey: randomUUID(),
+    });
+    return { issued, review, expectedSendId: sent.sendId };
+  }
+
+  async function revise(original: string, timeline: string) {
+    const state = await revisionState(f.owner, original);
+    if (!state.seed) throw Error("Missing revision");
+    const saved = await saveGuidedRevision(
+      f.owner,
+      original,
+      { ...state.seed, scope: { ...state.seed.scope, timeline } },
+      { expectedState: state.binding, idempotencyKey: randomUUID() },
+    );
+    const current = await revisionState(f.owner, original);
+    if (!current.savedReceipt) throw Error("Missing replacement receipt");
+    return { id: saved.quoteId, receipt: current.savedReceipt.id };
+  }
+
+  async function replacement() {
+    const q = await draft("changes");
+    await sql("update quotes set created_at=now()-interval '2 minutes' where id=$1", q.id);
+    const { review, expectedSendId } = await issueAndSend(q.id);
+    await recordQuotationOutcome(f.owner, q.id, {
+      review,
+      kind: "changes_requested",
+      summary: "Adjust schedule",
+      expectedSendId,
+      expectedOutcomeId: "none",
+      idempotencyKey: randomUUID(),
+    });
+    const original = await item(q.id);
+    const first = await revise(q.id, "Three weeks");
+    return { original, first, id: q.id };
+  }
+
+  it("C2 reauthorizes the exact replacement before verifying the original's revision", async () => {
+    const { original, first } = await replacement();
+    expect((await verify(original, first.receipt)).outcome).toBe("verified");
+    f.sales.overrides.push({
+      profileId: f.owner,
+      capability: "quotes.view",
+      effect: "deny",
+      resourceType: "quote",
+      resourceId: first.id,
+    });
+    expect((await verify(original, first.receipt)).outcome).not.toBe("verified");
+  });
+
+  it("I2 follows the rejected replacement as the exact predecessor of the next save", async () => {
+    const { original, first, id } = await replacement();
+    await sql("update quotes set created_at=now()-interval '1 minute' where id=$1", first.id);
+    await decide(first.id, "reject");
+    const rejected = await item(first.id);
+    expect(rejected.step?.action).toBe("quotation_revision");
+    const second = await revise(id, "Four weeks");
+    expect(second.id).not.toBe(first.id);
+    expect.soft((await verify(rejected, second.receipt)).outcome).toBe("verified");
+    expect.soft((await verify(original, second.receipt)).outcome).not.toBe("verified");
+    expect((await verify(rejected, first.receipt)).outcome).not.toBe("verified");
+  });
+
+  it("I2 rejects a prior unrelated command that names the same replacement", async () => {
+    const { first, id } = await replacement();
+    // These commands share one test transaction. Model separate browser
+    // requests so the canonical latest-receipt read cannot tie on now().
+    await sql(
+      "update command_receipts set created_at=now()-interval '1 minute' where id=$1",
+      first.receipt,
+    );
+    const editable = await item(first.id);
+    const updated = await revise(id, "Updated schedule");
+    expect(updated.receipt).not.toBe(first.receipt);
+    const [other] = await sql(
+      "insert into command_receipts(scope,actor_id,idempotency_key,request_hash,result,created_at) values('sales.quote',$1,$2,repeat('a',64),$3,now()-interval '1 day') returning id",
+      f.owner,
+      randomUUID(),
+      { quoteId: first.id },
+    );
+    const wrong = {
+      ...editable,
+      step: {
+        ...editable.step!,
+        expectation: { ...editable.step!.expectation, review_id: other.id },
+      },
+    };
+    expect((await verify(wrong, updated.receipt)).outcome).not.toBe("verified");
+    expect((await verify(editable, updated.receipt)).outcome).toBe("verified");
+  });
+
+  it("I5 never verifies a pending submission after manager readiness expires", async () => {
+    const q = await draft("expired");
+    const preview = await prepareGuidedApprovalReview(f.owner, q.id);
+    if (preview.state !== "review") throw Error("Missing preview");
+    const step = await item(q.id);
+    const confirmed = await confirmGuidedApprovalReview(f.owner, preview.review.reviewId);
+    if (confirmed.state !== "review" || !confirmed.review.receipt)
+      throw Error("Missing submission");
+    const receipt = confirmed.review.receipt.receiptId;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2099-10-02T00:00:00+08:00"));
+      expect((await verify(step, receipt)).outcome).not.toBe("verified");
+      const current = await item(q.id);
+      expect(current.step?.action).not.toBe("quotation_decision");
+      expect(current.step?.link).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("I5 does not claim manager approval against conflicting quotation status", async () => {
+    const q = await draft("conflict");
+    const receipt = await submit(q.id);
+    const pending = await item(q.id);
+    const [approval] = await sql(
+      "select row_version from human_approvals where id=$1",
+      receipt.approvalId,
+    );
+    const approvalResult = await decideGuidedQuote({
+      actor: manager,
+      approvalId: receipt.approvalId,
+      decision: "approve",
+      expectedVersion: approval.row_version,
+      expectedDigest: receipt.digest,
+      notes: "Confirmed locally",
+    });
+    await sql("update quotes set status='pending_approval' where id=$1", q.id);
+    expect((await verify(pending, approvalResult.receiptId)).outcome).not.toBe("verified");
+  });
+
+  it("I9 reports absent guided approval storage instead of exposing an ordinary draft", async () => {
+    const q = await draft("storage");
+    await prepareGuidedApprovalReview(f.owner, q.id);
+    expect((await item(q.id)).step?.action).toBe("quotation_submission");
+    const result = await readOnlySession(db, async () =>
+      readCommercialSalesEvidence(
+        f.sales,
+        {
+          query: (text, values) =>
+            (db as Queryable).query(
+              text.includes("to_regclass('public.guided_quote_approval_reviews')")
+                ? "select false as present"
+                : text,
+              values,
+            ),
+        },
+        f.day,
+        await catalog(),
+      ),
+    );
+    expect(result.unavailable).toEqual(["guided_quote_approval_reviews"]);
+    expect(result.evidence).toEqual([]);
+    expect(result.rankedActionReferences).toEqual([]);
+  });
+
+  it("I8 keeps permitted commitments and safe project names beside a ranked lead action", async () => {
+    const lead = randomUUID();
+    await sql(
+      "insert into leads(id,company_name,assigned_to,source,status) values($1,'Workspace owner',$2,'email','new')",
+      lead,
+      f.owner,
+    );
+    for (const title of ["Autumn workshop", "Phone 91234567"]) {
+      await saveBrief(f.sales, {
+        leadId: lead,
+        version: 0,
+        receiptId: randomUUID(),
+        scope: {
+          title,
+          objective: "Test outreach",
+          audience: "Guests",
+          kpi: "One signup",
+          timeline: "One month",
+          exclusions: "None",
+          dependencies: "Assets",
+          currency: "HKD",
+          budget: 1200,
+          deliverables: [
+            {
+              service: "Creative",
+              description: "Poster",
+              quantity: 1,
+              rights: "Web",
+              kind: "priced",
+            },
+          ],
+        },
+      });
+    }
+    const ranked = await item(lead);
+    expect(ranked.actionReferences).toHaveLength(1);
+    expect.soft(ranked.step?.reason).toContain("Autumn workshop");
+    await sql(
+      "update leads set qualification_data=$1 where id=$2",
+      { next_action: "Send intro deck" },
+      lead,
+    );
+    const [task] = await sql(
+      "insert into tasks(assigned_to,lead_id,title,due_date) values($1,$2,'Private task detail','2099-10-15') returning id",
+      f.owner,
+      lead,
+    );
+    const facts = await item(lead);
+    expect.soft(facts.step?.reason).toContain("Send intro deck");
+    expect.soft(facts.step?.reason).toContain("2099-10-15");
+    expect.soft(JSON.stringify(facts.step)).not.toMatch(/91234567|Private task detail/);
+    f.sales.overrides.push({
+      profileId: f.owner,
+      capability: "agents.run",
+      effect: "deny",
+      resourceType: "task",
+      resourceId: task.id,
+    });
+    expect((await item(lead)).step?.reason).not.toContain("2099-10-15");
+  });
+
   it("uses the whole ranking and the exact project, without exposing internal associations", async () => {
     const fixture = await clientSessionFixture(db);
     f = { ...fixture, actor: f.actor };
@@ -330,6 +598,8 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
           idempotencyKey: randomUUID(),
         });
         expect((await verify(follow, declined.receiptId)).outcome).toBe("verified");
+        await sql("update tasks set status='open' where id=$1", recorded.followUpTaskId);
+        expect((await verify(follow, declined.receiptId)).outcome).not.toBe("verified");
         const current = await item(q.id);
         expect(current.work.stage).toBe("declined");
         expect(current.actionReferences).toEqual([]);
@@ -403,6 +673,9 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
       expect((await verify(follow, recorded.receiptId)).outcome).not.toBe("verified");
       expect((await verify(follow, outcome.receiptId)).outcome).not.toBe("verified");
       expect((await verify(again, outcome.receiptId)).outcome).toBe("verified");
+      await sql("update tasks set status='open' where id=$1", recorded.followUpTaskId);
+      expect((await verify(again, outcome.receiptId)).outcome).not.toBe("verified");
+      await sql("update tasks set status='done' where id=$1", recorded.followUpTaskId);
       const accounting = await item(q.id);
       expect(accounting.work.next_owner).toBe("Accounting");
       expect(accounting.step?.call).toBeUndefined();
@@ -416,7 +689,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
       expect((await verify(again, outcome.receiptId)).outcome).not.toBe("verified");
     },
   );
-  it("leaves a saved comparison text-only until the salesperson chooses an option", async () => {
+  async function proposalFixture() {
     const dealId = randomUUID(),
       lead = randomUUID(),
       rateId = randomUUID();
@@ -483,6 +756,34 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
       ],
     };
 
+    return { dealId, rateId, input };
+  }
+  it("I1 binds a new comparison to the next immutable option set after a pricing change", async () => {
+    const { dealId, rateId, input } = await proposalFixture();
+    async function save() {
+      const preview = await prepareProposalAlternatives(f.owner, input);
+      const review_id = reviewId(preview.review_url);
+      const result = await reviewProposalOptions(f.owner, review_id, "save");
+      if (result.status !== "saved") throw Error("Comparison missing");
+      return { review_id, receipt: result.receipt };
+    }
+    const old = await save();
+    await sql("update pricing_templates set unit_price=110.01 where id=$1", rateId);
+    const start = await item(dealId);
+    expect(start.step?.action).toBe("prepare_proposal_alternatives");
+    expect
+      .soft((await verify(start, old.receipt, { review_id: old.review_id })).outcome)
+      .not.toBe("verified");
+    const fresh = await save();
+    expect
+      .soft((await verify(start, old.receipt, { review_id: old.review_id })).outcome)
+      .not.toBe("verified");
+    expect((await verify(start, fresh.receipt, { review_id: fresh.review_id })).outcome).toBe(
+      "verified",
+    );
+  });
+  it("leaves a saved comparison text-only until the salesperson chooses an option", async () => {
+    const { dealId, input } = await proposalFixture();
     const start = await item(dealId);
     expect(start.step?.call?.name).toBe("prepare_proposal_alternatives");
     const preview = await prepareProposalAlternatives(f.owner, input);
@@ -513,7 +814,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
     expect((await verify(pending, saved.receipt)).outcome).toBe("verified");
     expect((await item(dealId)).step?.link?.url).not.toBe(promotion.review_url);
   });
-  it("verifies a saved renewal through its exact engagement, deal and quotation", async () => {
+  async function renewalFixture() {
     const account = randomUUID(),
       client = randomUUID(),
       engagement = randomUUID(),
@@ -531,7 +832,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
       product,
     );
     await sql(
-      "insert into engagements(id,client_id,product_id,owner,value,billing_period,renewal_date,status) values($1,$2,$3,$4,2000,'monthly',current_date+10,'active')",
+      "insert into engagements(id,client_id,product_id,owner,value,billing_period,renewal_date,status) values($1,$2,$3,$4,2000,'monthly',current_date+180,'active')",
       engagement,
       client,
       product,
@@ -541,21 +842,9 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
       "insert into pricing_templates(id,service,currency,unit_price,active) values($1,'Pier service','HKD',500,true)",
       rate,
     );
-    const start = await item(engagement);
-    expect(start.step?.call?.name).toBe("prepare_renewal_draft");
-    await expect(
-      readCommercialSalesEvidence(
-        f.sales,
-        {
-          query: (text, values) => {
-            if (text.includes("from pricing_templates")) throw Error("renewal pricing");
-            return (db as Queryable).query(text, values);
-          },
-        },
-        f.day,
-        await catalog(),
-      ),
-    ).rejects.toThrow(/pricing/i);
+    return { account, client, engagement, rate };
+  }
+  async function prepareRenewal(engagement: string, rate: string) {
     const preview = await prepareRenewalDraft(f.owner, {
       engagement_id: engagement,
       goal: "renew",
@@ -573,6 +862,124 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("commercial client sessio
       lines: [{ rate_id: rate, quantity: 1, description: "Pier support" }],
     });
     if (preview.status !== "awaiting_browser") throw Error("Expected renewal preview");
+    return preview;
+  }
+  it("I7 keeps inactivity ahead of an unrelated private renewal or open review", async () => {
+    const { engagement, rate } = await renewalFixture();
+    await sql(
+      "update engagements set start_date=current_date-100,last_touch_at=current_date-80 where id=$1",
+      engagement,
+    );
+    const check = async () => {
+      const e = await item(engagement);
+      expect(e.actionReferences).toHaveLength(1);
+      const winner = await getSalesActionCentre(f.sales, {
+        view: "actions",
+        reference: e.actionReferences[0],
+      });
+      expect(winner.items[0].kind).toBe("inactivity");
+      expect.soft(e.step?.label).toBe(winner.items[0].next);
+      expect.soft(e.step?.link ?? e.step?.call).toBeUndefined();
+    };
+    await check();
+    await prepareRenewal(engagement, rate);
+    await check();
+  });
+
+  async function acceptedRenewal() {
+    const { engagement, rate, account } = await renewalFixture();
+    const preview = await prepareRenewal(engagement, rate);
+    const saved = await reviewRenewalDraft(f.owner, preview.review_id, "save");
+    if (saved.status !== "saved") throw Error("Expected renewal save");
+    const id = saved.quotation.quote_id;
+    const { issued, review, expectedSendId } = await issueAndSend(id);
+    await recordQuotationOutcome(f.owner, id, {
+      review,
+      expectedSendId,
+      expectedOutcomeId: "none",
+      kind: "client_indicated_acceptance",
+      idempotencyKey: randomUUID(),
+    });
+    const deal = await item(saved.opportunity.deal_id),
+      renewal = await item(engagement),
+      quote = await item(id);
+    for (const e of [deal, renewal, quote]) expect(e.step?.action).toBe("accounting_handoff");
+    const accepted = await acceptVerifiedRenewal(f.restricted, {
+      quoteId: id,
+      issuedVersionId: issued.versionId,
+      evidence: { kind: "signed_document", reference: "Local signed renewal" },
+    });
+    return { deal, renewal, quote, account, issued, accepted };
+  }
+  it("I3 and I6 bind Accounting acceptance to the focused renewal and issued version after close", async () => {
+    const { deal, renewal, quote, account, issued, accepted } = await acceptedRenewal();
+    const receipt = accepted.receiptId;
+    expect((await catalog()).nodes.has(deal.work.reference)).toBe(false);
+    for (const e of [deal, renewal, quote])
+      expect.soft((await verify(e, receipt, { version: issued.version })).outcome).toBe("verified");
+    for (const wrong of [
+      { review_id: randomUUID() },
+      { review_id: randomUUID(), version: issued.version },
+      { version: issued.version + 1 },
+    ]) {
+      expect.soft((await verify(quote, receipt, wrong)).outcome).not.toBe("verified");
+    }
+    f.sales.overrides.push({
+      profileId: f.owner,
+      capability: "tasks.view",
+      effect: "deny",
+      resourceType: "account",
+      resourceId: account,
+    });
+    expect((await verify(renewal, receipt, { version: issued.version })).outcome).not.toBe(
+      "verified",
+    );
+  });
+
+  it("C1 keeps job stage and billing checks out of a quote when delivery is restricted", async () => {
+    const { account, accepted } = await acceptedRenewal();
+    const fixture = { account, accepted: accepted.quoteId, job: accepted.jobSheetId };
+    const beforeDenial = await catalog();
+    const quote = await item(fixture.accepted);
+    expect(quote.step?.owner).toBe("Accounting");
+    for (const denial of [
+      { capability: "tasks.view", resourceType: "account", resourceId: fixture.account },
+      { capability: "job_sheets.view", resourceType: "job_sheet", resourceId: fixture.job },
+    ] as const) {
+      f.sales.overrides.push({ ...denial, profileId: f.owner, effect: "deny" });
+      const restricted = await read();
+      expect(restricted.evidence.some((e) => e.locator.id === fixture.job)).toBe(false);
+      const safe = restricted.evidence.find((e) => e.locator.id === fixture.accepted);
+      expect.soft(safe?.work.stage).toBe("accepted");
+      expect.soft(safe?.step).toBeNull();
+      expect.soft(safe?.actionReferences).toEqual([]);
+      const refreshed = await readOnlySession(db, () =>
+        readCommercialSalesEvidence(f.sales, db, f.day, beforeDenial),
+      );
+      expect
+        .soft(refreshed.evidence.find((e) => e.locator.id === fixture.accepted)?.step)
+        .toBeNull();
+      f.sales.overrides.pop();
+    }
+  });
+  it("verifies a saved renewal through its exact engagement, deal and quotation", async () => {
+    const { engagement, rate } = await renewalFixture();
+    const start = await item(engagement);
+    expect(start.step?.call?.name).toBe("prepare_renewal_draft");
+    await expect(
+      readCommercialSalesEvidence(
+        f.sales,
+        {
+          query: (text, values) => {
+            if (text.includes("from pricing_templates")) throw Error("renewal pricing");
+            return (db as Queryable).query(text, values);
+          },
+        },
+        f.day,
+        await catalog(),
+      ),
+    ).rejects.toThrow(/pricing/i);
+    const preview = await prepareRenewal(engagement, rate);
     expect((await item(engagement)).step?.link?.url).toBe(preview.review_url);
     await sql("update pricing_templates set active=false where id=$1", rate);
     expect((await item(engagement)).step?.link).toBeUndefined();

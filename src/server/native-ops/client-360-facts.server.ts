@@ -29,6 +29,26 @@ type Commercial = Awaited<ReturnType<typeof ownedQuotes>>;
 type Dated = { id: string; at: string };
 
 const words = (s: string) => s.replaceAll("_", " ");
+export function taskCommitmentDetail(task: { status: string; due: string | null }) {
+  return words(task.status) + (task.due ? " · Due " + task.due : " · No due date recorded");
+}
+
+export async function approvedReplyCommitments(
+  ctx: RequestAuthorization,
+  db: Queryable,
+  day: BriefingDay,
+) {
+  if (!can(ctx, "approvals.view")) return [];
+  const replies = await readyBriefingReplies(ctx, { ...day, since: "1970-01-01" }, db);
+  return replies
+    .filter((r) => visible(ctx, "agent_run", r.runId))
+    .map((r) => ({
+      leadId: r.leadId,
+      source: sourceRef(ctx, "Reply", r.requestId),
+      at: r.decidedAt,
+      detail: "Approved wording available · delivery unconfirmed",
+    }));
+}
 const ref = (value: string | null, backup: string) =>
   value && /^[A-Z0-9_-]{1,64}$/i.test(value) ? value : backup;
 export async function clientFacts(
@@ -246,13 +266,7 @@ export async function clientFacts(
       if (r.account_id || r.lead_id || r.client_id) {
         if (!belongs(t, r)) continue;
       } else if (!r.deal_id && !r.project_id) continue;
-      result.commitments.push(
-        facts(
-          idLabel("Task", r.id),
-          r.created,
-          words(r.status) + (r.due ? " · Due " + r.due : " · No due date recorded"),
-        ),
-      );
+      result.commitments.push(facts(idLabel("Task", r.id), r.created, taskCommitmentDetail(r)));
     }
   }
   const engagements =
@@ -391,17 +405,9 @@ export async function clientFacts(
     );
   }
   if (activity && leads.length && can(ctx, "approvals.view")) {
-    const replies = await readyBriefingReplies(ctx, { ...day, since: "1970-01-01" }, db);
+    const replies = await approvedReplyCommitments(ctx, db, day);
     for (const r of replies)
-      if (leads.includes(r.leadId) && visible(ctx, "agent_run", r.runId)) {
-        result.commitments.push(
-          facts(
-            idLabel("Reply", r.requestId),
-            r.decidedAt,
-            "Approved wording available · delivery unconfirmed",
-          ),
-        );
-      }
+      if (leads.includes(r.leadId)) result.commitments.push(facts(r.source, r.at, r.detail));
   }
   const seen = new Set<string>();
   for (const entry of events.sort((a, b) => b.time - a.time)) {

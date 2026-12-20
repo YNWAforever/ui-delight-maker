@@ -1,5 +1,5 @@
 import type { QuoteStatus } from "@/lib/types";
-import { transaction } from "@/server/db/neon.server";
+import { transaction, type Queryable } from "@/server/db/neon.server";
 import { pendingApprovalReviewFields } from "@/server/native-ops/guided-approval-signals.server";
 import {
   readGuidedApprovalStatusEvidence,
@@ -100,21 +100,36 @@ function mapStatus(
   return base;
 }
 
-export async function getQuotationApprovalStatus(
+/** Keep the exact receipt binding private while sharing the specialist's stage mapping. */
+export async function readQuotationApprovalStatus(
+  db: Queryable,
   owner: string,
   quoteNumber: string,
-): Promise<QuotationApprovalStatus> {
+  asOf: string,
+) {
   const base: QuotationApprovalStatus = {
     read_only: true,
     quote_number: quoteNumber,
     quotation_status: null,
     stage: "unavailable",
-    as_of: new Date().toISOString(),
+    as_of: asOf,
   };
+  const evidence = await readGuidedApprovalStatusEvidence(db, owner, quoteNumber);
+  return {
+    status: evidence
+      ? mapStatus(base, evidence.quote, evidence.review, evidence.issue, evidence.expired)
+      : base,
+    receipt: evidence?.review?.receipt ?? null,
+  };
+}
+
+export async function getQuotationApprovalStatus(
+  owner: string,
+  quoteNumber: string,
+): Promise<QuotationApprovalStatus> {
+  const asOf = new Date().toISOString();
   return transaction(async (db) => {
     await db.query("set transaction isolation level repeatable read, read only");
-    const evidence = await readGuidedApprovalStatusEvidence(db, owner, quoteNumber);
-    if (!evidence) return base;
-    return mapStatus(base, evidence.quote, evidence.review, evidence.issue, evidence.expired);
+    return (await readQuotationApprovalStatus(db, owner, quoteNumber, asOf)).status;
   });
 }

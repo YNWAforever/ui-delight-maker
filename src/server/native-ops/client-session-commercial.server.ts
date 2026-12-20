@@ -1,5 +1,6 @@
 import {
   loadClientSessionCatalog,
+  clientSessionLabel,
   matchClientSessionCatalog,
   type ClientSessionCatalog,
   type ClientSessionDirectoryNode as Node,
@@ -24,7 +25,11 @@ import {
   renewalDraftEnabled,
   renewalInvitation,
 } from "@/server/commands/renewal-draft.server";
-import { readGuidedApprovalStatusEvidence } from "@/server/commands/guided-quote-approval.server";
+import { readQuotationApprovalStatus } from "@/server/commands/quotation-approval-status.server";
+import {
+  guidedApprovalEnabledFor,
+  guidedApprovalReviewsAvailable,
+} from "./guided-approval-signals.server";
 import { verifiedGuidedPdf } from "@/server/commands/guided-quotation-pdf.server";
 import { visibleGuidedIssue } from "@/server/commands/guided-quotation-issue.server";
 import {
@@ -34,6 +39,7 @@ import {
 } from "@/server/commands/guided-quotation-followthrough.server";
 import {
   optionalRevisionState,
+  REVISION_SAVE_SCOPE,
   revisionEnabled,
 } from "@/server/commands/guided-quotation-revision.server";
 import {
@@ -43,10 +49,14 @@ import {
   issuedRecord,
 } from "@/server/commands/quotation-handoff.server";
 import { leadConfig } from "@/server/mcp/lead-draft-access.server";
+import { clientSessionStepKey } from "./client-session-continuation.server";
+import { RENEWAL_ACCEPTANCE_SCOPE } from "@/server/commands/renewal-acceptance.server";
 import { can } from "./access.server";
 import { refFor, visible } from "./briefing-access.server";
 import { canUseSalesActionCentre, readRankedSalesActions } from "./briefing.server";
-import { clientDirectory, displayName, section } from "./client-360-access.server";
+import { belongs, clientDirectory, section, sourceRef } from "./client-360-access.server";
+import { approvedReplyCommitments, taskCommitmentDetail } from "./client-360-facts.server";
+import { visibleTasks } from "./briefing-inbox.server";
 import { readPrivateSalesEvidence } from "./client-session-private.server";
 import {
   readOperationsSalesEvidence,
@@ -273,11 +283,21 @@ async function workspaceFacts(
   db: Queryable,
   day: BriefingDay,
   nodes: Node[],
+  directory: Awaited<ReturnType<typeof clientDirectory>>,
 ) {
   const facts = new Map<string, Offer>();
   const owner = ctx.actor.profileId;
   if (!salesEnabled()) return facts;
-  const accounts = new Map((await clientDirectory(ctx, db, day.zone)).map((t) => [t.id, t]));
+  const accounts = new Map(directory.map((t) => [t.id, t]));
+  const authorizedTasks = new Set(
+    nodes.filter((n) => n.locator.source === "task").map((n) => n.locator.id),
+  );
+  const tasks = authorizedTasks.size
+    ? (await visibleTasks(ctx, db, null)).filter((t) => authorizedTasks.has(t.id))
+    : [];
+  const replies = nodes.some((n) => n.kind === "lead")
+    ? await approvedReplyCommitments(ctx, db, day)
+    : [];
   const leads = await query<{ id: string; next: string }>(
     `select id,qualification_data->>'next_action' as next from leads where assigned_to=$1 and qualification_data->>'next_action' in ('Schedule discovery call','Send intro deck','Request more info','Disqualify')`,
     [owner],
@@ -295,11 +315,37 @@ async function workspaceFacts(
   );
   for (const n of nodes) {
     const loc = n.locator;
-    if (loc.source !== "client" && loc.source !== "lead") continue;
+    if (loc.source !== "client" && loc.source !== "lead" && loc.source !== "account") continue;
     const target = accounts.get(loc.accountId ?? loc.id);
-    if (!target || !section(ctx, target, "commercial")) continue;
+    if (!target) continue;
+    const commitments: string[] = [];
+    if (section(ctx, target, "delivery_finance")) {
+      for (const t of tasks) {
+        if (!belongs(target, t)) continue;
+        if (loc.source === "lead" && loc.id !== t.lead_id) continue;
+        if (loc.source === "client" && loc.id !== t.client_id) continue;
+        commitments.push(sourceRef(ctx, "Task", t.id) + " · " + taskCommitmentDetail(t));
+      }
+    }
+    if (section(ctx, target, "activity")) {
+      for (const r of replies) {
+        if (
+          loc.source === "lead"
+            ? r.leadId === loc.id
+            : loc.source === "account" && target.leads.some((l) => l.id === r.leadId)
+        )
+          commitments.push(r.source + " · " + r.detail);
+      }
+    }
+    const details = commitments.slice(0, 3);
+    if (details.length)
+      facts.set(n.reference, note("Check the outstanding commitments.", details.join(" · ")));
+    if (loc.source === "account" || !section(ctx, target, "commercial")) continue;
     const next = loc.source === "lead" ? recorded.get(loc.id) : null;
-    if (next) facts.set(n.reference, note("Check the recorded next step.", next));
+    if (next) {
+      details.unshift("Recorded next step · " + next);
+      facts.set(n.reference, note("Check the recorded next step.", details.join(" · ")));
+    }
     if (!projects.has(loc.id)) continue;
     const workspace = await getSalesWorkspace(
       ctx,
@@ -311,7 +357,7 @@ async function workspaceFacts(
     const titles = allowed
       .slice(0, 3)
       .map((p) =>
-        displayName(
+        clientSessionLabel(
           p.title?.replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, ""),
           "Sales project",
         ),
@@ -320,11 +366,25 @@ async function workspaceFacts(
       n.reference,
       note(
         allowed.length > 1 ? "Choose a project." : "Review the recorded project scope.",
-        [...titles, ...(next ? ["Recorded next step · " + next] : [])].join(" · "),
+        [...titles, ...details].join(" · "),
       ),
     );
   }
   return facts;
+}
+
+// Saved comparisons are immutable. Pin the next position before eligibility
+// filtering so repricing a stale comparison cannot reset its history.
+async function comparisonHistory(db: Queryable, owner: string, ids: string[]) {
+  const rows = await query<{ opportunity_id: string; version: number; latest: string }>(
+    `select opportunity_id,count(*)::int as version,
+       (array_agg(id order by created_at desc,id desc))[1] as latest
+     from proposal_option_sets where owner_id=$1 and opportunity_id=any($2::uuid[])
+     group by opportunity_id`,
+    [owner, ids],
+    db,
+  );
+  return new Map(rows.map((row) => [row.opportunity_id, row]));
 }
 
 async function proposalTargets(ctx: RequestAuthorization, db: Queryable, nodes: Node[]) {
@@ -340,6 +400,11 @@ async function proposalTargets(ctx: RequestAuthorization, db: Queryable, nodes: 
     const owner = ctx.actor.profileId;
     const access = await proposalAccess(owner, db, false);
     const pending = await pendingComparisons(db, access, targets);
+    const history = await comparisonHistory(
+      db,
+      owner,
+      targets.map((deal) => deal.id),
+    );
     for (const deal of targets) {
       const review = pending.get(deal.id);
       if (review)
@@ -360,6 +425,7 @@ async function proposalTargets(ctx: RequestAuthorization, db: Queryable, nodes: 
       else if (!pending.has(deal.id) && !deal.quote_id)
         offers.set(deal.id, {
           action: "prepare_proposal_alternatives",
+          expectation: { version: (history.get(deal.id)?.version ?? 0) + 1 },
           owner: "You",
           due: null,
           label: "Confirm the options and scope to compare.",
@@ -504,10 +570,54 @@ export async function readCommercialSalesEvidence(
   if (!canUseSalesActionCentre(ctx)) return empty([]);
   const owner = ctx.actor.profileId;
   if (!ownsCatalog(owner, catalog)) return empty([]);
+  // Legacy briefing deliberately tolerates a pre-059 database. A session
+  // must not infer that there is no pending review from missing storage.
+  if (
+    guidedApprovalEnabledFor(owner) &&
+    can(ctx, "quotes.view") &&
+    !(await guidedApprovalReviewsAvailable(db))
+  )
+    return empty(["guided_quote_approval_reviews"]);
   const ranking = await readRankedSalesActions(ctx, day, db);
   if (ranking.unavailable.length) return empty(ranking.unavailable);
   const index = indexWinners(ranking, catalog);
-  const rankedActionReferences = ranking.ranked.map((row) => row.reference);
+  const nodes = [...catalog.nodes.values()];
+  const quotes = await ranking.snapshot.owned();
+  const byQuote = new Map(quotes.map((q) => [q.id, q]));
+  // Require the directory's exact sheet AND current access. A catalog
+  // resolved before a permission change cannot authorize delivery facts.
+  const directory = await clientDirectory(ctx, db, day.zone);
+  const delivery = directory.filter((t) => section(ctx, t, "delivery_finance"));
+  const authorizedJobs = new Set<string>();
+  for (const { locator, parentReference } of nodes) {
+    if (locator.source !== "job" || !visible(ctx, "job_sheet", locator.id)) continue;
+    const q = byQuote.get(locator.quoteId);
+    if (
+      !q ||
+      q.status !== "accepted" ||
+      q.accepted_version_id !== locator.acceptedVersionId ||
+      parentReference !== refFor(owner, "client-session:quotation:" + q.id)
+    )
+      continue;
+    if ((q.account_id || q.client_id || q.lead_id) && !delivery.some((t) => belongs(t, q)))
+      continue;
+    authorizedJobs.add(q.id);
+  }
+  const hiddenHandoffs = new Set<string>();
+  for (const node of nodes) {
+    const loc = node.locator;
+    if (
+      loc.source !== "quote" ||
+      byQuote.get(loc.id)?.status !== "accepted" ||
+      authorizedJobs.has(loc.id)
+    )
+      continue;
+    for (const entry of index.get(node.reference) ?? []) hiddenHandoffs.add(entry.row.reference);
+    index.delete(node.reference);
+  }
+  const rankedActionReferences = ranking.ranked
+    .map((row) => row.reference)
+    .filter((ref) => !hiddenHandoffs.has(ref));
   const records = new Map<string, ClientSessionEvidence>();
   for (const entry of [
     ...(privateRows ?? (await readPrivateSalesEvidence(ctx, db, day, catalog))),
@@ -520,15 +630,14 @@ export async function readCommercialSalesEvidence(
       actionReferences: (index.get(node.reference) ?? []).map((w) => w.row.reference),
     });
   }
-  const nodes = [...catalog.nodes.values()];
-  const facts = await workspaceFacts(ctx, db, day, nodes);
+  const facts = await workspaceFacts(ctx, db, day, nodes, directory);
   const proposals = await proposalTargets(ctx, db, nodes);
   const renewals = await renewalEvidence(ctx, db, day, nodes);
-  const quotes = await ranking.snapshot.owned();
   const accepted = can(ctx, "job_sheets.view")
-    ? await ranking.snapshot.lifecycle!.accepted(quotes.filter((q) => q.status === "accepted"))
+    ? await ranking.snapshot.lifecycle!.accepted(
+        quotes.filter((q) => q.status === "accepted" && authorizedJobs.has(q.id)),
+      )
     : new Map<string, HandoffPlan>();
-  const byQuote = new Map(quotes.map((q) => [q.id, q]));
   for (const node of nodes) {
     const loc = node.locator;
     const direct = index.get(node.reference) ?? [];
@@ -539,9 +648,13 @@ export async function readCommercialSalesEvidence(
     switch (loc.source) {
       case "account":
       case "client":
-      case "lead":
-        offer = winner ? rankedOffer(winner) : (facts.get(node.reference) ?? null);
+      case "lead": {
+        const workspace = facts.get(node.reference);
+        offer = winner ? rankedOffer(winner) : (workspace ?? null);
+        if (winner && offer && workspace)
+          offer = { ...offer, reason: workspace.reason + " · " + offer.reason };
         break;
+      }
       case "quote": {
         const quote = byQuote.get(loc.id);
         if (!quote) continue;
@@ -572,23 +685,43 @@ export async function readCommercialSalesEvidence(
         if (plan) {
           stage = plan.title;
           offer = handoff(plan);
+        } else if (
+          quote.status === "pending_approval" &&
+          quote.number &&
+          (!winner || winner.signal.approval_request_receipt)
+        ) {
+          const { status, receipt } = await readQuotationApprovalStatus(
+            db,
+            owner,
+            quote.number,
+            day.now,
+          );
+          stage = status.stage;
+          if (
+            status.stage === "pending_manager" &&
+            receipt?.quoteId === loc.id &&
+            receipt.approvalId === status.approval_id
+          ) {
+            offer =
+              winner && winner.signal.approval_id === receipt.approvalId
+                ? rankedOffer(winner)
+                : {
+                    ...note(
+                      "Wait for the assigned manager’s decision.",
+                      "Approval pending",
+                      "Manager",
+                    ),
+                    action: "quotation_decision",
+                    expectation: { review_id: receipt.approvalId },
+                  };
+          }
         } else if (winner) {
           offer = rankedOffer(winner);
           stage = winner.row.reason;
-        } else if (quote.status === "pending_approval" && quote.number) {
-          const status = await readGuidedApprovalStatusEvidence(db, owner, quote.number);
-          const review = status?.review;
-          if (
-            !status?.expired &&
-            review?.receipt?.quoteId === loc.id &&
-            review.current.approvalStatus === "pending"
-          ) {
-            stage = "pending_manager";
-            offer = {
-              ...note("Wait for the assigned manager’s decision.", "Approval pending", "Manager"),
-              action: "quotation_decision",
-              expectation: { review_id: review.receipt.approvalId },
-            };
+          if (offer.action === "quotation_revision" && offer.expectation) {
+            const original = quote.issued_quote_id;
+            if (!original) offer = null;
+            else offer.expectation.version = (await revisionSequence(db, owner, original)) + 1;
           }
         } else if (quote.issue_stage === "issued" && quote.issued_quote_id === quote.id) {
           // A draft replacement can win the queue while the issued original
@@ -635,10 +768,19 @@ export async function readCommercialSalesEvidence(
         break;
       case "engagement": {
         const renewal = renewals.get(loc.id);
-        if (renewal) {
+        if (
+          winner &&
+          !(
+            winner.signal.sales_action?.stage === "renewal_review" &&
+            renewal?.offer.action === "renewal_draft" &&
+            renewal.offer.link
+          )
+        ) {
+          offer = rankedOffer(winner);
+        } else if (renewal) {
           stage = renewal.stage;
           offer = renewal.offer;
-        } else if (winner) offer = rankedOffer(winner);
+        }
         break;
       }
       default:
@@ -706,7 +848,7 @@ async function verifyFollowthrough(
     join tasks t on t.id=f.task_id and t.assigned_to=s.owner_id
     where s.owner_id=$1 and s.quote_id=$2 and s.version_id=$3 and s.id=$4 and s.superseded_at is null
     and c.result->>'channel'=s.channel and (c.result->>'reportedSentAt')::timestamptz=s.reported_sent_at
-    and (f.state<>'active' or (t.status<>'done' and t.due_date=f.due_date))
+    and ((f.state='completed' and f.closed_at is not null and t.status='done') or (f.state='active' and t.status<>'done' and t.due_date=f.due_date))
     and (f.last_outcome_id is not null or (f.state='active' and c.result->>'followUpDate'=f.due_date::text))`,
     [owner, id, quote.versionId, send.id, SEND_SCOPE],
     db,
@@ -725,6 +867,11 @@ async function verifyFollowthrough(
     left join guided_quotation_outcomes prior on prior.id=o.previous_outcome_id and prior.send_id=o.send_id and prior.owner_id=o.owner_id
     where o.owner_id=$1 and o.quote_id=$2 and o.version_id=$3 and o.send_id=$4 and o.id=$5
     and o.superseded_at is null and (case when o.previous_outcome_id is null then $7::uuid else prior.receipt_id end)=$8
+    and exists(select 1 from guided_quotation_followups f join tasks t on t.id=f.task_id and t.assigned_to=f.owner_id
+       where f.version_id=o.version_id and f.send_id=o.send_id and f.quote_id=o.quote_id and f.owner_id=o.owner_id
+         and f.last_outcome_id=o.id and (
+           ($9::text is null and f.state='completed' and f.closed_at is not null and t.status='done' and o.next_follow_up_date is null)
+           or (f.task_id::text=$9 and f.state='active' and t.status<>'done' and t.due_date=f.due_date and f.due_date=o.next_follow_up_date)))
     and (c.result->>'followUpTaskId') is not distinct from $9::text`,
     [
       owner,
@@ -748,14 +895,119 @@ async function verifyFollowthrough(
   return checked("Client response recorded", latest.receipt_id, state.stage, receipt);
 }
 
+async function revisionSequence(db: Queryable, owner: string, original: string) {
+  return (await queryOne<{ version: number }>(
+    `select count(*)::int as version from command_receipts
+      where scope=$1 and actor_id=$2 and result->>'sourceQuoteId'=$3 and result->>'status'='saved'`,
+    [REVISION_SAVE_SCOPE, owner, original],
+    db,
+  ))!.version;
+}
+
+async function verifyRevision(
+  ctx: RequestAuthorization,
+  db: Queryable,
+  catalog: ClientSessionCatalog,
+  focusedId: string,
+  before: string,
+  version: number | undefined,
+  receipt: string,
+): Promise<ClientSessionCheck> {
+  const owner = ctx.actor.profileId;
+  const state = await optionalRevisionState(db, owner, focusedId, ctx);
+  const saved = state?.savedReceipt;
+  const original = state?.original;
+  if (
+    !state ||
+    !original ||
+    !saved ||
+    saved.id !== receipt ||
+    !["editable_draft", "pending_review", "approved_unissued", "rejected"].includes(state.status) ||
+    saved.result.status !== "saved" ||
+    saved.result.sourceQuoteId !== original.quoteId ||
+    saved.result.quoteId !== state.replacement?.quoteId ||
+    typeof saved.result.quoteId !== "string"
+  )
+    return no;
+
+  const quote = (id: string) =>
+    catalog.nodes.get(refFor(owner, "client-session:quotation:" + id))?.locator;
+  const source = quote(original.quoteId);
+  const replacement = quote(saved.result.quoteId);
+  const prior = quote(focusedId);
+  if (source?.source !== "quote" || replacement?.source !== "quote" || prior?.source !== "quote")
+    return lost;
+  if (
+    !source.briefId ||
+    source.briefId !== state.briefId ||
+    prior.briefId !== source.briefId ||
+    replacement.briefId !== source.briefId ||
+    !replacement.parentQuoteId ||
+    replacement.parentQuoteId !== state.replacement?.parentQuoteId
+  )
+    return no;
+
+  // The revision command keeps sourceQuoteId fixed at the issued original.
+  // Creation uses the immediate parent, whereas an edit retains its own ID.
+  const predecessor =
+    saved.result.mode === "created"
+      ? replacement.parentQuoteId
+      : saved.result.mode === "updated"
+        ? replacement.id
+        : null;
+  if (focusedId !== predecessor || version !== (await revisionSequence(db, owner, source.id)))
+    return no;
+  if (predecessor === source.id) {
+    if (
+      state.originalOutcome?.kind !== "changes_requested" ||
+      state.originalOutcome.receiptId !== before
+    )
+      return no;
+  } else if (
+    !(await queryOne(
+      `select 1 from command_receipts c join quotes q on q.id::text=c.result->>'quoteId'
+       and q.created_by=c.actor_id and q.sales_brief_id=$6
+     where c.scope=$1 and c.actor_id=$2 and c.id=$3 and c.result->>'status'='saved'
+       and c.result->>'sourceQuoteId'=$4 and c.result->>'quoteId'=$5
+       and (q.id=$7 or q.status='rejected')`,
+      [REVISION_SAVE_SCOPE, owner, before, source.id, predecessor, source.briefId, replacement.id],
+      db,
+    ))
+  )
+    return no;
+
+  const linked = await queryOne(
+    `select 1 from sales_quote_reviews r join quotes q on q.id=r.quote_id
+      join command_receipts c on c.actor_id=q.created_by and c.id=$1 and c.scope=$2
+      where r.quote_id=$3 and r.brief_id=$4 and r.replaces_id=$5 and q.created_by=$6
+        and c.result->>'quoteId'=q.id::text and c.result->>'sourceQuoteId'=r.replaces_id::text
+        and c.result->>'number'=q.number and c.result->'total'=to_jsonb(q.total_value)`,
+    [receipt, REVISION_SAVE_SCOPE, replacement.id, source.briefId, source.id, owner],
+    db,
+  );
+  return linked ? checked("Replacement quotation saved", saved.id, state.status, receipt) : no;
+}
+
 async function verifyAccounting(
   ctx: RequestAuthorization,
   db: Queryable,
   catalog: ClientSessionCatalog,
-  id: string,
+  work: ClientSessionWork,
+  step: ClientSessionStep,
   version: number,
   receipt?: string,
 ): Promise<ClientSessionCheck> {
+  const owner = ctx.actor.profileId;
+  const direct = work.kind === "quotation";
+  const focused = catalog.nodes.get(work.reference)?.locator;
+  const params = step.link && new URL(step.link.url).searchParams;
+  const id = params?.get("id") ?? (direct ? focused?.id : undefined);
+  if (!id || !receipt) return no;
+  const quote = catalog.nodes.get(refFor(owner, "client-session:quotation:" + id))?.locator;
+  if (quote?.source !== "quote") return lost;
+  if (direct) {
+    if (focused?.source !== "quote" || focused.id !== id) return lost;
+  } else if (!params || step.key !== clientSessionStepKey(owner, work.reference, step)) return no;
   const job = [...catalog.nodes.values()].find(
     (n) => n.locator.source === "job" && n.locator.quoteId === id,
   );
@@ -767,18 +1019,51 @@ async function verifyAccounting(
     [ctx.actor.profileId, id, version, job.locator.acceptedVersionId],
     db,
   );
-  if (!q) return no;
-  const renewal = await queryOne<{ receipt_id: string }>(
-    `select a.receipt_id from guided_quotation_acceptances a
-    join command_receipts c on c.id=a.receipt_id and c.actor_id=a.accounting_actor_id and c.scope='sales.renewal.acceptance'
-    and c.result->>'status'='accepted' and c.result->>'quoteId'=a.quote_id::text
-    and c.result->>'issuedVersionId'=a.issued_version_id::text and c.result->>'acceptedVersionId'=a.accepted_version_id::text
-    and c.result->>'jobSheetId'=a.job_sheet_id::text and c.result->>'receiptId'=c.id::text
-    where a.quote_id=$1 and a.sales_owner_id=$2 and a.issued_version_id=$3 and a.accepted_version_id=$4 and a.job_sheet_id=$5`,
-    [id, ctx.actor.profileId, q.issued_version_id, job.locator.acceptedVersionId, job.locator.id],
+  if (!q || (params && params.get("version") !== q.issued_version_id)) return no;
+  // The command closes the opportunity atomically. A fresh directory still
+  // authorizes the quote and job, but the old parent is no longer open.
+  const renewal = await queryOne<{ receipt_id: string; deal_id: string; engagement_id: string }>(
+    `select a.receipt_id,d.deal_id,a.engagement_id from guided_quotation_acceptances a
+      join sales_renewal_drafts d on d.id=a.renewal_draft_id and d.engagement_id=a.engagement_id and d.owner_id=a.sales_owner_id
+      join quotes q on q.id=a.quote_id and q.sales_brief_id=d.brief_id and q.deal_id=d.deal_id
+        and q.client_id=d.client_id and q.account_id=d.account_id and q.accepted_by=a.accounting_actor_id
+      join deals deal on deal.id=d.deal_id and deal.owner=d.owner_id and deal.account_id=d.account_id
+        and deal.quote_id=q.id and deal.renewal_engagement_id=d.engagement_id and deal.status='won' and deal.stage='won'
+      join command_receipts c on c.id=a.receipt_id and c.actor_id=a.accounting_actor_id and c.scope=$6
+        and c.idempotency_key=a.issued_version_id::text and c.result->>'status'='accepted'
+        and c.result->>'dealId'=d.deal_id::text and c.result->>'dealStage'='won'
+        and c.result->>'quoteId'=a.quote_id::text and c.result->>'issuedVersionId'=a.issued_version_id::text
+        and c.result->>'acceptedVersionId'=a.accepted_version_id::text
+        and c.result->>'jobSheetId'=a.job_sheet_id::text and c.result->>'receiptId'=c.id::text
+      where a.quote_id=$1 and a.sales_owner_id=$2 and a.issued_version_id=$3 and a.accepted_version_id=$4 and a.job_sheet_id=$5`,
+    [
+      id,
+      owner,
+      q.issued_version_id,
+      job.locator.acceptedVersionId,
+      job.locator.id,
+      RENEWAL_ACCEPTANCE_SCOPE,
+    ],
     db,
   );
-  const actual = renewal?.receipt_id ?? (await acceptedSheet(db, id, q.issued_version_id))?.receipt;
+  if (!direct) {
+    if (!renewal || renewal.deal_id !== quote.dealId) return lost;
+    if (work.kind === "opportunity") {
+      if (work.reference !== refFor(owner, "client-session:opportunity:" + renewal.deal_id))
+        return lost;
+    } else if (
+      work.kind !== "renewal" ||
+      focused?.source !== "engagement" ||
+      focused.id !== renewal.engagement_id ||
+      focused.clientId !== quote.clientId
+    )
+      return lost;
+  }
+  const actual =
+    renewal?.receipt_id ??
+    (direct && quote.privateQuoteId
+      ? (await acceptedSheet(db, id, q.issued_version_id))?.receipt
+      : null);
   return checked(
     "Client acceptance verified by Accounting",
     actual,
@@ -810,6 +1095,15 @@ export async function verifyCommercialSalesStep(
     return no;
   const catalog = await loadClientSessionCatalog(ctx, db, day);
   if (!catalog.complete) throw Error("Client session sources incomplete");
+  if (action === "accounting_handoff") {
+    if (
+      !pin?.version ||
+      expected.version !== pin.version ||
+      Object.keys(expected).some((key) => key !== "version")
+    )
+      return no;
+    return verifyAccounting(ctx, db, catalog, work, previousStep, pin.version, receipt);
+  }
   const node = catalog.nodes.get(work.reference);
   if (!node || node.kind !== work.kind) return lost;
   const loc = node.locator;
@@ -837,6 +1131,10 @@ export async function verifyCommercialSalesStep(
           set.snapshot.opportunity_reference !== reference
         )
           return no;
+        if (action === "prepare_proposal_alternatives") {
+          const history = (await comparisonHistory(db, owner, [loc.id])).get(loc.id);
+          if (!history || history.version !== pin?.version || history.latest !== set.id) return no;
+        }
         return checked("Proposal comparison saved", set.receipt_id, "comparison_saved", receipt);
       }
       if (!pin?.review_id) return no;
@@ -903,26 +1201,15 @@ export async function verifyCommercialSalesStep(
     // establish ownership or turn a sibling's receipt into proof of this save.
     const target =
       previousStep.link &&
-      [
-        "quotation_pdf",
-        "quotation_issue",
-        "manual_send",
-        "client_outcome",
-        "accounting_handoff",
-      ].includes(action)
+      ["quotation_pdf", "quotation_issue", "manual_send", "client_outcome"].includes(action)
         ? new URL(previousStep.link.url).searchParams.get("id")
         : null;
-    if (action === "accounting_handoff" && !target && possible.length !== 1) return no;
     const matches: ClientSessionCheck[] = [];
     for (const q of possible) {
       const id = q.locator.id;
       if (target && target !== id) continue;
       const before = pin.review_id;
-      if (action === "accounting_handoff" && pin.version) {
-        const result = await verifyAccounting(ctx, db, catalog, id, pin.version, receipt);
-        if (result.outcome === "verified") matches.push(result);
-        continue;
-      }
+
       if (!before) continue;
       if (action === "quotation_submission" || action === "quotation_decision") {
         const quote = await queryOne<{ number: string }>(
@@ -931,41 +1218,39 @@ export async function verifyCommercialSalesStep(
           db,
         );
         if (!quote?.number) continue;
-        const current = (await readGuidedApprovalStatusEvidence(db, owner, quote.number))?.review;
-        const submitted = current?.receipt;
+        const { status, receipt: submitted } = await readQuotationApprovalStatus(
+          db,
+          owner,
+          quote.number,
+          day.now,
+        );
         if (
           !submitted ||
           submitted.quoteId !== id ||
           submitted.ownerId !== owner ||
-          current?.state !== "confirmed"
+          status.approval_id !== submitted.approvalId ||
+          status.approval_request_receipt !== submitted.receiptId ||
+          ![
+            "pending_manager",
+            "approved_internally",
+            "changes_requested",
+            "issued",
+            "accepted",
+          ].includes(status.stage)
         )
           continue;
         if (action === "quotation_submission" && submitted.reviewId === before && review === before)
           matches.push(
-            checked(
-              "Submitted for manager review",
-              submitted.receiptId,
-              current.current.approvalStatus === "pending"
-                ? "pending_manager"
-                : current.current.quoteStatus,
-              receipt,
-            ),
+            checked("Submitted for manager review", submitted.receiptId, status.stage, receipt),
           );
         if (
           action === "quotation_decision" &&
           submitted.approvalId === before &&
           review === before &&
-          ["approved", "rejected"].includes(current.current.approvalStatus)
+          status.stage !== "pending_manager"
         )
           matches.push(
-            checked(
-              "Manager decision recorded",
-              current.current.decisionReceiptId,
-              current.current.approvalStatus === "approved"
-                ? "approved_internally"
-                : "changes_requested",
-              receipt,
-            ),
+            checked("Manager decision recorded", status.decision_receipt, status.stage, receipt),
           );
       } else if (action === "quotation_pdf" && review === before) {
         const pdf = await verifiedGuidedPdf(db, owner, id, false);
@@ -994,33 +1279,8 @@ export async function verifyCommercialSalesStep(
         receipt &&
         receipt !== before
       ) {
-        const state = await optionalRevisionState(db, owner, id, ctx);
-        const saved = state?.savedReceipt;
-        if (
-          !saved ||
-          state.status === "change_order_required" ||
-          saved.result.status !== "saved" ||
-          saved.result.sourceQuoteId !== state.original?.quoteId ||
-          saved.result.quoteId !== state.replacement?.quoteId
-        )
-          continue;
-        if (
-          id !==
-          (state.originalOutcome?.receiptId === before
-            ? saved.result.sourceQuoteId
-            : saved.result.quoteId)
-        )
-          continue;
-        if (
-          state.originalOutcome?.receiptId !== before &&
-          !(await queryOne(
-            `select 1 from command_receipts where actor_id=$1 and id=$2 and result->>'quoteId'=$3 and created_at<$4`,
-            [owner, before, id, saved.createdAt],
-            db,
-          ))
-        )
-          continue;
-        matches.push(checked("Replacement quotation saved", saved.id, state.status, receipt));
+        const proof = await verifyRevision(ctx, db, catalog, id, before, pin.version, receipt);
+        if (proof.outcome === "verified") matches.push(proof);
       }
     }
     return matches.length === 1 ? matches[0] : no;
