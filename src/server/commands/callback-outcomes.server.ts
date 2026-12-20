@@ -188,7 +188,7 @@ export async function prepareOutcome(owner: string, input: z.infer<typeof prepar
     await lockContactHolds(db);
     const locked = await linked(current, db, taskId, { lock: true });
     if (locked.length !== 1) return unavailable();
-    const [row] = locked;
+    let [row] = locked;
     if (guided && row.status === "done") return unavailable();
     await lockOutcomeGrant(db, owner);
     if (
@@ -197,7 +197,8 @@ export async function prepareOutcome(owner: string, input: z.infer<typeof prepar
     )
       return unavailable();
     effectFor(row, input, current.today);
-    if (row.pending_id) {
+    const pendingId = row.pending_id;
+    if (pendingId) {
       // A lock wait may outlast the pending review. Read the live sealed
       // facts and the earlier deadline again before returning any link.
       const pending = await queryOne<{ sealed: string; expires_at: string; deadline: Date }>(
@@ -206,13 +207,22 @@ export async function prepareOutcome(owner: string, input: z.infer<typeof prepar
          where r.id=$1 and r.task_id=$2 and r.actor_id=$3 and r.consent_digest=$4
            and r.state='pending' and g.can_reconcile
            and least(r.expires_at,g.expires_at)>clock_timestamp() for update of r`,
-        [row.pending_id, row.task_id, owner, current.binding],
+        [pendingId, row.task_id, owner, current.binding],
         db,
       );
       if (!pending) return unavailable();
-      const prior = openOutcome(current, row, row.pending_id, pending.sealed, current.today).input;
+      if (!guided) {
+        // A first fallback permission has no row to lock. Take a fresh snapshot
+        // under the existing locks after waiting for the review, before replacing it.
+        const refreshed = await linked(current, db, taskId);
+        if (refreshed.length !== 1) return unavailable();
+        [row] = refreshed;
+        if (row.pending_id !== pendingId || reference(current, row) !== input.reference)
+          return unavailable();
+      }
+      const prior = openOutcome(current, row, pendingId, pending.sealed, current.today).input;
       if (guided) {
-        const review = reviewLink(current, row.pending_id, pending.deadline);
+        const review = reviewLink(current, pendingId, pending.deadline);
         if (prior.correct !== input.correct || !isDeepStrictEqual(prior.details, input.details))
           return {
             ...review,
@@ -233,7 +243,7 @@ export async function prepareOutcome(owner: string, input: z.infer<typeof prepar
       const replaced = await queryOne(
         `update callback_outcome_reviews set state='superseded',sealed=null
          where id=$1 and state='pending' and expires_at>clock_timestamp() returning id`,
-        [row.pending_id],
+        [pendingId],
         db,
       );
       if (!replaced) return unavailable();

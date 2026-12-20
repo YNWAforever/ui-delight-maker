@@ -312,7 +312,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     await connection.pool?.end();
   });
 
-  async function callbackFixture(withContact = false) {
+  async function callbackFixture(withContact = false, rawPhone?: string) {
     const account = randomUUID(),
       contact = randomUUID();
     const owner = sales.actor.profileId;
@@ -367,8 +367,8 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     async function addCallback(task: string, member: string, link = true) {
       tasks.push(task);
       await sql(
-        "insert into campaign_members(id,campaign_id,follow_up_owner,follow_up_status) values($1,$2,$3,'task_created')",
-        [member, campaign, owner],
+        "insert into campaign_members(id,campaign_id,follow_up_owner,follow_up_status,raw_phone) values($1,$2,$3,'task_created',$4)",
+        [member, campaign, owner, rawPhone],
       );
       await sql(
         "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
@@ -575,10 +575,18 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     );
   }
 
-  it.each(["reassignment", "contact", "cancellation", "expiry", "changed deadline"] as const)(
+  it.each([
+    "reassignment",
+    "contact",
+    "cancellation",
+    "expiry",
+    "changed deadline",
+    "first WhatsApp fallback",
+  ] as const)(
     "refuses stale standalone callback replacement across two connections after %s",
     async (change) => {
-      const { owner, task, member, reviewId, choice, sql } = await callbackFixture(true);
+      const phone = change === "first WhatsApp fallback" ? "test-" + randomUUID() : undefined;
+      const { owner, task, member, reviewId, choice, sql } = await callbackFixture(!phone, phone);
       const { prepareOutcome } = await import("@/server/commands/callback-outcomes.server");
       const other = await pool().connect();
       const readReviews =
@@ -630,11 +638,27 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
           }),
         ]);
         await waitForLockWaiter(other);
+        if (phone) {
+          // Only the review is locked by this connection. Insert the first permission
+          // after preparation has read the endpoint and is blocked on that review.
+          await other.query(
+            "insert into campaign_channel_permissions(endpoint,channel,purpose,permitted,source) values($1,'whatsapp','outreach',true,'test')",
+            [phone],
+          );
+        }
         await other.query("commit");
         const [result] = await attempt;
         expect.soft(result.status).toBe("rejected");
         if (result.status === "rejected")
           expect(result.reason).toMatchObject({ code: "FORBIDDEN" });
+        expect(
+          (
+            await sql(
+              "select id from command_receipts where actor_id=$1 and scope='campaign.callback.outcome'",
+              [owner],
+            )
+          ).rows,
+        ).toEqual([]);
         const { rows } = await sql(readReviews, [task]);
         expect(rows).toHaveLength(1);
         expect(rows[0].sealed === expected.sealed).toBe(true);
@@ -649,6 +673,11 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
         throw error;
       } finally {
         other.release();
+        if (phone)
+          await sql(
+            "delete from campaign_channel_permissions where endpoint=$1 and source='test'",
+            [phone],
+          );
       }
     },
   );
