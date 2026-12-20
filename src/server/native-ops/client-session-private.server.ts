@@ -49,7 +49,8 @@ type Draft = {
   expires_at: string;
   currency: string;
   total: number;
-  current: boolean;
+  position: number;
+  unique_position: boolean;
   ready: boolean;
   quote_id: string | null;
   conversion_receipt: string | null;
@@ -94,9 +95,17 @@ function invitation(kind: "brief" | "quotation", receipt: string): Offer {
   };
 }
 
+function quotationInvitation(receipt: string, eligible: boolean): Offer {
+  return eligible
+    ? invitation("quotation", receipt)
+    : question("Check quotation setup", "No active business-unit quotation template is available.");
+}
+
 // The directory already proved the immutable joins (including offer, decision and
 // conversion digests). Read the mutable stage facts on that same connection.
-// Include invisible siblings only as blockers, never as alternate selectors.
+// noCurrent and the unique active-draft index serialize each brief's quotations.
+// The active one comes first, then rejections in reverse decision order. Include
+// hidden siblings in that order and never break decision-time ties with a UUID.
 async function draftFacts(db: Queryable, config: Config, binding: string, briefs: string[]) {
   return query<Draft>(
     `
@@ -104,8 +113,8 @@ async function draftFacts(db: Queryable, config: Config, binding: string, briefs
     select v.id is not null as verified,q.id,q.review_id,q.receipt_id,q.brief_id,q.status,q.reviewer_id,q.submitted_at,
       q.decision_receipt,r.expires_at,q.offer->>'currency' currency,q.offer->'total' total,
       m.quote_id,m.conversion_receipt,
-      (q.status<>'rejected' or not exists(select 1 from sales_quotation_drafts n where n.owner_id=q.owner_id
-        and n.brief_id=q.brief_id and (n.status<>'rejected' or (n.created_at,n.id)>(q.created_at,q.id)))) current,
+      (rank() over (partition by q.brief_id order by (q.status<>'rejected') desc,q.decision_at desc))::int as position,
+      count(*) over (partition by q.brief_id,(q.status<>'rejected'),q.decision_at)=1 as unique_position,
       (q.status='approved' and m.draft_id is null and
        exists(select 1 from quote_templates t where t.id::text=q.offer->>'template_id'
          and t.business_unit=q.offer->>'business_unit' and t.active)
@@ -286,15 +295,16 @@ function draftOffer(
   now: string,
   receipt: string,
   blocked: boolean,
+  eligible: boolean,
 ): Offer {
   const amount = { currency: q.currency, value: q.total };
   const expectation = { review_id: q.review_id };
-  if (!q.current)
+  if (q.position !== 1 || !q.unique_position)
     return question("Saved quotation history", "Check the current quotation for this brief.");
   if (q.status === "rejected")
     return blocked
       ? question("Check the current review", "A quotation review is already open.")
-      : invitation("quotation", receipt);
+      : quotationInvitation(receipt, eligible);
   if (!assigned)
     return question("Check the reviewer", "Ask an administrator to check the assigned manager.");
   if (q.status === "pending_manager")
@@ -453,7 +463,12 @@ async function project(
     : [];
   const drafts = quotes && briefs.length ? await draftFacts(db, config, binding, briefs) : [];
   const pendingQuotes = reviews.filter((r) => r.kind === "quotation");
-  const prices = pendingQuotes.length ? await salesCatalog(ctx, db) : null;
+  const active = new Set(drafts.filter((q) => q.status !== "rejected").map((q) => q.brief_id));
+  const prices =
+    quotes && briefs.some((id) => !active.has(id)) ? await salesCatalog(ctx, db) : null;
+  const hasTemplate = !!prices?.templates.some(
+    (t) => quotationInput.shape.business_unit.safeParse(t.business_unit).success,
+  );
   const managers = await privateReviewers(db, owner, [
     ...drafts,
     ...pendingQuotes.map((r) => ({ id: r.id, brief_id: r.parent })),
@@ -471,7 +486,6 @@ async function project(
   }
   const byId = new Map(drafts.map((q) => [q.id, q]));
   const quoted = new Set(drafts.map((q) => q.brief_id));
-  const active = new Set(drafts.filter((q) => q.status !== "rejected").map((q) => q.brief_id));
   const pending = new Map<string, Review | null>();
   for (const r of reviews) {
     if (Date.parse(r.expires_at) > Date.parse(day.now))
@@ -529,7 +543,13 @@ async function project(
           );
         add(node, step ? "awaiting_browser" : "unavailable", step ?? null);
       } else {
-        add(node, "saved", invitation(lead ? "brief" : "quotation", loc.receiptId));
+        add(
+          node,
+          "saved",
+          lead
+            ? invitation("brief", loc.receiptId)
+            : quotationInvitation(loc.receiptId, hasTemplate),
+        );
       }
       continue;
     }
@@ -586,7 +606,7 @@ async function project(
       add(
         node,
         stage,
-        draftOffer(q, assigned, config.origin, day.now, parent.receiptId, blocked),
+        draftOffer(q, assigned, config.origin, day.now, parent.receiptId, blocked, hasTemplate),
         q,
         assigned,
       );
@@ -662,17 +682,11 @@ export async function verifyPrivateSalesStep(
   const brief = action === "campaign_brief" || action === "prepare_campaign_brief";
   if (brief || action === "prepare_quotation_draft") {
     // A revision starts on the rejected quotation, with the original brief as parent.
-    if (
-      !brief &&
-      loc.source === "private_quotation" &&
-      source.draft?.status === "rejected" &&
-      loc.reviewId === review
-    )
-      return unverified;
-    const parent =
+    const revision =
       !brief && loc.source === "private_quotation" && source.draft?.status === "rejected"
-        ? rows.get(source.item.parentReference!)?.item
-        : source.item;
+        ? source.draft
+        : null;
+    const parent = revision ? rows.get(source.item.parentReference!)?.item : source.item;
     if (!parent) return unavailable;
     const selector = parent.locator;
     const target = brief ? "brief" : "private_quotation";
@@ -699,6 +713,15 @@ export async function verifyPrivateSalesStep(
     if (matches.length > 1) return unavailable;
     const match = matches[0];
     if (!match) return unverified;
+    // A shared brief alone cannot bind a revision. The exact saved review
+    // must immediately follow this rejection in the complete private history.
+    if (
+      revision &&
+      (!revision.unique_position ||
+        !match.draft?.unique_position ||
+        match.draft.position + 1 !== revision.position)
+    )
+      return unverified;
     const saved = match.item.locator;
     if (brief && saved.source === "brief")
       return proof("Campaign brief saved", saved.receiptId, "saved");

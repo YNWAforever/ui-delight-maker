@@ -276,6 +276,66 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("private client sessions"
     expect(JSON.stringify(await read())).not.toContain("Secret feedback");
   });
 
+  async function rejectQuote(receipt: string) {
+    const id = reviewId((await previewQuote(receipt)).review_url);
+    const saved = await reviewQuotation(f.owner, id, "submit");
+    const draft = saved.quotationId!;
+    const { digest } = await managerQuotation(manager, draft);
+    await managerQuotation(manager, draft, { digest, action: "reject", notes: "Revise scope" });
+    const item = (await read()).find((row) => row.locator.id === draft)!;
+    return { id, receipt: saved.receipt!, item };
+  }
+
+  it("verifies only the immediate successor of the selected rejected quotation", async () => {
+    const source = await brief((await lead()).receipt);
+    const first = await rejectQuote(source.receipt);
+    const second = await rejectQuote(source.receipt);
+    expect((await check(second.item, first.id, first.receipt)).outcome).toBe("unverified");
+    expect(second.item.step?.call?.name).toBe("prepare_quotation_draft");
+    const next = reviewId((await previewQuote(source.receipt)).review_url);
+    expect((await check(second.item, next)).outcome).toBe("unverified");
+    const saved = await reviewQuotation(f.owner, next, "save");
+    expect((await check(first.item, next, saved.receipt)).outcome).toBe("unverified");
+    expect((await check(second.item, next, first.receipt)).outcome).toBe("unverified");
+    expect(await check(second.item, next, saved.receipt)).toMatchObject({
+      outcome: "verified",
+      evidence: { receipt: saved.receipt, resulting_stage: "draft" },
+    });
+  });
+
+  it("blocks both new and revised quotations without an active business-unit template", async () => {
+    const parent = await lead();
+    const fresh = await brief(parent.receipt);
+    const prior = await brief(parent.receipt, "Workshop");
+    const rejected = await rejectQuote(prior.receipt);
+    expect(rejected.item.step?.call?.name).toBe("prepare_quotation_draft");
+    await db.query(
+      "update quote_templates set active=false where active and business_unit is not null",
+    );
+    const items = await read();
+    for (const target of [fresh.item, rejected.item]) {
+      const step = items.find((e) => e.work.reference === target.work.reference)?.step;
+      expect(step?.call).toBeUndefined();
+      expect(step).toMatchObject({
+        action: "read_only",
+        reason: expect.stringMatching(/template/i),
+      });
+    }
+  });
+
+  it("propagates a catalogue failure before offering a quotation on a saved brief", async () => {
+    await brief((await lead()).receipt);
+    const connection: database.Queryable = {
+      query(sql, values) {
+        if (sql.includes("from pricing_templates")) throw Error("Catalogue unavailable");
+        return (db as database.Queryable).query(sql, values);
+      },
+    };
+    await expect(
+      readPrivateSalesEvidence(f.sales, connection, f.day, await catalog()),
+    ).rejects.toThrow("Catalogue unavailable");
+  });
+
   it("keeps a pending brief pinned to the current review and blocks an expired draft submission", async () => {
     const { item } = await quote();
     const later = new Date(Date.now() + 7200000).toISOString();
