@@ -100,10 +100,9 @@ async function check(
 async function messagePreparationStep(
   db: Queryable,
   a: Access,
-  campaign: string,
-  session: string | null,
-  why: Message["purpose"],
+  preview: Awaited<ReturnType<typeof check>>,
 ) {
+  const { campaignId: campaign, sessionId: session, purpose: why } = preview.audience;
   const selector = { campaign_id: campaign, ...(session && { session_id: session }) };
   const ops = await readCampaignOperations(a, db, selector);
   if ("choose" in ops || !ops.steps.some((candidate) => candidate.purpose === why)) return null;
@@ -120,7 +119,7 @@ async function messagePreparationStep(
     db,
   );
   const owner = a.c.owner;
-  const { email, whatsapp } = ops.steps[0].eligible;
+  const { email, whatsapp } = preview.summary;
   const step = clientSessionStepKey(
     owner,
     refFor(owner, "client-session:campaign:" + (session ? "session:" + session : campaign)),
@@ -197,8 +196,12 @@ export const prepareMessages = reviewPreparation(async (owner: string, raw: Mess
         db,
       );
       if (!grant) return unavailable();
-      const step = await messagePreparationStep(db, a, campaignId, sid, m.purpose);
+      const step = await messagePreparationStep(db, a, v);
       if (!step) return reviewStopped();
+      // Contact edits can bypass the campaign lock. The step uses the sealed
+      // preview's counts, but even unchanged counts can hide a new recipient.
+      const current = await previewAudience(a.auth, v.audience, db);
+      if (current.version !== v.version) return reviewStopped();
       const pending = await checkPendingReview(
         db,
         a,

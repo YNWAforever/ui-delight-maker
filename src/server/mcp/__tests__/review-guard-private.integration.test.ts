@@ -26,6 +26,7 @@ import {
   type ReviewGuardClaims,
 } from "@/server/commands/review-guard.server";
 import * as database from "@/server/db/neon.server";
+import { updateAccountContact } from "@/server/repositories/account-contacts";
 import { readCommercialSalesEvidence } from "@/server/native-ops/client-session-commercial.server";
 import * as access from "../lead-draft-access.server";
 import { registerLeadTools } from "../lead-drafts.server";
@@ -887,6 +888,131 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     );
     expect(await rows(s)).toMatchObject([{ state: "pending", sealed: "unreadable" }]);
   });
+  it.each(["first preparation", "replacement", "replacement at equal counts"])(
+    "R4 refuses a guarded %s when the contact changes between audience reads",
+    async (attempt) => {
+      const s = await messageCase(),
+        account = randomUUID(),
+        contact = randomUUID(),
+        email = contact + "@example.invalid",
+        alternate = account + "@example.invalid";
+      await sql(
+        "insert into accounts(id,name,account_owner) values($1,$2,$3)",
+        account,
+        account,
+        f.owner,
+      );
+      await sql(
+        "insert into account_contacts(id,account_id,name,email) values($1,$2,'Guest',$3)",
+        contact,
+        account,
+        email,
+      );
+      await sql(
+        "insert into campaign_members(campaign_id,account_id,contact_id) values($1,$2,$3)",
+        s.target.parentId,
+        account,
+        contact,
+      );
+      await sql(
+        "insert into campaign_channel_permissions(endpoint,channel,purpose,permitted,source) values($1,'email','invitation',true,'Test'),($2,'email','invitation',true,'Test')",
+        email,
+        alternate,
+      );
+      const review_guard = await observedGuard({
+        ...s.target,
+        step: await step(s.target.sessionId!),
+      });
+      const original = attempt === "first preparation" ? null : await call(s, { review_guard });
+      if (original)
+        expect(original).toMatchObject({ status: "awaiting_browser", eligibility: { email: 1 } });
+      const before = await rows(s),
+        tickets = await receipts();
+      // The preview will see a different audience from the one that issued the guard.
+      await updateAccountContact(
+        contact,
+        attempt === "replacement at equal counts" ? { email: alternate } : { active: false },
+        db,
+      );
+      const writer = await pool.connect();
+      await db.query("commit");
+      try {
+        // The guarded command takes the grant FOR SHARE after reading the preview.
+        // Restore the original audience only once PostgreSQL confirms that wait.
+        await writer.query("begin");
+        await writer.query("select 1 from campaign_pilot_access where profile_id=$1 for update", [
+          f.owner,
+        ]);
+        const [{ pid }] = await sql("select pg_backend_pid() pid");
+        await db.query("begin");
+        vi.mocked(database.transaction).mockImplementationOnce((work) => work(db));
+        const pending = call(s, {
+          review_guard,
+          ...s.change,
+          replace_review_id: original?.review_id,
+        });
+        try {
+          await vi.waitFor(
+            async () => {
+              const { rows } = await writer.query(
+                "select pg_backend_pid()=any(pg_blocking_pids($1)) blocked",
+                [pid],
+              );
+              expect(rows[0].blocked).toBe(true);
+            },
+            { timeout: 5000 },
+          );
+          await updateAccountContact(contact, { active: true, email }, writer);
+          await writer.query("commit");
+        } catch (error) {
+          await writer.query("rollback");
+          await pending;
+          throw error;
+        }
+        const result = await pending;
+        await db.query("commit");
+        expect(result.status).toBe("conflict");
+        expect(Object.keys(result).sort()).toEqual(["message", "status"]);
+        expect(await rows(s)).toEqual(before);
+        expect(await receipts()).toEqual(tickets);
+        if (original) {
+          expect(await reviewMessages(f.owner, original.review_id)).toMatchObject({
+            copy: { id: original.review_id },
+            summary: { email: 1 },
+          });
+        } else {
+          // Bypass the fixture's isolation override for the standalone path too.
+          await db.query("begin");
+          vi.mocked(database.transaction).mockImplementationOnce((work) => work(db));
+          expect(await call(s, {})).toMatchObject({
+            status: "awaiting_browser",
+            eligibility: { email: 1 },
+          });
+          expect(await sql("show transaction_isolation")).toEqual([
+            { transaction_isolation: "repeatable read" },
+          ]);
+        }
+      } finally {
+        writer.release();
+        await db.query("rollback");
+        await sql("delete from campaign_message_reviews where owner_id=$1", f.owner);
+        await sql("delete from campaigns where id=$1", s.target.parentId);
+        await sql("delete from campaign_pilot_access where profile_id=$1", f.owner);
+        await sql(
+          "delete from campaign_channel_permissions where endpoint in ($1,$2)",
+          email,
+          alternate,
+        );
+        await sql("delete from accounts where id=$1", account);
+        await sql("delete from profiles where id=any($1::text[])", [
+          f.owner,
+          f.other.actor.profileId,
+          f.restricted.actor.profileId,
+          manager,
+        ]);
+      }
+    },
+  );
   it("rejects a different message session or purpose and a changed report", async () => {
     const s = await messageCase(),
       review_guard = guard(s.target);
