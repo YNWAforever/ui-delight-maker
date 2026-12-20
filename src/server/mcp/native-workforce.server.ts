@@ -17,6 +17,7 @@ import {
 import {
   getBriefing,
   getSalesActionCentre,
+  getSalesGuide,
   guidedBriefingReaders,
   salesActionCentreEnabled,
 } from "@/server/native-ops/briefing.server";
@@ -333,13 +334,21 @@ const briefingApprovalDescription =
   "An error or timeout leaves the outcome unverified. Recheck the exact quotation before reporting a save outcome. " +
   "Never open review links, submit or decide approval. Keep approval separate from issuance and sending. ";
 const briefingActionsDescription =
-  "Use view=actions by default for general what next questions and top priorities. A priority request uses this read alone. Follow the Daily Guide. " +
-  "In the Daily Guide, show at most three my_actions in exact returned order, numbered, and start with the first unless the salesperson names another item from the current list. Work one item at a time. Use the returned title, reason and next step, with the returned due date or age and amount only when present. Omit references, tool names, urgency codes and internal pricing reasons unless the salesperson asks for details. Mention waiting_on_others only when asked, or when no Sales action is presented and handoffs remain. " +
-  "When an item already has a verified owner link, show that one link once using the exact returned label and URL and wait. When preparation needs facts, ask for one missing fact at a time. Use only the existing preparation tool after every required fact is supplied, then show the returned review link once. Never choose a commercial option or invent a fact. " +
+  "Use view=guide by default for general what next questions and top priorities. A priority request uses this read alone. Follow the Daily Guide. " +
+  "Omit move or use move=start for a fresh guide without continuation. For later moves carry the latest private continuation from an ok turn. Never display it or combine guide with page or reference. " +
+  "Use move=refresh for current unskipped priorities and move=recheck for the same focus. Clarify similar names by reason or date. Follow the notice and focus. Discard answers and links for a changed or lost selection. If focus is null with choices, ask the salesperson to choose again. " +
+  "On incomplete or timeout, pause and offer to retry the same move and position with the last good continuation. Name unavailable_sources when returned. Resume questions, preparation and advancement only after a complete read. On restart discard the old selection, answers and continuation, start fresh and ask the salesperson to choose again. " +
+  "Render one turn with at most three my_actions in exact returned order. Number only new lists from start, refresh, more or back and replacement choices when focus is null. On the first turn, start with the first unless the salesperson chooses another. " +
+  "For a focused one-item offer after skip, select or recheck, use its title without a new number. If the salesperson accepts the current offer, continue without move=select. The focus index applies only to this reply. Never use focus as position. " +
+  "Use move=select with position 1–3 only for an item's original number on the current numbered list. For an ambiguous number, ask which title they mean or use move=refresh for a fresh numbered list and ask again. Never guess. " +
+  "After every move=advance, discard all earlier list numbers because the selectable items may have changed. Offer the current item by title without numbering it. If accepted, continue without move=select. For any number or a different item after advance, use move=refresh without position and show a fresh numbered list. Ask the salesperson to choose again. The next move=select may use only a new choice from that refreshed list. " +
+  "Work one item at a time. Use the returned title, reason and next step, with the returned due date or age and amount only when present. Omit references, tool names, urgency codes and internal pricing reasons unless the salesperson asks for details. Mention waiting_on_others only when asked, or when no Sales action is presented and handoffs remain. " +
+  "Show the focused owner link once with its exact returned label and URL, then wait. Before callback questions, check the selected action’s current availability and respect any blocker. When preparation needs facts, ask for one missing fact at a time. Use only the existing preparation tool after every required fact is supplied, then show the returned review link once. Never choose a commercial option or invent a fact. " +
   "Treat done, saved or submitted as a request to check. Use the workflow verification read and require the matching persisted stage and receipts before reporting success. For issuance, manual send, follow-up and client outcome, require check_job_sheet_status with the exact quotation number plus a fresh actions read before reporting success. Deals and renewal history stay available for detail. If that read is unavailable or its stage or receipt does not match, report the result as unverified and do not automatically offer the next item. A click, timeout or missing item leaves the outcome unverified. Report that honestly, show the current next step and do not offer the next item as success. " +
-  "After a verified step, make a fresh action read and automatically offer the next current my_actions item that was not skipped in this conversation. Next or skip for now changes only the conversation. After the last presented item, offer Show me the rest only when more current items or a next page remain, without loading it unasked. If the fresh list is complete and empty, say there is nothing waiting on the salesperson right now. Never describe skipped current items as clear. If every remaining item was skipped, say those items are still waiting and offer to return to them. " +
-  "If actions mode is unavailable, use the existing briefing fallback without calling it the Daily Guide. " +
-  "For an explicit full queue or details request, show My next actions (my_actions) before Waiting on others (waiting_on_others). Number items within each section in exact returned order. " +
+  "After a verified step, make a fresh action read with move=advance and automatically offer the next current my_actions item if returned. Navigation never verifies a save. Next or skip for now changes only the conversation. Use move=skip to set aside just the focus. Offer Show me the rest only when unseen items remain, without loading it unasked. Use move=more on request for up to three unseen items and move=back to revisit shown work. Selecting a skipped item restores it. " +
+  "Only with a complete guide and sales_total zero, say there is nothing waiting on the salesperson right now. Never describe skipped current items as clear. If every remaining item was skipped, say those items are still waiting and offer to return to them. " +
+  "If guide mode is unavailable, use the existing briefing fallback without calling it the Daily Guide. " +
+  "Use view=actions for explicit detailed queues and individual rechecks. Show My next actions (my_actions) before Waiting on others (waiting_on_others). Number items within each section in exact returned order. " +
   "Report the title, reason and next step, and show why_now, owner, due date or age_days, and amount in its returned currency only when returned. " +
   "Show one primary button only for my_actions with link audience you, using the exact returned label and URL. Show manager and Accounting links as labelled handoffs for the assigned manager or Accounting to use in their own signed-in browser. " +
   "Report the returned proposal title, reason and next step. The baseline has no button. " +
@@ -347,7 +356,7 @@ const briefingActionsDescription =
   "Pass the returned proposal reference as opportunity_reference to list_my_proposal_options only when the salesperson wants to inspect the saved comparison or choose an option. " +
   "After promotion, make a fresh action read of the full queue for the quotation next step. " +
   "If partial, name unavailable_sources and say the queue is incomplete even when empty. Stop any conclusion that depends on a missing source. " +
-  "Use next_page for more and the returned reference alone with view=actions to recheck a single item. Replace the old item with the fresh result, or show the fresh notice when it is unavailable. " +
+  "Use next_page for more detailed actions and the returned reference alone with view=actions to recheck a single item on page one. Replace the old item with the fresh result, or show the fresh notice when it is unavailable. " +
   "After any browser confirmation, make a fresh action read before reporting a change. A click or timeout leaves the outcome unverified until persisted evidence matches. " +
   "Use view=deals for detailed quotation preparation, PDFs, issuance, send, outcome and revision. " +
   "Verify each saved outcome from its persisted stage and matching receipts. If a required verification tool is missing from the current tool list, report the outcome as unverified. " +
@@ -373,6 +382,9 @@ function briefingTool(context?: McpToolContext): McpTool {
             (renewalDraftEnabled() ? briefingActionRenewalDescription : "") +
             (showApprovalGuidance ? briefingActionApprovalDescription : "")
           : legacyBriefingDefault) +
+        (showActions
+          ? "An empty request still returns the ordinary briefing. Pagination for that briefing and deals follows. "
+          : "") +
         briefingDescription +
         (showPreparationGuidance ? briefingApprovalPreparationDescription : "") +
         (showApprovalGuidance ? briefingApprovalDescription : "") +
@@ -384,6 +396,9 @@ function briefingTool(context?: McpToolContext): McpTool {
       const input = (
         salesActionCentreEnabled() && leadReader(ctx) ? salesEnabledBriefingInput : briefingInput
       ).parse(args);
+      // Each reader re-parses the full object so fields for other views are rejected.
+      if (input.view === "guide")
+        return getSalesGuide(ctx.authorization, { ...input, view: "guide" });
       if (input.view === "actions")
         return getSalesActionCentre(ctx.authorization, { ...input, view: "actions" });
       if (!leadReader(ctx))

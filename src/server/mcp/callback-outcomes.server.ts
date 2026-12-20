@@ -6,7 +6,10 @@ import {
   outcomesEnabled,
   prepareOutcome,
   prepareOutcomeInput,
+  readActionOutcome,
 } from "@/server/commands/callback-outcomes.server";
+import { actionReferenceInput, callbackNext } from "@/server/commands/callback-eligibility.server";
+import { canUseSalesActionCentre } from "@/server/native-ops/briefing.server";
 import { leadReader } from "./lead-draft-access.server";
 import {
   consultationQuotesEnabled,
@@ -28,6 +31,19 @@ import {
   prepareConversion,
   verifyConversion,
 } from "@/server/commands/consultation-conversion.server";
+
+const historyInput = z.strictObject({ receipt: z.uuid().optional() });
+const actionInput = historyInput
+  .extend({
+    action_reference: actionReferenceInput.optional(),
+    review_id: z.uuid().optional(),
+  })
+  .refine(
+    ({ action_reference, review_id, receipt }) =>
+      action_reference ? Boolean(review_id) === Boolean(receipt) : !review_id,
+    "Provide just the action reference or include both the expected review ID and receipt.",
+  );
+const legacyPrepare = prepareOutcomeInput.omit({ action_reference: true });
 
 const list = "list_my_callback_outcomes";
 const prepare = "prepare_callback_outcome";
@@ -163,26 +179,50 @@ export function registerOutcomes(server: McpServer, context: McpToolContext) {
       ({ receipt }) => result(() => verifyConversion(owner, receipt)),
     );
   }
+  const guided = () =>
+    outcomesEnabled() && leadReader(context) && canUseSalesActionCentre(context.authorization);
+  const showActions = guided();
   server.registerTool(
     list,
     {
       title: "Find my webinar callback or verify an outcome receipt",
       description:
-        "List owned linked callbacks and current status. Pass a receipt only to verify a saved outcome. Ask the salesperson to select the callback. Do not display opaque references or infer that a call happened.",
-      inputSchema: z.strictObject({ receipt: z.uuid().optional() }),
+        "List owned linked callbacks and current status. Pass a receipt only for saved history. Ask the salesperson to select the callback. Do not display opaque references or infer that a call happened." +
+        (showActions
+          ? " Check one full action_reference before collecting facts. To verify its save include both the expected review_id and browser receipt."
+          : ""),
+      inputSchema: showActions ? actionInput : historyInput,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    ({ receipt }) => result(() => listOutcomeTasks(owner, receipt)),
+    (args) =>
+      result(async () => {
+        const { action_reference, review_id, receipt }: z.infer<typeof actionInput> = (
+          guided() ? actionInput : historyInput
+        ).parse(args);
+        if (!action_reference) return listOutcomeTasks(owner, receipt);
+        const state = await readActionOutcome(
+          owner,
+          action_reference,
+          review_id && receipt ? { review_id, receipt } : undefined,
+        );
+        return state.status === "saved" ? state : { ...state, next: callbackNext(state) };
+      }),
   );
   server.registerTool(
     prepare,
     {
       title: "Prepare one callback outcome for browser review",
       description:
-        "Use one exactly selected fresh callback reference and only the salesperson's factual outcome. Retry requires a date. Use correct only for an explicit correction. Return the exact review_url. Only the salesperson may save it. Do not send, create tasks or leads, or open the link.",
-      inputSchema: prepareOutcomeInput,
+        "Use one exactly selected fresh callback reference and only the salesperson's factual outcome. Retry requires a date. Use correct only for an explicit correction. Return the exact review_url. Only the salesperson may save it. Do not send, create tasks or leads, or open the link." +
+        (showActions
+          ? " For a guided selection include its full action_reference with the fresh reference. Inspect or cancel an existing review before changing the facts."
+          : ""),
+      inputSchema: showActions ? prepareOutcomeInput : legacyPrepare,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
-    (args) => result(() => prepareOutcome(owner, args)),
+    (args) =>
+      result(() =>
+        prepareOutcome(owner, (guided() ? prepareOutcomeInput : legacyPrepare).parse(args)),
+      ),
   );
 }

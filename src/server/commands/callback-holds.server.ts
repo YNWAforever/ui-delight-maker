@@ -8,6 +8,32 @@ export const holdMatch = (member: string, email: string, whatsapp: string) =>
 export const callbackNotHeld = (member: string, email: string, whatsapp: string) =>
   `not exists(select 1 from callback_contact_holds h where h.released_at is null and ${holdMatch(member, email, whatsapp)})`;
 
+// Use m for the campaign member. Commands lock the source rows inside
+// the subqueries because PostgreSQL cannot lock the nullable side of a join.
+export function callbackEndpointJoins(lock = false) {
+  const share = lock ? "for share" : "";
+  return `
+     left join lateral (select email from campaign_private_people
+       where member_id=m.id and campaign_id=m.campaign_id ${share}) person on true
+     left join lateral (select case when active then email end email,case when active then whatsapp end whatsapp
+       from account_contacts where id=m.contact_id ${share}) contact on true
+     cross join lateral (
+       select campaign_endpoint('email',coalesce(contact.email,person.email)) email,
+         coalesce(campaign_endpoint('whatsapp',contact.whatsapp),(
+           select campaign_endpoint('whatsapp',permission.endpoint) from campaign_channel_permissions permission
+           where permission.channel='whatsapp' and permission.permitted and permission.withdrawn_at is null
+           and campaign_endpoint('whatsapp',permission.endpoint)=campaign_endpoint('whatsapp',m.raw_phone)
+           limit 1 ${share}
+         )) whatsapp
+     ) preferred`;
+}
+
+// A preferred address never cancels a restriction on a private or raw endpoint.
+export const callbackHeld = `exists(select 1 from callback_contact_holds h
+       cross join (values (preferred.email,preferred.whatsapp),(person.email,m.raw_phone),(m.raw_email,null))
+       as endpoint(email,whatsapp)
+       where h.released_at is null and ${holdMatch("m.id", "endpoint.email", "endpoint.whatsapp")})`;
+
 export async function lockContactHolds(db: Queryable, write = false) {
   const lock = await db.query(
     write
@@ -24,15 +50,8 @@ export async function holdContact(
   scope: "member" | "all" | "email" | "whatsapp",
 ) {
   const endpoints = await queryOne<{ email: string | null; whatsapp: string | null }>(
-    `select campaign_endpoint('email',coalesce(c.email,p.email)) email,
-     coalesce(campaign_endpoint('whatsapp',c.whatsapp),(
-       select campaign_endpoint('whatsapp',g.endpoint) from campaign_channel_permissions g
-       where g.channel='whatsapp' and g.permitted and g.withdrawn_at is null
-       and campaign_endpoint('whatsapp',g.endpoint)=campaign_endpoint('whatsapp',m.raw_phone)
-       limit 1
-     )) whatsapp from campaign_members m
-     left join campaign_private_people p on p.member_id=m.id
-     left join account_contacts c on c.id=m.contact_id and c.active where m.id=$1`,
+    `select preferred.email,preferred.whatsapp from campaign_members m
+     ${callbackEndpointJoins()} where m.id=$1`,
     [member],
     db,
   );

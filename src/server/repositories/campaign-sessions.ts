@@ -19,34 +19,59 @@ export function campaignPilotEnabled() {
 export function unavailable(): never {
   throw new AdminError("FORBIDDEN", "Campaign unavailable");
 }
+// Both queries use c for the campaign. Retain expired grants for the owner's
+// explanation, but never expose their flags as current privileges.
+export const pilotCampaignJoins = `join profiles pilot on pilot.id=c.owner and pilot.status='active'
+ left join campaign_pilot_access grant_row on grant_row.profile_id=pilot.id`;
+export const pilotCampaignColumns = `c.id campaign_id,c.owner,c.name campaign,
+ grant_row.can_prepare,grant_row.can_reconcile,grant_row.expires_at grant_expires_at,
+ grant_row.expires_at>clock_timestamp() grant_active`;
+export type PilotCampaign = {
+  campaign_id: string;
+  owner: string;
+  campaign: string;
+  can_prepare: boolean | null;
+  can_reconcile: boolean | null;
+  grant_expires_at: string | Date | null;
+  grant_active: boolean | null;
+};
+
+export function pilotCampaignAccess(
+  ctx: RequestAuthorization,
+  campaign: PilotCampaign,
+  action?: "prepare" | "reconcile",
+) {
+  if (campaign.owner !== ctx.actor.profileId) return unavailable();
+  requireResolvedCapability(ctx, "campaigns.view", {
+    resourceType: "campaign",
+    resourceId: campaign.campaign_id,
+    ownerProfileId: campaign.owner,
+  });
+  if (!action) return "allowed";
+  if (!(action === "prepare" ? campaign.can_prepare : campaign.can_reconcile)) return "denied";
+  return campaign.grant_active ? "allowed" : "expired";
+}
+
 export async function requirePilotCampaign(
   ctx: RequestAuthorization,
   campaignId: string,
   db?: Queryable,
   action?: "prepare" | "reconcile",
 ) {
-  const campaign = await queryOne<{
-    id: string;
-    owner: string;
-    name: string;
-    can_prepare: boolean;
-    can_reconcile: boolean;
-  }>(
-    "select c.id,c.name,c.owner,a.can_prepare,a.can_reconcile from campaigns c join profiles p on p.id=c.owner and p.status='active' left join campaign_pilot_access a on a.profile_id=p.id and a.expires_at>now() where c.id=$1 and c.owner=$2" +
-      (action ? " for update of c" : ""),
+  const campaign = await queryOne<PilotCampaign>(
+    `select ${pilotCampaignColumns} from campaigns c ${pilotCampaignJoins}
+     where c.id=$1 and c.owner=$2${action ? " for update of c" : ""}`,
     [campaignId, ctx.actor.profileId],
     db,
   );
-  if (!campaign) return unavailable();
-  const target = {
-    resourceType: "campaign",
-    resourceId: campaign.id,
-    ownerProfileId: campaign.owner,
+  if (!campaign || pilotCampaignAccess(ctx, campaign, action) !== "allowed") return unavailable();
+  return {
+    id: campaign.campaign_id,
+    name: campaign.campaign,
+    owner: campaign.owner,
+    can_prepare: Boolean(campaign.grant_active && campaign.can_prepare),
+    can_reconcile: Boolean(campaign.grant_active && campaign.can_reconcile),
   };
-  requireResolvedCapability(ctx, "campaigns.view", target);
-  if (action && !(action === "prepare" ? campaign.can_prepare : campaign.can_reconcile))
-    return unavailable();
-  return campaign;
 }
 export type WebinarSession = {
   id: string;

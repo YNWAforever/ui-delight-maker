@@ -6,6 +6,8 @@ import {
   rankBriefing,
   salesActionBriefingInput,
   type SalesActionBriefingRequest,
+  salesGuideInput,
+  type SalesGuideRequest,
   type BriefingDay,
   serializeBriefingSignal,
   type Signal,
@@ -24,8 +26,21 @@ import {
   guidedRevisions,
   briefingQuotes,
 } from "./briefing-deals.server";
-import { projectAndRankSalesActions, type SalesActionPage } from "@/lib/sales-actions";
-import { can } from "./access.server";
+import {
+  projectAndRankSalesActions,
+  type SalesAction,
+  type SalesActionPage,
+} from "@/lib/sales-actions";
+import { can, canPreview } from "./access.server";
+import { campaignPilotEnabled, pilotCampaignJoins } from "@/server/repositories/campaign-sessions";
+import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
+import {
+  selectGuideTurn,
+  type GuideRow,
+  type GuideState,
+  type GuideTurn,
+} from "./sales-guide.server";
+import { openGuide, sealGuide, type GuideBinding } from "./sales-guide-continuation.server";
 import { catalogActionCandidates } from "./sales-action-catalog.server";
 import {
   attachGuidedApprovalDecisionEvidence,
@@ -165,6 +180,30 @@ export async function getBriefing(
   });
 }
 
+async function readRankedSalesActions(ctx: RequestAuthorization, day: BriefingDay, db: Queryable) {
+  const owner = ctx.actor.profileId;
+  const { candidates, unavailable } = await readCurrentSignals(
+    ctx,
+    day,
+    db,
+    { ...guidedBriefingReaders(), tasks: actionTasks, proposalChoices },
+    undefined,
+    true,
+  );
+  const actions = catalogActionCandidates(ctx, day, candidates);
+  const familyKeys = new Map<string, string>();
+  for (const action of actions) {
+    // Proposals share the draft family for ranking but use the opportunity for lookup.
+    if (!action.family || action.kind === "proposal") continue;
+    // Reuse the existing owner-scoped quotation routing reference across stages.
+    const key = "quote:" + action.family + ":routing";
+    action.reference = refFor(owner, key);
+    familyKeys.set(action.reference, key);
+  }
+  const ranked = projectAndRankSalesActions(actions, { as_of: day.now, timezone: day.zone });
+  return { ranked, familyKeys, unavailable };
+}
+
 export async function getSalesActionCentre(
   ctx: RequestAuthorization,
   raw: SalesActionBriefingRequest,
@@ -174,25 +213,7 @@ export async function getSalesActionCentre(
   const owner = ctx.actor.profileId;
 
   return withBriefingSnapshot(ctx, async (day, db) => {
-    const { candidates, unavailable } = await readCurrentSignals(
-      ctx,
-      day,
-      db,
-      { ...guidedBriefingReaders(), tasks: actionTasks, proposalChoices },
-      undefined,
-      true,
-    );
-    const actions = catalogActionCandidates(ctx, day, candidates);
-    const familyKeys = new Map<string, string>();
-    for (const action of actions) {
-      // Proposals share the draft family for ranking but use the opportunity for lookup.
-      if (!action.family || action.kind === "proposal") continue;
-      // Reuse the existing owner-scoped quotation routing reference across stages.
-      const key = "quote:" + action.family + ":routing";
-      action.reference = refFor(owner, key);
-      familyKeys.set(action.reference, key);
-    }
-    const ranked = projectAndRankSalesActions(actions, { as_of: day.now, timezone: day.zone });
+    const { ranked, familyKeys, unavailable } = await readRankedSalesActions(ctx, day, db);
     const reference = input.reference;
     const rows = reference
       ? ranked.filter((item) => {
@@ -219,6 +240,176 @@ export async function getSalesActionCentre(
   });
 }
 
+export type SalesGuidePage = Pick<
+  SalesActionPage,
+  "read_only" | "as_of" | "local_date" | "timezone" | "unavailable_sources"
+> &
+  (
+    | (GuideTurn & { status: "ok"; partial: false; continuation: string })
+    | ({ items: []; focus: null; notice: string } & (
+        | { status: "incomplete"; partial: true; moves: ["retry"] }
+        | { status: "restart"; partial: false; moves: ["start"] }
+      ))
+  );
+
+function guideRow(owner: string, action: SalesAction): GuideRow {
+  // Only changes to the public step reset progress. Age and the check time are display data.
+  const { kind, title, group, owner: ownerLabel, reason, next, due, amount, link } = action;
+  const step = refFor(
+    owner,
+    JSON.stringify([
+      kind,
+      title,
+      group,
+      ownerLabel,
+      reason,
+      next,
+      due,
+      amount ?? null,
+      link ?? null,
+    ]),
+  );
+  return { action, step };
+}
+
+async function expiredConsultations(
+  ctx: RequestAuthorization,
+  db: Queryable,
+  previous: GuideState | null,
+  ranked: SalesAction[],
+) {
+  const expired = new Set<string>();
+  if (
+    !previous ||
+    !campaignPilotEnabled() ||
+    !can(ctx, "campaigns.view") ||
+    !can(ctx, "tasks.create")
+  )
+    return expired;
+  const missing = new Set(previous.seen.map(([ref]) => ref));
+  for (const row of ranked) missing.delete(row.reference);
+  if (!missing.size) return expired;
+
+  // Never infer expiry from disappearance. Match only still-visible owned campaigns.
+  const owner = ctx.actor.profileId;
+  const result = await readBriefingSource(db, () =>
+    db.query<{ id: string }>(
+      `select c.id from campaigns c ${pilotCampaignJoins}
+     where c.owner=$1 and c.type='webinar' and grant_row.can_reconcile and grant_row.expires_at<=now()`,
+      [owner],
+    ),
+  );
+  if (!result) return undefined;
+  for (const { id } of result.rows) {
+    const ref = refFor(owner, "consultation:" + id);
+    if (missing.has(ref) && canPreview(ctx, "campaign", id)) expired.add(ref);
+  }
+  return expired;
+}
+
+export async function getSalesGuide(
+  ctx: RequestAuthorization,
+  raw: SalesGuideRequest,
+): Promise<SalesGuidePage> {
+  const input = salesGuideInput.parse(raw);
+  const owner = ctx.actor.profileId;
+  const config = leadConfig();
+  if (!canUseSalesActionCentre(ctx) || !config || config.owner !== owner)
+    throw new AdminError("FORBIDDEN", "Sales guide unavailable");
+  leadPermission(ctx);
+
+  return withBriefingSnapshot<SalesGuidePage>(ctx, async (day, db) => {
+    const calendar = {
+      read_only: true as const,
+      as_of: day.now,
+      local_date: day.date,
+      timezone: day.zone,
+    };
+    const restart: SalesGuidePage = {
+      ...calendar,
+      status: "restart",
+      partial: false,
+      unavailable_sources: [],
+      items: [],
+      focus: null,
+      moves: ["start"],
+      notice: "Start a fresh guide and choose again. Discard the previous selection and answers.",
+    };
+    const incomplete = (unavailable_sources: string[]): SalesGuidePage => ({
+      ...calendar,
+      status: "incomplete",
+      partial: true,
+      unavailable_sources,
+      items: [],
+      focus: null,
+      moves: ["retry"],
+      notice:
+        "The guide is incomplete. Pause and retry the same request with the last good continuation.",
+    });
+
+    const consent = await readBriefingSource(db, async () => {
+      try {
+        return await leadConsent(owner, db, false);
+      } catch (error) {
+        if (
+          error instanceof AdminError &&
+          (error.code === "FORBIDDEN" || error.code === "OUTSIDE_SCOPE")
+        )
+          return null;
+        throw error;
+      }
+    });
+    if (consent === undefined) return incomplete(["consent"]);
+    if (!consent) return restart;
+    const { ranked, unavailable } = await readRankedSalesActions(ctx, day, db);
+    if (unavailable.length) return incomplete(unavailable);
+
+    const binding: GuideBinding = {
+      owner,
+      client: config.client,
+      key: config.key,
+      consent,
+      date: day.date,
+      zone: day.zone,
+    };
+    const previous = input.continuation ? openGuide(binding, input.continuation) : null;
+    if (input.move !== "start" && !previous) return restart;
+    const expired = await expiredConsultations(ctx, db, previous, ranked);
+    if (!expired) return incomplete(["consultations"]);
+    const { turn, state } = selectGuideTurn(
+      ranked.map((action) => guideRow(owner, action)),
+      previous,
+      { move: input.move, position: input.position },
+      expired,
+    );
+    const continuation = sealGuide(binding, state);
+    if (!continuation) return restart;
+    return {
+      ...calendar,
+      status: "ok",
+      partial: false,
+      unavailable_sources: [],
+      ...turn,
+      continuation,
+    };
+  });
+}
+
+async function readBriefingSource<T>(
+  db: Queryable,
+  read: () => Promise<T>,
+): Promise<T | undefined> {
+  // COMMIT releases this bounded set of savepoints. Reusing the name makes
+  // a rollback target only the latest reader, without a RELEASE round trip per source.
+  await db.query("savepoint briefing_source");
+  try {
+    return await read();
+  } catch {
+    await db.query("rollback to savepoint briefing_source");
+    return undefined;
+  }
+}
+
 async function readCurrentSignals(
   ctx: RequestAuthorization,
   day: BriefingDay,
@@ -239,18 +430,14 @@ async function readCurrentSignals(
       key !== "guidedRevisions"
     )
       continue;
-    // COMMIT releases this bounded set of savepoints. Reusing the name makes
-    // a rollback target only the latest reader, without a RELEASE round trip per source.
-    await db.query("savepoint briefing_source");
-    try {
-      const rows = await reader(ctx, day, db, snapshot);
-      for (const row of rows) {
-        if (view === "deals" && row.kind === "review" && !row.action_url) continue;
-        candidates.push(row);
-      }
-    } catch {
-      await db.query("rollback to savepoint briefing_source");
+    const rows = await readBriefingSource(db, () => reader(ctx, day, db, snapshot));
+    if (!rows) {
       unavailable.push(key);
+      continue;
+    }
+    for (const row of rows) {
+      if (view === "deals" && row.kind === "review" && !row.action_url) continue;
+      candidates.push(row);
     }
   }
   return { candidates, unavailable };

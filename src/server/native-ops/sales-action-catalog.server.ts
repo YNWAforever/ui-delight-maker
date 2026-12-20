@@ -315,7 +315,9 @@ export function catalogActionCandidates(
                   !link &&
                   (stage !== "proposal_choice_review" ||
                     signal.proposal_promotion_url !== undefined)
-                ? rule.link.unavailable
+                ? stage === "callback_outcome_review" && signal.outcome_url !== undefined
+                  ? "Refresh your briefing to check the callback review."
+                  : rule.link.unavailable
                 : signal.next;
     result.push({
       reference: referenceFor(actor.profileId, signal.key),

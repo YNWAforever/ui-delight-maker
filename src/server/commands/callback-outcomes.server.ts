@@ -1,44 +1,33 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { outcomeEffect, outcomeInput } from "@/lib/callback-outcome";
-import { requireResolvedCapability } from "@/server/auth/authorization.server";
-import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
+import type { outcomeInput } from "@/lib/callback-outcome";
+import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { callbackCode } from "@/server/native-ops/callback-code.server";
-import { visible } from "@/server/native-ops/briefing-access.server";
-import { canUseWorkforce } from "@/server/native-ops/workforce.server";
-import { readSession, unavailable } from "@/server/repositories/campaign-sessions";
+import { unavailable } from "@/server/repositories/campaign-sessions";
 import { updateTask } from "@/server/repositories/tasks";
-import { callbackNotHeld, holdContact, lockContactHolds } from "./callback-holds.server";
-import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
-import { draftAccess } from "./lead-draft.server";
+import { holdContact, lockContactHolds } from "./callback-holds.server";
+import { sealPreview } from "./draft-preview.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
+import {
+  access,
+  actionAvailability,
+  actionTask,
+  effectFor,
+  key,
+  linked,
+  openOutcome,
+  reference,
+  reviewLink,
+  stamp,
+  type CallbackAvailability,
+  type LinkedTask,
+  type prepareOutcomeInput,
+} from "./callback-eligibility.server";
 
-export const outcomesEnabled = () => process.env.CLIENTOPS_CALLBACK_OUTCOMES === "true";
-export const prepareOutcomeInput = z.strictObject({
-  reference: z.string().regex(/^[a-f0-9]{64}$/),
-  details: outcomeInput,
-  correct: z.literal(true).optional(),
-});
-const snapshot = prepareOutcomeInput.extend({ stamp: z.string() });
+export { outcomesEnabled, prepareOutcomeInput } from "./callback-eligibility.server";
+
 const scope = "campaign.callback.outcome";
-type Access = Awaited<ReturnType<typeof draftAccess>>;
-type LinkedTask = {
-  task_id: string;
-  campaign_id: string;
-  session_id: string;
-  member_id: string;
-  title: string;
-  campaign: string;
-  session: string;
-  status: "open" | "in_progress" | "done";
-  due: string | null;
-  version: number;
-  evidence: string;
-  held: boolean;
-  lead_linked: boolean;
-  can_hold_email: boolean;
-  can_hold_whatsapp: boolean;
-};
 type StoredOutcome = {
   outcome: z.infer<typeof outcomeInput>["outcome"];
   status: LinkedTask["status"];
@@ -47,84 +36,61 @@ type StoredOutcome = {
   qualification_review: boolean;
 };
 
-async function access(owner: string, db: Queryable) {
-  if (!outcomesEnabled()) return unavailable();
-  const result = await draftAccess(owner, db, "no key update");
-  if (!canUseWorkforce(result.auth, "callback")) return unavailable();
-  const clock = await queryOne<{ timezone: string; today: string }>(
-    `select zone.name timezone,(clock_timestamp() at time zone zone.name)::date::text today
-     from profiles p join pg_timezone_names zone on zone.name=coalesce(p.timezone,'Asia/Singapore')
-     where p.id=$1`,
-    [owner],
-    db,
-  );
-  return clock ? { ...result, ...clock } : unavailable();
-}
+type Verification = { review_id: string; receipt: string };
+export type VerifiedOutcome = Verification &
+  Omit<StoredOutcome, "status"> & {
+    status: "saved";
+    task_status: StoredOutcome["status"];
+    action_reference: string;
+  };
 
-async function linked(current: Access, db: Queryable, taskId: string | null, lock = false) {
-  const rows = await query<LinkedTask>(
-    `select t.id task_id,l.campaign_id,l.session_id,l.member_id,t.title,c.name campaign,s.title session,
-     t.status,t.due_date::text due,coalesce((select max(o.version) from callback_outcomes o where o.task_id=t.id),0) version,
-     jsonb_build_array(t.title,t.status,t.due_date,t.assigned_to,m.follow_up_status,m.follow_up_owner,
-       p.evidence_version,s.report_version,s.finalized_at)::text evidence,
-     not (${callbackNotHeld("m.id", "person.email", "m.raw_phone")}) held,
-     exists(select 1 from sales_consultation_leads link where link.member_id=m.id) lead_linked,
-     nullif(campaign_endpoint('email',person.email),'') is not null can_hold_email,
-     exists(select 1 from campaign_channel_permissions permission where permission.channel='whatsapp'
-       and permission.permitted and permission.withdrawn_at is null
-       and campaign_endpoint('whatsapp',permission.endpoint)=campaign_endpoint('whatsapp',m.raw_phone)) can_hold_whatsapp
-     from callback_task_links l join tasks t on t.id=l.task_id
-     left join callback_reviews r on r.id=l.callback_review_id and r.receipt_id=l.creation_receipt_id and r.state='saved'
-     left join command_receipts hr on hr.id=l.historical_link_receipt_id
-       and hr.scope='campaign.callback.historical-link' and hr.actor_id=l.actor_id
-       and hr.idempotency_key=l.task_id::text and hr.result->>'status'='linked'
-     join campaigns c on c.id=l.campaign_id join campaign_sessions s on s.id=l.session_id
-     join campaign_members m on m.id=l.member_id and m.campaign_id=l.campaign_id
-     join campaign_participation p on p.member_id=m.id and p.session_id=s.id
-     left join campaign_private_people person on person.member_id=m.id
-     where l.actor_id=$1 and t.assigned_to=$1 and m.follow_up_owner=$1 and c.owner=$1
-     and ((l.callback_review_id is not null and l.creation_receipt_id is not null and r.id is not null)
-       or (l.callback_review_id is null and l.creation_receipt_id is null and hr.id is not null))
-     and p.consultation and not p.unresolved and p.registration<>'cancelled'
-     and not exists(select 1 from campaign_report_issues issue where issue.session_id=s.id and issue.resolved_at is null)
-     and ($2::uuid is null or t.id=$2)
-     and (t.status<>'done' or exists(select 1 from callback_outcomes o where o.task_id=t.id))
-     order by t.due_date nulls last,t.id limit 50 ${lock ? "for update of t,m,p,s" : ""}`,
-    [current.c.owner, taskId],
-    db,
-  );
-  const visibleRows: LinkedTask[] = [];
-  for (const row of rows) {
-    try {
-      await readSession(current.auth, row.session_id, db, true);
-      if (
-        !visible(current.auth, "campaign", row.campaign_id) ||
-        !visible(current.auth, "campaign_session", row.session_id) ||
-        !visible(current.auth, "campaign_member", row.member_id) ||
-        !visible(current.auth, "task", row.task_id)
-      )
-        throw new Error("Callback unavailable");
-      for (const [resourceType, resourceId] of [
-        ["task", row.task_id],
-        ["campaign_member", row.member_id],
-      ]) {
-        requireResolvedCapability(current.auth, "tasks.view", {
-          resourceType,
-          resourceId,
-          ownerProfileId: current.c.owner,
-        });
-        requireResolvedCapability(current.auth, "tasks.update", {
-          resourceType,
-          resourceId,
-          ownerProfileId: current.c.owner,
-        });
-      }
-      visibleRows.push(row);
-    } catch (error) {
-      if (taskId) throw error;
-    }
-  }
-  return visibleRows;
+const savedFields = z.object({
+  status: z.enum(["done", "in_progress"]),
+  due: z.iso.date().nullable(),
+  qualification_review: z.boolean(),
+});
+
+export async function readActionOutcome(
+  owner: string,
+  actionReference: string,
+  verification?: Verification,
+): Promise<CallbackAvailability | VerifiedOutcome> {
+  return transaction(async (db) => {
+    const current = await access(owner, db);
+    const taskId = await actionTask(owner, db, actionReference);
+    if (!taskId) return { status: "unavailable" } as const;
+    if (!verification) return actionAvailability(current, db, taskId);
+    // Verify this save, even after a subsequent correction or completion.
+    // The current task grants visibility but does not supply historical facts.
+    const saved = await queryOne<
+      Verification & Pick<StoredOutcome, "outcome" | "version"> & { result: unknown }
+    >(
+      `select r.id review_id, cr.id receipt, o.outcome, o.version, cr.result
+       from callback_outcome_reviews r
+       join callback_outcomes o on o.review_id=r.id and o.task_id=r.task_id and o.actor_id=r.actor_id
+       join command_receipts cr on cr.id=r.receipt_id and cr.actor_id=r.actor_id
+         and cr.scope=$6 and cr.idempotency_key=r.id::text
+         and cr.result->'outcome'=to_jsonb(o.outcome) and cr.result->'version'=to_jsonb(o.version)
+       where r.actor_id=$1 and r.consent_digest=$2 and r.task_id=$3 and r.id=$4
+         and r.receipt_id=$5 and r.state='saved'`,
+      [owner, current.binding, taskId, verification.review_id, verification.receipt, scope],
+      db,
+    );
+    const fields = savedFields.safeParse(saved?.result);
+    if (!saved || !fields.success || !(await linked(current, db, taskId, { history: true })).length)
+      return { status: "unavailable" } as const;
+    return {
+      status: "saved" as const,
+      receipt: saved.receipt,
+      review_id: saved.review_id,
+      action_reference: actionReference,
+      version: saved.version,
+      outcome: saved.outcome,
+      task_status: fields.data.status,
+      due: fields.data.due,
+      qualification_review: fields.data.qualification_review,
+    };
+  });
 }
 
 export async function interestedConsultation(
@@ -145,7 +111,7 @@ export async function interestedConsultation(
     db,
   );
   if (!record) return unavailable();
-  const [row] = await linked(current, db, record.task_id, lock);
+  const [row] = await linked(current, db, record.task_id, { lock });
   if (!row || row.version !== record.version || row.held) return unavailable();
   return {
     current,
@@ -155,35 +121,6 @@ export async function interestedConsultation(
   };
 }
 
-const stamp = (row: LinkedTask) =>
-  createHash("sha256")
-    .update(
-      JSON.stringify([
-        row.evidence,
-        row.version,
-        row.held,
-        row.lead_linked,
-        row.can_hold_email,
-        row.can_hold_whatsapp,
-      ]),
-    )
-    .digest("hex");
-const reference = (current: Access, row: LinkedTask) =>
-  previewKey(current.c.key, [
-    "callback-outcome-ref",
-    current.c.owner,
-    current.binding,
-    row.task_id,
-    stamp(row),
-  ]).toString("hex");
-const key = (current: Access, id: string) =>
-  previewKey(current.c.key, [
-    "callback-outcome-review",
-    current.c.owner,
-    current.c.client,
-    current.binding,
-    id,
-  ]);
 const label = (value: string) => value.trim().slice(0, 160);
 
 export async function listOutcomeTasks(owner: string, receipt?: string) {
@@ -197,7 +134,8 @@ export async function listOutcomeTasks(owner: string, receipt?: string) {
         [owner, current.binding, receipt, scope],
         db,
       );
-      if (!saved || !(await linked(current, db, saved.task_id)).length) return unavailable();
+      if (!saved || !(await linked(current, db, saved.task_id, { history: true })).length)
+        return unavailable();
       const { status, ...details } = saved.result;
       return { status: "saved", receipt: saved.receipt, task_status: status, ...details };
     }
@@ -218,49 +156,121 @@ export async function listOutcomeTasks(owner: string, receipt?: string) {
   });
 }
 
-function effectFor(row: LinkedTask, input: z.infer<typeof prepareOutcomeInput>, today: string) {
-  if (
-    (row.status === "done" && (!input.correct || input.details.next_date)) ||
-    (input.correct && !row.version)
-  )
-    return unavailable();
-  if (row.held && input.details.next_date) return unavailable();
-  return outcomeEffect(input.details, today);
+// Acquire the grant last, after linked() locks the session and campaign.
+// FOR SHARE blocks revocation through commit but cannot stop time passing.
+async function lockOutcomeGrant(db: Queryable, owner: string) {
+  const grant = await queryOne(
+    "select 1 from campaign_pilot_access where profile_id=$1 and can_reconcile and expires_at>clock_timestamp() for share",
+    [owner],
+    db,
+  );
+  if (!grant) return unavailable();
 }
 
 export async function prepareOutcome(owner: string, input: z.infer<typeof prepareOutcomeInput>) {
   return transaction(async (db) => {
     const current = await access(owner, db);
     await db.query("select pg_advisory_xact_lock(hashtext($1))", [scope + owner]);
-    const matches = (await linked(current, db, null)).filter(
-      (row) => reference(current, row) === input.reference,
-    );
-    if (matches.length !== 1) return unavailable();
-    const row = matches[0];
+    const { action_reference } = input;
+    const guided = action_reference !== undefined;
+    // Resolve a standalone choice without locking unrelated sessions or taking
+    // a session lock ahead of the task. Only the exact, locked read may authorize a write.
+    let choice: LinkedTask | undefined;
+    if (!guided) {
+      const matches = (await linked(current, db, null, { resolveOnly: true })).filter(
+        (row) => reference(current, row) === input.reference,
+      );
+      if (matches.length !== 1) return unavailable();
+      choice = matches[0];
+    }
+    const taskId = guided ? await actionTask(owner, db, action_reference) : choice?.task_id;
+    if (!taskId) return unavailable();
+    await lockContactHolds(db);
+    const locked = await linked(current, db, taskId, { lock: true });
+    if (locked.length !== 1) return unavailable();
+    let [row] = locked;
+    if (guided && row.status === "done") return unavailable();
+    await lockOutcomeGrant(db, owner);
+    if (
+      reference(current, row) !== input.reference ||
+      (choice && choice.pending_id !== row.pending_id)
+    )
+      return unavailable();
     effectFor(row, input, current.today);
+    const pendingId = row.pending_id;
+    if (pendingId) {
+      // A lock wait may outlast the pending review. Read the live sealed
+      // facts and the earlier deadline again before returning any link.
+      const pending = await queryOne<{ sealed: string; expires_at: string; deadline: Date }>(
+        `select r.sealed,r.expires_at::text,least(r.expires_at,g.expires_at) deadline
+         from callback_outcome_reviews r join campaign_pilot_access g on g.profile_id=r.actor_id
+         where r.id=$1 and r.task_id=$2 and r.actor_id=$3 and r.consent_digest=$4
+           and r.state='pending' and g.can_reconcile
+           and least(r.expires_at,g.expires_at)>clock_timestamp() for update of r`,
+        [pendingId, row.task_id, owner, current.binding],
+        db,
+      );
+      if (!pending) return unavailable();
+      if (!guided) {
+        // A first fallback permission has no row to lock. Take a fresh snapshot
+        // under the existing locks after waiting for the review, before replacing it.
+        const refreshed = await linked(current, db, taskId);
+        if (refreshed.length !== 1) return unavailable();
+        [row] = refreshed;
+        if (row.pending_id !== pendingId || reference(current, row) !== input.reference)
+          return unavailable();
+      }
+      const prior = openOutcome(current, row, pendingId, pending.sealed, current.today).input;
+      if (guided) {
+        const review = reviewLink(current, pendingId, pending.deadline);
+        if (prior.correct !== input.correct || !isDeepStrictEqual(prior.details, input.details))
+          return {
+            ...review,
+            status: "review" as const,
+            saved: false,
+            next: "Inspect the existing review or cancel it before preparing different facts.",
+          };
+        return { ...review, status: "awaiting_browser" as const, saved: false };
+      }
+      // A standalone replacement is allowed only for the same live review
+      // observed during resolution, even if the wait crossed a deadline.
+      if (
+        !choice ||
+        choice.pending_sealed !== pending.sealed ||
+        choice.pending_expires_at !== pending.expires_at
+      )
+        return unavailable();
+      const replaced = await queryOne(
+        `update callback_outcome_reviews set state='superseded',sealed=null
+         where id=$1 and state='pending' and expires_at>clock_timestamp() returning id`,
+        [pendingId],
+        db,
+      );
+      if (!replaced) return unavailable();
+    }
     const id = randomUUID();
-    await db.query(
-      `update callback_outcome_reviews set state='superseded',sealed=null
-       where task_id=$1 and actor_id=$2 and state='pending'`,
-      [row.task_id, owner],
-    );
     const saved = await queryOne<{ expires_at: Date }>(
       `insert into callback_outcome_reviews(id,task_id,actor_id,consent_digest,sealed,expires_at)
-       values($1,$2,$3,$4,$5,clock_timestamp()+interval '1 hour') returning expires_at`,
+       select $1,$2,$3,$4,$5,case when $6 then least(g.expires_at,clock_timestamp()+interval '1 hour')
+         else clock_timestamp()+interval '1 hour' end
+       from campaign_pilot_access g where g.profile_id=$3 and g.can_reconcile
+         and g.expires_at>clock_timestamp() returning expires_at`,
       [
         id,
         row.task_id,
         owner,
         current.binding,
         sealPreview(key(current, id), { ...input, stamp: stamp(row) }),
+        guided,
       ],
       db,
     );
+    if (!saved) return unavailable();
     return {
       status: "awaiting_browser",
       saved: false,
-      expires_at: saved?.expires_at,
       review_url: current.c.origin + "/api/callback-outcome-review?id=" + id,
+      expires_at: guided ? new Date(saved.expires_at).toISOString() : saved.expires_at,
     };
   });
 }
@@ -286,7 +296,10 @@ export async function reviewOutcome(
     );
     if (!review) return unavailable();
     if (action === "save" && review.state === "pending") await lockContactHolds(db, true);
-    const [row] = await linked(current, db, review.task_id, action === "save");
+    const [row] = await linked(current, db, review.task_id, {
+      lock: action === "save",
+      history: review.state === "saved",
+    });
     if (!row) return unavailable();
     if (review.state === "saved" && review.receipt_id)
       return { kind: "saved" as const, receipt: review.receipt_id };
@@ -298,14 +311,12 @@ export async function reviewOutcome(
       );
       return { kind: "cancelled" as const };
     }
-    const input = snapshot.parse(openPreview(key(current, id), review.sealed));
-    if (input.stamp !== stamp(row) || input.reference !== reference(current, row))
-      return unavailable();
-    const effect = effectFor(row, input, current.today);
+    const { input, effect } = openOutcome(current, row, id, review.sealed, current.today);
     const preview = {
       code: callbackCode(owner, row.session_id, row.member_id),
-      channelVerified:
-        input.details.channel === "email" ? row.can_hold_email : row.can_hold_whatsapp,
+      channelVerified: Boolean(
+        input.details.channel === "email" ? row.email_digest : row.whatsapp_digest,
+      ),
       campaign: label(row.campaign),
       session: label(row.session),
       currentStatus: row.status,
@@ -316,6 +327,7 @@ export async function reviewOutcome(
       due: row.status === "done" ? row.due : effect.due,
     };
     if (!action) return { kind: "preview" as const, ...preview };
+    await lockOutcomeGrant(db, owner);
     const ticket = await claimCommandReceipt(db, {
       scope,
       actorId: owner,
@@ -359,11 +371,18 @@ export async function reviewOutcome(
       qualification_review: Boolean(input.correct && row.lead_linked),
     };
     await completeCommandReceipt(db, ticket.id, result);
+    // An absent fallback permission has no row to lock. If one appeared
+    // before holdContact ran, never commit a hold outside the sealed evidence.
     if (
       !(await queryOne(
         `update callback_outcome_reviews set state='saved',sealed=null,receipt_id=$2
-       where id=$1 and state='pending' and expires_at>clock_timestamp() returning id`,
-        [id, ticket.id],
+       where id=$1 and state='pending' and expires_at>clock_timestamp()
+         and not exists (select 1 from callback_contact_holds h where h.review_id=$1
+           and h.channel<>'member' and h.endpoint_digest is distinct from
+             case h.channel when 'email' then $3::text when 'whatsapp' then $4::text end)
+         and exists (select 1 from campaign_pilot_access g where g.profile_id=callback_outcome_reviews.actor_id
+           and g.can_reconcile and g.expires_at>clock_timestamp()) returning id`,
+        [id, ticket.id, row.email_digest, row.whatsapp_digest],
         db,
       ))
     )

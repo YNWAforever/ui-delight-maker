@@ -4353,6 +4353,8 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const { browserReview } = await import("@/server/commands/callback-review.server");
       const grants = await import("../callback-oauth.server");
       const consent = vi.spyOn(grants, "browserConsent").mockResolvedValue(grant.binding);
+      const leadAccess = await import("../lead-draft-access.server");
+      const salesConsent = vi.spyOn(leadAccess, "leadConsent").mockResolvedValue("a".repeat(64));
       const { callbackCode } = await import("../../native-ops/callback-code.server");
       const { consultations } = await import("../../native-ops/briefing-inbox.server");
       const day = {
@@ -4570,6 +4572,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           futureAction,
         ]);
       } finally {
+        salesConsent.mockRestore();
         consent.mockRestore();
         await sql("delete from callback_task_links where actor_id=$1", [actor]);
         await sql("delete from callback_reviews where actor_id=$1", [actor]);
@@ -6740,8 +6743,45 @@ describe.runIf(hasDatabase)("guided sales", () => {
       }))
         vi.stubEnv(name, value);
       expect(await linkHistoricalCallback(actor, task)).toMatchObject({ status: "linked" });
+      const tool = "list_my_callback_outcomes";
+      const action_reference = refFor(actor, "task:" + task);
+      const reference = await choices();
+      const prepare = "prepare_callback_outcome";
+      const details = { outcome: "not_interested", summary: "No further call" };
+      const fields = async (name: string) =>
+        (await rpc(auth)).find((entry: { name: string }) => entry.name === name).inputSchema
+          .properties;
+      vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "false");
+      expect(await fields(tool)).not.toHaveProperty("action_reference");
+      expect(await fields(prepare)).not.toHaveProperty("action_reference");
+      expect(await rpc(auth, tool, { action_reference })).toEqual({ error: true });
+      expect(await rpc(auth, prepare, { action_reference, reference, details })).toEqual({
+        error: true,
+      });
+      vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+      expect(await fields(tool)).toHaveProperty("action_reference");
+      expect(await fields(prepare)).toHaveProperty("action_reference");
+      for (const args of [
+        { action_reference: action_reference.slice(-6) },
+        { action_reference: "CB-ABC123" },
+        { action_reference: "A".repeat(24) },
+        { action_reference, receipt: randomUUID() },
+        { action_reference, review_id: randomUUID() },
+        { review_id: randomUUID(), receipt: randomUUID() },
+        { action_reference, review_id: "invalid", receipt: randomUUID() },
+        { action_reference, extra: true },
+      ])
+        expect(await rpc(auth, tool, args)).toEqual({ error: true });
+      expect(await rpc(auth, prepare, { action_reference, details })).toEqual({ error: true });
+      expect(await rpc(auth, prepare, { action_reference, reference })).toEqual({ error: true });
+      expect(
+        await rpc(auth, tool, { action_reference: refFor("other", "task:" + task) }),
+      ).toMatchObject({ status: "unavailable" });
+      expect(await rpc(auth, tool, { action_reference }, "oauth", "another-reader")).toEqual({
+        error: true,
+      });
       const callLater = await rpc(auth, "prepare_callback_outcome", {
-        reference: await choices(),
+        reference,
         details: {
           outcome: "call_later",
           summary: "Requested a follow-up after the consultation.",
@@ -6809,6 +6849,55 @@ describe.runIf(hasDatabase)("guided sales", () => {
       const interestedId = new URL(interested.review_url).searchParams.get("id")!;
       const interestedSave = await reviewOutcome(actor, interestedId, "save");
       expect(interestedSave.kind).toBe("saved");
+      if (interestedSave.kind !== "saved") throw Error("Missing completed receipt");
+      const first = { action_reference, review_id: callLaterId, receipt: firstSave.receipt };
+      const historical = {
+        status: "saved",
+        version: 1,
+        task_status: "in_progress",
+        due: "2099-12-20",
+        outcome: "call_later",
+        qualification_review: false,
+        receipt: firstSave.receipt,
+      };
+      expect(await rpc(auth, tool, { receipt: firstSave.receipt })).toEqual(historical);
+      expect(await rpc(auth, tool, first)).toEqual({ ...historical, ...first });
+      expect(await rpc(auth, tool, { ...first, review_id: interestedId })).toMatchObject({
+        status: "unavailable",
+      });
+      expect(await rpc(auth, tool, { action_reference })).toMatchObject({ status: "unavailable" });
+      expect(
+        await rpc(auth, tool, {
+          action_reference,
+          review_id: interestedId,
+          receipt: interestedSave.receipt,
+        }),
+      ).toMatchObject({
+        status: "saved",
+        version: 2,
+        task_status: "done",
+        due: null,
+        outcome: "interested",
+      });
+      consent.mockResolvedValue("b".repeat(64));
+      expect(await rpc(auth, tool, first)).toMatchObject({ status: "unavailable" });
+      consent.mockResolvedValue("a".repeat(64));
+      for (const change of [{ version: 2 }, { outcome: "interested" }]) {
+        await sql("update command_receipts set result=result || $2::jsonb where id=$1", [
+          first.receipt,
+          change,
+        ]);
+        expect(await rpc(auth, tool, first)).toMatchObject({ status: "unavailable" });
+        await sql("update command_receipts set result=result || $2::jsonb where id=$1", [
+          first.receipt,
+          { version: 1, outcome: "call_later" },
+        ]);
+      }
+      await sql("update command_receipts set idempotency_key=$2 where id=$1", [
+        first.receipt,
+        randomUUID(),
+      ]);
+      expect(await rpc(auth, tool, first)).toMatchObject({ status: "unavailable" });
       expect(
         (await sql("select status,due_date::text due from tasks where id=$1", [task])).rows[0],
       ).toEqual({ status: "done", due: null });
@@ -13124,6 +13213,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(off.inputSchema.properties.view).toMatchObject({ const: "deals" });
         expect(off.description).not.toContain("view=actions");
         expect(await rpc(sales, name, { view: "actions" })).toEqual({ error: true });
+        expect(off.description).not.toContain("view=guide");
+        expect(off.inputSchema.properties).not.toHaveProperty("continuation");
+        expect(await rpc(sales, name, { view: "guide" })).toEqual({ error: true });
         const noView = await rpc(sales, name);
         const deals = await rpc(sales, name, { view: "deals" });
         expect(noView.read_only).toBe(true);
@@ -13131,8 +13223,30 @@ describe.runIf(hasDatabase)("guided sales", () => {
 
         vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
         const enabled = await readTool();
-        expect(enabled.inputSchema.properties.view).toMatchObject({ enum: ["deals", "actions"] });
-        expect(enabled.description).toMatch(/view=actions[^.]*what next/i);
+        expect(enabled.inputSchema.properties.view).toMatchObject({
+          enum: ["deals", "actions", "guide"],
+        });
+        expect(enabled.description).toContain(
+          "Use view=guide by default for general what next questions and top priorities.",
+        );
+        expect(enabled.inputSchema.additionalProperties).toBe(false);
+        expect(enabled.inputSchema.properties.page).not.toHaveProperty("default");
+        expect(enabled.inputSchema.properties.move.enum).toEqual([
+          "start",
+          "refresh",
+          "select",
+          "skip",
+          "more",
+          "back",
+          "recheck",
+          "advance",
+        ]);
+        expect(enabled.inputSchema.properties.position).toMatchObject({ minimum: 1, maximum: 3 });
+        expect(await rpc(sales, name, { view: "guide" })).toMatchObject({
+          read_only: true,
+          status: "ok",
+          continuation: expect.any(String),
+        });
         expect(enabled.description).toMatch(/manager[^.]*Accounting[^.]*handoff/i);
         expect(await rpc(sales, name, { view: "actions" })).toMatchObject({
           read_only: true,
@@ -13155,8 +13269,71 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(await readTool("personal")).toBeUndefined();
         expect(await readTool("personal", "grok-uat", ["read", "write"])).toBeUndefined();
         expect(await rpc(sales, name, { view: "actions" }, "personal")).toEqual({ error: true });
+        expect(await rpc(sales, name, { view: "guide" }, "oauth", "other-client")).toEqual({
+          error: true,
+        });
+        expect(await rpc(sales, name, { view: "guide" }, "personal")).toEqual({ error: true });
+        expect(await rpc(sales, name, { view: "guide" }, "oauth", "grok-uat", ["write"])).toEqual({
+          error: true,
+        });
         vi.stubEnv("VERCEL_PROJECT_ID", "customer-production");
         expect(await readTool()).toBeUndefined();
+      });
+
+      it("refuses the guide on the separate callback-only OAuth connection", async () => {
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const { owner, requestMcp } = await callbackConnectionFixture();
+        vi.stubEnv("CLIENTOPS_LEAD_DRAFT_OWNER", owner);
+        const name = "get_daily_sales_briefing";
+        const list = await (await requestMcp("callback", "tools/list", {})).json();
+        expect(list.result.tools.map((tool: { name: string }) => tool.name)).not.toContain(name);
+        const result = await (
+          await requestMcp("callback", "tools/call", { name, arguments: { view: "guide" } })
+        ).json();
+        expect(result.result?.isError || !!result.error).toBe(true);
+      });
+
+      it("keeps guide continuation and binding values out of MCP audit records", async () => {
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const name = "get_daily_sales_briefing";
+        const first = await rpc(sales, name, { view: "guide" });
+        expect(first.status).toBe("ok");
+        const next = await rpc(sales, name, {
+          view: "guide",
+          move: "refresh",
+          continuation: first.continuation,
+        });
+        expect(next.status).toBe("ok");
+        const record = receipts.at(-1);
+        expect(record).toMatchObject({ tool: name, status: "ok", targetIds: [] });
+        for (const privateValue of [
+          first.continuation,
+          next.continuation,
+          readerClient,
+          consentDigest,
+          "cd".repeat(32),
+        ])
+          expect(JSON.stringify(record)).not.toContain(privateValue);
+      });
+
+      it("rejects mismatched guide arguments at the original reader boundary", async () => {
+        vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
+        const name = "get_daily_sales_briefing";
+        for (const args of [
+          { page: 1 },
+          { reference: "0".repeat(24) },
+          { move: "retry" },
+          { move: "select" },
+          { move: "select", position: 0 },
+          { move: "select", position: 4 },
+          { move: "refresh", position: 1 },
+          { move: "start", continuation: "old" },
+          { continuation: "old" },
+        ])
+          expect(await rpc(sales, name, { view: "guide", ...args })).toEqual({ error: true });
+        for (const view of [{}, { view: "actions" }, { view: "deals" }])
+          for (const args of [{ move: "refresh" }, { position: 2 }, { continuation: "old" }])
+            expect(await rpc(sales, name, { ...view, ...args })).toEqual({ error: true });
       });
 
       it("sales action centre guidance follows the original reader and flag", async () => {
@@ -13176,10 +13353,12 @@ describe.runIf(hasDatabase)("guided sales", () => {
         vi.stubEnv("CLIENTOPS_SALES_ACTIONS", "true");
         const enabled = await readTool();
         expect(enabled.annotations.readOnlyHint).toBe(true);
-        expect(enabled.inputSchema.properties.view).toMatchObject({ enum: ["deals", "actions"] });
+        expect(enabled.inputSchema.properties.view).toMatchObject({
+          enum: ["deals", "actions", "guide"],
+        });
         expect
           .soft(enabled.description)
-          .toMatch(/view=actions[^.]*default[^.]*what next[^.]*top priorities/i);
+          .toMatch(/view=guide[^.]*default[^.]*what next[^.]*top priorities/i);
         expect.soft(enabled.description).not.toContain(legacyDefault);
         expect
           .soft(enabled.description)
@@ -13214,7 +13393,51 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect.soft(enabled.description).toMatch(/fresh notice[^.]*unavailable/i);
 
         expect(enabled.description).toContain("Follow the Daily Guide.");
+        expect(enabled.description).toMatch(/view=actions[^.]*detailed[^.]*recheck/i);
+        for (const move of [
+          "start",
+          "refresh",
+          "select",
+          "skip",
+          "more",
+          "back",
+          "recheck",
+          "advance",
+        ])
+          expect(enabled.description).toContain("move=" + move);
+        expect(enabled.description).toMatch(/private[^.]*continuation/i);
+        expect(enabled.description).toMatch(/incomplete[^.]*retry[^.]*same[^.]*continuation/i);
+        expect(enabled.description).toMatch(/restart[^.]*discard[^.]*answers/i);
+        expect(enabled.description).toMatch(/focus is null[^.]*choose again/i);
         expect(enabled.description).toMatch(/at most three my_actions[^.]*exact returned order/i);
+        expect(enabled.inputSchema.properties.position.description).toMatch(
+          /original number[^.]*last numbered list/i,
+        );
+        expect(enabled.description).toMatch(/move=select[^.]*original number[^.]*numbered list/i);
+        expect(enabled.description).toMatch(
+          /one-item offer after skip[^.]*select[^.]*title[^.]*without a new number/i,
+        );
+        expect(enabled.description).toMatch(/never use focus as position/i);
+        expect(enabled.description).toMatch(/accepts the current offer[^.]*without move=select/i);
+        expect(enabled.description).toMatch(
+          /ambiguous number[^.]*ask[^.]*or[^.]*fresh numbered list/i,
+        );
+        expect(enabled.description).not.toMatch(/turn with at most three my_actions numbered/i);
+        expect(enabled.description).toMatch(
+          /after every move=advance[^.]*discard[^.]*earlier[^.]*numbers/i,
+        );
+        expect(enabled.description).toMatch(
+          /after every move=advance[^.]*\. [^.]*by title without numbering[^.]*\. [^.]*accepted[^.]*without move=select/i,
+        );
+        expect(enabled.description).toMatch(
+          /after advance[^.]*move=refresh[^.]*without position[^.]*numbered list/i,
+        );
+        expect(enabled.description).toMatch(
+          /next move=select[^.]*only[^.]*new choice[^.]*refreshed list/i,
+        );
+        expect(enabled.inputSchema.properties.position.description).toMatch(
+          /after advance[^.]*only[^.]*move=refresh/i,
+        );
         expect(enabled.description).toMatch(/work one item at a time/i);
         expect(enabled.description).toMatch(/one missing fact at a time/i);
         expect(enabled.description).toMatch(
@@ -13227,14 +13450,12 @@ describe.runIf(hasDatabase)("guided sales", () => {
         expect(enabled.description).toMatch(/Show me the rest[^.]*without loading it unasked/i);
         expect(enabled.description).toMatch(/skipped current items as clear/i);
         expect(enabled.description).toMatch(
-          /actions mode is unavailable[^.]*existing briefing fallback[^.]*without calling it the Daily Guide/i,
+          /guide mode is unavailable[^.]*existing briefing fallback[^.]*without calling it the Daily Guide/i,
         );
         expect(enabled.description).toMatch(/check_job_sheet_status[^.]*exact quotation number/i);
         expect(enabled.description).toMatch(/start with the first/i);
         expect(enabled.description).toMatch(/still waiting/i);
-        expect(enabled.description).toMatch(
-          /Show me the rest only when more current items or a next page remain/i,
-        );
+        expect(enabled.description).toMatch(/Show me the rest only when unseen[^.]*remain/i);
         expect(enabled.description).toMatch(/nothing waiting on the salesperson right now/i);
         expect(off.description).not.toContain("Daily Guide");
 
@@ -13266,9 +13487,9 @@ describe.runIf(hasDatabase)("guided sales", () => {
             await rpc(sales);
           const briefing = tools.find((tool) => tool.name === "get_daily_sales_briefing")!;
           expect(briefing.inputSchema).toMatchObject({
-            properties: { view: { enum: ["deals", "actions"] } },
+            properties: { view: { enum: ["deals", "actions", "guide"] } },
           });
-          expect(briefing.description).toContain("Use view=actions by default");
+          expect(briefing.description).toContain("Use view=guide by default");
           expect(briefing.description).toMatch(/view=deals[^.]*quotation preparation/i);
 
           const lookup = tools.find((tool) => tool.name === "get_quotation_approval_status");
@@ -13319,7 +13540,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
           }[] = await rpc(sales);
           const briefing = tools.find(({ name }) => name === "get_daily_sales_briefing")!;
           expect(briefing.inputSchema.properties.view).toMatchObject({
-            enum: ["deals", "actions"],
+            enum: ["deals", "actions", "guide"],
           });
           const preparation = tools.find(({ name }) => name === "prepare_quotation_draft");
           expect(!!preparation).toBe(quotation);
@@ -13352,7 +13573,7 @@ describe.runIf(hasDatabase)("guided sales", () => {
         const reference = refFor(salesId, "quote:" + familyOf(fixture) + ":routing");
         const tools: { name: string; description: string }[] = await rpc(sales);
         const description = tools.find((tool) => tool.name === name)!.description;
-        const actionGuidance = description.slice(description.indexOf("Use view=actions"));
+        const actionGuidance = description.slice(description.indexOf("Use view=guide"));
         expect
           .soft(actionGuidance)
           .toMatch(
