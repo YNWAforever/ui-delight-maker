@@ -1,5 +1,10 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { reviewPreparation, checkPendingReview, reviewLink } from "./review-guard.server";
+import {
+  reviewPreparation,
+  checkPendingReview,
+  cleanExpiredReviews,
+  reviewLink,
+} from "./review-guard.server";
 import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { previewKey, sealPreview, openPreview } from "./draft-preview.server";
@@ -133,18 +138,23 @@ export const prepareLeadDraft = reviewPreparation(async (owner: string, input: I
     await checkNew(db, owner, fields);
     if (pending) return response(pending.id, pending.expires_at);
     const id = randomUUID();
-    await db.query(
-      "delete from sales_lead_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
-      [owner],
-    );
+    await cleanExpiredReviews(db, "lead", owner);
     await db.query(
       "update sales_lead_reviews set state='superseded',sealed=null where owner_id=$1 and match_digest=$2 and state='pending'",
       [owner, match],
     );
     const row = await queryOne<{ expires_at: Date }>(
-      `insert into sales_lead_reviews(id,owner_id,client_digest,consent_digest,match_digest,sealed,expires_at)
-   values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '10 minutes') returning expires_at`,
-      [id, owner, c.client, binding, match, sealPreview(cipherKey(c, id, binding), fields)],
+      `insert into sales_lead_reviews(id,owner_id,client_digest,consent_digest,match_digest,sealed,expires_at,created_at)
+   values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '10 minutes',$7) returning expires_at`,
+      [
+        id,
+        owner,
+        c.client,
+        binding,
+        match,
+        sealPreview(cipherKey(c, id, binding), fields),
+        new Date(),
+      ],
       db,
     );
     if (!row) return denied();

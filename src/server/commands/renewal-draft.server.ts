@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   reviewPreparation,
+  boundReviewGuard,
   checkPendingReview,
+  cleanExpiredReviews,
   reviewLink,
   reviewStopped,
 } from "./review-guard.server";
 import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
-import { refFor } from "@/server/native-ops/briefing-access.server";
+import { refFor, visible } from "@/server/native-ops/briefing-access.server";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -33,7 +35,7 @@ import {
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
 import { queryOne, query, transaction, type Queryable } from "@/server/db/neon.server";
-import { leadConfig, leadConsent } from "@/server/mcp/lead-draft-access.server";
+import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
 import { permitted } from "@/server/native-ops/access.server";
 import { buildRenewalPlan } from "@/server/native-ops/renewal-planning.server";
 import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
@@ -386,9 +388,18 @@ async function buildProposal(
   input: RenewalDraftInput,
   now: Date,
   lock = true,
+  guarded = false,
 ): Promise<Proposal> {
   requireResolvedCapability(auth, "accounts.create", {});
   const source = await renewalSource(db, auth, input.engagement_id, lock);
+  if (
+    guarded &&
+    (!visible(auth, "engagement", source.id) ||
+      !visible(auth, "client", source.client_id) ||
+      !source.account_id ||
+      !visible(auth, "account", source.account_id))
+  )
+    return denied();
   if (!source.account_id)
     throw new ProposalBlocked(
       "account_required",
@@ -1027,6 +1038,15 @@ export const prepareRenewalDraft = reviewPreparation(
     const input = renewalDraftInput.parse(raw);
     return transaction(async (db) => {
       const a = await renewalAccess(owner, db);
+      if (request) {
+        leadPermission(a.auth);
+        const guard = await boundReviewGuard(a, request, {
+          parentKind: "engagement",
+          parentId: input.engagement_id,
+        });
+        if (!guard) return reviewStopped();
+        if (guard === "gone") return reviewStopped("gone");
+      }
       if (hasRenewalPricingExceptions(input) && !renewalExceptionsEnabled())
         return {
           status: "blocked" as const,
@@ -1034,9 +1054,10 @@ export const prepareRenewalDraft = reviewPreparation(
           reason: "exceptions_disabled" as const,
           message: "Flexible renewal pricing is disabled on this UAT environment.",
         };
-      const existingDeal = await openOpportunity(db, input.engagement_id);
+      // A guided caller must prove the authorized source and current step
+      // before learning whether this engagement already has an opportunity.
+      const existingDeal = request ? null : await openOpportunity(db, input.engagement_id);
       if (existingDeal) {
-        if (request) return reviewStopped("gone");
         const existing = await savedDraft(db, a, "d.deal_id=$4", existingDeal.id);
         if (existing)
           return {
@@ -1051,8 +1072,9 @@ export const prepareRenewalDraft = reviewPreparation(
       const now = new Date();
       let proposal: Proposal;
       try {
-        proposal = await buildProposal(db, a.auth, input, now);
+        proposal = await buildProposal(db, a.auth, input, now, true, !!request);
       } catch (error) {
+        if (request && error instanceof ProposalBlocked) return reviewStopped();
         if (error instanceof ProposalBlocked)
           return {
             status: "blocked" as const,
@@ -1062,6 +1084,28 @@ export const prepareRenewalDraft = reviewPreparation(
           };
         throw error;
       }
+      const pending =
+        request &&
+        (await checkPendingReview(
+          db,
+          a,
+          request,
+          {
+            parentKind: "engagement",
+            parentId: proposal.engagement_id,
+            due: proposal.renewal_date,
+            step: renewalPreparationStep(owner, proposal),
+          },
+          (id) => reviewKey(a, id, proposal.engagement_id),
+          (_id, stored) => {
+            // Both timestamps originate in the same call. Preserve that instant but
+            // compare today's rebuilt local date, validity, source hash and terms.
+            const { prepared_at } = z.object({ prepared_at: z.iso.datetime() }).parse(stored);
+            return { input, proposal: { ...proposal, prepared_at }, prepared_at };
+          },
+        ));
+      if (pending && pending.status !== "reuse") return pending;
+      if (request && (await openOpportunity(db, input.engagement_id))) return reviewStopped("gone");
       if (await duplicateTitle(db, proposal.client_id, proposal.title))
         return {
           status: "blocked" as const,
@@ -1083,46 +1127,22 @@ export const prepareRenewalDraft = reviewPreparation(
         message:
           "Show the exact review_url as **Review renewal draft**. Only the signed-in salesperson can confirm it in the browser. Nothing was saved to opportunities or quotations yet.",
       });
-      if (request) {
-        const pending = await checkPendingReview(
-          db,
-          a,
-          request,
-          {
-            parentKind: "engagement",
-            parentId: proposal.engagement_id,
-            due: proposal.renewal_date,
-            step: renewalPreparationStep(owner, proposal),
-          },
-          (id) => reviewKey(a, id, proposal.engagement_id),
-          (_id, stored) => {
-            // Both timestamps originate in the same call. Preserve that instant but
-            // compare today's rebuilt local date, validity, source hash and terms.
-            const { prepared_at } = z.object({ prepared_at: z.iso.datetime() }).parse(stored);
-            return { input, proposal: { ...proposal, prepared_at }, prepared_at };
-          },
-        );
-        if (pending)
-          return pending.status === "reuse" ? response(pending.id, pending.expires_at) : pending;
-      }
+      if (pending) return response(pending.id, pending.expires_at);
       const id = randomUUID();
       const sealed = sealPreview(reviewKey(a, id, proposal.engagement_id), {
         input,
         proposal,
         prepared_at: now.toISOString(),
       });
-      await db.query(
-        "delete from sales_renewal_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
-        [owner],
-      );
+      await cleanExpiredReviews(db, "engagement", owner);
       await db.query(
         "update sales_renewal_reviews set state='superseded',sealed=null where owner_id=$1 and engagement_id=$2 and state='pending'",
         [owner, proposal.engagement_id],
       );
       const row = await queryOne<{ expires_at: Date }>(
         `insert into sales_renewal_reviews(
-         id,owner_id,engagement_id,baseline_quote_id,client_digest,consent_digest,sealed,expires_at
-       ) values($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '60 minutes') returning expires_at`,
+         id,owner_id,engagement_id,baseline_quote_id,client_digest,consent_digest,sealed,expires_at,created_at
+       ) values($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '60 minutes',$8) returning expires_at`,
         [
           id,
           owner,
@@ -1131,6 +1151,7 @@ export const prepareRenewalDraft = reviewPreparation(
           a.c.client,
           a.binding,
           sealed,
+          new Date(),
         ],
         db,
       );

@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { reviewPreparation, checkPendingReview, reviewLink } from "./review-guard.server";
+import {
+  reviewPreparation,
+  checkPendingReview,
+  cleanExpiredReviews,
+  reviewLink,
+} from "./review-guard.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { z } from "zod";
 import { money, calculateSalesOffer, type Scope } from "@/lib/sales-scope";
@@ -151,8 +156,8 @@ export async function privateReviewers(
   return reviewers;
 }
 
-async function price(db: Queryable, a: Access, p: Proposal) {
-  const src = await quotationSource(db, a, p.campaign_receipt);
+async function price(db: Queryable, a: Access, p: Proposal, guarded = false) {
+  const src = await quotationSource(db, a, p.campaign_receipt, guarded);
   const f = src.fields;
   const { rates, templates } = await salesCatalog(a.auth, db);
   const template = templates.find((t) => t.business_unit === p.business_unit);
@@ -249,7 +254,7 @@ export const prepareQuotation = reviewPreparation(async (owner: string, raw: Pro
   const input = quotationInput.parse(raw);
   return transaction(async (db) => {
     const a = await access(db, owner);
-    const offer = await price(db, a, input);
+    const offer = await price(db, a, input, !!request);
     const id = randomUUID(),
       brief = offer.brief_id;
     const response = (id: string, expires: Date) => ({
@@ -279,18 +284,23 @@ export const prepareQuotation = reviewPreparation(async (owner: string, raw: Pro
     if (pending && pending.status !== "reuse") return pending;
     await noCurrent(db, owner, brief);
     if (pending) return response(pending.id, pending.expires_at);
-    await db.query(
-      "delete from sales_quotation_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
-      [owner],
-    );
+    await cleanExpiredReviews(db, "campaign_brief", owner);
     await db.query(
       "update sales_quotation_reviews set state='superseded',sealed=null where owner_id=$1 and brief_id=$2 and state='pending'",
       [owner, brief],
     );
     const row = await queryOne<{ expires_at: Date }>(
-      `insert into sales_quotation_reviews(id,owner_id,brief_id,client_digest,consent_digest,sealed,expires_at)
-    values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '60 minutes') returning expires_at`,
-      [id, owner, brief, a.c.client, a.binding, sealPreview(key(a, id, brief), { input, offer })],
+      `insert into sales_quotation_reviews(id,owner_id,brief_id,client_digest,consent_digest,sealed,expires_at,created_at)
+    values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '60 minutes',$7) returning expires_at`,
+      [
+        id,
+        owner,
+        brief,
+        a.c.client,
+        a.binding,
+        sealPreview(key(a, id, brief), { input, offer }),
+        new Date(),
+      ],
       db,
     );
     if (!row) return denied();

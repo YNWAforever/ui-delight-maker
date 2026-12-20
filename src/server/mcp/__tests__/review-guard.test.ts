@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   openReviewGuard,
   reviewGuardDecision,
@@ -75,6 +75,16 @@ describe("sealed review expectation", () => {
       "a".repeat(16385),
     ])
       expect(openReviewGuard(binding, bad)).toBeNull();
+  });
+  it("I5 expires machine guards even if the closed row has already aged out", () => {
+    const token = sealReviewGuard(binding, claims)!;
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 61 * 60_000);
+    try {
+      expect(openReviewGuard(binding, token) === null).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
   });
   it("rejects foreign purposes, malformed claims and session continuations", () => {
     for (const change of [

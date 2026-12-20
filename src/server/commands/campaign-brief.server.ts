@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { reviewPreparation, checkPendingReview, reviewLink } from "./review-guard.server";
+import {
+  reviewPreparation,
+  checkPendingReview,
+  cleanExpiredReviews,
+  reviewLink,
+} from "./review-guard.server";
 import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { z } from "zod";
@@ -56,6 +61,28 @@ async function access(owner: string, db: Queryable) {
   return a;
 }
 type Access = Awaited<ReturnType<typeof access>>;
+
+// Recheck the same resource chain as the session reader on this transaction's
+// authorization. Only use IDs resolved from the receipt-backed joins below.
+function requirePrivateParents(a: Access, draft: string, brief?: string) {
+  const leadTarget = {
+    resourceType: "sales_lead_draft",
+    resourceId: draft,
+    ownerProfileId: a.c.owner,
+  };
+  requireResolvedCapability(a.auth, "leads.view", leadTarget);
+  requireResolvedCapability(a.auth, "agents.run", leadTarget);
+  if (brief) {
+    const target = {
+      resourceType: "sales_campaign_brief",
+      resourceId: brief,
+      ownerProfileId: a.c.owner,
+    };
+    requireResolvedCapability(a.auth, "campaigns.view", target);
+    requireResolvedCapability(a.auth, "agents.run", target);
+  }
+}
+
 // The lead's receipt identifies the exact saved draft. A company name or a caller-supplied
 // owner cannot select a source. Neither contact fields nor the active pipeline are read.
 const leads = `from sales_lead_drafts d
@@ -125,6 +152,7 @@ export const prepareCampaignBrief = reviewPreparation(
     return transaction(async (db) => {
       const a = await access(owner, db);
       const { id: draft, ...context } = await source(db, a, { receipt: input.lead_receipt });
+      if (request) requirePrivateParents(a, draft);
       const fields = snapshot.parse({ ...input, ...context });
       const response = (id: string, expires: Date) => ({
         ...reviewLink(a.c.origin, "/api/campaign-brief-review", id, expires),
@@ -155,17 +183,14 @@ export const prepareCampaignBrief = reviewPreparation(
       await fresh(db, owner, draft, input.title);
       if (pending) return response(pending.id, pending.expires_at);
       const id = randomUUID();
-      await db.query(
-        "delete from sales_campaign_brief_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
-        [owner],
-      );
+      await cleanExpiredReviews(db, "lead_draft", owner);
       await db.query(
         "update sales_campaign_brief_reviews set state='superseded',sealed=null where owner_id=$1 and draft_id=$2 and state='pending'",
         [owner, draft],
       );
       const row = await queryOne<{ expires_at: Date }>(
-        `insert into sales_campaign_brief_reviews(id,owner_id,draft_id,client_digest,consent_digest,sealed,expires_at)
-    values($1,$2,$3,$4,$5,$6,clock_timestamp()+make_interval(mins => $7::int)) returning expires_at`,
+        `insert into sales_campaign_brief_reviews(id,owner_id,draft_id,client_digest,consent_digest,sealed,expires_at,created_at)
+    values($1,$2,$3,$4,$5,$6,clock_timestamp()+make_interval(mins => $7::int),$8) returning expires_at`,
         [
           id,
           owner,
@@ -174,6 +199,7 @@ export const prepareCampaignBrief = reviewPreparation(
           a.binding,
           sealPreview(key(a, id, draft), fields),
           reviewMinutes,
+          new Date(),
         ],
         db,
       );
@@ -184,9 +210,9 @@ export const prepareCampaignBrief = reviewPreparation(
 );
 
 // Private quotation drafts must resolve the original tenant, consent and both receipts.
-export async function quotationSource(db: Queryable, a: Access, receipt: string) {
-  const row = await queryOne<{ id: string; brief: unknown; hash: string }>(
-    `select b.id,b.brief,
+export async function quotationSource(db: Queryable, a: Access, receipt: string, guarded = false) {
+  const row = await queryOne<{ id: string; draft_id: string; brief: unknown; hash: string }>(
+    `select b.id,b.draft_id,b.brief,
    encode(sha256(convert_to(b.brief::text,'UTF8')),'hex') as hash
    ${leads} ${confirmed} and b.receipt_id=$4
    and b.brief->>'company'=d.company_name and b.brief->>'enquiry'=d.enquiry_text
@@ -195,6 +221,7 @@ export async function quotationSource(db: Queryable, a: Access, receipt: string)
     db,
   );
   if (!row) return denied();
+  if (guarded) requirePrivateParents(a, row.draft_id, row.id);
   return { id: row.id, fields: snapshot.parse(row.brief), hash: row.hash };
 }
 const confirmed = `join sales_campaign_briefs b on b.draft_id=d.id and b.owner_id=d.owner_id and b.brief->>'lead_receipt'=d.receipt_id::text

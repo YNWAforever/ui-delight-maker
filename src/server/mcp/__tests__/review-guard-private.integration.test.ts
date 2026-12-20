@@ -13,8 +13,12 @@ import {
   leadPreparationStep,
 } from "@/server/commands/lead-draft.server";
 import { prepareCampaignBrief, reviewCampaignBrief } from "@/server/commands/campaign-brief.server";
+import { reviewQuotation } from "@/server/commands/quotation-draft.server";
+import { reviewRenewalDraft } from "@/server/commands/renewal-draft.server";
+import { reviewMessages } from "@/server/commands/message-review.server";
 import { saveBrief } from "@/server/commands/sales-brief.server";
 import { saveSalesQuote } from "@/server/commands/sales-quote.server";
+import { campaignOperations } from "@/server/commands/campaign-operations.server";
 import { approvalPreparationStep } from "@/server/commands/guided-quote-approval.server";
 import { sealReviewGuard, type ReviewGuardClaims } from "@/server/commands/review-guard.server";
 import * as database from "@/server/db/neon.server";
@@ -329,6 +333,62 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     sql(`select * from ${s.table} where owner_id=$1 order by id`, f.owner);
   const receipts = () =>
     sql("select id from command_receipts where actor_id=$1 order by id", f.owner);
+  async function deny(capability: string, type?: string, id?: string) {
+    await sql(
+      `insert into permission_overrides(profile_id,capability,effect,resource_type,resource_id,reason,granted_by)
+       values($1,$2,'deny',$3,$4,'Disposable revocation',$5)`,
+      f.owner,
+      capability,
+      type,
+      id,
+      manager,
+    );
+  }
+  async function guardedResult(
+    s: Scenario,
+    review_guard: string,
+    extra: Record<string, unknown> = {},
+  ) {
+    const r = await client.callTool({
+      name: s.name,
+      arguments: { ...s.fields, review_guard, ...extra },
+    });
+    if (r.isError) return { status: "unavailable" };
+    return JSON.parse((r.content as { text: string }[])[0].text);
+  }
+  it.each([
+    { make: briefCase, resource: "sales_lead_draft", capability: "leads.view", pending: false },
+    { make: briefCase, resource: "sales_lead_draft", capability: "agents.run", pending: true },
+    {
+      make: quotationCase,
+      resource: "sales_campaign_brief",
+      capability: "campaigns.view",
+      pending: true,
+    },
+    { make: quotationCase, resource: "sales_lead_draft", capability: "leads.view", pending: false },
+    { make: quotationCase, resource: "sales_lead_draft", capability: "agents.run", pending: true },
+  ])(
+    "C1 rechecks $resource $capability before preparing or returning a preview (pending $pending)",
+    async ({ make, resource, capability, pending }) => {
+      const s = await make(),
+        token = guard(s.target);
+      if (pending) await call(s, { review_guard: token });
+      const before = await rows(s);
+      const id =
+        resource === "sales_lead_draft" && s.target.parentKind === "campaign_brief"
+          ? (
+              await sql("select draft_id from sales_campaign_briefs where id=$1", s.target.parentId)
+            )[0].draft_id
+          : s.target.parentId;
+      await deny(capability, resource, id);
+      expect((await guardedResult(s, token)).status).toBe("unavailable");
+      if (pending)
+        expect(
+          (await guardedResult(s, token, { ...s.change, replace_review_id: before[0].id })).status,
+        ).toBe("unavailable");
+      expect(await rows(s)).toEqual(before);
+    },
+  );
   it("advertises both optional fields on each preparation", async () => {
     const { tools } = await client.listTools();
     for (const name of [
@@ -346,6 +406,167 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     }
   });
   const scenarios = [leadCase, briefCase, quotationCase, renewalCase, messageCase];
+  const close = {
+    lead: reviewLeadDraft,
+    lead_draft: reviewCampaignBrief,
+    campaign_brief: reviewQuotation,
+    engagement: reviewRenewalDraft,
+    campaign: reviewMessages,
+  };
+  it.each(scenarios.map((make) => ({ name: make.name, make })))(
+    "I5 $name cannot replay an empty expectation after cancellation or expiry",
+    async ({ make }) => {
+      const s = await make(),
+        token = guard(s.target),
+        peer = guard(s.target),
+        before = await receipts();
+      const first = await call(s, { review_guard: token });
+      expect((await call(s, { review_guard: peer })).review_id).toBe(first.review_id);
+      await close[s.target.parentKind as keyof typeof close](f.owner, first.review_id, "cancel");
+      for (const review_guard of [token, peer]) {
+        expect((await call(s, { review_guard })).status).toBe("gone");
+      }
+      expect(await rows(s)).toMatchObject([{ state: "cancelled", sealed: null }]);
+      const fresh = guard(s.target);
+      const second = await call(s, { review_guard: fresh });
+      expect(second.status).toBe("awaiting_browser");
+      expect(second.review_id).not.toBe(first.review_id);
+      await sql(
+        `update ${s.table} set expires_at=clock_timestamp()-interval '1 second' where id=$1`,
+        second.review_id,
+      );
+      expect((await call(s, { review_guard: fresh })).status).toBe("gone");
+      expect((await call(s, { review_guard: guard(s.target) })).status).toBe("awaiting_browser");
+      expect((await rows(s)).filter((r) => r.state === "pending")).toHaveLength(1);
+      expect(await receipts()).toEqual(before);
+    },
+  );
+  it("I5 an unrelated standalone cleanup cannot erase recent closed review evidence", async () => {
+    const s = leadCase(),
+      review_guard = guard(s.target);
+    const first = await call(s, { review_guard });
+    await sql(
+      "update sales_lead_reviews set expires_at=clock_timestamp()-interval '1 second' where id=$1",
+      first.review_id,
+    );
+    await call(s, { company: "Another disposable company" });
+    expect((await call(s, { review_guard })).status).toBe("gone");
+    expect((await rows(s)).find((r) => r.id === first.review_id)?.sealed).toBeNull();
+  });
+  it.each(["lead", "renewal", "approval"])(
+    "I5 returns gone for an aged-out %s guard without retained rows",
+    async (family) => {
+      const s =
+        family === "approval"
+          ? (await approvalCase()).s
+          : family === "renewal"
+            ? await renewalCase()
+            : leadCase();
+      const earlier = Date.now() - 61 * 60_000;
+      const clock = vi.spyOn(Date, "now").mockReturnValue(earlier);
+      let review_guard: string;
+      try {
+        review_guard = guard(s.target);
+      } finally {
+        clock.mockRestore();
+      }
+      expect((await call(s, { review_guard })).status).toBe("gone");
+      expect(await rows(s)).toHaveLength(0);
+    },
+  );
+  it("I3 hides opportunity existence from a wrong guard and a reassigned engagement", async () => {
+    const s = await renewalCase(),
+      id = s.target.parentId;
+    const tokens = [
+      guard(s.target, { parentId: randomUUID() }),
+      guard(s.target, { step: "f".repeat(24) }),
+      "invalid",
+    ];
+    const issued = guard(s.target);
+    const before = [];
+    for (const token of tokens) before.push(await guardedResult(s, token));
+    await sql(
+      "insert into deals(name,owner,renewal_engagement_id) values('Disposable opportunity',$1,$2)",
+      f.owner,
+      id,
+    );
+    for (const [i, token] of tokens.entries()) {
+      expect(await guardedResult(s, token)).toEqual(before[i]);
+    }
+    expect((await call(s, { review_guard: issued })).status).toBe("gone");
+    await sql("update engagements set owner=$1 where id=$2", f.other.actor.profileId, id);
+    const inaccessible = await guardedResult(s, issued);
+    expect(["conflict", "unavailable"]).toContain(inaccessible.status);
+    await sql("delete from deals where renewal_engagement_id=$1", id);
+    expect(await guardedResult(s, issued)).toEqual(inaccessible);
+    expect(await rows(s)).toEqual([]);
+  });
+  it.each(["leads.create", "agents.run", "engagements.view"])(
+    "I3 respects fresh renewal denial for %s",
+    async (capability) => {
+      const s = await renewalCase(),
+        token = guard(s.target);
+      await call(s, { review_guard: token });
+      const before = await rows(s);
+      if (capability === "leads.create") await deny(capability);
+      else await deny(capability, "engagement", s.target.parentId);
+      const response = await guardedResult(s, token);
+      expect(["unavailable", "conflict"]).toContain(response.status);
+      expect(response).not.toHaveProperty("preview");
+      expect(await rows(s)).toEqual(before);
+    },
+  );
+  it.each(["logistics", "recording", "thanks"])(
+    "I4 reuses the actual focused %s link ahead of new invitations and callbacks",
+    async (purpose) => {
+      const s = await messageCase(),
+        campaign = s.target.parentId,
+        session = s.target.sessionId!;
+      if (purpose !== "logistics") {
+        vi.stubEnv("CLIENTOPS_CALLBACK_PREVIEW", "true");
+        await sql(
+          "update campaign_sessions set starts_at=now()-interval '3 hours',ends_at=now()-interval '2 hours',attendance_imported_at=now(),finalized_at=now() where id=$1",
+          session,
+        );
+        const person = randomUUID();
+        await sql(
+          "insert into campaign_members(id,campaign_id,follow_up_owner,follow_up_status) values($1,$2,$3,'not_started')",
+          person,
+          campaign,
+          f.owner,
+        );
+        await sql(
+          "insert into campaign_private_people(member_id,campaign_id,display_name,email) values($1,$2,'Disposable guest','guest@example.invalid')",
+          person,
+          campaign,
+        );
+        await sql(
+          "insert into campaign_participation(session_id,campaign_id,member_id,registration,attendance,consultation) values($1,$2,$3,'registered','attended',true)",
+          session,
+          campaign,
+          person,
+        );
+        const ops = await campaignOperations(f.owner, {
+          campaign_id: campaign,
+          session_id: session,
+        });
+        expect("callbacks" in ops && ops.callbacks.length).toBe(1);
+      }
+      s.fields.purpose = purpose;
+      const original = await call(s, {});
+      expect(original.status).toBe("awaiting_browser");
+      const focused = await step(session, original.review_id);
+      const review_guard = guard(s.target, {
+        purposeKey: purpose,
+        step: focused,
+        expectedReviewId: original.review_id,
+      });
+      expect((await call(s, { review_guard })).status).toBe("awaiting_browser");
+      expect(await call(s, { review_guard })).toEqual(original);
+      expect((await call(s, { review_guard, ...s.change })).status).toBe("conflict");
+      expect(await rows(s)).toHaveLength(1);
+    },
+  );
   it.each(scenarios.map((make) => ({ name: make.name, make })))(
     "$name reuses, conflicts, replaces and refuses a stale guard",
     async ({ make }) => {
@@ -497,7 +718,7 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     expect((await call(s, { review_guard })).status).toBe("conflict");
     expect(await rows(s)).toEqual(original);
   });
-  it("guards approval_quote_number under its quote lock and retains approval link metadata", async () => {
+  async function approvalCase() {
     const [{ id: leadId }] = await sql(
       "insert into leads(company_name,assigned_to,source,status) values('Disposable approval',$1,'email','new') returning id",
       f.owner,
@@ -566,6 +787,63 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
         step: approvalPreparationStep(f.owner, q.id, number, digest),
       },
     };
+    return { s, q };
+  }
+  it("I5 binds an empty guard to the closed approval attempt", async () => {
+    const { s } = await approvalCase();
+    const review_guard = guard(s.target);
+    const first = await call(s, { review_guard });
+    await sql(
+      "update guided_quote_approval_reviews set state='cancelled' where id=$1",
+      first.review_id,
+    );
+    expect((await call(s, { review_guard })).status).toBe("gone");
+    expect((await call(s, { review_guard: guard(s.target) })).status).toBe("awaiting_browser");
+    expect((await rows(s)).map((r) => r.state).sort()).toEqual(["cancelled", "pending"]);
+  });
+  it("I6 refuses both reuse and replacement after approval consent rotates", async () => {
+    const { s, q } = await approvalCase();
+    const review_guard = guard(s.target);
+    const first = await call(s, { review_guard });
+    expect(first.status).toBe("awaiting_browser");
+    expect(first.review_id).toMatch(
+      /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/,
+    );
+    expect(await call(s, { review_guard })).toEqual(first);
+    expect(
+      await call(s, { review_guard: guard(s.target, { expectedReviewId: first.review_id }) }),
+    ).toEqual(first);
+    const original = await rows(s);
+    const consent = "d".repeat(64);
+    vi.mocked(access.leadConsent).mockResolvedValue(consent);
+    const rotated = guard(s.target, { consent, expectedReviewId: first.review_id });
+    for (const token of [review_guard, rotated, guard(s.target, { consent })]) {
+      const r = await call(s, { review_guard: token });
+      expect.soft(r.status).toBe("conflict");
+      expect.soft(Object.keys(r).sort()).toEqual(["message", "status"]);
+    }
+    const other = (await f.actor("manager")).actor.profileId;
+    await sql(
+      "update sales_quote_reviewer_assignments set reviewer_id=$1 where quote_id=$2",
+      other,
+      q.id,
+    );
+    await sql("update profiles set manager_profile_id=$1 where id=$2", other, f.owner);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", other);
+    expect(
+      (await call(s, { review_guard: rotated, replace_review_id: first.review_id })).status,
+    ).toBe("conflict");
+    expect(await rows(s)).toEqual(original);
+  });
+  it("I6 preserves standalone approval reuse and fails closed for unproven pending provenance", async () => {
+    const { s } = await approvalCase();
+    const first = await call(s, {});
+    expect(await call(s, {})).toEqual(first);
+    expect((await call(s, { review_guard: guard(s.target) })).status).toBe("conflict");
+    expect(await call(s, {})).toEqual(first);
+  });
+  it("guards approval_quote_number under its quote lock and retains approval link metadata", async () => {
+    const { s, q } = await approvalCase();
     const review_guard = guard(s.target),
       before = await receipts();
     const first = await call(s, { review_guard });
@@ -597,99 +875,113 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     expect(await receipts()).toEqual(before);
   });
   for (const make of scenarios) {
-    it.each([true, false])(
-      make.name + " serializes two waiting preparations, identical %s",
-      async (identical) => {
-        const s = await make(),
-          review_guard = guard(s.target);
-        const before = await receipts();
-        const actors = [f.owner, f.other.actor.profileId, f.restricted.actor.profileId, manager];
-        await db.query("commit");
-        const pids = new Set<number>();
-        vi.mocked(database.transaction).mockImplementation(async (work) => {
-          const connection = await pool.connect();
-          try {
-            const {
-              rows: [{ pid }],
-            } = await connection.query("select pg_backend_pid() pid");
-            pids.add(pid);
-            await connection.query("begin");
-            const value = await work(connection);
-            await connection.query("commit");
-            return value;
-          } catch (e) {
-            await connection.query("rollback");
-            throw e;
-          } finally {
-            connection.release();
-          }
-        });
+    it.each(
+      make === messageCase
+        ? ["identical", "different", "I2 revoke campaign grant"]
+        : ["identical", "different"],
+    )(make.name + " serializes two waiting preparations, %s", async (race) => {
+      const identical = race === "identical",
+        revoking = race === "I2 revoke campaign grant";
+      const s = await make(),
+        review_guard = guard(s.target);
+      const before = await receipts();
+      const actors = [f.owner, f.other.actor.profileId, f.restricted.actor.profileId, manager];
+      await db.query("commit");
+      const pids = new Set<number>();
+      vi.mocked(database.transaction).mockImplementation(async (work) => {
+        const connection = await pool.connect();
         try {
-          // A third connection holds the actual owner lock shared by every command.
-          await db.query("begin");
-          await sql("select id from profiles where id=$1 for update", f.owner);
-          const pending = Promise.allSettled([
-            call(s, { review_guard }),
-            call(s, { review_guard, ...(!identical && s.change) }),
-          ]);
-          let waiting = 0;
-          try {
-            for (let n = 0; n < 200 && waiting !== 2; n++) {
-              await new Promise((resolve) => setTimeout(resolve, 10));
-              const [{ count }] = await sql(
-                "select count(*)::int count from unnest($1::int[]) pid where cardinality(pg_blocking_pids(pid))>0",
-                [...pids],
-              );
-              waiting = count;
-            }
-          } finally {
-            await db.query("commit");
-          }
-          const results = await pending;
-          expect(waiting).toBe(2);
-          expect(pids.size).toBeGreaterThanOrEqual(2);
-          const replies = results.map((r) => {
-            if (r.status === "rejected") throw r.reason;
-            return r.value;
-          });
-          expect(replies.map((r) => r.status).sort()).toEqual([
-            "awaiting_browser",
-            identical ? "awaiting_browser" : "conflict",
-          ]);
-          if (identical) expect(replies[0]).toEqual(replies[1]);
-          const winner = replies.find((r) => r.status === "awaiting_browser")!;
-          expect(await rows(s)).toMatchObject([{ id: winner.review_id, state: "pending" }]);
-          expect(await receipts()).toEqual(before);
+          const {
+            rows: [{ pid }],
+          } = await connection.query("select pg_backend_pid() pid");
+          pids.add(pid);
+          await connection.query("begin");
+          const value = await work(connection);
+          await connection.query("commit");
+          return value;
+        } catch (e) {
+          await connection.query("rollback");
+          throw e;
         } finally {
-          await sql(`delete from ${s.table} where owner_id=$1`, f.owner);
-          if (s.target.parentKind === "campaign") {
-            await sql("delete from campaign_sessions where id=$1", s.target.sessionId);
-            await sql("delete from campaigns where id=$1", s.target.parentId);
-            await sql("delete from campaign_pilot_access where profile_id=$1", f.owner);
+          connection.release();
+        }
+      });
+      try {
+        // A third connection holds the actual owner lock shared by every command.
+        await db.query("begin");
+        await sql("select id from profiles where id=$1 for update", f.owner);
+        const pending = Promise.allSettled([
+          guardedResult(s, review_guard),
+          guardedResult(s, review_guard, identical ? {} : s.change),
+        ]);
+        let waiting = 0;
+        try {
+          for (let n = 0; n < 200 && waiting !== 2; n++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            const [{ count }] = await sql(
+              "select count(*)::int count from unnest($1::int[]) pid where cardinality(pg_blocking_pids(pid))>0",
+              [...pids],
+            );
+            waiting = count;
           }
-          if (s.target.parentKind === "engagement") {
-            const [{ client_id, product_id }] = await sql(
-              "delete from engagements where id=$1 returning client_id,product_id",
-              s.target.parentId,
-            );
-            const [{ account_id }] = await sql(
-              "delete from clients where id=$1 returning account_id",
-              client_id,
-            );
-            await sql("delete from accounts where id=$1", account_id);
-            await sql("delete from products where id=$1", product_id);
+          if (revoking)
             await sql(
-              "delete from pricing_templates where id=$1",
-              (s.fields.lines as { rate_id: string }[])[0].rate_id,
+              "update campaign_pilot_access set can_prepare=false where profile_id=$1",
+              f.owner,
             );
-          }
-          await sql("delete from profiles where id=any($1::text[])", actors);
+        } finally {
+          await db.query("commit");
+        }
+        const results = await pending;
+        expect(waiting).toBe(2);
+        expect(pids.size).toBeGreaterThanOrEqual(2);
+        const replies = results.map((r) => {
+          if (r.status === "rejected") throw r.reason;
+          return r.value;
+        });
+        if (revoking) {
+          expect(replies.map((r) => r.status)).toEqual(["unavailable", "unavailable"]);
+          expect(await rows(s)).toHaveLength(0);
+          expect(await receipts()).toEqual(before);
+          return;
+        }
+        expect(replies.map((r) => r.status).sort()).toEqual([
+          "awaiting_browser",
+          identical ? "awaiting_browser" : "conflict",
+        ]);
+        if (identical) expect(replies[0]).toEqual(replies[1]);
+        const winner = replies.find((r) => r.status === "awaiting_browser")!;
+        expect(await rows(s)).toMatchObject([{ id: winner.review_id, state: "pending" }]);
+        expect(await receipts()).toEqual(before);
+      } finally {
+        await sql(`delete from ${s.table} where owner_id=$1`, f.owner);
+        if (s.target.parentKind === "campaign") {
+          await sql("delete from campaign_sessions where id=$1", s.target.sessionId);
+          await sql("delete from campaigns where id=$1", s.target.parentId);
+          await sql("delete from campaign_pilot_access where profile_id=$1", f.owner);
+        }
+        if (s.target.parentKind === "engagement") {
+          const [{ client_id, product_id }] = await sql(
+            "delete from engagements where id=$1 returning client_id,product_id",
+            s.target.parentId,
+          );
+          const [{ account_id }] = await sql(
+            "delete from clients where id=$1 returning account_id",
+            client_id,
+          );
+          await sql("delete from accounts where id=$1", account_id);
+          await sql("delete from products where id=$1", product_id);
           await sql(
-            "delete from command_receipts where actor_id=$1 and scope in ('sales.lead.draft','sales.campaign.brief')",
-            f.owner,
+            "delete from pricing_templates where id=$1",
+            (s.fields.lines as { rate_id: string }[])[0].rate_id,
           );
         }
-      },
-    );
+        await sql("delete from profiles where id=any($1::text[])", actors);
+        await sql(
+          "delete from command_receipts where actor_id=$1 and scope in ('sales.lead.draft','sales.campaign.brief')",
+          f.owner,
+        );
+      }
+    });
   }
 });

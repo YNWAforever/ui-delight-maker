@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   reviewPreparation,
   checkPendingReview,
+  cleanExpiredReviews,
   reviewLink,
   reviewStopped,
 } from "./review-guard.server";
@@ -105,11 +106,14 @@ async function messagePreparationStep(
 ) {
   const selector = { campaign_id: campaign, ...(session && { session_id: session }) };
   const ops = await readCampaignOperations(a, db, selector);
-  if ("choose" in ops || ops.steps[0]?.purpose !== why || ops.callbacks.length) return null;
+  if ("choose" in ops || !ops.steps.some((candidate) => candidate.purpose === why)) return null;
   const p = ops.participation;
   const counts = p
     ? `${p.registered} registered, ${p.cancelled} cancelled, ${p.attendedRegistered} attended, ${p.walkIns} walk-ins${p.noShow === null ? "" : ", " + p.noShow + " no-shows"}.`
     : "Campaign outreach";
+  // The reader prioritizes a valid pending link over a new invitation or
+  // callback. A null invitation only permits that exact pinned link.
+  if (ops.steps[0].purpose !== why || ops.callbacks.length) return { step: null, counts };
   const latest = await queryOne<{ version: number }>(
     "select version from campaign_outreach_drafts where campaign_id=$1 order by version desc limit 1",
     [campaign],
@@ -182,6 +186,14 @@ export const prepareMessages = reviewPreparation(async (owner: string, raw: Mess
       });
       if (request) {
         if (process.env.CLIENTOPS_CAMPAIGN_MESSAGE_REVIEWS !== "true") return reviewStopped();
+        // The campaign lock does not cover the nullable grant join. Under
+        // repeatable read a changed grant now forces a fresh snapshot (40001).
+        const grant = await queryOne(
+          "select 1 from campaign_pilot_access where profile_id=$1 and can_prepare and expires_at>clock_timestamp() for share",
+          [owner],
+          db,
+        );
+        if (!grant) return unavailable();
         const step = await messagePreparationStep(db, a, campaignId, sid, m.purpose);
         if (!step) return reviewStopped();
         const pending = await checkPendingReview(
@@ -201,17 +213,14 @@ export const prepareMessages = reviewPreparation(async (owner: string, raw: Mess
         if (pending)
           return pending.status === "reuse" ? response(pending.id, pending.expires_at) : pending;
       }
-      await db.query(
-        "delete from campaign_message_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
-        [owner],
-      );
+      await cleanExpiredReviews(db, "campaign", owner);
       await db.query(
         "update campaign_message_reviews set state='superseded',sealed=null where owner_id=$1 and campaign_id=$2 and session_id is not distinct from $3::uuid and purpose=$4 and state='pending'",
         [owner, campaignId, sid, m.purpose],
       );
       const r = await queryOne<{ expires_at: Date }>(
-        `insert into campaign_message_reviews(id,owner_id,campaign_id,session_id,purpose,client_digest,consent_digest,sealed,expires_at)
-    values($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+interval '60 minutes') returning expires_at`,
+        `insert into campaign_message_reviews(id,owner_id,campaign_id,session_id,purpose,client_digest,consent_digest,sealed,expires_at,created_at)
+    values($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+interval '60 minutes',$9) returning expires_at`,
         [
           id,
           owner,
@@ -221,6 +230,7 @@ export const prepareMessages = reviewPreparation(async (owner: string, raw: Mess
           a.c.client,
           a.binding,
           sealPreview(key(a, id), snapshot),
+          new Date(),
         ],
         db,
       );

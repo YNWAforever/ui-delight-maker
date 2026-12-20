@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { checkedReviewGuard, reviewGuardDecision, type ReviewRequest } from "./review-guard.server";
+import {
+  checkedReviewGuard,
+  closedAfterIssue,
+  reviewGuardDecision,
+  type ReviewRequest,
+} from "./review-guard.server";
+import { previewKey } from "./draft-preview.server";
 import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
 import { refFor } from "@/server/native-ops/briefing-access.server";
 import { AdminError } from "@/lib/admin/errors";
@@ -1299,6 +1305,39 @@ async function evidencePermission(
   return evidence;
 }
 
+// The approval table has no consent column. Bind the immutable row to the
+// issuing grant using the existing keyed preview primitive. Keep the browser's
+// UUIDv4 wire format and leave the commercial digest and receipt protocol intact.
+function guardedApprovalId(
+  a: Access,
+  row: Pick<
+    ReviewRow,
+    "quote_id" | "reviewer_id" | "brief_version" | "snapshot_digest" | "created_at"
+  >,
+) {
+  const bytes = previewKey(a.c.key, [
+    "guarded-approval-id-v1",
+    a.c.owner,
+    a.c.client,
+    a.binding,
+    row.quote_id,
+    row.reviewer_id,
+    String(row.brief_version),
+    row.snapshot_digest,
+    new Date(row.created_at).toISOString(),
+  ]).subarray(0, 16);
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = bytes.toString("hex");
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join("-");
+}
+
 export function approvalPreparationStep(owner: string, id: string, number: string, digest: string) {
   return clientSessionStepKey(owner, refFor(owner, "client-session:quotation:" + id), {
     action: "prepare_quotation_draft",
@@ -1397,14 +1436,25 @@ export async function prepareGuidedApprovalReview(
             evidence.digest,
           ),
         });
-        const choice = claims
-          ? reviewGuardDecision({
-              expectedReviewId: claims.expectedReviewId,
-              currentReviewId: pending && !pending.expired ? pending.id : null,
-              replaceReviewId: request.replaceReviewId,
-              identical,
-            })
-          : "conflict";
+        if (claims === "gone") return blocked("review_expired", "Recheck the selected quotation.");
+        // An unmarked standalone review and one from a previous consent
+        // are both unproven. Neither may be reused or replaced by a guard.
+        if (
+          !claims ||
+          (pending && !pending.expired && guardedApprovalId(access, pending) !== pending.id)
+        )
+          return blocked("conflict", "Recheck the selected quotation.");
+        if (await closedAfterIssue(db, "quote", claims))
+          return blocked(
+            pending && !pending.expired ? "conflict" : "review_expired",
+            "Recheck the selected quotation.",
+          );
+        const choice = reviewGuardDecision({
+          expectedReviewId: claims.expectedReviewId,
+          currentReviewId: pending && !pending.expired ? pending.id : null,
+          replaceReviewId: request.replaceReviewId,
+          identical,
+        });
         if (choice === "gone" || choice === "conflict")
           return blocked(
             choice === "gone" ? "review_expired" : "conflict",
@@ -1426,16 +1476,34 @@ export async function prepareGuidedApprovalReview(
         );
       }
 
+      const createdAt = request ? new Date() : null;
+      const reviewId = createdAt
+        ? guardedApprovalId(access, {
+            quote_id: quote.id,
+            reviewer_id: evidence.reviewer.id,
+            brief_version: brief.version,
+            snapshot_digest: evidence.digest,
+            created_at: createdAt,
+          })
+        : randomUUID();
       const inserted = await queryOne<ReviewRow>(
         `insert into guided_quote_approval_reviews(
-           id,owner_id,quote_id,reviewer_id,brief_version,snapshot_digest,expires_at
+           id,owner_id,quote_id,reviewer_id,brief_version,snapshot_digest,created_at,expires_at
          )
-         select $1,$2,q.id,$3,$4,$5,
+         select $1,$2,q.id,$3,$4,$5,coalesce($7::timestamptz,clock_timestamp()),
            least(clock_timestamp() + interval '30 minutes',
              ((q.valid_until + 1)::timestamp at time zone 'Asia/Singapore'))
          from quotes q where q.id=$6 and q.created_by=$2
          returning *, (expires_at <= clock_timestamp()) expired`,
-        [randomUUID(), owner, evidence.reviewer.id, brief.version, evidence.digest, quote.id],
+        [
+          reviewId,
+          owner,
+          evidence.reviewer.id,
+          brief.version,
+          evidence.digest,
+          quote.id,
+          createdAt,
+        ],
         db,
       );
       if (!inserted) throw new Error("Failed to prepare guided approval review");

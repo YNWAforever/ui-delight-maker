@@ -32,7 +32,13 @@ const claimsSchema = z.strictObject({
   step: z.string().regex(/^[a-f0-9]{24}$/),
   expectedReviewId: z.uuid().nullable(),
 });
-const payload = z.strictObject({ v: z.literal(1), claims: claimsSchema });
+// A guard cannot outlive the closed-row evidence used to reject its replay.
+const guardLifetime = 60 * 60 * 1000;
+const payload = z.strictObject({
+  v: z.literal(2),
+  issuedAt: z.int().positive(),
+  claims: claimsSchema,
+});
 export type ReviewGuardClaims = z.infer<typeof claimsSchema>;
 export type ReviewGuardBinding = Pick<ClientSessionBinding, "owner" | "client" | "consent" | "key">;
 const limit = 4096;
@@ -53,7 +59,7 @@ export type ReviewGuardFields = z.infer<typeof machineFields>;
 
 function guardKey({ key, owner, client, consent }: ReviewGuardBinding) {
   if (!/^[a-f0-9]{64}$/i.test(key) || !owner || !client || !consent) return null;
-  return previewKey(key, ["client-session-preview-v1", owner, client, consent]);
+  return previewKey(key, ["client-session-preview-v2", owner, client, consent]);
 }
 function bound(binding: ReviewGuardBinding, claims: ReviewGuardClaims) {
   return (
@@ -68,7 +74,7 @@ export function sealReviewGuard(
 ): string | null {
   try {
     const key = guardKey(binding);
-    const parsed = payload.safeParse({ v: 1, claims });
+    const parsed = payload.safeParse({ v: 2, issuedAt: Date.now(), claims });
     if (!key || !parsed.success || !bound(binding, parsed.data.claims)) return null;
     const token = sealPreview(key, parsed.data);
     return token.length <= limit ? token : null;
@@ -80,12 +86,19 @@ export function openReviewGuard(
   binding: ReviewGuardBinding,
   token: string,
 ): ReviewGuardClaims | null {
+  const envelope = openEnvelope(binding, token);
+  return envelope && !envelope.expired ? envelope.claims : null;
+}
+
+function openEnvelope(binding: ReviewGuardBinding, token: string) {
   if (!token || token.length > limit || !/^[-\w]+$/.test(token)) return null;
   try {
     const key = guardKey(binding);
     if (!key || Buffer.from(token, "base64url").toString("base64url") !== token) return null;
     const parsed = payload.safeParse(openPreview(key, token));
-    return parsed.success && bound(binding, parsed.data.claims) ? parsed.data.claims : null;
+    if (!parsed.success || !bound(binding, parsed.data.claims)) return null;
+    const age = Date.now() - parsed.data.issuedAt;
+    return age >= 0 ? { ...parsed.data, expired: age >= guardLifetime } : null;
   } catch {
     return null;
   }
@@ -149,24 +162,31 @@ export function reviewRequest(
   return { token: review_guard, replaceReviewId: replace_review_id, ctx };
 }
 
-async function boundReviewGuard(a: Access, request: ReviewRequest, target: Target) {
+export async function boundReviewGuard(
+  a: Access,
+  request: ReviewRequest,
+  target: Omit<Target, "step">,
+) {
   const { leadReader } = await import("@/server/mcp/lead-draft-access.server");
   const { owner, client, key } = a.c;
   if (!leadReader(request.ctx) || request.ctx.authorization.actor.profileId !== owner) return null;
-  const claims = openReviewGuard({ owner, client, key, consent: a.binding }, request.token);
+  const envelope = openEnvelope({ owner, client, key, consent: a.binding }, request.token);
+  if (!envelope) return null;
+  const { claims, issuedAt } = envelope;
   if (
-    !claims ||
     claims.parentKind !== target.parentKind ||
     claims.parentId !== target.parentId ||
     claims.sessionId !== target.sessionId ||
     claims.purposeKey !== target.purposeKey
   )
     return null;
-  return claims;
+  if (envelope.expired) return "gone" as const;
+  return { ...claims, issuedAt };
 }
 
 export async function checkedReviewGuard(a: Access, request: ReviewRequest, target: Target) {
   const claims = await boundReviewGuard(a, request, target);
+  if (claims === "gone") return claims;
   return claims?.step === target.step ? claims : null;
 }
 
@@ -177,20 +197,67 @@ type Pending = {
   consent_digest: string;
   sealed: string;
 };
-const pendingSources = {
-  lead: "sales_lead_reviews where owner_id=$1 and match_digest=$2",
-  lead_draft: "sales_campaign_brief_reviews where owner_id=$1 and draft_id=$2",
-  campaign_brief: "sales_quotation_reviews where owner_id=$1 and brief_id=$2",
-  engagement: "sales_renewal_reviews where owner_id=$1 and engagement_id=$2",
-  campaign:
-    "campaign_message_reviews where owner_id=$1 and campaign_id=$2 and session_id is not distinct from $3::uuid and purpose=$4",
+const reviewTables = {
+  lead: "sales_lead_reviews",
+  lead_draft: "sales_campaign_brief_reviews",
+  campaign_brief: "sales_quotation_reviews",
+  engagement: "sales_renewal_reviews",
+  campaign: "campaign_message_reviews",
+  quote: "guided_quote_approval_reviews",
 };
+const reviewKeys = {
+  lead: "match_digest=$2",
+  lead_draft: "draft_id=$2",
+  campaign_brief: "brief_id=$2",
+  engagement: "engagement_id=$2",
+  campaign: "campaign_id=$2 and session_id is not distinct from $3::uuid and purpose=$4",
+  quote: "quote_id=$2",
+};
+type SlotKind = keyof typeof reviewTables;
 
-type PrivateTarget = Target &
+// Call only with the workflow's owner/parent lock held. A guard issued for
+// an empty slot also observes a concurrent winner, even when its token differs.
+export async function closedAfterIssue(
+  db: Queryable,
+  kind: SlotKind,
+  claims: ReviewGuardClaims & { issuedAt: number },
+) {
+  if (claims.expectedReviewId) return false;
+  const args: unknown[] = [claims.owner, claims.parentId];
+  if (kind === "campaign") args.push(claims.sessionId ?? null, claims.purposeKey);
+  const index = args.length + 1;
+  return !!(await queryOne(
+    `select 1 from ${reviewTables[kind]} where owner_id=$1 and ${reviewKeys[kind]}
+      and created_at >= $${index} and (state in ('cancelled','saved','confirmed') or expires_at<=clock_timestamp()) limit 1`,
+    [...args, new Date(claims.issuedAt)],
+    db,
+  ));
+}
+
+// Drop expired ciphertext during the existing cleanup. Only the row metadata
+// is needed until all guards that could have observed its creation time expire.
+export async function cleanExpiredReviews(
+  db: Queryable,
+  kind: Exclude<SlotKind, "quote">,
+  owner: string,
+) {
+  const table = reviewTables[kind];
+  await db.query(
+    `with removed as (
+       delete from ${table} where owner_id=$1 and state<>'saved'
+         and expires_at<=clock_timestamp() and created_at<$2
+     )
+     update ${table} set state='superseded', sealed=null where owner_id=$1
+       and state='pending' and expires_at<=clock_timestamp() and created_at >= $2`,
+    [owner, new Date(Date.now() - guardLifetime)],
+  );
+}
+
+type PrivateTarget = Omit<Target, "step"> &
   (
-    | { parentKind: "lead" | "lead_draft" | "campaign_brief" }
-    | { parentKind: "engagement"; due: string | null }
-    | { parentKind: "campaign"; counts: string; purposeKey: string }
+    | { parentKind: "lead" | "lead_draft" | "campaign_brief"; step: string }
+    | { parentKind: "engagement"; due: string | null; step: string }
+    | { parentKind: "campaign"; counts: string; purposeKey: string; step: string | null }
   );
 
 // A recheck focuses the browser link. Accept its fingerprint only for
@@ -272,9 +339,11 @@ export async function checkPendingReview(
 ): Promise<Stopped | { status: "reuse"; id: string; expires_at: Date } | null> {
   const claims = await boundReviewGuard(a, request, target);
   if (!claims) return reviewStopped();
+  if (claims === "gone") return reviewStopped("gone");
   const args = [a.c.owner, target.parentId];
   const current = await queryOne<Pending>(
-    `select id,expires_at,client_digest,consent_digest,sealed from ${pendingSources[target.parentKind]}
+    `select id,expires_at,client_digest,consent_digest,sealed from ${reviewTables[target.parentKind]}
+     where owner_id=$1 and ${reviewKeys[target.parentKind]}
      and state='pending' and expires_at>clock_timestamp() for update`,
     target.parentKind === "campaign"
       ? [...args, target.sessionId ?? null, target.purposeKey]
@@ -291,6 +360,8 @@ export async function checkPendingReview(
     )
       return reviewStopped();
   }
+  if (await closedAfterIssue(db, target.parentKind, claims))
+    return reviewStopped(current ? "conflict" : "gone");
   let identical = false;
   if (current) {
     if (current.client_digest !== a.c.client || current.consent_digest !== a.binding)
