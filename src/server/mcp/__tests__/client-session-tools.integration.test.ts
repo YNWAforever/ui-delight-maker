@@ -127,6 +127,15 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("client sessions over MCP", () =
     expect(description).toMatch(/never display.*references.*tokens.*guards.*user-entered labels/i);
     expect(description).toMatch(/keep.*review_guard.*replace_review_id/i);
     expect(description).toMatch(
+      /approval_quote_number.*only business field.*exact returned review_guard/i,
+    );
+    expect(description).toMatch(
+      /after successful preparation.*get_client_session.*move:"recheck".*existing continuation.*matching pending review.*expectation\.review_id.*match.*review_id.*withhold the link.*fresh continuation.*expectation.*show the single returned link.*move:"verify"/i,
+    );
+    expect(description).toMatch(
+      /expected_review_id.*and.*expected_version.*both.*callback outcome.*require.*review ID.*browser receipt/i,
+    );
+    expect(description).toMatch(
       /expected_review_id.*expected_version.*receipt.*status:"verified"/i,
     );
     expect(description).toMatch(/only the returned next step.*same work.*wait/i);
@@ -137,6 +146,27 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("client sessions over MCP", () =
     expect(tools.map((t) => t.name)).not.toContain("write_client_session");
     await refused(client, "write_client_session");
     await refused(client, session, { ...lookup, call: { name: "prepare_campaign_brief" } });
+  });
+
+  it("keeps the returned guard and recheck in every advertised approval preparation instruction", async () => {
+    for (const flag of [
+      "QUOTATION_QUOTE_PILOT",
+      "GUIDED_QUOTE_DECISIONS",
+      "GUIDED_APPROVAL_SUBMISSION",
+      "RENEWAL_PLANNER",
+      "RENEWAL_DRAFTS",
+    ])
+      vi.stubEnv("CLIENTOPS_" + flag, "true");
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_REVIEWER", (await actors.actor("manager")).actor.profileId);
+    vi.stubEnv("CLIENTOPS_GUIDED_QUOTE_SIGNER", "ab".repeat(32));
+    const client = await connect();
+    const { tools } = await client.listTools();
+    for (const name of [daily, "prepare_quotation_draft", "list_my_renewal_drafts"]) {
+      const description = tools.find((tool) => tool.name === name)?.description;
+      expect(description, name).toMatch(
+        /approval_quote_number.*only business field.*client session.*exact returned review_guard.*recheck.*approval_review_url/i,
+      );
+    }
   });
 
   it("removes only the session when disabled and rejects a previously listed call", async () => {

@@ -25,7 +25,10 @@ import {
   prepareProposalAlternatives,
   reviewProposalOptions,
 } from "@/server/commands/proposal-alternatives.server";
-import { prepareProposalOptionPromotion } from "@/server/commands/proposal-option-promotion.server";
+import {
+  prepareProposalOptionPromotion,
+  reviewProposalOptionPromotion,
+} from "@/server/commands/proposal-option-promotion.server";
 import {
   prepareQuotation,
   reviewQuotation,
@@ -810,6 +813,10 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     if (!("review_id" in preview) || !preview.review_id) throw Error("Expected outcome review");
     const direct = await find("Consultation callback");
     const parent = await turn(project, "recheck");
+    expect(parent.step?.expectation).toEqual({
+      review_id: preview.review_id,
+      version: expect.any(Number),
+    });
     expect(direct.step?.link?.url).toBe(preview.review_url);
     expect(parent.step?.link?.url).toBe(direct.step?.link?.url);
     const saved = await reviewOutcome(owner, preview.review_id, "save");
@@ -825,7 +832,13 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
       step: null,
       evidence: { receipt: saved.receipt },
     });
-    const rolled = { ...request, continuation: parent.continuation };
+    const rolled = {
+      ...request,
+      continuation: parent.continuation,
+      expected_version: parent.step!.expectation!.version,
+    };
+    expect((await read({ ...rolled, receipt: undefined })).status).toBe("unverified");
+    expect((await read({ ...rolled, expected_review_id: undefined })).status).toBe("unverified");
     expect((await read(rolled)).status).toBe("verified");
     await sql("update tasks set deal_id=null where id=$1", task);
     empty(await read(rolled), "unavailable");
@@ -1448,6 +1461,42 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     const selected = await turn(historical, "select", 1);
     expect(selected.step?.call?.arguments.option_set_id).toBe(b.option_set_id);
   });
+  it("requires the rechecked promotion review to verify a saved proposal choice", async () => {
+    const ctx = reader();
+    flags(["PROPOSAL_ALTERNATIVES"]);
+    const { input } = await proposalFixture();
+    const preview = await prepareProposalAlternatives(actor.owner, input);
+    const set = await reviewProposalOptions(actor.owner, preview.review_id, "save");
+    if (set.status !== "saved") throw Error("Expected saved options");
+    const choice = await find("Winter launch");
+    const call = choice.step?.call;
+    expect(call?.name).toBe("prepare_proposal_option_promotion");
+    const prepared = await prepareProposalOptionPromotion(
+      actor.owner,
+      {
+        option_set_id: String(call!.arguments.option_set_id),
+        option_id: set.snapshot.options[0].option_id,
+        review_guard: String(call!.arguments.review_guard),
+      },
+      ctx,
+    );
+    if (prepared.status !== "preview") throw Error("Expected promotion preview");
+    const current = await turn(choice, "recheck");
+    expect(current.step?.expectation?.review_id).toBe(prepared.review_id);
+    expect(current.step?.link?.url === prepared.review_url).toBe(true);
+    const saved = await reviewProposalOptionPromotion(actor.owner, prepared.review_id, "save");
+    if (saved.status !== "saved") throw Error("Expected saved promotion");
+    const verify = {
+      move: "verify",
+      expected_review_id: prepared.review_id,
+      receipt: saved.receipt,
+    };
+    expect((await read({ ...verify, continuation: choice.continuation })).status).toBe(
+      "unverified",
+    );
+    expect((await read({ ...verify, continuation: current.continuation })).status).toBe("verified");
+  });
+
   it("binds the saved option set to the displayed slot, skip, focus and promotion guard", async () => {
     const ctx = reader();
     flags(["PROPOSAL_ALTERNATIVES"]);
@@ -1630,12 +1679,13 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     const saved = await confirmGuidedApprovalReview(owner, prepared.review.reviewId);
     if (saved.state !== "review" || !saved.review.receipt)
       throw Error("Expected a submitted review");
-    const pending = await read({
+    const verify = {
       move: "verify",
-      continuation: current.continuation,
       expected_review_id: prepared.review.reviewId,
       receipt: saved.review.receipt.receiptId,
-    });
+    };
+    expect((await read({ ...verify, continuation: focus.continuation })).status).toBe("unverified");
+    const pending = await read({ ...verify, continuation: current.continuation });
     expect(pending).toMatchObject({
       status: "verified",
       step: { owner: "Manager", action: "quotation_decision" },

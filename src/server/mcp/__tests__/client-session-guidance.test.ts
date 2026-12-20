@@ -22,6 +22,16 @@ describe("Sasha guided client session instructions", () => {
         "named_client",
         "review_guard",
         "replace_review_id",
+        "After successful preparation",
+        "get_client_session",
+        'move:"recheck"',
+        "existing",
+        "continuation",
+        "matching pending review",
+        "fresh",
+        "continuation",
+        "expectation",
+        "Show",
         "Review campaign brief",
         "Save campaign brief",
         "Review quotation draft",
@@ -45,13 +55,18 @@ describe("Sasha guided client session instructions", () => {
       expect(flow).toMatch(/failed.*incomplete.*pause/i);
       expect(flow).toMatch(/after Sales asks.*missing facts/i);
       expect(flow).toMatch(/several facts.*one missing fact at a time/i);
+      expect(flow).toMatch(
+        /approval_quote_number.*only business field.*exact returned .*review_guard/i,
+      );
+      expect(flow).toMatch(/expectation\.review_id.*match.*review_id.*withhold the link/i);
       expect(flow).toMatch(/ask Sales before.*replace_review_id/i);
       expect(flow).toMatch(/conflict.*gone.*recheck/i);
       expect(flow).toMatch(/signed-in owner.*browser/i);
       expect(flow).toMatch(/manager and Accounting.*handoffs/i);
       expect(flow).toMatch(
-        /expectation\.review_id.*expected_review_id.*expectation\.version.*expected_version.*receipt/,
+        /expectation\.review_id.*expected_review_id.*and.*expectation\.version.*expected_version.*both.*receipt/i,
       );
+      expect(flow).toMatch(/callback outcome.*require.*review ID.*browser .*receipt/i);
       expect(flow).toMatch(/unverified.*unavailable.*incomplete.*timeout.*do not advance/i);
       expect(flow).toMatch(/timeout after preparation.*recheck/i);
       expect(flow).toMatch(/only the returned next step.*same work.*wait/i);
@@ -61,6 +76,19 @@ describe("Sasha guided client session instructions", () => {
       expect(flow).toMatch(/earlier schema.*catalogue refresh/i);
     },
   );
+
+  it("keeps the approval guard alongside the one business field in all approval instructions", () => {
+    const daily = readFileSync(skill, "utf8").split("## Daily Guide conversation")[1];
+    for (const text of [
+      daily,
+      readFileSync("docs/ai/skills/quotation-builder.md", "utf8"),
+      readFileSync("docs/ai/guided-quote-approval-uat.md", "utf8"),
+    ]) {
+      expect(text).toMatch(
+        /approval_quote_number.*only business field.*client session.*exact returned .*review_guard.*recheck/i,
+      );
+    }
+  });
 
   it("routes meeting summaries separately and documents the UAT rollback", () => {
     const summary = readFileSync("docs/ai/skills/client-360.md", "utf8");
