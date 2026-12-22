@@ -9,6 +9,7 @@ import { denied } from "./sales-brief.server";
 import { conversionSource, officialEnabled } from "./quotation-draft.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import type { OfficialDocument } from "./quotation-pdf.server";
+import { commercialDigestSql as commercial } from "./sales-guard.server";
 
 const scope = "sales.quotation.convert";
 type Source = Awaited<ReturnType<typeof conversionSource>>;
@@ -35,7 +36,6 @@ type Stored = {
   lead_id: string;
   assigned_to: string;
 };
-const commercial = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.approved_by,q.lead_id,q.client_id,q.account_id,q.deal_id,q.contact_id,q.currency,q.total_value,q.line_items,q.valid_until,q.quote_template_id,q.business_unit,q.cover_text,q.assumptions,q.payment_terms,q.terms_and_conditions,q.document_sections,q.parent_quote_id)::text,'UTF8')),'hex')`;
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const download = (source: Source) => source.origin + "/api/quotation-pdf?id=" + source.q.id;
 const snapshot = (s: Source, number: string): OfficialDocument => {

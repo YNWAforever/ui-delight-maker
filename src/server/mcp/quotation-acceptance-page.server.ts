@@ -4,15 +4,16 @@ import { getNeonAuthSession } from "@/lib/auth/neon-auth.server";
 import { loadRequestAuthorization } from "@/server/auth/authorization.server";
 import { accountingReview, handoffEnabled } from "@/server/commands/quotation-handoff.server";
 import { leadConfig } from "./lead-draft-access.server";
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 
 const page = (status: number, title: string, body: string) =>
-  reviewPage(status, title, body, "UAT · Accounting");
+  reviewPage(status, title, body, "Accounting");
 const denied = () =>
   page(
     403,
     "Acceptance unavailable",
-    "<p>Use the Accounting account and the current issued quotation. Check for an existing job sheet before trying again.</p>",
+    "<p>Use the Accounting account and the current issued quotation. Check for an existing job sheet before trying again.</p>" +
+      signIn,
   );
 const evidenceForm = z.strictObject({
   kind: z.enum(["signed_document", "client_email", "purchase_order"]),
@@ -122,7 +123,7 @@ export async function acceptancePage(request: Request) {
     <label><input type="checkbox" name="verified" value="yes" required> I verified that the client accepted this issued version, scope and amount. I will own the Accounting review.</label>
     <p>This creates one job sheet and its billing portions. No invoice is issued and the sheet remains open for Accounting sign-off.</p>
     <input type="hidden" name="csrf" value="${proof(until)}"><input type="hidden" name="expires" value="${until}">
-    <button>Record acceptance and create job sheet</button>
+    <button class="primary">Record acceptance and create job sheet</button>
    </form>`,
     );
   } catch {

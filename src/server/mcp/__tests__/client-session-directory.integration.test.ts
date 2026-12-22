@@ -94,6 +94,50 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("client session directory
     expect((await read(f.restricted)).nodes.size).toBe(0);
   });
 
+  it("reads a much larger directory with the same number of queries", async () => {
+    const count = async () => {
+      let queries = 0;
+      const catalog = await read(f.sales, {
+        query(sql, values) {
+          queries++;
+          return (db as Queryable).query(sql, values);
+        },
+      });
+      expect(catalog.complete).toBe(true);
+      const kinds: Record<string, number> = {};
+      for (const { kind } of catalog.nodes.values()) kinds[kind] = (kinds[kind] ?? 0) + 1;
+      return { queries, kinds };
+    };
+    // Each copy keeps its owner and links, so every one is read and authorized.
+    const copy = (table: string, id: string, changes = "'{}'::jsonb") =>
+      db.query(
+        `insert into ${table} select (jsonb_populate_record(x,
+          jsonb_build_object('id',gen_random_uuid())||${changes})).*
+         from ${table} x cross join generate_series(1,25) n where x.id=$1`,
+        [id],
+      );
+    const small = await count();
+    await copy("accounts", f.second, "jsonb_build_object('name','Harbour '||n)");
+    await copy("clients", f.standalone, "jsonb_build_object('company_name','Studio '||n)");
+    await copy("leads", f.lead, "jsonb_build_object('company_name','Enquiry '||n)");
+    await copy("deals", f.first, "jsonb_build_object('name','Project '||n,'quote_id',null)");
+    await copy("campaigns", f.campaign, "jsonb_build_object('name','Event '||n)");
+    await copy("tasks", f.lone, "jsonb_build_object('title','Call back '||n)");
+    await copy("quotes", f.quote, "jsonb_build_object('number','Q-COPY-'||n)");
+    const large = await count();
+    const added = Object.keys(large.kinds).filter((k) => large.kinds[k] === small.kinds[k] + 25);
+    expect(added.sort()).toEqual([
+      "account",
+      "campaign",
+      "client",
+      "lead",
+      "opportunity",
+      "quotation",
+      "task",
+    ]);
+    expect(large.queries).toBe(small.queries);
+  });
+
   it("removes denied sections and rows including their dependent aliases and locators", async () => {
     f.sales.overrides.push(
       {

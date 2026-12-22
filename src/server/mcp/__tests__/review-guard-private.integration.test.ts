@@ -21,6 +21,7 @@ import { saveSalesQuote } from "@/server/commands/sales-quote.server";
 import { campaignOperations } from "@/server/commands/campaign-operations.server";
 import { approvalPreparationStep } from "@/server/commands/guided-quote-approval.server";
 import {
+  reviewClosure,
   sealReviewGuard,
   sealReviewGuardForSnapshot,
   type ReviewGuardClaims,
@@ -463,6 +464,34 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded review preparation", ()
     }
   });
   const scenarios = [leadCase, briefCase, quotationCase, renewalCase, messageCase];
+  it.each(scenarios.map((make) => ({ name: make.name, make })))(
+    "keeps a $name review open for an hour and tells only its owner how it closed",
+    async ({ make }) => {
+      const s = await make(),
+        kind = s.target.parentKind as keyof typeof close,
+        { review_id: id } = await call(s, {});
+      const closure = (owner = f.owner) => reviewClosure(owner, id, kind, db);
+      const [{ minutes }] = await sql(
+        `select extract(epoch from expires_at-clock_timestamp())/60 minutes from ${s.table} where id=$1`,
+        id,
+      );
+      expect(Number(minutes)).toBeGreaterThan(58);
+      expect(Number(minutes)).toBeLessThanOrEqual(60);
+      expect(await closure()).toBeNull();
+      for (const [change, expected] of [
+        ["state='superseded',sealed=null", "replaced"],
+        ["expires_at=clock_timestamp()-interval '1 second'", "expired"],
+      ]) {
+        await sql("savepoint closed");
+        await sql(`update ${s.table} set ${change} where id=$1`, id);
+        expect(await closure()).toBe(expected);
+        expect(await closure(f.other.actor.profileId)).toBeNull();
+        await sql("rollback to closed");
+      }
+      await close[kind](f.owner, id, "cancel");
+      expect(await closure()).toBe("cancelled");
+    },
+  );
   it.each(scenarios.map((make) => ({ name: make.name, make })))(
     "R3 expired $name guard stays gone after independent preparation",
     async ({ make }) => {

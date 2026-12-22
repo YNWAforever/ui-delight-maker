@@ -247,6 +247,7 @@ const reviewKeys = {
   pricing: "brief_id=$2 and kind='quote'",
 };
 type SlotKind = keyof typeof reviewTables;
+export type ReviewKind = SlotKind;
 
 const commercialParents = {
   comparison: "opportunity",
@@ -341,6 +342,21 @@ const reviewDeadline = (kind: SlotKind) =>
   kind === "comparison" || kind === "promotion"
     ? "least(expires_at,created_at+interval '60 minutes')"
     : "expires_at";
+
+// Tell the owner why a link stopped working. Cleanup marks lapsed reviews
+// superseded, so a passed deadline is reported as expired in either state.
+export async function reviewClosure(owner: string, id: string, kind: SlotKind, db?: Queryable) {
+  const row = await queryOne<{ state: string; lapsed: boolean }>(
+    `select state,${reviewDeadline(kind)}<=clock_timestamp() lapsed from ${reviewTables[kind]}
+     where id=$1 and ${ownerColumn(kind)}=$2 and state in ('pending','expired','cancelled','superseded')`,
+    [id, owner],
+    db,
+  );
+  if (!row) return null;
+  if (row.state === "cancelled") return "cancelled";
+  if (row.state === "expired" || row.lapsed) return "expired";
+  return row.state === "superseded" ? "replaced" : null;
+}
 
 // An explicit replacement is a continuation of one live predecessor.
 // Its ID is a one-way, grant-bound link to that exact row. Independent

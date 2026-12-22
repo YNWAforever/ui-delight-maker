@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -24,6 +25,7 @@ import {
   commercialReviewTarget,
   consultationPreparationStep,
   replacementReviewId,
+  reviewClosure,
   sealReviewGuard,
   sealReviewGuardForSnapshot,
   type ReviewGuardClaims,
@@ -154,8 +156,14 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
   });
   async function call(s: Case, extra: Record<string, unknown> = {}): Promise<Reply> {
     const result = await client.callTool({ name: name(s), arguments: { ...s.fields, ...extra } });
-    if (result.isError) throw Error("Preparation refused");
-    const response = JSON.parse((result.content as { text: string }[])[0].text);
+    const { text } = (result.content as { text: string }[])[0];
+    if (result.isError)
+      throw Error(
+        /^(Review unavailable|Could not verify this proposal)/.test(text)
+          ? "Preparation refused"
+          : text,
+      );
+    const response = JSON.parse(text);
     expect(response).not.toHaveProperty("review_guard");
     return response;
   }
@@ -593,7 +601,9 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
         );
       }
       stopped(await call(s, { review_guard: guard.review_guard + "!" }));
-      await expect(call(s, { replace_review_id: first.review_id })).rejects.toThrow();
+      await expect(call(s, { replace_review_id: first.review_id })).rejects.toThrow(
+        "Preparation refused",
+      );
       const [capability, type] =
         kind === "comparison" || kind === "promotion"
           ? ["accounts.update", "deal"]
@@ -613,13 +623,8 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
         id,
         manager,
       );
-      for (const extra of [{}, { ...s.change, replace_review_id: first.review_id }]) {
-        const reply = await call(s, { ...guard, ...extra }).catch(() => ({
-          status: "unavailable",
-        }));
-        expect(["unavailable", "blocked", "conflict"]).toContain(reply.status);
-        expect(reply).not.toHaveProperty("review_url");
-      }
+      for (const extra of [{}, { ...s.change, replace_review_id: first.review_id }])
+        await expectRefused(s, { ...guard, ...extra });
       expect(await rows(s)).toEqual(original);
     },
   );
@@ -659,11 +664,8 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
       id,
       manager,
     );
-    for (const extras of [{}, { ...s.change, replace_review_id: first.review_id }]) {
-      const response = await call(s, { ...guard, ...extras }).catch(() => null);
-      expect(response?.review_id).toBeUndefined();
-      expect(response?.review_url).toBeUndefined();
-    }
+    for (const extras of [{}, { ...s.change, replace_review_id: first.review_id }])
+      await expectRefused(s, { ...guard, ...extras });
     expect(await rows(s)).toEqual(original);
   });
   async function denyResource(capability: string, type: string, id: string) {
@@ -940,6 +942,102 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
     expect((await call(s, pin)).status).toBe("blocked");
     expect(await rows(s)).toEqual(original);
   });
+  it.each(all)("tells only its owner how a %s review closed", async (kind) => {
+    const s = await scenario(kind),
+      id = idOf(await call(s)),
+      review = families[kind][2];
+    const closure = (owner = f.owner) => reviewClosure(owner, id, kind, db);
+    expect(await closure()).toBeNull();
+    const lapsed = "expires_at=clock_timestamp()-interval '1 second'";
+    const dated = kind === "comparison" || kind === "promotion";
+    for (const [change, expected] of [
+      ["state='superseded',sealed=null", "replaced"],
+      [lapsed + (dated ? ",created_at=clock_timestamp()-interval '2 hours'" : ""), "expired"],
+    ]) {
+      await sql("savepoint closed");
+      // Saved proposal reviews refuse new dates. Only this rolled-back copy may lapse early.
+      if (dated) await sql(`alter table ${table(s)} disable trigger user`);
+      await sql(`update ${table(s)} set ${change} where id=$1`, id);
+      expect(await closure()).toBe(expected);
+      expect(await closure(f.other.actor.profileId)).toBeNull();
+      await sql("rollback to closed");
+    }
+    await review(f.owner, id, "cancel");
+    expect(await closure()).toBe("cancelled");
+  });
+  // Automatic vacuum takes this same lock on a table for a moment.
+  async function busy(name: string) {
+    const other = await pool.connect();
+    await other.query("begin");
+    await other.query(`lock table ${name} in share update exclusive mode`);
+    return async () => {
+      await other.query("rollback");
+      other.release();
+    };
+  }
+  it.each([
+    ["conversion", "leads", { kind: "saved" }],
+    ["pricing", "quotes", { status: "saved" }],
+  ] as const)("saves a %s review while maintenance briefly holds %s", async (kind, name, saved) => {
+    const s = await scenario(kind),
+      id = idOf(await call(s));
+    const release = await busy(name);
+    const save = expect(families[kind][2](f.owner, id, "save")).resolves.toMatchObject(saved);
+    await setTimeout(400);
+    await release();
+    await save;
+  });
+  it.each([
+    ["conversion", "permission", "leads.create"],
+    ["conversion", "campaign access", null],
+    ["pricing", "permission", "quotes.create"],
+    ["pricing", "campaign access", null],
+  ] as const)("refuses a %s save when %s ends during the table wait", async (kind, _, denied) => {
+    const id = idOf(await call(await scenario(kind)));
+    vi.spyOn(database, "transaction").mockImplementationOnce((work) =>
+      work({
+        async query<T>(text: string, values?: readonly unknown[]) {
+          const result = await (db as database.Queryable).query<T>(text, values);
+          if (!/lock table/.test(text)) return result;
+          if (denied)
+            await sql(
+              "insert into permission_overrides(profile_id,capability,effect,reason,granted_by) values($1,$2,'deny','Revoked while waiting',$3)",
+              f.owner,
+              denied,
+              manager,
+            );
+          else
+            await sql(
+              "update campaign_pilot_access set expires_at=clock_timestamp()-interval '1 second' where profile_id=$1",
+              f.owner,
+            );
+          return result;
+        },
+      }),
+    );
+    await expect(families[kind][2](f.owner, id, "save")).rejects.toThrow();
+    const [review] = await sql(`select state from ${families[kind][1]} where id=$1`, id);
+    expect(review.state).toBe("pending");
+  });
+  it("keeps a review open when its tables stay busy", async () => {
+    const id = idOf(await call(await scenario("conversion")));
+    const release = await busy("leads");
+    await sql("savepoint refused");
+    await expect(reviewConversion(f.owner, id, "save")).rejects.toMatchObject({ code: "55P03" });
+    await sql("rollback to refused");
+    await release();
+    expect(await reviewConversion(f.owner, id, "save")).toMatchObject({ kind: "saved" });
+    expect(await reviewClosure(f.owner, id, "conversion", db)).toBeNull();
+  });
+  it.each(["outcome", "conversion", "scope", "revision", "pricing"] as const)(
+    "returns the %s deadline with its preview",
+    async (kind) => {
+      const s = await scenario(kind),
+        id = idOf(await call(s));
+      const [{ expires_at }] = await sql(`select expires_at from ${table(s)} where id=$1`, id);
+      expect(await families[kind][2](f.owner, id)).toMatchObject({ expires: expires_at.getTime() });
+    },
+  );
   it.each(["comparison", "outcome", "scope"] as const)(
     "blocks %s retries if consent rotates after issuance",
     async (kind) => {
@@ -948,11 +1046,8 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
       const first = await call(s, guard),
         before = await rows(s);
       vi.mocked(access.leadConsent).mockResolvedValue("d".repeat(64));
-      for (const extras of [{}, { ...s.change, replace_review_id: first.review_id }]) {
-        const reply = await call(s, { ...guard, ...extras }).catch(() => null);
-        expect(reply?.review_id).toBeUndefined();
-        expect(reply?.review_url).toBeUndefined();
-      }
+      for (const extras of [{}, { ...s.change, replace_review_id: first.review_id }])
+        await expectRefused(s, { ...guard, ...extras });
       expect(await rows(s)).toEqual(before);
     },
   );
@@ -967,10 +1062,10 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
         "update campaign_pilot_access set can_reconcile=false where profile_id=$1",
         f.owner,
       );
-      await expect(call(s, guard)).rejects.toThrow();
+      await expect(call(s, guard)).rejects.toThrow("Preparation refused");
       await expect(
         call(s, { ...guard, ...s.change, replace_review_id: first.review_id }),
-      ).rejects.toThrow();
+      ).rejects.toThrow("Preparation refused");
       expect(await rows(s)).toEqual(before);
     },
   );
@@ -1024,10 +1119,10 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
         s.id,
         manager,
       );
-      await expect(call(s, guard)).rejects.toThrow();
+      await expect(call(s, guard)).rejects.toThrow("Preparation refused");
       await expect(
         call(s, { ...guard, ...s.change, replace_review_id: first.review_id }),
-      ).rejects.toThrow();
+      ).rejects.toThrow("Preparation refused");
       expect(await rows(s)).toEqual(original);
     },
   );
@@ -1126,7 +1221,7 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
     await sql("update tasks set due_date=due_date+1 where id=$1", s.id);
     await expect(
       call(s, { ...guard, ...s.change, replace_review_id: first.review_id }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("Preparation refused");
     expect(await rows(s)).toEqual(original);
   });
   it("keeps a revision separate from pricing and refuses a switch of source kind", async () => {
@@ -1536,7 +1631,7 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guarded commercial preparations
         let blocked = 0;
         try {
           for (let n = 0; n < 300 && blocked !== 2; n++) {
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await setTimeout(10);
             blocked = (
               await sql(
                 "select count(*)::int count from unnest($1::int[]) pid where cardinality(pg_blocking_pids(pid))>0",

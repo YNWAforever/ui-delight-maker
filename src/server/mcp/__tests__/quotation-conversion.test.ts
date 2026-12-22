@@ -1,4 +1,5 @@
 import { it, expect, vi, beforeEach, afterEach } from "vitest";
+import { confirmBy } from "../browser-review-html.server";
 import { conversionPage, quotationDownload } from "../quotation-conversion-page.server";
 import { PDFDocument } from "pdf-lib";
 import { renderOfficialPdf, type OfficialDocument } from "@/server/commands/quotation-pdf.server";
@@ -87,10 +88,12 @@ const fields = async () => {
   expect(html).toContain("Example &lt;script&gt;");
   expect(html).toContain("6,000.00");
   expect(html).toContain("Create official quotation and PDF");
+  const expires = html.match(/name="expires" value="(\d{13})"/)![1];
+  expect(html).toContain(confirmBy(Number(expires)).replace("</p>", ""));
   return {
     action: "convert",
     csrf: html.match(/name="csrf" value="([a-f0-9]{64})"/)![1],
-    expires: html.match(/name="expires" value="(\d{13})"/)![1],
+    expires,
   };
 };
 beforeEach(() => {

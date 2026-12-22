@@ -1,4 +1,4 @@
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { receiptRedirect } from "./sales-review-request.server";
 import { guidedDecisionRequest } from "./guided-quote-request.server";
 import {
@@ -13,7 +13,8 @@ const denied = () =>
   page(
     403,
     "Review unavailable",
-    "<p>Open this review as the assigned UAT manager. Sales cannot decide this quotation. Check the reviewer assignment and sign in separately.</p><p><a href='/login' target='_blank' rel='noreferrer'>Sign in to UAT</a></p>",
+    "<p>Open this review as the assigned UAT manager. Sales cannot decide this quotation. Check the reviewer assignment and sign in separately.</p>" +
+      signIn,
   );
 const money = (value: number) =>
   value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });

@@ -993,6 +993,8 @@ async function navigate(
   return respond(snapshot, calendar, turn, context.lookup);
 }
 
+const sessionDeadline = 18000;
+
 export async function getClientSession(
   ctx: RequestAuthorization,
   raw: unknown,
@@ -1047,15 +1049,15 @@ export async function getClientSession(
   // from a stalled reader after the transaction has returned its connection.
   let stopped = false;
   let timer: ReturnType<typeof setTimeout>;
+  const expires = Date.now() + sessionDeadline;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       stopped = true;
       reject(Error("Session timeout"));
-    }, 18000);
+    }, sessionDeadline);
   });
   async function run(db: Queryable): Promise<Result> {
     await db.query("set transaction isolation level repeatable read, read only");
-    await db.query("set local statement_timeout='17s'");
     const profile = await queryOne<Profile & { at: string }>(
       "select p.*,now() as at from profiles p where id=$1 and role='sales' and status='active'",
       [owner],
@@ -1112,19 +1114,44 @@ export async function getClientSession(
       previous,
     );
   }
+  // Nothing is written here, so an answer that was already read stays valid when
+  // only the commit, rollback or connection release fails after it.
+  let settled: Result | undefined;
   try {
     const work = transaction(async (connection) => {
+      let limit = Infinity;
       const db: Queryable = {
-        query(text, values) {
+        async query(text, values) {
           if (stopped) throw Error("Closed snapshot");
+          // PostgreSQL cancels a slow statement itself, so a late one cannot hold the
+          // connection past the deadline. Each limit is set a little below the time
+          // left, which spares most statements a new one. Zero would mean no limit.
+          // A rollback runs in a failed transaction, which accepts no new limit, and
+          // restores the older one. The next statement then sets its own.
+          if (/^rollback to/i.test(text)) {
+            limit = Infinity;
+            return connection.query(text, values);
+          }
+          const left = Math.max(expires - Date.now(), 2);
+          if (limit > left && !/^set transaction/i.test(text)) {
+            limit = Math.floor(Math.max(left - 1000, left / 2));
+            await connection.query(`set local statement_timeout=${limit}`);
+            if (stopped) throw Error("Closed snapshot");
+          }
           return connection.query(text, values);
         },
       };
-      return Promise.race([run(db), deadline]);
+      try {
+        settled = await Promise.race([run(db), deadline]);
+      } catch (error) {
+        if (deniedAccess(error)) settled = unavailable(calendar);
+        throw error;
+      }
+      return settled;
     });
     return await Promise.race([work, deadline]);
-  } catch (error) {
-    return deniedAccess(error) ? unavailable(calendar) : incomplete();
+  } catch {
+    return settled ?? incomplete();
   } finally {
     stopped = true;
     clearTimeout(timer!);

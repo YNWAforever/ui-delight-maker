@@ -159,8 +159,9 @@ export async function reviewConsultationScope(
       sealed: string | null;
       receipt_id: string | null;
       brief_id: string | null;
+      expires_at: Date;
     }>(
-      `select state,sealed,brief_id,receipt_id from consultation_scope_reviews
+      `select state,sealed,brief_id,receipt_id,expires_at from consultation_scope_reviews
        where id=$1 and owner_id=$2 and lead_id=$3 and consent_digest=$4
        and (state='saved' or (state='pending' and expires_at>clock_timestamp())) for update`,
       [id, owner, source.lead.id, source.current.binding],
@@ -206,6 +207,7 @@ export async function reviewConsultationScope(
         code: source.code,
         scope: pending.scope,
         blockers,
+        expires: new Date(review.expires_at).getTime(),
       };
     const brief = await saveBrief(
       source.current.auth,

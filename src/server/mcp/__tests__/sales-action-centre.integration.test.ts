@@ -1400,6 +1400,13 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     const raw = await call({ view: "deals", reference: quote.reference });
     expect(raw.items[0].approval_review_url).toBe(pending.items[0].link?.url);
     expect(raw.items[0].approval_summary.pricing[0].reason).toBe("Task 3 private exception");
+    // The older deals view shares the evidence reader but never publishes its evidence.
+    for (const item of raw.items) {
+      expect(item).not.toHaveProperty("sales_action");
+      expect(item).not.toHaveProperty("work");
+      expect(item).not.toHaveProperty("action_evidence_at");
+      expect(item).not.toHaveProperty("subject");
+    }
     expect(JSON.stringify(pending)).not.toMatch(
       /Task 3 private exception|approval_summary|sales_action|action_evidence_at|source_key|subject|reviewer_notes/,
     );

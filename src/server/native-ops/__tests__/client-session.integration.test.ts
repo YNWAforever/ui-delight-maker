@@ -448,6 +448,100 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     expect((await turn(page, "more")).choices[0].title).toBe("Plan 4");
   });
 
+  // The reads finish, then the connection drops while the transaction closes.
+  function failCleanup() {
+    vi.mocked(database.transaction).mockImplementationOnce(async (work) => {
+      await work(db);
+      throw Error("hiddenMemo");
+    });
+  }
+
+  it.each([
+    ["unavailable", "consent is missing", ""],
+    ["restart", "consent has changed", "b".repeat(64)],
+  ])("keeps a definitive %s when %s and cleanup then fails", async (status, _reason, consent) => {
+    await projects(5);
+    const page = await find("Test Harbour");
+    vi.mocked(access.leadConsent).mockResolvedValueOnce(consent);
+    failCleanup();
+    empty(await turn(page, "more"), status);
+  });
+
+  it("keeps a thrown denial when the rollback also fails", async () => {
+    await projects(5);
+    const page = await find("Test Harbour");
+    vi.mocked(access.leadConsent).mockRejectedValueOnce(new AdminError("FORBIDDEN", "hiddenMemo"));
+    vi.mocked(database.transaction).mockImplementationOnce(async (work) => {
+      await work(db).catch(() => {});
+      throw Error("hiddenMemo");
+    });
+    empty(await turn(page, "more"), "unavailable");
+  });
+
+  it("returns the choices already read when only cleanup fails", async () => {
+    await projects(5);
+    const page = await find("Test Harbour");
+    failCleanup();
+    const next = await turn(page, "more");
+    expect(next.choices.map((choice) => choice.title)).toEqual(["Plan 4", "Plan 5"]);
+  });
+
+  it("never lets a statement run past the session deadline", async () => {
+    await projects(1);
+    const started = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: started });
+    const limits: { left: number; ms: number }[] = [];
+    await find("Test Harbour", {
+      readPrivateSalesEvidence: async (_auth, connection) => {
+        for (const left of [16500, 9000, 6000, 1000]) {
+          vi.setSystemTime(started + 18000 - left);
+          const { rows } = await connection.query<{ ms: number }>(
+            "select setting::int ms from pg_settings where name='statement_timeout'",
+          );
+          limits.push({ left, ms: rows[0].ms });
+        }
+        return [];
+      },
+    });
+    expect(limits).toHaveLength(4);
+    for (const { left, ms } of limits) {
+      // PostgreSQL reads zero as "no limit".
+      expect(ms).toBeGreaterThan(0);
+      expect(ms).toBeLessThanOrEqual(left);
+    }
+  });
+
+  it("restores the statement limit after a source rolls back", async () => {
+    await projects(1);
+    const started = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: started });
+    let limit = 0,
+      recovered = false;
+    await find("Test Harbour", {
+      readPrivateSalesEvidence: async (_auth, connection) => {
+        const at = (left: number) => vi.setSystemTime(started + 18000 - left);
+        at(16500);
+        await connection.query("savepoint source");
+        at(9000);
+        await connection.query("select 1");
+        await connection.query("rollback to savepoint source");
+        at(8500);
+        const { rows } = await connection.query<{ ms: number }>(
+          "select setting::int ms from pg_settings where name='statement_timeout'",
+        );
+        limit = rows[0].ms;
+        await expect(connection.query("select 1/0")).rejects.toThrow("division by zero");
+        at(3000);
+        await connection.query("rollback to savepoint source");
+        recovered = true;
+        return [];
+      },
+    });
+    expect(limit).toBeGreaterThan(0);
+    expect(limit).toBeLessThanOrEqual(8500);
+    expect(recovered).toBe(true);
+  });
+
   it("times out a hanging source and releases the read transaction", async () => {
     await projects(1);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

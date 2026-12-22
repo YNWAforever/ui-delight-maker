@@ -4,7 +4,8 @@ import {
   type ProposalAlternativesSnapshot,
 } from "@/server/commands/proposal-alternatives.server";
 import { reviewProposalOptionPromotion } from "@/server/commands/proposal-option-promotion.server";
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { confirmBy, escape as esc, reviewPage, signIn } from "./browser-review-html.server";
+import { closedReviewPage } from "./closed-review-page.server";
 import { proposalReviewRequest } from "./proposal-alternatives-request.server";
 
 type Option = ProposalAlternativesSnapshot["options"][number];
@@ -20,7 +21,7 @@ const denied = () =>
   page(
     403,
     "Proposal review unavailable",
-    "<p>Open this link in the signed-in Sales browser that owns the review.</p>",
+    "<p>Open this link in the signed-in Sales browser that owns the review.</p>" + signIn,
   );
 
 const disabled = () =>
@@ -30,7 +31,7 @@ const stale = () =>
   page(
     409,
     "Proposal review out of date",
-    "<p>Nothing was saved. Ask Sasha for a fresh review of the current opportunity and prices.</p>",
+    "<p>This review can no longer be confirmed. Check the opportunity for saved work, then ask Sasha for a fresh review if you still need one.</p>",
   );
 
 const styles = `<style>
@@ -172,12 +173,7 @@ ${terms(snapshot)}`;
 }
 
 function confirmation(expires: number, csrf: string, label: string) {
-  const deadline = new Date(expires).toLocaleString("en-GB", {
-    timeZone: "Asia/Singapore",
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
-  return `<p>Confirm by <strong>${esc(deadline)} Singapore time</strong>.</p>
+  return `${confirmBy(expires)}
 <form method="post">
 <button name="action" value="save">${esc(label)}</button>
 <button name="action" value="cancel">Cancel</button>
@@ -261,7 +257,13 @@ async function review(request: Request, path: Parameters<typeof proposalReviewRe
     const result = await command(actor, id, action).catch(() => null);
     if (result?.status === "saved") return receipt(result);
     if (!proposalAlternativesEnabled()) return disabled();
-    if (!result) return denied();
+    if (!result || result.status === "stale")
+      return closedReviewPage(
+        { owner: actor, id },
+        promotion ? "promotion" : "comparison",
+        result ? stale() : denied(),
+        "Sales proposals",
+      );
     if (result.status === "cancelled")
       return page(
         200,
@@ -270,7 +272,6 @@ async function review(request: Request, path: Parameters<typeof proposalReviewRe
           ? "<p>No quotation draft was created or updated.</p>"
           : "<p>No proposal option set was saved.</p>",
       );
-    if (result.status === "stale") return stale();
     if (result.status !== "pending" || form) return denied();
     return pendingReview(result, csrf);
   } catch {

@@ -31,7 +31,7 @@ export function registerLeadTools(server: McpServer, ctx: McpToolContext) {
     {
       title: "Prepare a private lead draft",
       description:
-        "Prepare a ten-minute private browser review with company, source, enquiry, next_step and explicitly supplied contact details. Use only the returned review_url. Never open or submit it. Only the signed-in salesperson can save a draft. Creates no active lead and sends nothing.",
+        "Prepare a one-hour private browser review with company, source, enquiry, next_step and explicitly supplied contact details. Use only the returned review_url. Never open or submit it. Only the signed-in salesperson can save a draft. Creates no active lead and sends nothing.",
       inputSchema: draftInput.safeExtend(reviewGuardFields),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },

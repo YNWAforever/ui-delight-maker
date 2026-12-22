@@ -472,8 +472,9 @@ export async function reviewOutcome(
       state: string;
       sealed: string | null;
       receipt_id: string | null;
+      expires_at: Date;
     }>(
-      `select task_id,state,sealed,receipt_id from callback_outcome_reviews
+      `select task_id,state,sealed,receipt_id,expires_at from callback_outcome_reviews
        where id=$1 and actor_id=$2 and consent_digest=$3
        and (state='saved' or (state='pending' and expires_at>clock_timestamp())) for update`,
       [id, owner, current.binding],
@@ -511,7 +512,12 @@ export async function reviewOutcome(
       status: row.status === "done" ? row.status : effect.status,
       due: row.status === "done" ? row.due : effect.due,
     };
-    if (!action) return { kind: "preview" as const, ...preview };
+    if (!action)
+      return {
+        kind: "preview" as const,
+        ...preview,
+        expires: new Date(review.expires_at).getTime(),
+      };
     await lockOutcomeGrant(db, owner);
     const ticket = await claimCommandReceipt(db, {
       scope,

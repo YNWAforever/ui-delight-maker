@@ -10,7 +10,7 @@ import {
   saveGuidedRevision,
   type RevisionState,
 } from "@/server/commands/guided-quotation-revision.server";
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { receiptRedirect } from "./sales-review-request.server";
 import { guidedRevisionRequest } from "./guided-quotation-revision-request.server";
 
@@ -24,7 +24,12 @@ const signed = (value: number, currency: string) => (value > 0 ? "+" : "") + mon
 const denied = (
   message = "Check your current Sales sign-in and ask Sasha for the current quotation.",
 ) =>
-  reviewPage(403, "Quotation revision unavailable", `<p>${esc(message)}</p>`, "Quotation revision");
+  reviewPage(
+    403,
+    "Quotation revision unavailable",
+    `<p>${esc(message)}</p>${signIn}`,
+    "Quotation revision",
+  );
 
 async function readFormDraft(form: URLSearchParams): Promise<RevisionDraft> {
   const text = (name: string, fallback = "") => form.get(name) ?? fallback;
@@ -250,7 +255,7 @@ function renderForm(
       row(index, "new-" + reviewId.slice(0, 8) + "-" + index, { quantity: 1, kind: "priced" }),
     )
     .join("");
-  return `<style>.revise input[type=text],.revise input[type=number],.revise input[type=date]{width:100%;font:inherit;padding:9px;border:1px solid #b7c6c6;border-radius:8px;margin:6px 0 12px}.revise fieldset{border:1px solid #d8e1e1;border-radius:10px;margin:16px 0;padding:14px}.revise legend{font-weight:650;padding:0 6px}.revise label{font-size:.92rem}</style>
+  return `<style>.revise input[type=text],.revise input[type=number]{width:100%;font:inherit;padding:9px;border:1px solid #b7c6c6;border-radius:8px;margin:6px 0 12px}.revise fieldset{border:1px solid #d8e1e1;border-radius:10px;margin:16px 0;padding:14px}.revise legend{font-weight:650;padding:0 6px}.revise label{font-size:.92rem}</style>
   <form method="post" class="revise">
     ${mode === "save" ? '<input type="hidden" name="action" value="save">' : ""}
     ${proofInputs(proof, mode, reviewId, expires, state.binding, draft)}
@@ -269,7 +274,7 @@ function renderForm(
     <label>Payment terms<textarea name="payment_terms" maxlength="800">${esc(draft.paymentTerms)}</textarea></label>
     <p><strong>Scope deliverables and prices</strong></p>${rows}${blanks}
     <label><input type="checkbox" name="over_budget" value="true"${draft.overBudget ? " checked" : ""}> I acknowledge a total above the original confirmed budget</label>
-    ${mode === "save" ? '<button type="submit">Save replacement draft</button>' : '<button type="submit" name="action" value="review">Review changes</button>'}
+    ${mode === "save" ? '<button class="primary" type="submit">Save replacement draft</button>' : '<button class="primary" type="submit" name="action" value="review">Review changes</button>'}
   </form>`;
 }
 
@@ -377,7 +382,7 @@ function workspace(
   const requestForm =
     state.canRequestApproval && !options.preview
       ? `<h2>Request manager approval</h2><p>Review the saved draft before asking ${esc(state.assignedReviewer?.name ?? "your assigned manager")} to decide. The original remains eligible for acceptance while valid.</p>
-        <form method="post">${proofInputs(request.proof, "request", randomUUID(), expires, state.binding)}<input type="hidden" name="action" value="request"><button type="submit">Request manager approval</button></form>`
+        <form method="post">${proofInputs(request.proof, "request", randomUUID(), expires, state.binding)}<input type="hidden" name="action" value="request"><button class="primary" type="submit">Request manager approval</button></form>`
       : state.canRequestApproval
         ? `<p>Save the reviewed values first. Requesting approval is a separate browser confirmation.</p>`
         : "";

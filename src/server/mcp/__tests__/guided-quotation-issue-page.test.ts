@@ -1,4 +1,5 @@
 import { beforeEach, afterEach, it, expect, vi } from "vitest";
+import { confirmBy } from "../browser-review-html.server";
 import { guidedIssuePage, guidedIssuedDownload } from "../guided-quotation-issue-page.server";
 
 const mocks = vi.hoisted(() => ({ session: vi.fn(), issue: vi.fn() }));
@@ -98,6 +99,7 @@ it("requires the unchanged review in the owner's session, then shows one receipt
     csrf: html.match(/name="csrf" value="(\w+)"/)![1],
     expires: html.match(/name="expires" value="(\d+)"/)![1],
   };
+  expect(html).toContain(confirmBy(Number(fields.expires)));
   expect((await post(fields, "https://other.example")).status).toBe(403);
   expect((await post({ ...fields, amount: "0" })).status).toBe(403);
   expect((await post({ ...fields, action: "convert" })).status).toBe(403);

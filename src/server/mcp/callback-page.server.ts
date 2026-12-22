@@ -1,4 +1,4 @@
-import { escape, reviewPage } from "./browser-review-html.server";
+import { escape, reviewPage, signIn } from "./browser-review-html.server";
 import { browserSaveKey } from "./callback-browser-mode.server";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { getNeonAuthSession } from "@/lib/auth/neon-auth.server";
@@ -12,7 +12,8 @@ const denied = () =>
   page(
     403,
     "Review unavailable",
-    "<p>Use the browser signed in to your UAT sales account. If you already submitted this review, check your tasks before asking Sasha for a fresh link.</p>",
+    "<p>Use the browser signed in to your UAT sales account. If you already submitted this review, check your tasks before asking Sasha for a fresh link.</p>" +
+      signIn,
   );
 
 export async function callbackPage(request: Request) {

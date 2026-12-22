@@ -27,7 +27,7 @@ import { consultationScopesEnabled } from "./consultation-scope.server";
 import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
 import { saveBrief } from "./sales-brief.server";
 import { salesCatalog, saveSalesQuote } from "./sales-quote.server";
-import { eligibleReviewer } from "./sales-guard.server";
+import { eligibleReviewer, lockTablesSql } from "./sales-guard.server";
 
 export const consultationQuotesEnabled = () =>
   consultationScopesEnabled() && process.env.CLIENTOPS_CONSULTATION_QUOTES === "true";
@@ -388,14 +388,15 @@ export async function reviewConsultationPricing(
       db,
     );
     if (!target) return unavailable();
-    const s = await sourceFor(owner, target.scope_receipt_id, db);
+    let s = await sourceFor(owner, target.scope_receipt_id, db);
     const review = await queryOne<{
       state: string;
       kind: Proposal["kind"];
       sealed: string | null;
       receipt_id: string | null;
+      expires_at: Date;
     }>(
-      `select state,kind,sealed,receipt_id from consultation_quote_reviews where id=$1 and owner_id=$2
+      `select state,kind,sealed,receipt_id,expires_at from consultation_quote_reviews where id=$1 and owner_id=$2
        and brief_id=$3 and consent_digest=$4 and (state='saved' or (state='pending' and expires_at>clock_timestamp())) for update`,
       [id, owner, s.brief.id, s.current.binding],
       db,
@@ -411,6 +412,11 @@ export async function reviewConsultationPricing(
       );
       return { status: "cancelled" as const };
     }
+    if (action === "save" && review.kind === "quote") {
+      await db.query(lockTablesSql("pricing_templates, quote_templates, quotes"));
+      // Permission, consent or campaign access can end during that wait.
+      s = await sourceFor(owner, target.scope_receipt_id, db);
+    }
     const stored = snapshot.parse(openPreview(key(s, id), review.sealed));
     if (
       stored.version !== s.brief.version ||
@@ -418,14 +424,15 @@ export async function reviewConsultationPricing(
       stored.proposal.kind !== review.kind
     )
       return unavailable();
-    if (action === "save" && review.kind === "quote")
-      await db.query(
-        "lock table pricing_templates, quote_templates, quotes in share row exclusive mode nowait",
-      );
     const fresh = await preview(s, stored.proposal, id, db);
     if (fresh.status !== "preview" || JSON.stringify(fresh) !== stored.fingerprint)
       return unavailable();
-    if (!action) return { ...fresh, company: s.lead.name };
+    if (!action)
+      return {
+        ...fresh,
+        company: s.lead.name,
+        expires: new Date(review.expires_at).getTime(),
+      };
     const receiptScope = fresh.kind === "revision" ? "sales.brief" : "sales.quote";
     if (fresh.kind === "revision")
       await saveBrief(

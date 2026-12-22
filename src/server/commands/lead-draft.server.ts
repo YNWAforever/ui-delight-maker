@@ -145,7 +145,7 @@ export const prepareLeadDraft = reviewPreparation(async (owner: string, input: I
     );
     const row = await queryOne<{ expires_at: Date }>(
       `insert into sales_lead_reviews(id,owner_id,client_digest,consent_digest,match_digest,sealed,expires_at,created_at)
-   values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '10 minutes',$7) returning expires_at`,
+   values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '60 minutes',$7) returning expires_at`,
       [
         id,
         owner,

@@ -1,4 +1,4 @@
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { confirmBy, escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { receiptRedirect } from "./sales-review-request.server";
 import {
   GuidedApprovalRequestRefusal,
@@ -20,7 +20,8 @@ const denied = () =>
   page(
     403,
     "Guided approval request unavailable",
-    "<p>Use the signed-in UAT Sales browser that owns this approval request. Ask Sasha to prepare a fresh review if this link no longer works.</p>",
+    "<p>Use the signed-in UAT Sales browser that owns this approval request. Ask Sasha to prepare a fresh review if this link no longer works.</p>" +
+      signIn,
   );
 
 const money = (value: number) =>
@@ -84,7 +85,6 @@ ${details([
   ["Review link ID", view.reviewId],
   ["Reviewer", s.reviewer.name],
   ["Quotation valid until", s.validUntil ?? "See quotation"],
-  ["Review expires", `${dateTime(view.expiresAt)} Singapore time`],
 ])}
 <h2>Scope</h2>
 ${details([
@@ -274,6 +274,7 @@ export async function guidedQuoteApprovalPage(request: Request) {
         200,
         "Review and submit for approval",
         `${summaryHtml(view)}
+${confirmBy(view.expiresAt)}
 <form method="post"><button type="submit" name="action" value="submit">Submit for approval</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
       ),
       "pending",

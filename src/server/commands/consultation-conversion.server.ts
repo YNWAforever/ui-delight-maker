@@ -20,6 +20,7 @@ import {
 } from "./callback-outcomes.server";
 import { previewKey, openPreview, sealPreview } from "./draft-preview.server";
 import { qualifyConsultation, resolveSubject } from "./sales-brief.server";
+import { lockTablesSql } from "./sales-guard.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 
 const scope = "campaign.consultation.conversion";
@@ -237,7 +238,7 @@ export async function reviewConversion(
       db,
     );
     if (!initial) return unavailable();
-    const context = await interestedConsultation(
+    let context = await interestedConsultation(
       owner,
       initial.outcome_receipt_id,
       db,
@@ -247,8 +248,9 @@ export async function reviewConversion(
       state: string;
       sealed: string | null;
       receipt_id: string | null;
+      expires_at: Date;
     }>(
-      `select state,sealed,receipt_id from consultation_conversion_reviews
+      `select state,sealed,receipt_id,expires_at from consultation_conversion_reviews
        where id=$1 and owner_id=$2 and task_id=$3 and consent_digest=$4
        and (state='saved' or (state='pending' and expires_at>clock_timestamp())) for update`,
       [id, owner, context.row.task_id, context.current.binding],
@@ -281,13 +283,17 @@ export async function reviewConversion(
       );
       return { kind: "cancelled" as const };
     }
-    const saved = savedInput.parse(openPreview(key(context, id), review.sealed));
-    if (saved.stamp !== context.stamp) return unavailable();
     if (action === "save") {
       await db.query(
-        "lock table account_contacts, accounts, campaign_channel_permissions, campaign_private_people, clients, leads, sales_lead_drafts in share row exclusive mode nowait",
+        lockTablesSql(
+          "account_contacts, accounts, campaign_channel_permissions, campaign_private_people, clients, leads, sales_lead_drafts",
+        ),
       );
+      // Permission, consent or campaign access can end during that wait.
+      context = await interestedConsultation(owner, initial.outcome_receipt_id, db, true);
     }
+    const saved = savedInput.parse(openPreview(key(context, id), review.sealed));
+    if (saved.stamp !== context.stamp) return unavailable();
     const match = await findMatch(context, saved, db);
     if (
       match.status !== "eligible" ||
@@ -306,6 +312,7 @@ export async function reviewConversion(
         company: saved.companyLabel,
         person: saved.person,
         enquiry: saved.enquiry,
+        expires: new Date(review.expires_at).getTime(),
       };
     const ticket = await claimCommandReceipt(db, {
       scope,

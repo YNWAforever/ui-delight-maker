@@ -1,5 +1,6 @@
 import { renewalDraftRequest } from "./renewal-draft-request.server";
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { confirmBy, escape as esc, reviewPage, signIn } from "./browser-review-html.server";
+import { closedReviewPage } from "./closed-review-page.server";
 import { receiptRedirect } from "./sales-review-request.server";
 import {
   renewalDraftEnabled,
@@ -15,22 +16,12 @@ const denied = () =>
   page(
     403,
     "Renewal review unavailable",
-    "<p>Use the signed-in UAT Sales browser that owns this renewal review. Check saved renewal drafts with Sasha before asking for a fresh review.</p>",
+    "<p>Use the signed-in UAT Sales browser that owns this renewal review. Check saved renewal drafts with Sasha before asking for a fresh review.</p>" +
+      signIn,
   );
 
 const money = (n: number) =>
   n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-const date = (value: number | string) =>
-  new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Singapore",
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(typeof value === "number" ? value : Date.parse(value));
 
 const details = (rows: Array<[string, string]>) =>
   "<dl>" +
@@ -209,8 +200,12 @@ ${r.lines.map((line) => offerLine(line, r.currency)).join("")}
 }
 
 export async function renewalDraftPage(request: Request) {
+  let viewer: { owner: string; id: string } | undefined;
+  const closed = (neutral: Response) =>
+    closedReviewPage(viewer, "engagement", neutral, "Internal renewal draft");
   try {
     const { actor, id, form, verify, proof } = await renewalDraftRequest(request);
+    viewer = { owner: actor, id };
     if (!renewalDraftEnabled()) return denied();
     const csrf = proof("sales");
     let action: "save" | "cancel" | undefined;
@@ -228,10 +223,12 @@ export async function renewalDraftPage(request: Request) {
         "<p>No renewal draft, opportunity or quotation was created.</p>",
       );
     if (result.status === "stale")
-      return page(
-        409,
-        "Renewal review out of date",
-        "<p>Current ClientOps records changed. Ask Sasha for a fresh renewal draft. Nothing was saved.</p>",
+      return closed(
+        page(
+          409,
+          "Renewal review out of date",
+          "<p>Current ClientOps records changed. Ask Sasha for a fresh renewal draft. Nothing was saved.</p>",
+        ),
       );
     if (result.status === "blocked" && result.reason === "exceptions_disabled")
       return page(
@@ -251,7 +248,7 @@ export async function renewalDraftPage(request: Request) {
         200,
         "Review renewal draft",
         `${show(result.proposal)}
-<p>Confirm by <strong>${esc(date(result.expires_at))} Singapore time</strong>. Only your signed-in browser can save this draft.</p>
+${confirmBy(result.expires_at, "Only your signed-in browser can save this draft.")}
 <form method="post"><button name="action" value="save">Save renewal draft and quotation</button><button name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
       );
     }
@@ -261,6 +258,6 @@ export async function renewalDraftPage(request: Request) {
     }
     return denied();
   } catch {
-    return denied();
+    return closed(denied());
   }
 }

@@ -66,6 +66,7 @@ it("keeps action evidence on ranked signals but out of existing briefing items",
       family: "private-family",
       stage: "manager_waiting",
       amount: { currency: "HKD", value: 4321 },
+      work: { source: "quote", id: "private-work" },
     },
     manager_url: "existing manager link",
     approval_request_receipt: "existing receipt",
@@ -89,7 +90,10 @@ it("keeps action evidence on ranked signals but out of existing briefing items",
     "amount",
     "family",
     "stage",
+    "work",
   ])
     expect(item).not.toHaveProperty(key);
-  expect(JSON.stringify(item)).not.toMatch(/private-family|private-lead|manager_waiting|4321|HKD/);
+  expect(JSON.stringify(item)).not.toMatch(
+    /private-family|private-lead|private-work|manager_waiting|4321|HKD/,
+  );
 });

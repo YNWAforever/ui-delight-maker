@@ -9,7 +9,7 @@ import {
 import { renewalEvidenceKind, renewalEvidenceReference } from "@/lib/renewal-acceptance";
 import { renewalDraftEnabled } from "@/server/commands/renewal-draft.server";
 import { renewalFollowthroughEnabled } from "@/server/commands/guided-quote-subject.server";
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { leadConfig } from "./lead-draft-access.server";
 
 const origin = "https://clientops-uat-20260930.vercel.app";
@@ -22,7 +22,8 @@ const denied = () =>
   page(
     403,
     "Renewal verification unavailable",
-    "<p>Sign in as the separate authorized Accounting user and open the current renewal review link again.</p>",
+    "<p>Sign in as the separate authorized Accounting user and open the current renewal review link again.</p>" +
+      signIn,
   );
 const formSchema = z.strictObject({
   kind: renewalEvidenceKind,
@@ -144,7 +145,7 @@ export async function renewalAcceptancePage(request: Request): Promise<Response>
         <label><input type="checkbox" name="verified" value="yes" required> I verified that the client accepted this issued renewal version, scope and amount.</label>
         <p>This records acceptance and creates one new job sheet in Accounting review. It does not issue an invoice or change the original job.</p>
         <input type="hidden" name="csrf" value="${proof(until)}"><input type="hidden" name="expires" value="${until}">
-        <button>Record verified acceptance and create renewal job</button>
+        <button class="primary">Record verified acceptance and create renewal job</button>
        </form>`,
     );
   } catch {

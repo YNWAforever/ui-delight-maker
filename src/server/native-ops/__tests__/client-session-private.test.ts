@@ -108,7 +108,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("private client sessions"
     const { receipt } = await reviewCampaignBrief(f.owner, id, "save");
     return { id, receipt: receipt!, item: await find(title) };
   }
-  function previewQuote(campaign_receipt: string) {
+  function previewQuote(campaign_receipt: string, rate_id?: string) {
     return prepareQuotation(f.owner, {
       campaign_receipt,
       business_unit: "fimmick",
@@ -125,6 +125,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("private client sessions"
           unit_price: 3000,
           discount: 0,
           reason: "Private price",
+          ...(rate_id && { rate_id }),
         },
       ],
     });
@@ -183,6 +184,38 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("private client sessions"
       action: "read_only",
       reason: expect.stringMatching(/\?$/),
     });
+  });
+
+  it("withholds a quotation review exactly when its catalogue rate stops matching", async () => {
+    const rate = randomUUID();
+    await db.query(
+      "insert into pricing_templates(id,service,currency,unit_price,active) values($1,'Copy','HKD',3000,true)",
+      [rate],
+    );
+    const source = await brief((await lead()).receipt);
+    const preview = await previewQuote(source.receipt, rate);
+    const id = reviewId(preview.review_url);
+    const open = async () => ({
+      offered: (await find(source.item.work.title)).step?.link?.url === preview.review_url,
+      accepted: await reviewQuotation(f.owner, id).then(
+        () => true,
+        () => false,
+      ),
+    });
+    expect(await open()).toEqual({ offered: true, accepted: true });
+    for (const change of [
+      "service='Artwork'",
+      "currency='USD'",
+      "unit_price=2000",
+      "active=false",
+    ]) {
+      await db.query("savepoint rate_change");
+      await db.query(`update pricing_templates set ${change} where id=$1`, [rate]);
+      expect(await open(), change).toEqual({ offered: false, accepted: false });
+      await db.query("rollback to savepoint rate_change");
+    }
+    await db.query("update pricing_templates set service=' COPY ' where id=$1", [rate]);
+    expect(await open()).toEqual({ offered: true, accepted: true });
   });
 
   it("separates the exact draft save, manager submission, decision and official conversion", async () => {

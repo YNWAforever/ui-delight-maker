@@ -4,6 +4,7 @@ import type { Capability } from "@/lib/admin/types";
 import { z } from "zod";
 import type { ClientSessionStep, ClientSessionWork } from "@/lib/client-sessions";
 import type { BriefingDay } from "@/lib/sales-briefing";
+import { matchingRate } from "@/lib/sales-scope";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { query, type Queryable } from "@/server/db/neon.server";
 import {
@@ -218,18 +219,11 @@ function reviewOffer(
       !catalog.templates.some(
         (t) => t.id === offer.template_id && t.business_unit === input.business_unit,
       ) ||
-      input.lines.some(
-        (l) =>
-          l.rate_id &&
-          !catalog.rates.some(
-            (rate) =>
-              rate.id === l.rate_id &&
-              rate.currency === input.currency &&
-              rate.service.trim().toLowerCase() === l.service.trim().toLowerCase() &&
-              rate.unit_price != null &&
-              Number(rate.unit_price) === l.unit_price,
-          ),
-      )
+      input.lines.some((l) => {
+        if (!l.rate_id) return false;
+        const price = matchingRate(catalog.rates, l.rate_id, l.service, input.currency)?.unit_price;
+        return price == null || Number(price) !== l.unit_price;
+      })
     )
       return null;
   }

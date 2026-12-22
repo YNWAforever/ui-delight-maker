@@ -32,6 +32,7 @@ import {
   type Link,
 } from "./client-360-access.server";
 import { canUseWorkforce } from "./workforce.server";
+import { commercialDigestSql } from "@/server/commands/sales-guard.server";
 
 type Saved = { receiptId: string; reviewId: string };
 export type ClientSessionLocator = { id: string } & (
@@ -918,4 +919,4 @@ const verifiedConversions = `select m.draft_id,m.quote_id,m.lead_id from officia
     and c.result->>'snapshot'=encode(sha256(convert_to(m.snapshot::text,'UTF8')),'hex')
   where m.owner_id=$1 and q.status in ('approved','sent','viewed','accepted','expired')
     and m.snapshot->>'number'=q.number and m.snapshot->>'company'=l.company_name
-    and m.commercial_digest=encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.approved_by,q.lead_id,q.client_id,q.account_id,q.deal_id,q.contact_id,q.currency,q.total_value,q.line_items,q.valid_until,q.quote_template_id,q.business_unit,q.cover_text,q.assumptions,q.payment_terms,q.terms_and_conditions,q.document_sections,q.parent_quote_id)::text,'UTF8')),'hex')`;
+    and m.commercial_digest=${commercialDigestSql}`;

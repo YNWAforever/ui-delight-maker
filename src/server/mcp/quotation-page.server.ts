@@ -1,5 +1,6 @@
 import { officialEnabled } from "@/server/commands/quotation-draft.server";
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { confirmBy, escape as esc, reviewPage, signIn } from "./browser-review-html.server";
+import { closedReviewPage } from "./closed-review-page.server";
 import { receiptRedirect } from "./sales-review-request.server";
 import { managerQuotation, reviewQuotation } from "@/server/commands/quotation-draft.server";
 import { quotationRequest } from "./quotation-request.server";
@@ -11,22 +12,13 @@ const denied = (manager = false) =>
     403,
     "Quotation unavailable",
     manager
-      ? "<p>Sign in separately as the assigned UAT manager, then reopen this review. Sales cannot approve this quotation.</p><p><a href='/login' target='_blank' rel='noreferrer'>Sign in to UAT</a></p>"
-      : "<p>Use your signed-in UAT Sales browser. Check saved quotations with Sasha before asking for a fresh review.</p>",
+      ? "<p>Sign in separately as the assigned UAT manager, then reopen this review. Sales cannot approve this quotation.</p>" +
+          signIn
+      : "<p>Use your signed-in UAT Sales browser. Check saved quotations with Sasha before asking for a fresh review.</p>" +
+          signIn,
   );
 const money = (n: number) =>
   n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const date = (n: number) =>
-  new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Singapore",
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).format(n);
 const details = (rows: string[][]) =>
   "<dl>" +
   rows.map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("") +
@@ -68,8 +60,10 @@ const state = (s: string) =>
     rejected: "Rejected",
   })[s] ?? "Unconfirmed";
 export async function quotationPage(request: Request) {
+  let viewer: { owner: string; id: string } | undefined;
   try {
     const { actor, id, form, verify, proof, c } = await quotationRequest(request, false);
+    viewer = { owner: actor, id };
     const csrf = proof("sales");
     let action: "save" | "submit" | "cancel" | undefined;
     if (form) {
@@ -104,12 +98,12 @@ export async function quotationPage(request: Request) {
       200,
       "Review quotation draft",
       `${show(r.offer)}
-    <p>Confirm by <strong>${esc(date(r.expires))} Singapore time</strong>. The campaign and lead stay private. No client contact or job creation.</p>
+    ${confirmBy(r.expires, "The campaign and lead stay private. No client contact or job creation.")}
     <form method="post">${r.offer.reviewer ? '<button name="action" value="submit">Save and request approval</button>' : ""}
     <button name="action" value="save">Save draft only</button><button name="action" value="cancel">Cancel</button>${f}</form>`,
     );
   } catch {
-    return denied();
+    return closedReviewPage(viewer, "campaign_brief", denied(), "Internal quotation");
   }
 }
 export async function managerPage(request: Request) {

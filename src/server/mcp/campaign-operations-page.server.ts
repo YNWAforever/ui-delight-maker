@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { getNeonAuthSession } from "@/lib/auth/neon-auth.server";
 import { leadConfig } from "./lead-draft-access.server";
-import { escape as esc, reviewPage as page } from "./browser-review-html.server";
+import { escape as esc, reviewPage as page, signIn } from "./browser-review-html.server";
 import { previewKey, sealPreview, openPreview } from "@/server/commands/draft-preview.server";
 import {
   rosterAccess,
@@ -14,7 +14,8 @@ const denied = () =>
   page(
     403,
     "Report unavailable",
-    "<p>Check your Sales sign-in, campaign access and the latest report. Reopen the session from Sasha before retrying.</p>",
+    "<p>Check your Sales sign-in, campaign access and the latest report. Reopen the session from Sasha before retrying.</p>" +
+      signIn,
   );
 const modes = ["registration", "attendance"] as const;
 const review = z.strictObject({
@@ -153,7 +154,7 @@ export async function operationsPage(request: Request) {
       previewHash: string,
       label: string,
     ) =>
-      `<form method="post"><input type="hidden" name="token" value="${token({ action: "commit", mode, sessionId, previewHash })}"><button name="action" value="commit">${label}</button></form>`;
+      `<form method="post"><input type="hidden" name="token" value="${token({ action: "commit", mode, sessionId, previewHash })}"><button class="primary" name="action" value="commit">${label}</button></form>`;
     const problems = (issues: { line: number; problem: string | null }[]) =>
       issues.length
         ? `<p>${issues.length} rows need review. Correct the source report and preview again.</p><ul>${issues
