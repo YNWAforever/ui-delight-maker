@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { reviewGuardFields } from "@/server/commands/review-guard.server";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
 import { proposalAlternativesInput } from "@/lib/proposal-alternatives";
 import {
@@ -88,10 +89,10 @@ export function registerProposalAlternativeTools(server: McpServer, ctx: McpTool
         "Show the calculated comparison of scope, timing, totals, budget position and exceptions. Supply preference only when explicitly stated and show only the returned suggestion. " +
         "Saving the comparison creates an option set without a quotation or approval." +
         reviewGuidance,
-      inputSchema: proposalAlternativesInput,
+      inputSchema: proposalAlternativesInput.extend(reviewGuardFields),
       annotations: reviewAnnotations,
     },
-    async (args) => result(() => prepareProposalAlternatives(owner, args)),
+    async (args) => result(() => prepareProposalAlternatives(owner, args, ctx)),
   );
   server.registerTool(
     promote,
@@ -101,9 +102,13 @@ export function registerProposalAlternativeTools(server: McpServer, ctx: McpTool
         "Use the exact option_set_id and option_id from list_my_proposal_options only after the salesperson has chosen an option. " +
         "Show the exact option, scope, pricing, total and destination. Explain whether confirmation will create a draft or update the identified editable draft. Approval is separate." +
         reviewGuidance,
-      inputSchema: z.strictObject({ option_set_id: z.uuid(), option_id: z.uuid() }),
+      inputSchema: z.strictObject({
+        option_set_id: z.uuid(),
+        option_id: z.uuid(),
+        ...reviewGuardFields,
+      }),
       annotations: reviewAnnotations,
     },
-    async (args) => result(() => prepareProposalOptionPromotion(owner, args)),
+    async (args) => result(() => prepareProposalOptionPromotion(owner, args, ctx)),
   );
 }

@@ -1,10 +1,26 @@
 import { randomUUID } from "node:crypto";
+import { requireResolvedCapability } from "@/server/auth/authorization.server";
+import { isDeepStrictEqual } from "node:util";
+import {
+  checkCommercialReview,
+  reviewStillLive,
+  consultationPreparationStep,
+  reviewLink,
+  reviewPreparation,
+  reviewStopped,
+  supersedeCommercialReview,
+} from "./review-guard.server";
 import { z } from "zod";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { unavailable } from "@/server/repositories/campaign-sessions";
-import { interestedConsultation } from "./callback-outcomes.server";
+import {
+  interestedConsultation,
+  lockOutcomeGrant,
+  recheckCallbackScope,
+} from "./callback-outcomes.server";
 import { previewKey, openPreview, sealPreview } from "./draft-preview.server";
 import { qualifyConsultation, resolveSubject } from "./sales-brief.server";
+import { lockTablesSql } from "./sales-guard.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 
 const scope = "campaign.consultation.conversion";
@@ -125,19 +141,71 @@ async function findMatch(context: Context, input: Input, db: Queryable) {
   };
 }
 
-export async function prepareConversion(owner: string, raw: Input) {
+export const prepareConversion = reviewPreparation(async (owner: string, raw: Input, request) => {
   if (!conversionEnabled()) return unavailable();
   const input = conversionInput.parse(raw);
   return transaction(async (db) => {
-    const context = await interestedConsultation(owner, input.outcome_receipt, db);
+    if (request) await db.query("set transaction isolation level read committed");
+    const context = await interestedConsultation(owner, input.outcome_receipt, db, !!request);
+    const { current, row } = context;
     const match = await findMatch(context, input, db);
-    if (match.status !== "eligible") return { status: match.status, saved: false };
-    const id = randomUUID();
-    await db.query(
-      `update consultation_conversion_reviews set state='superseded',sealed=null
-      where task_id=$1 and owner_id=$2 and state='pending'`,
-      [context.row.task_id, owner],
-    );
+    const fields =
+      match.status === "eligible"
+        ? savedInput.parse({
+            ...input,
+            stamp: context.stamp,
+            person: match.person,
+            existing: match.existing,
+            companyLabel: match.companyLabel,
+          })
+        : null;
+    const choice =
+      request &&
+      (await checkCommercialReview(
+        db,
+        current,
+        request,
+        "conversion",
+        row.task_id,
+        consultationPreparationStep(owner, "conversion", row.task_id, input.outcome_receipt),
+        (pending) => {
+          const stored = savedInput.parse(openPreview(key(context, pending.id), pending.sealed));
+          if (
+            pending.outcome_receipt_id !== input.outcome_receipt ||
+            stored.stamp !== context.stamp
+          )
+            return unavailable();
+          return isDeepStrictEqual(stored, fields);
+        },
+      ));
+    if (choice && !("id" in choice)) return choice;
+    if (request) {
+      const { auth } = await recheckCallbackScope(db, current, row, fields?.existing);
+      // Match the campaign and member checks in qualifyConsultation.
+      for (const [resourceType, resourceId] of [
+        ["campaign", row.campaign_id],
+        ["campaign_member", row.member_id],
+      ])
+        requireResolvedCapability(auth, "leads.create", {
+          resourceType,
+          resourceId,
+          ownerProfileId: owner,
+        });
+      await lockOutcomeGrant(db, owner);
+    }
+    if (!fields) return { status: match.status, saved: false };
+    const response = (id: string, expires: Date) => ({
+      ...reviewLink(current.c.origin, "/api/consultation-conversion-review", id, expires),
+      decision: fields.existing ? "link" : "create",
+    });
+    if (choice?.status === "reuse") {
+      if (!(await reviewStillLive(db, owner, "conversion", row.task_id, choice.id)))
+        return reviewStopped("gone");
+      return response(choice.id, choice.expires_at);
+    }
+    const id = choice?.id ?? randomUUID();
+    if (!(await supersedeCommercialReview(db, owner, "conversion", row.task_id, choice)))
+      return reviewStopped("gone");
     const review = await queryOne<{ expires_at: Date }>(
       `insert into consultation_conversion_reviews(id,owner_id,task_id,outcome_receipt_id,consent_digest,sealed,expires_at)
        values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '1 hour') returning expires_at`,
@@ -147,29 +215,15 @@ export async function prepareConversion(owner: string, raw: Input) {
         context.row.task_id,
         input.outcome_receipt,
         context.current.binding,
-        sealPreview(
-          key(context, id),
-          savedInput.parse({
-            ...input,
-            stamp: context.stamp,
-            person: match.person,
-            existing: match.existing,
-            companyLabel: match.companyLabel,
-          }),
-        ),
+        sealPreview(key(context, id), fields),
       ],
       db,
     );
     if (!review) return unavailable();
-    return {
-      status: "awaiting_browser",
-      saved: false,
-      decision: match.existing ? "link" : "create",
-      expires_at: review.expires_at,
-      review_url: context.current.c.origin + "/api/consultation-conversion-review?id=" + id,
-    };
+    if (request) await lockOutcomeGrant(db, owner);
+    return response(id, review.expires_at);
   });
-}
+});
 
 export async function reviewConversion(
   owner: string,
@@ -184,7 +238,7 @@ export async function reviewConversion(
       db,
     );
     if (!initial) return unavailable();
-    const context = await interestedConsultation(
+    let context = await interestedConsultation(
       owner,
       initial.outcome_receipt_id,
       db,
@@ -194,8 +248,9 @@ export async function reviewConversion(
       state: string;
       sealed: string | null;
       receipt_id: string | null;
+      expires_at: Date;
     }>(
-      `select state,sealed,receipt_id from consultation_conversion_reviews
+      `select state,sealed,receipt_id,expires_at from consultation_conversion_reviews
        where id=$1 and owner_id=$2 and task_id=$3 and consent_digest=$4
        and (state='saved' or (state='pending' and expires_at>clock_timestamp())) for update`,
       [id, owner, context.row.task_id, context.current.binding],
@@ -228,13 +283,17 @@ export async function reviewConversion(
       );
       return { kind: "cancelled" as const };
     }
-    const saved = savedInput.parse(openPreview(key(context, id), review.sealed));
-    if (saved.stamp !== context.stamp) return unavailable();
     if (action === "save") {
       await db.query(
-        "lock table account_contacts, accounts, campaign_channel_permissions, campaign_private_people, clients, leads, sales_lead_drafts in share row exclusive mode nowait",
+        lockTablesSql(
+          "account_contacts, accounts, campaign_channel_permissions, campaign_private_people, clients, leads, sales_lead_drafts",
+        ),
       );
+      // Permission, consent or campaign access can end during that wait.
+      context = await interestedConsultation(owner, initial.outcome_receipt_id, db, true);
     }
+    const saved = savedInput.parse(openPreview(key(context, id), review.sealed));
+    if (saved.stamp !== context.stamp) return unavailable();
     const match = await findMatch(context, saved, db);
     if (
       match.status !== "eligible" ||
@@ -253,6 +312,7 @@ export async function reviewConversion(
         company: saved.companyLabel,
         person: saved.person,
         enquiry: saved.enquiry,
+        expires: new Date(review.expires_at).getTime(),
       };
     const ticket = await claimCommandReceipt(db, {
       scope,

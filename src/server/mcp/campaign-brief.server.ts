@@ -1,3 +1,4 @@
+import { reviewGuardFields } from "@/server/commands/review-guard.server";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
@@ -38,10 +39,10 @@ export function registerBriefTools(server: McpServer, ctx: McpToolContext) {
       title: "Prepare an email and WhatsApp campaign brief",
       description:
         "Use the exact lead_receipt from list_my_lead_drafts. Draft both messages and a webinar plan. Use placeholders for unknown details, no personal contacts. A replacement supersedes the same lead’s pending review. Share only the exact review_url. Never open or submit the link. No delivery, scheduling, active lead or quote.",
-      inputSchema: briefFields,
+      inputSchema: briefFields.safeExtend(reviewGuardFields),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => result(() => prepareCampaignBrief(owner, args)),
+    async (args) => result(() => prepareCampaignBrief(owner, args, ctx)),
   );
   server.registerTool(
     list,

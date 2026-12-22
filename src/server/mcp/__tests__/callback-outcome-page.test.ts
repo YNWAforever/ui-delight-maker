@@ -36,6 +36,7 @@ beforeEach(() => {
   mocks.session.mockResolvedValue(session);
   mocks.review.mockResolvedValue({
     kind: "preview",
+    expires: Date.now() + 3600000,
     code: "CB-0405060708",
     campaign: "December Lab",
     session: "Private rehearsal",

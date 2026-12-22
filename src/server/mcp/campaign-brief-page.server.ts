@@ -1,17 +1,21 @@
 import { reviewCampaignBrief } from "@/server/commands/campaign-brief.server";
-import { escape, reviewPage as page } from "./browser-review-html.server";
+import { confirmBy, escape, reviewPage as page, signIn } from "./browser-review-html.server";
+import { closedReviewPage } from "./closed-review-page.server";
 import { signedReview, receiptRedirect } from "./sales-review-request.server";
 
 const denied = () =>
   page(
     403,
     "Brief unavailable",
-    "<p>Use the browser signed in to your UAT sales account. Check your saved briefs with Sasha before requesting a fresh review.</p>",
+    "<p>Use the browser signed in to your UAT sales account. Check your saved briefs with Sasha before requesting a fresh review.</p>" +
+      signIn,
   );
 export async function campaignBriefPage(request: Request) {
+  let viewer: Awaited<ReturnType<typeof signedReview>> | undefined;
   try {
     if (process.env.CLIENTOPS_CAMPAIGN_BRIEFS !== "true") return denied();
-    const { owner, id, action, csrf } = await signedReview(request, "campaign-brief");
+    viewer = await signedReview(request, "campaign-brief");
+    const { owner, id, action, csrf } = viewer;
     const { fields: f, receipt, expires, cancelled } = await reviewCampaignBrief(owner, id, action);
     if (receipt && /^[a-f0-9-]{36}$/.test(receipt)) {
       if (request.method === "POST") return receiptRedirect(request);
@@ -24,16 +28,6 @@ export async function campaignBriefPage(request: Request) {
     if (action === "cancel" && cancelled)
       return page(200, "Review cancelled", "<p>No campaign brief was saved.</p>");
     if (action || !f || !expires) return denied();
-    const deadline = new Intl.DateTimeFormat("en-GB", {
-      timeZone: "Asia/Singapore",
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-    }).format(expires);
     const details = (rows: string[][]) =>
       "<dl>" +
       rows.map(([k, v]) => "<dt>" + escape(k) + "</dt><dd>" + escape(v) + "</dd>").join("") +
@@ -65,10 +59,10 @@ export async function campaignBriefPage(request: Request) {
     ["Attendance", f.attendance_plan],
     ["To confirm", f.open_questions],
   ])}
-  <p>Confirm by <strong>${escape(deadline)} Singapore time</strong>. For changes, ask Sasha for a new preview.</p>
+  ${confirmBy(expires, "For changes, ask Sasha for a new preview.")}
   <form method="post"><button type="submit" name="action" value="save">Save campaign brief</button><button type="submit" name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
     );
   } catch {
-    return denied();
+    return closedReviewPage(viewer, "lead_draft", denied());
   }
 }

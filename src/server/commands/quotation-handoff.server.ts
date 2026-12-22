@@ -45,7 +45,7 @@ type Issued = {
   valid: boolean;
   matches: boolean;
 };
-async function issuedRecord(db: Queryable, id: string) {
+export async function issuedRecord(db: Queryable, id: string) {
   // Bind the current issued snapshot to the official conversion, its owner,
   // its approved private version and the sales-approved validity period.
   return queryOne<Issued>(
@@ -249,20 +249,7 @@ export async function accountingInTransaction(
   }
   // Replays, even after the link's decision window, can only read the existing
   // validated sheet. Never repair a missing or inconsistent job by inserting one.
-  const sheet = await queryOne<{ id: string; number: string; status: string; receipt: string }>(
-    `select j.id,coalesce(j.job_number,j.number) as number,j.status,c.id as receipt
-   from quotes q join quote_versions a on a.id=q.accepted_version_id and a.quote_id=q.id and a.reason='accepted'
-   join job_sheets j on j.accepted_quote_version_id=a.id and j.quote_id=q.id and j.sales_owner=q.created_by
-   join command_receipts c on c.actor_id=q.accepted_by and c.scope='quote.accept' and c.idempotency_key=$2::text
-     and c.result#>>'{jobSheet,id}'=j.id::text and c.result#>>'{quote,accepted_version_id}'=a.id::text
-   where q.id=$1 and q.status='accepted' and q.issued_version_id::text=$2 and a.snapshot->>'issued_version_id'=$2
-    and a.snapshot->>'accepted_by'=q.accepted_by and nullif(trim(a.snapshot#>>'{acceptance_evidence,reference}'),'') is not null
-    and ($3::text is null or (a.snapshot#>>'{acceptance_evidence,reference}'=$3 and a.snapshot#>>'{acceptance_evidence,note}'=$4))
-    and j.total_amount=q.total_value and j.currency=q.currency and a.snapshot->'line_items'=q.line_items
-    and (select count(*) from job_sheets where quote_id=q.id)=1`,
-    [id, version, proof?.reference ?? null, proof?.kind ?? null],
-    db,
-  );
+  const sheet = await acceptedSheet(db, id, version, proof);
   if (!sheet) return denied();
   requireResolvedCapability(auth, "job_sheets.view", {
     resourceType: "job_sheet",
@@ -276,4 +263,25 @@ export async function accountingInTransaction(
     job_number: sheet.number,
     receipt: sheet.receipt,
   };
+}
+export function acceptedSheet(
+  db: Queryable,
+  id: string,
+  version: string,
+  proof?: { reference: string; kind: string },
+) {
+  return queryOne<{ id: string; number: string; status: string; receipt: string }>(
+    `select j.id,coalesce(j.job_number,j.number) as number,j.status,c.id as receipt
+   from quotes q join quote_versions a on a.id=q.accepted_version_id and a.quote_id=q.id and a.reason='accepted'
+   join job_sheets j on j.accepted_quote_version_id=a.id and j.quote_id=q.id and j.sales_owner=q.created_by
+   join command_receipts c on c.actor_id=q.accepted_by and c.scope='quote.accept' and c.idempotency_key=$2::text
+     and c.result#>>'{jobSheet,id}'=j.id::text and c.result#>>'{quote,accepted_version_id}'=a.id::text
+   where q.id=$1 and q.status='accepted' and q.issued_version_id::text=$2 and a.snapshot->>'issued_version_id'=$2
+    and a.snapshot->>'accepted_by'=q.accepted_by and nullif(trim(a.snapshot#>>'{acceptance_evidence,reference}'),'') is not null
+    and ($3::text is null or (a.snapshot#>>'{acceptance_evidence,reference}'=$3 and a.snapshot#>>'{acceptance_evidence,note}'=$4))
+    and j.total_amount=q.total_value and j.currency=q.currency and a.snapshot->'line_items'=q.line_items
+    and (select count(*) from job_sheets where quote_id=q.id)=1`,
+    [id, version, proof?.reference ?? null, proof?.kind ?? null],
+    db,
+  );
 }

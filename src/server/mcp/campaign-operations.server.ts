@@ -1,3 +1,4 @@
+import { reviewGuardFields } from "@/server/commands/review-guard.server";
 import {
   messageInput,
   prepareMessages,
@@ -40,10 +41,10 @@ export function registerCampaignOps(server: McpServer, ctx: McpToolContext) {
         title: "Prepare one email and WhatsApp draft pair",
         description:
           "Select the exact campaign and session returned by get_campaign_operations. Use one offered purpose, email subject, email body, WhatsApp body, call to action and proposed timing. Exclude personal data. Share the exact review_url. Only the signed-in salesperson can save it. Never send, schedule, open links or submit decisions.",
-        inputSchema: messageInput,
+        inputSchema: messageInput.safeExtend(reviewGuardFields),
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       },
-      async (args) => result(() => prepareMessages(owner, args)),
+      async (args) => result(() => prepareMessages(owner, args, ctx)),
     );
     server.registerTool(
       "list_campaign_messages",

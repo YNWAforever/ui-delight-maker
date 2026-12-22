@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PDFDocument } from "pdf-lib";
+import { confirmBy } from "../browser-review-html.server";
 import { guidedConversionPage, guidedQuotationDownload } from "../guided-quotation-pdf-page.server";
 import { renderOfficialPdf, type OfficialDocument } from "@/server/commands/quotation-pdf.server";
 
@@ -84,10 +85,12 @@ const fields = async () => {
   expect(html).toContain("UAT · Internal review");
   expect(html).toContain("Create official quotation PDF");
   expect(html).not.toContain("Fictional UAT rehearsal package");
+  const expires = html.match(/name="expires" value="(\d{13})"/)![1];
+  expect(html).toContain(confirmBy(Number(expires)).replace("</p>", ""));
   return {
     action: "convert",
     csrf: html.match(/name="csrf" value="([a-f0-9]{64})"/)![1],
-    expires: html.match(/name="expires" value="(\d{13})"/)![1],
+    expires,
   };
 };
 beforeEach(() => {

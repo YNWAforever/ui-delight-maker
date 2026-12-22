@@ -216,6 +216,7 @@ function project(
 export function projectAndRankSalesActions(
   candidates: readonly ActionCandidate[],
   context?: ActionCalendar,
+  onWinner?: (candidate: ActionCandidate) => void,
 ): SalesAction[] {
   const current = selectCurrent(candidates);
   const currencies = valueTies(current);
@@ -228,5 +229,8 @@ export function projectAndRankSalesActions(
         currencies.get(tieKey(a)) && a.amount && b.amount ? b.amount.value - a.amount.value : 0;
       return value || compareEvidence(a, b) || compareText(a.reference, b.reference);
     })
-    .map((candidate) => project(candidate, calendar));
+    .map((candidate) => {
+      onWinner?.(candidate);
+      return project(candidate, calendar);
+    });
 }

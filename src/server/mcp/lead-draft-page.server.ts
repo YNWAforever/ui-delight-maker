@@ -1,15 +1,19 @@
 import { reviewLeadDraft } from "@/server/commands/lead-draft.server";
-import { escape, reviewPage as page } from "./browser-review-html.server";
+import { confirmBy, escape, reviewPage as page, signIn } from "./browser-review-html.server";
+import { closedReviewPage } from "./closed-review-page.server";
 import { signedReview, receiptRedirect } from "./sales-review-request.server";
 const denied = () =>
   page(
     403,
     "Draft unavailable",
-    "<p>Use your signed-in UAT sales browser. Check your saved drafts before requesting a fresh review from Sasha.</p>",
+    "<p>Use your signed-in UAT sales browser. Check your saved drafts before requesting a fresh review from Sasha.</p>" +
+      signIn,
   );
 export async function leadPage(request: Request) {
+  let viewer: Awaited<ReturnType<typeof signedReview>> | undefined;
   try {
-    const { owner, id, csrf, action } = await signedReview(request, "lead-draft");
+    viewer = await signedReview(request, "lead-draft");
+    const { owner, id, csrf, action } = viewer;
     const { fields: f, receipt, expires, cancelled } = await reviewLeadDraft(owner, id, action);
     if (receipt && /^[a-f0-9-]{36}$/.test(receipt)) {
       if (request.method === "POST") return receiptRedirect(request);
@@ -37,10 +41,10 @@ export async function leadPage(request: Request) {
       "Review lead draft",
       `<p>Save a private draft for later. This won’t create an active lead or send a message.</p>
   <dl>${rows.map(([k, v]) => (k && v ? "<dt>" + escape(k) + "</dt><dd>" + escape(v) + "</dd>" : "")).join("")}</dl>
-  <p>Confirm by ${escape(new Date(expires).toLocaleTimeString("en-GB", { timeZone: "Asia/Singapore" }))} Singapore time. For changes, ask Sasha for a new preview.</p>
+  ${confirmBy(expires, "For changes, ask Sasha for a new preview.")}
   <form method="post"><button type="submit" name="action" value="save">Save lead draft</button><button type="submit" name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
     );
   } catch {
-    return denied();
+    return closedReviewPage(viewer, "lead", denied());
   }
 }

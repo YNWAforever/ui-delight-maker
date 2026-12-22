@@ -30,8 +30,8 @@ export const operationsInput = z.strictObject({
   session_id: z.uuid().optional(),
   page: z.int().positive().max(1000).optional(),
 });
-export async function operationsAccess(owner: string, db: Queryable) {
-  const a = await draftAccess(owner, db);
+export async function operationsAccess(owner: string, db: Queryable, lock = true) {
+  const a = await draftAccess(owner, db, lock ? "update" : "none");
   if (!operationsEnabled(a.auth)) return unavailable();
   return a;
 }
@@ -86,108 +86,109 @@ export async function pickCampaign(a: Access, db: Queryable, raw: Input) {
 export async function campaignOperations(owner: string, raw: Input) {
   return transaction(async (db) => {
     await db.query("set transaction isolation level repeatable read");
-    const a = await operationsAccess(owner, db),
-      selected = await pickCampaign(a, db, raw);
-    if (selected.choose) return selected;
-    const { campaign, session: s, row } = selected;
-    const scope = { campaignId: campaign.id, sessionId: s?.id };
-    const audiences = new Map<string, Awaited<ReturnType<typeof previewAudience>>["summary"]>();
-    const plan = await campaignPlan(a.auth, scope, db, (purpose, summary) =>
-      audiences.set(purpose, summary),
-    );
-    const summary = s ? await getParticipationSummary(a.auth, s.id, db) : null;
-    const inProgress = s
-      ? await queryOne<{ n: number }>(
-          `select count(*)::int n from import_sessions where campaign_id=$1 and source_namespace=any($2::text[]) and state in ('running','paused')`,
-          [campaign.id, ["webinar:" + s.id + ":registration", "webinar:" + s.id + ":attendance"]],
-          db,
-        )
-      : null;
-    const blocked = !!summary?.openIssues || !!inProgress?.n;
-    const final = !!summary?.reportComplete && !blocked;
-    const participation = summary
-      ? { ...summary, reportComplete: final, noShow: final ? summary.noShow : null }
-      : null;
-    const steps = [];
-    for (const step of blocked ? [] : plan.steps) {
-      const aud = audiences.get(step.purpose);
-      if (!aud) return unavailable();
-      steps.push({
-        purpose: step.purpose,
-        timing: step.timing,
-        email_subject: step.subject,
-        email_body: step.body,
-        whatsapp_body: step.message,
-        eligible: { email: aud.email, whatsapp: aud.whatsapp },
-        overlap: aud.overlap,
-        excluded: aud.excluded,
-        reasons: aud.reasons,
-      });
-    }
-    const stage = blocked
-      ? "resolve_imports"
-      : !s
-        ? "outreach"
-        : steps[0]?.purpose === "invitation"
-          ? "upcoming"
-          : final && steps.length
-            ? "followup"
-            : "attendance_pending";
-    const follow =
-      s &&
-      stage === "followup" &&
-      campaign.can_reconcile &&
-      callbackPreviewEnabled() &&
-      canUseWorkforce(a.auth, "callback")
-        ? await readCallback(a.auth, {}, db, undefined, s.id)
-        : null;
-    const callbacks =
-      follow?.status === "choose"
-        ? follow.choices.map((x) => ({ code: x.code, reference: x.reference }))
-        : [];
-    const delivered = await query<{ channel: string; outcome: string; people: number }>(
-      `select channel,outcome,count(distinct member_id)::int people from campaign_delivery_events where campaign_id=$1 group by channel,outcome`,
-      [campaign.id],
-      db,
-    );
-    return {
-      status: "ready" as const,
-      stage,
-      campaign_id: campaign.id,
-      session_id: s?.id,
-      campaign_name: campaign.name,
-      session: s?.title ?? null,
-      local_date: row.localDate,
-      timezone: s?.timezone ?? "Asia/Hong_Kong",
-      timing: plan.timing,
-      participation,
-      steps,
-      callbacks,
-      more_callbacks: follow?.status === "choose" && follow.more,
-      report_imports_in_progress: inProgress?.n ?? 0,
-      delivery_evidence_campaign_wide: delivered.length ? delivered : null,
-      workspace_url:
-        s && campaign.can_reconcile
-          ? a.c.origin + "/api/campaign-operations?id=" + s.id
-          : undefined,
-      can_finalize: !!(
-        s &&
-        s.attendance_imported_at &&
-        !s.finalized_at &&
-        !blocked &&
-        campaign.can_reconcile &&
-        new Date(s.ends_at).getTime() <= Date.now()
-      ),
-      sent: false,
-      scheduled: false,
-      read_only: true,
-      next: blocked
-        ? "Resolve pending imports and attendance conflicts before follow-up."
-        : plan.note,
-      guidance:
-        "Eligible counts are per purpose. Do not infer delivery, consent or interest. Use the private workspace for reports. Ask before preparing a callback for a selected request code. Never send, schedule or paste a roster in chat.",
-    };
+    return readCampaignOperations(await operationsAccess(owner, db), db, raw);
   });
+}
+
+export async function readCampaignOperations(a: Access, db: Queryable, raw: Input) {
+  const selected = await pickCampaign(a, db, raw);
+  if (selected.choose) return selected;
+  const { campaign, session: s, row } = selected;
+  const scope = { campaignId: campaign.id, sessionId: s?.id };
+  const audiences = new Map<string, Awaited<ReturnType<typeof previewAudience>>["summary"]>();
+  const plan = await campaignPlan(a.auth, scope, db, (purpose, summary) =>
+    audiences.set(purpose, summary),
+  );
+  const summary = s ? await getParticipationSummary(a.auth, s.id, db) : null;
+  const inProgress = s
+    ? await queryOne<{ n: number }>(
+        `select count(*)::int n from import_sessions where campaign_id=$1 and source_namespace=any($2::text[]) and state in ('running','paused')`,
+        [campaign.id, ["webinar:" + s.id + ":registration", "webinar:" + s.id + ":attendance"]],
+        db,
+      )
+    : null;
+  const blocked = !!summary?.openIssues || !!inProgress?.n;
+  const final = !!summary?.reportComplete && !blocked;
+  const participation = summary
+    ? { ...summary, reportComplete: final, noShow: final ? summary.noShow : null }
+    : null;
+  const steps = [];
+  for (const step of blocked ? [] : plan.steps) {
+    const aud = audiences.get(step.purpose);
+    if (!aud) return unavailable();
+    steps.push({
+      purpose: step.purpose,
+      timing: step.timing,
+      email_subject: step.subject,
+      email_body: step.body,
+      whatsapp_body: step.message,
+      eligible: { email: aud.email, whatsapp: aud.whatsapp },
+      overlap: aud.overlap,
+      excluded: aud.excluded,
+      reasons: aud.reasons,
+    });
+  }
+  const stage = blocked
+    ? "resolve_imports"
+    : !s
+      ? "outreach"
+      : steps[0]?.purpose === "invitation"
+        ? "upcoming"
+        : final && steps.length
+          ? "followup"
+          : "attendance_pending";
+  const follow =
+    s &&
+    stage === "followup" &&
+    campaign.can_reconcile &&
+    callbackPreviewEnabled() &&
+    canUseWorkforce(a.auth, "callback")
+      ? await readCallback(a.auth, {}, db, undefined, s.id)
+      : null;
+  const callbacks =
+    follow?.status === "choose"
+      ? follow.choices.map((x) => ({ code: x.code, reference: x.reference }))
+      : [];
+  const delivered = await query<{ channel: string; outcome: string; people: number }>(
+    `select channel,outcome,count(distinct member_id)::int people from campaign_delivery_events where campaign_id=$1 group by channel,outcome`,
+    [campaign.id],
+    db,
+  );
+  return {
+    status: "ready" as const,
+    stage,
+    campaign_id: campaign.id,
+    session_id: s?.id,
+    campaign_name: campaign.name,
+    session: s?.title ?? null,
+    local_date: row.localDate,
+    timezone: s?.timezone ?? "Asia/Hong_Kong",
+    timing: plan.timing,
+    participation,
+    steps,
+    callbacks,
+    more_callbacks: follow?.status === "choose" && follow.more,
+    report_imports_in_progress: inProgress?.n ?? 0,
+    delivery_evidence_campaign_wide: delivered.length ? delivered : null,
+    workspace_url:
+      s && campaign.can_reconcile ? a.c.origin + "/api/campaign-operations?id=" + s.id : undefined,
+    can_finalize: !!(
+      s &&
+      s.attendance_imported_at &&
+      !s.finalized_at &&
+      !blocked &&
+      campaign.can_reconcile &&
+      new Date(s.ends_at).getTime() <= Date.now()
+    ),
+    sent: false,
+    scheduled: false,
+    read_only: true,
+    next: blocked
+      ? "Resolve pending imports and attendance conflicts before follow-up."
+      : plan.note,
+    guidance:
+      "Eligible counts are per purpose. Do not infer delivery, consent or interest. Use the private workspace for reports. Ask before preparing a callback for a selected request code. Never send, schedule or paste a roster in chat.",
+  };
 }
 
 const imports = createImportService({ handler: productionImportHandler });

@@ -2,13 +2,16 @@ import {
   consultationScopesEnabled,
   reviewConsultationScope,
 } from "@/server/commands/consultation-scope.server";
-import { escape, reviewPage } from "./browser-review-html.server";
+import { confirmBy, escape, reviewPage, signIn } from "./browser-review-html.server";
+import { closedReviewPage } from "./closed-review-page.server";
 import { receiptRedirect, signedReview } from "./sales-review-request.server";
 
 export async function consultationScopePage(request: Request) {
+  let viewer: Awaited<ReturnType<typeof signedReview>> | undefined;
   try {
     if (!consultationScopesEnabled()) throw new Error("Disabled");
-    const { owner, id, csrf, action } = await signedReview(request, "consultation-scope");
+    viewer = await signedReview(request, "consultation-scope");
+    const { owner, id, csrf, action } = viewer;
     const result = await reviewConsultationScope(owner, id, action);
     if (result.kind === "cancelled")
       return reviewPage(200, "Review cancelled", "<p>No campaign scope was saved.</p>");
@@ -40,13 +43,18 @@ export async function consultationScopePage(request: Request) {
       "Review WhatsApp campaign scope",
       `${summary}
       <p>Saving records one sales scope. It does not create a quote, schedule a campaign or send messages.</p>
+      ${confirmBy(result.expires)}
       <form method="post"><button name="action" value="save">Save campaign scope</button><button name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
     );
   } catch {
-    return reviewPage(
-      403,
-      "Scope review unavailable",
-      "<p>Check your UAT sign-in and ask Sasha for a fresh review.</p>",
+    return closedReviewPage(
+      viewer,
+      "scope",
+      reviewPage(
+        403,
+        "Scope review unavailable",
+        "<p>Check your UAT sign-in and ask Sasha for a fresh review.</p>" + signIn,
+      ),
     );
   }
 }

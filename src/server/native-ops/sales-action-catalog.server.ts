@@ -32,12 +32,13 @@ export function quotationAction(
   stage: SalesActionStage,
   family: string,
   quote?: OwnedValue,
+  work: Evidence["work"] = quote && { source: "quote", id: quote.id },
 ): Evidence {
   const amount =
     quote && (quote.brief_id ?? quote.id) === family && quote.total_value !== null && quote.currency
       ? validAmount({ currency: quote.currency, value: quote.total_value })
       : undefined;
-  return { stage, family, ...(amount && { amount }) };
+  return { stage, family, ...(amount && { amount }), ...(work && { work }) };
 }
 
 type Rule = {
@@ -251,6 +252,7 @@ export function catalogActionCandidates(
   day: BriefingDay,
   signals: readonly Signal[],
   referenceFor: typeof refFor = refFor,
+  sources?: Map<ActionCandidate, Signal>,
 ): ActionCandidate[] {
   const { actor } = ctx;
   if (
@@ -319,7 +321,7 @@ export function catalogActionCandidates(
                   ? "Refresh your briefing to check the callback review."
                   : rule.link.unavailable
                 : signal.next;
-    result.push({
+    const candidate: ActionCandidate = {
       reference: referenceFor(actor.profileId, signal.key),
       source_key: signal.key,
       ...(family && { family }),
@@ -342,7 +344,9 @@ export function catalogActionCandidates(
       urgency: urgency(waiting, due, day.date, link),
       ...(amount && { amount }),
       ...(link && { link }),
-    });
+    };
+    result.push(candidate);
+    sources?.set(candidate, signal);
   }
   return result;
 }

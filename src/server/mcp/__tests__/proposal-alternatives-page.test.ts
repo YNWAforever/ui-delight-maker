@@ -359,7 +359,9 @@ function guardTests(page: ReviewPage, url: string, review: Mock, preview: object
       const response = await page(post(url, token));
       expect(response.status).toBe(409);
       const html = await response.text();
-      expect(html).toContain("Nothing was saved");
+      // An earlier save can also become unreadable, so this page cannot rule one out.
+      expect(html).not.toContain("Nothing was saved");
+      expect(html).toContain("Check the opportunity for saved work");
       expect(html).not.toContain("<form");
     });
 

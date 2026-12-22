@@ -50,7 +50,10 @@ export const renewals: Reader = async (ctx, day, db) => {
       return {
         key: "engagement:" + f.evidence,
         subject: subjectFor({ client_id: f.targetId }),
-        sales_action: { stage: inactive ? "account_inactive" : "renewal_review" },
+        sales_action: {
+          stage: inactive ? "account_inactive" : "renewal_review",
+          work: { source: "engagement", id: f.subjectId },
+        },
         kind: inactive ? "inactivity" : "renewal",
         group: "my_actions",
         priority: overdue ? 1 : 4,
@@ -271,6 +274,7 @@ async function commercialReader(
           ready ? "manager_waiting" : "blocked_review",
           family!,
           ready ? valueSource : undefined,
+          { source: "quote", id: q!.id },
         ),
         subject: subjectFor(q!),
         label: quoteLabel(q!.number, displayRef(ctx, "Review", a.id)),
@@ -328,6 +332,7 @@ async function commercialReader(
             !mine && a.role === "manager" ? "manager_waiting" : "blocked_review",
             family,
             valueSource,
+            q ? { source: "quote", id: q.id } : undefined,
           )
         : { stage: !mine && a.role === "manager" ? "manager_waiting" : "blocked_review" },
       subject: subjectFor(q ?? { lead_id: a.lead }),
@@ -406,6 +411,7 @@ async function commercialReader(
               : "draft_review",
           family,
           !scopeChanged && (!q.brief_id || visible(ctx, "sales_brief", q.brief_id)) ? q : undefined,
+          { source: "quote", id: q.id },
         ),
         kind: "quote",
         reason: noManager.has(q.id)
@@ -440,7 +446,10 @@ async function commercialReader(
           ...common,
           key: "quote:" + family + ":handoff",
           kind: "handoff",
-          sales_action: quotationAction("blocked_review", family),
+          sales_action: quotationAction("blocked_review", family, undefined, {
+            source: "quote",
+            id: q.id,
+          }),
           reason: plan.title,
           next: "Check the handoff with Accounting before proceeding.",
         });

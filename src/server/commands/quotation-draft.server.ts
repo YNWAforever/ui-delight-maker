@@ -1,4 +1,11 @@
 import { randomUUID } from "node:crypto";
+import {
+  reviewPreparation,
+  checkPendingReview,
+  cleanExpiredReviews,
+  reviewLink,
+} from "./review-guard.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
 import { z } from "zod";
 import { money, calculateSalesOffer, type Scope } from "@/lib/sales-scope";
 import type { Profile } from "@/lib/types";
@@ -10,7 +17,11 @@ import {
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
 import { draftAccess, reviewText } from "./lead-draft.server";
-import { campaignBriefAllowed, quotationSource } from "./campaign-brief.server";
+import {
+  campaignBriefAllowed,
+  quotationSource,
+  privatePreparationStep,
+} from "./campaign-brief.server";
 import { salesCatalog } from "./sales-quote.server";
 import { denied } from "./sales-brief.server";
 import { previewKey, openPreview, sealPreview } from "./draft-preview.server";
@@ -145,8 +156,8 @@ export async function privateReviewers(
   return reviewers;
 }
 
-async function price(db: Queryable, a: Access, p: Proposal) {
-  const src = await quotationSource(db, a, p.campaign_receipt);
+async function price(db: Queryable, a: Access, p: Proposal, guarded = false) {
+  const src = await quotationSource(db, a, p.campaign_receipt, guarded);
   const f = src.fields;
   const { rates, templates } = await salesCatalog(a.auth, db);
   const template = templates.find((t) => t.business_unit === p.business_unit);
@@ -222,44 +233,92 @@ async function noCurrent(db: Queryable, owner: string, brief: string) {
   )
     return denied();
 }
-export async function prepareQuotation(owner: string, raw: Proposal) {
+async function quotationPreparationStep(db: Queryable, a: Access, offer: Offer) {
+  // Revisions are focused on the latest rejected private quotation instead
+  // of the original brief. That reference changes after a second rejection.
+  const rejected = await queryOne<{ id: string }>(
+    "select id from sales_quotation_drafts where owner_id=$1 and brief_id=$2 and status='rejected' order by decision_at desc,id limit 1",
+    [a.c.owner, offer.brief_id],
+    db,
+  );
+  if (rejected) {
+    // The rejected quotation is the focus of a revision. Its two resource
+    // scopes can be revoked independently of the source campaign brief.
+    for (const [resourceType, capability] of [
+      ["sales_quotation_draft", "quotes.view"],
+      ["private_quotation", "approvals.view"],
+    ] as const) {
+      const target = { resourceType, resourceId: rejected.id, ownerProfileId: a.c.owner };
+      requireResolvedCapability(a.auth, capability, target);
+      requireResolvedCapability(a.auth, "agents.run", target);
+    }
+  }
+  const subject = rejected ? "quotation:private:" + rejected.id : "brief:" + offer.brief_id;
+  return privatePreparationStep(
+    a.c.owner,
+    refFor(a.c.owner, "client-session:" + subject),
+    "quotation",
+    offer.campaign_receipt,
+  );
+}
+
+export const prepareQuotation = reviewPreparation(async (owner: string, raw: Proposal, request) => {
   const input = quotationInput.parse(raw);
   return transaction(async (db) => {
     const a = await access(db, owner);
-    const offer = await price(db, a, input);
-    const id = randomUUID(),
-      brief = offer.brief_id;
-    await noCurrent(db, owner, brief);
-    await db.query(
-      "delete from sales_quotation_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
-      [owner],
-    );
-    await db.query(
-      "update sales_quotation_reviews set state='superseded',sealed=null where owner_id=$1 and brief_id=$2 and state='pending'",
-      [owner, brief],
-    );
-    const row = await queryOne<{ expires_at: Date }>(
-      `insert into sales_quotation_reviews(id,owner_id,brief_id,client_digest,consent_digest,sealed,expires_at)
-    values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '60 minutes') returning expires_at`,
-      [id, owner, brief, a.c.client, a.binding, sealPreview(key(a, id, brief), { input, offer })],
-      db,
-    );
-    if (!row) return denied();
-    return {
-      status: "awaiting_browser",
-      saved: false,
+    const offer = await price(db, a, input, !!request);
+    const brief = offer.brief_id;
+    const response = (id: string, expires: Date) => ({
+      ...reviewLink(a.c.origin, "/api/quotation-review", id, expires),
       company: offer.company,
       title: offer.title,
       currency: offer.currency,
       total: offer.total,
       reviewer: offer.reviewer,
-      expires_at: row.expires_at,
-      review_url: a.c.origin + "/api/quotation-review?id=" + id,
       message:
         "Show the exact review_url as Review quotation. The signed-in salesperson can save a private draft or request manager review. Never open the link or approve. This is UAT only. No issue, send, acceptance or job.",
-    };
+    });
+    const pending =
+      request &&
+      (await checkPendingReview(
+        db,
+        a,
+        request,
+        {
+          parentKind: "campaign_brief",
+          parentId: brief,
+          step: await quotationPreparationStep(db, a, offer),
+        },
+        (id) => key(a, id, brief),
+        () => ({ input, offer }),
+      ));
+    if (pending && !("id" in pending)) return pending;
+    await noCurrent(db, owner, brief);
+    if (pending?.status === "reuse") return response(pending.id, pending.expires_at);
+    const id = pending?.id ?? randomUUID();
+    await cleanExpiredReviews(db, "campaign_brief", owner);
+    await db.query(
+      "update sales_quotation_reviews set state='superseded',sealed=null where owner_id=$1 and brief_id=$2 and state='pending'",
+      [owner, brief],
+    );
+    const row = await queryOne<{ expires_at: Date }>(
+      `insert into sales_quotation_reviews(id,owner_id,brief_id,client_digest,consent_digest,sealed,expires_at,created_at)
+    values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '60 minutes',$7) returning expires_at`,
+      [
+        id,
+        owner,
+        brief,
+        a.c.client,
+        a.binding,
+        sealPreview(key(a, id, brief), { input, offer }),
+        new Date(),
+      ],
+      db,
+    );
+    if (!row) return denied();
+    return response(id, row.expires_at);
   });
-}
+});
 
 export function officialEnabled() {
   return (

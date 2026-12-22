@@ -75,19 +75,21 @@ export const draftInput = z.strictObject({
 });
 export type SalesDraft = z.infer<typeof draftInput>;
 export type Rate = { id: string; service: string; unit_price: number | null; currency: string };
+// The save command and the guided session must accept the same catalogue rate.
+export function matchingRate(rates: Rate[], id: string, service: string, currency: string) {
+  const same = (value: string) => value.trim().toLowerCase();
+  return rates.find(
+    (rate) => rate.id === id && rate.currency === currency && same(rate.service) === same(service),
+  );
+}
 export function calculateSalesOffer(scope: Scope, prices: SalesDraft["prices"], rates: Rate[]) {
   const priced = scope.deliverables.filter((d) => d.kind === "priced");
   if (!priced.length || priced.length !== prices.length)
     throw new Error("Price every billable deliverable");
   const lines = priced.map((d, i) => {
     const p = prices[i];
-    const rate = p.rateId ? rates.find((r) => r.id === p.rateId) : null;
-    if (
-      p.rateId &&
-      (!rate ||
-        rate.currency !== scope.currency ||
-        rate.service.trim().toLowerCase() !== d.service.trim().toLowerCase())
-    )
+    const rate = p.rateId ? matchingRate(rates, p.rateId, d.service, scope.currency) : null;
+    if (p.rateId && !rate)
       throw new Error("Select an active rate for the matching service and currency");
     const standard = rate?.unit_price == null ? null : Number(rate.unit_price);
     if (rate && p.expectedRate !== standard)

@@ -1,15 +1,16 @@
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { confirmBy, escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { quotationRequest } from "./quotation-request.server";
 import { conversion } from "@/server/commands/official-quotation.server";
 import { officialEnabled } from "@/server/commands/quotation-draft.server";
 import { receiptRedirect } from "./sales-review-request.server";
 const page = (status: number, title: string, body: string) =>
-  reviewPage(status, title, body, "UAT · Unissued");
+  reviewPage(status, title, body, "Unissued");
 const denied = () =>
   page(
     403,
     "Quotation unavailable",
-    "<p>Check the signed-in Sales account, manager decision, terms and possible matching customers. Ask Sasha for the current quotation status before retrying.</p>",
+    "<p>Check the signed-in Sales account, manager decision, terms and possible matching customers. Ask Sasha for the current quotation status before retrying.</p>" +
+      signIn,
   );
 const money = (n: number) =>
   n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -41,11 +42,6 @@ export async function conversionPage(request: Request) {
     }
     const d = data.document,
       expires = Date.now() + 3600000;
-    const deadline = new Intl.DateTimeFormat("en-GB", {
-      timeZone: "Asia/Singapore",
-      dateStyle: "medium",
-      timeStyle: "medium",
-    }).format(expires);
     const terms = [
       ["Usage rights", d.rights],
       ["Exclusions", d.exclusions],
@@ -61,7 +57,7 @@ export async function conversionPage(request: Request) {
   ${d.lines.map((l) => `<div class="message"><strong>${esc(l.service)}</strong><p>${esc(l.description)}</p>${l.qty} × ${money(l.rate)} = ${money(l.total)}</div>`).join("")}
   <h2>Total · ${esc(d.currency)} ${money(d.total)}</h2>
   <dl>${terms.map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("")}</dl>
-  <p>Confirm by ${esc(deadline)} Singapore time. No message, issuance, acceptance or job sheet will be created.</p>
+  ${confirmBy(expires, "No message, issuance, acceptance or job sheet will be created.")}
   <form method="post"><button name="action" value="convert">Create official quotation and PDF</button>
   <input type="hidden" name="csrf" value="${proof(data.digest + "." + expires)}"><input type="hidden" name="expires" value="${expires}"></form>`,
     );

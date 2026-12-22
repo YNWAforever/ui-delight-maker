@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { receiptRedirect } from "./sales-review-request.server";
 import { guidedFollowthroughRequest } from "./guided-quotation-followthrough-request.server";
 import {
@@ -12,7 +12,8 @@ import {
 
 const denied = (
   message = "Check your current Sales sign-in and ask Sasha to refresh the quotation.",
-) => reviewPage(403, "Quotation action unavailable", `<p>${esc(message)}</p>`, "Quotation");
+) =>
+  reviewPage(403, "Quotation action unavailable", `<p>${esc(message)}</p>${signIn}`, "Quotation");
 const money = (value: number) =>
   value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const localDate = (date = new Date()) =>
@@ -115,7 +116,7 @@ export async function guidedSendPage(request: Request) {
         <label>Sent time<input type="time" name="sent_time" required value="${localTime()}"></label>
         <label>Follow-up date<input type="date" name="follow_up_date" required min="${localDate()}" max="${esc(q.validUntil)}" value="${esc(data.defaultFollowUpDate)}"></label>
         <label>Optional thread reference<input name="reference" maxlength="120"></label>
-        <button name="action" value="record">${data.existing ? "Save corrected send" : "Record send and follow-up"}</button>
+        <button class="primary" name="action" value="record">${data.existing ? "Save corrected send" : "Record send and follow-up"}</button>
         ${proofFields(proof(q, reviewId, expires, binding), reviewId, expires, binding)}
       </form>`,
       "Sales · Test only",
@@ -208,7 +209,7 @@ export async function guidedOutcomePage(request: Request) {
         </select></label>
         <label>Next follow-up, when required<input type="date" name="next_follow_up_date" min="${localDate()}" max="${esc(data.quote.validUntil)}" value="${esc(data.correctable && latest ? (latest.next_follow_up_date ?? data.defaultFollowUpDate) : data.defaultFollowUpDate)}"></label>
         <label>Short factual note, when required<textarea name="summary" maxlength="1000"></textarea></label>
-        <button name="action" value="record">${data.correctable ? "Save correction" : "Record client outcome"}</button>
+        <button class="primary" name="action" value="record">${data.correctable ? "Save correction" : "Record client outcome"}</button>
         ${proofFields(proof(data.quote, reviewId, expires, binding), reviewId, expires, binding)}
         <input type="hidden" name="correction" value="${data.correctable ? "true" : "false"}">
         <input type="hidden" name="previous_outcome" value="${esc(data.correctable && latest ? latest.id : "")}">

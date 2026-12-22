@@ -1,5 +1,5 @@
 import { guidedQuotationIssue } from "@/server/commands/guided-quotation-issue.server";
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { confirmBy, escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { commercialReview, quotationDownload } from "./guided-quotation-pdf-page.server";
 import { guidedQuotationPdfRequest } from "./guided-quotation-pdf-request.server";
 import { receiptRedirect } from "./sales-review-request.server";
@@ -8,7 +8,8 @@ const unavailable = () =>
   reviewPage(
     403,
     "Issuance unavailable",
-    "<p>Sign in as the quotation owner and ask Sasha to recheck the current review, access and validity.</p>",
+    "<p>Sign in as the quotation owner and ask Sasha to recheck the current review, access and validity.</p>" +
+      signIn,
     "Quotation",
   );
 const localTime = new Intl.DateTimeFormat("en-GB", {
@@ -64,7 +65,7 @@ export async function guidedIssuePage(request: Request) {
       <dl><dt>Internal PDF receipt</dt><dd>${esc(data.internal)}</dd></dl>
       <a href="/api/guided-quotation-pdf?id=${esc(id)}">Download internal PDF</a>
       ${data.predecessor ? `<p>This version replaces ${esc(data.predecessor)} when issued.</p>` : ""}
-      <p>Confirm by ${esc(localTime.format(expires))} Singapore time.</p>
+      ${confirmBy(expires)}
       <form method="post">
         <button name="action" value="issue">Issue this UAT quotation</button>
         <input type="hidden" name="csrf" value="${proof(data.digest + "." + expires)}">

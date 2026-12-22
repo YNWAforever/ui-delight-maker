@@ -28,6 +28,7 @@ import {
 } from "./briefing-deals.server";
 import {
   projectAndRankSalesActions,
+  type ActionCandidate,
   type SalesAction,
   type SalesActionPage,
 } from "@/lib/sales-actions";
@@ -180,9 +181,13 @@ export async function getBriefing(
   });
 }
 
-async function readRankedSalesActions(ctx: RequestAuthorization, day: BriefingDay, db: Queryable) {
+export async function readRankedSalesActions(
+  ctx: RequestAuthorization,
+  day: BriefingDay,
+  db: Queryable,
+) {
   const owner = ctx.actor.profileId;
-  const { candidates, unavailable } = await readCurrentSignals(
+  const { candidates, unavailable, snapshot } = await readCurrentSignals(
     ctx,
     day,
     db,
@@ -190,7 +195,8 @@ async function readRankedSalesActions(ctx: RequestAuthorization, day: BriefingDa
     undefined,
     true,
   );
-  const actions = catalogActionCandidates(ctx, day, candidates);
+  const sources = new Map<ActionCandidate, Signal>();
+  const actions = catalogActionCandidates(ctx, day, candidates, refFor, sources);
   const familyKeys = new Map<string, string>();
   for (const action of actions) {
     // Proposals share the draft family for ranking but use the opportunity for lookup.
@@ -200,8 +206,15 @@ async function readRankedSalesActions(ctx: RequestAuthorization, day: BriefingDa
     action.reference = refFor(owner, key);
     familyKeys.set(action.reference, key);
   }
-  const ranked = projectAndRankSalesActions(actions, { as_of: day.now, timezone: day.zone });
-  return { ranked, familyKeys, unavailable };
+  // Family references are shared across versions. Preserve the winning source
+  // by object identity, separately from every public action projection.
+  const winners = new Map<string, Signal>();
+  const ranked = projectAndRankSalesActions(
+    actions,
+    { as_of: day.now, timezone: day.zone },
+    (candidate) => winners.set(candidate.reference, sources.get(candidate)!),
+  );
+  return { ranked, familyKeys, unavailable, winners, snapshot };
 }
 
 export async function getSalesActionCentre(
@@ -440,7 +453,7 @@ async function readCurrentSignals(
       candidates.push(row);
     }
   }
-  return { candidates, unavailable };
+  return { candidates, unavailable, snapshot };
 }
 export async function resolveBriefingSubject(
   ctx: RequestAuthorization,

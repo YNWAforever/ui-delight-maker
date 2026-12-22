@@ -16,12 +16,11 @@ import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.s
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { denied } from "./sales-brief.server";
 import { officialEnabled } from "./quotation-draft.server";
-import { salesDigestSql } from "./sales-guard.server";
+import { commercialDigestSql as commercial, salesDigestSql } from "./sales-guard.server";
 import type { OfficialDocument } from "./quotation-pdf.server";
 import { guidedQuoteSubjects, type GuidedQuoteSubject } from "./guided-quote-subject.server";
 
 export const GUIDED_PDF_SCOPE = "sales.guided_quotation.pdf";
-const commercial = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.approved_by,q.lead_id,q.client_id,q.account_id,q.deal_id,q.contact_id,q.currency,q.total_value,q.line_items,q.valid_until,q.quote_template_id,q.business_unit,q.cover_text,q.assumptions,q.payment_terms,q.terms_and_conditions,q.document_sections,q.parent_quote_id)::text,'UTF8')),'hex')`;
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 export function guidedQuotationPdfEnabled() {
   return officialEnabled() && process.env.CLIENTOPS_GUIDED_QUOTE_PDFS === "true";

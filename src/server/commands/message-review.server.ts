@@ -1,4 +1,14 @@
 import { randomUUID } from "node:crypto";
+import {
+  reviewPreparation,
+  checkPendingReview,
+  cleanExpiredReviews,
+  reviewLink,
+  reviewStopped,
+} from "./review-guard.server";
+import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
+import { readCampaignOperations } from "./campaign-operations.server";
 import { z } from "zod";
 import { transaction, queryOne, query, type Queryable } from "@/server/db/neon.server";
 import { previewKey, sealPreview, openPreview } from "./draft-preview.server";
@@ -46,6 +56,7 @@ async function check(
   campaignId: string,
   sessionId: string | null,
   why: Message["purpose"],
+  lock = true,
 ) {
   const choice = await pickCampaign(a, db, {
     campaign_id: campaignId,
@@ -53,7 +64,9 @@ async function check(
   });
   if (choice.choose || (choice.session?.id ?? null) !== sessionId) return unavailable();
   const s = choice.session;
-  await requirePilotCampaign(a.auth, campaignId, db, "prepare");
+  // pickCampaign already checks the current prepare grant. The browser also
+  // locks and rechecks it before making any change.
+  if (lock) await requirePilotCampaign(a.auth, campaignId, db, "prepare");
   if (s) {
     if (
       await queryOne(
@@ -84,10 +97,55 @@ async function check(
     timezone: s?.timezone ?? "Asia/Hong_Kong",
   };
 }
-export async function prepareMessages(owner: string, raw: Message) {
+async function messagePreparationStep(
+  db: Queryable,
+  a: Access,
+  preview: Awaited<ReturnType<typeof check>>,
+) {
+  const { campaignId: campaign, sessionId: session, purpose: why } = preview.audience;
+  const selector = { campaign_id: campaign, ...(session && { session_id: session }) };
+  const ops = await readCampaignOperations(a, db, selector);
+  if ("choose" in ops || !ops.steps.some((candidate) => candidate.purpose === why)) return null;
+  const p = ops.participation;
+  const counts = p
+    ? `${p.registered} registered, ${p.cancelled} cancelled, ${p.attendedRegistered} attended, ${p.walkIns} walk-ins${p.noShow === null ? "" : ", " + p.noShow + " no-shows"}.`
+    : "Campaign outreach";
+  // The reader prioritizes a valid pending link over a new invitation or
+  // callback. A null invitation only permits that exact pinned link.
+  if (ops.steps[0].purpose !== why || ops.callbacks.length) return { step: null, counts };
+  const latest = await queryOne<{ version: number }>(
+    "select version from campaign_outreach_drafts where campaign_id=$1 order by version desc limit 1",
+    [campaign],
+    db,
+  );
+  const owner = a.c.owner;
+  const { email, whatsapp } = preview.summary;
+  const step = clientSessionStepKey(
+    owner,
+    refFor(owner, "client-session:campaign:" + (session ? "session:" + session : campaign)),
+    {
+      owner: "You",
+      due: null,
+      action: "prepare_campaign_messages",
+      label: "Review " + why + " wording and timing.",
+      expectation: { version: (latest?.version ?? 0) + 1 },
+      reason: counts + " Eligible for email " + email + ", WhatsApp " + whatsapp + ".",
+      call: { name: "prepare_campaign_messages", arguments: { ...selector, purpose: why } },
+    },
+  );
+  return { step, counts };
+}
+
+export const prepareMessages = reviewPreparation(async (owner: string, raw: Message, request) => {
   const m = messageInput.parse(raw);
   return transaction(async (db) => {
-    await db.query("set transaction isolation level repeatable read");
+    // Consent is read before the profile lock. Guarded slot reads must see
+    // commits made while that lock was pending, including closed reviews.
+    await db.query(
+      request
+        ? "set transaction isolation level read committed"
+        : "set transaction isolation level repeatable read",
+    );
     const a = await operationsAccess(owner, db);
     const selected = await pickCampaign(a, db, {
       campaign_id: m.campaign_id,
@@ -95,22 +153,21 @@ export async function prepareMessages(owner: string, raw: Message) {
       campaign_name: m.campaign_name,
       session: m.session,
     });
-    if (selected.choose) return selected;
+    if (selected.choose) return request ? reviewStopped() : selected;
     const campaignId = selected.campaign.id,
       sid = selected.session?.id ?? null;
     const v = await check(a, db, campaignId, sid, m.purpose);
-    const id = randomUUID(),
-      copy = draftSchema.parse({
-        id,
-        audience: v.audience,
-        version: v.version,
-        subject: m.email_subject,
-        emailBody: m.email_body,
-        whatsappBody: m.whatsapp_body,
-        cta: m.call_to_action,
-        reminder: m.timing,
-        timezone: v.timezone,
-      });
+    const copy = draftSchema.parse({
+      id: randomUUID(),
+      audience: v.audience,
+      version: v.version,
+      subject: m.email_subject,
+      emailBody: m.email_body,
+      whatsappBody: m.whatsapp_body,
+      cta: m.call_to_action,
+      reminder: m.timing,
+      timezone: v.timezone,
+    });
     const snapshot = {
       copy,
       campaign: v.campaign,
@@ -118,17 +175,60 @@ export async function prepareMessages(owner: string, raw: Message) {
       time: v.time,
       report: v.report,
     };
-    await db.query(
-      "delete from campaign_message_reviews where owner_id=$1 and state<>'saved' and expires_at<=clock_timestamp()",
-      [owner],
-    );
+    const response = (id: string, expires: Date) => ({
+      ...reviewLink(a.c.origin, "/api/campaign-message-review", id, expires),
+      sent: false,
+      scheduled: false,
+      campaign: v.campaign,
+      session: v.session,
+      purpose: m.purpose,
+      timezone: v.timezone,
+      eligibility: v.summary,
+      message:
+        "Share the exact Review campaign messages link. Only the salesperson may save the drafts. Zero eligible means no eligible recipients. Drafts never send or schedule.",
+    });
+    if (request) {
+      if (process.env.CLIENTOPS_CAMPAIGN_MESSAGE_REVIEWS !== "true") return reviewStopped();
+      // The campaign lock does not cover the nullable grant join.
+      const grant = await queryOne(
+        "select 1 from campaign_pilot_access where profile_id=$1 and can_prepare and expires_at>clock_timestamp() for share",
+        [owner],
+        db,
+      );
+      if (!grant) return unavailable();
+      const step = await messagePreparationStep(db, a, v);
+      if (!step) return reviewStopped();
+      // Contact edits can bypass the campaign lock. The step uses the sealed
+      // preview's counts, but even unchanged counts can hide a new recipient.
+      const current = await previewAudience(a.auth, v.audience, db);
+      if (current.version !== v.version) return reviewStopped();
+      const pending = await checkPendingReview(
+        db,
+        a,
+        request,
+        {
+          parentKind: "campaign",
+          parentId: campaignId,
+          sessionId: sid ?? undefined,
+          purposeKey: m.purpose,
+          ...step,
+        },
+        (id) => key(a, id),
+        (id) => ({ ...snapshot, copy: { ...copy, id } }),
+      );
+      if (pending?.status === "reuse") return response(pending.id, pending.expires_at);
+      if (pending?.status === "replace") copy.id = pending.id;
+      else if (pending) return pending;
+    }
+    const id = copy.id;
+    await cleanExpiredReviews(db, "campaign", owner);
     await db.query(
       "update campaign_message_reviews set state='superseded',sealed=null where owner_id=$1 and campaign_id=$2 and session_id is not distinct from $3::uuid and purpose=$4 and state='pending'",
       [owner, campaignId, sid, m.purpose],
     );
     const r = await queryOne<{ expires_at: Date }>(
-      `insert into campaign_message_reviews(id,owner_id,campaign_id,session_id,purpose,client_digest,consent_digest,sealed,expires_at)
-    values($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+interval '60 minutes') returning expires_at`,
+      `insert into campaign_message_reviews(id,owner_id,campaign_id,session_id,purpose,client_digest,consent_digest,sealed,expires_at,created_at)
+    values($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+interval '60 minutes',$9) returning expires_at`,
       [
         id,
         owner,
@@ -138,27 +238,14 @@ export async function prepareMessages(owner: string, raw: Message) {
         a.c.client,
         a.binding,
         sealPreview(key(a, id), snapshot),
+        new Date(),
       ],
       db,
     );
     if (!r) return unavailable();
-    return {
-      status: "awaiting_browser",
-      saved: false,
-      sent: false,
-      scheduled: false,
-      campaign: v.campaign,
-      session: v.session,
-      purpose: m.purpose,
-      timezone: v.timezone,
-      eligibility: v.summary,
-      expires_at: r.expires_at,
-      review_url: a.c.origin + "/api/campaign-message-review?id=" + id,
-      message:
-        "Share the exact Review campaign messages link. Only the salesperson may save the drafts. Zero eligible means no eligible recipients. Drafts never send or schedule.",
-    };
+    return response(id, r.expires_at);
   });
-}
+});
 type Result = {
   copy?: Copy;
   campaign?: string;
@@ -173,6 +260,99 @@ type Result = {
 const savedFrom = `from campaign_message_reviews r join campaign_outreach_drafts d on d.id=r.draft_id and d.owner_id=r.owner_id and d.campaign_id=r.campaign_id
  join command_receipts cr on cr.id=r.receipt_id and cr.actor_id=r.owner_id and cr.scope='campaign.message.draft' and cr.idempotency_key=r.id::text and cr.result->>'id'=d.id::text and cr.result->>'version'=d.version::text
  where r.owner_id=$1 and r.client_digest=$2 and r.consent_digest=$3 and r.state='saved'`;
+type MessageReview = {
+  campaign_id: string;
+  session_id: string | null;
+  purpose: Message["purpose"];
+  sealed: string | null;
+  expires_at: string;
+};
+
+async function currentPreview(
+  a: Access,
+  db: Queryable,
+  id: string,
+  r: MessageReview,
+  lock: boolean,
+) {
+  if (!r.sealed) return unavailable();
+  const snap = sealedSchema.parse(openPreview(key(a, id), r.sealed));
+  const { copy } = snap;
+  const v = await check(a, db, r.campaign_id, r.session_id, r.purpose, lock);
+  if (
+    copy.id !== id ||
+    copy.audience.campaignId !== r.campaign_id ||
+    (copy.audience.sessionId ?? null) !== r.session_id ||
+    copy.audience.purpose !== r.purpose ||
+    copy.version !== v.version ||
+    snap.report !== v.report ||
+    v.time !== snap.time ||
+    v.timezone !== copy.timezone ||
+    snap.session !== v.session ||
+    snap.campaign !== v.campaign
+  )
+    return unavailable();
+  return { ...snap, summary: v.summary, expires: new Date(r.expires_at).getTime() };
+}
+
+export async function currentMessageReview(
+  a: Access,
+  db: Queryable,
+  campaign: string,
+  session: string | null,
+) {
+  const rows = await query<
+    MessageReview & { id: string; client_digest: string; consent_digest: string }
+  >(
+    `select id,campaign_id,session_id,purpose,sealed,expires_at,client_digest,consent_digest from campaign_message_reviews
+     where owner_id=$1 and campaign_id=$2 and session_id is not distinct from $3::uuid
+     and state='pending' and expires_at>clock_timestamp()`,
+    [a.c.owner, campaign, session],
+    db,
+  );
+  if (!rows.length) return null;
+  const [row] = rows;
+  if (rows.length !== 1 || row.client_digest !== a.c.client || row.consent_digest !== a.binding)
+    return unavailable();
+  await currentPreview(a, db, row.id, row, false);
+  return {
+    id: row.id,
+    purpose: row.purpose,
+    expires_at: new Date(row.expires_at).toISOString(),
+    url: a.c.origin + "/api/campaign-message-review?id=" + row.id,
+  };
+}
+
+export async function savedMessageReview(
+  a: Access,
+  db: Queryable,
+  id: string,
+  campaign: string,
+  session: string | null,
+) {
+  const row = await queryOne<{
+    version: number;
+    content: unknown;
+    receipt: string;
+    purpose: string;
+  }>(
+    `select d.version,d.content,cr.id receipt,r.purpose ${savedFrom}
+     and r.id=$4 and d.id=r.id and r.campaign_id=$5 and r.session_id is not distinct from $6::uuid`,
+    [a.c.owner, a.c.client, a.binding, id, campaign, session],
+    db,
+  );
+  if (!row) return null;
+  const parsed = draftSchema.safeParse(row.content);
+  if (!parsed.success) return null;
+  const { audience } = parsed.data;
+  return parsed.data.id === id &&
+    audience.campaignId === campaign &&
+    (audience.sessionId ?? null) === session &&
+    audience.purpose === row.purpose
+    ? { receipt: row.receipt, version: row.version, purpose: row.purpose }
+    : null;
+}
+
 export async function reviewMessages(
   owner: string,
   id: string,
@@ -216,23 +396,9 @@ export async function reviewMessages(
       );
       return { cancelled: true };
     }
-    const snap = sealedSchema.parse(openPreview(key(a, id), r.sealed));
+    const snap = await currentPreview(a, db, id, r, true);
     const { copy } = snap;
-    const v = await check(a, db, r.campaign_id, r.session_id, r.purpose);
-    if (
-      copy.id !== id ||
-      copy.audience.campaignId !== r.campaign_id ||
-      (copy.audience.sessionId ?? null) !== r.session_id ||
-      copy.audience.purpose !== r.purpose ||
-      copy.version !== v.version ||
-      snap.report !== v.report ||
-      v.time !== snap.time ||
-      v.timezone !== copy.timezone ||
-      snap.session !== v.session ||
-      snap.campaign !== v.campaign
-    )
-      return unavailable();
-    if (!action) return { ...snap, summary: v.summary, expires: new Date(r.expires_at).getTime() };
+    if (!action) return snap;
     if (action !== "save") return unavailable();
     const ticket = await claimCommandReceipt(db, {
       scope,

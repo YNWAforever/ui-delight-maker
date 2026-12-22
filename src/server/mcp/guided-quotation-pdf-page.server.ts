@@ -1,4 +1,4 @@
-import { escape as esc, reviewPage } from "./browser-review-html.server";
+import { confirmBy, escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { receiptRedirect } from "./sales-review-request.server";
 import { guidedQuotationPdfRequest } from "./guided-quotation-pdf-request.server";
 import { guidedQuotationPdf } from "@/server/commands/guided-quotation-pdf.server";
@@ -9,7 +9,8 @@ const denied = () =>
   page(
     403,
     "Quotation unavailable",
-    "<p>Check the signed-in Sales account, the independent manager decision and the approved terms. Ask Sasha for the current quotation status before retrying.</p>",
+    "<p>Check the signed-in Sales account, the independent manager decision and the approved terms. Ask Sasha for the current quotation status before retrying.</p>" +
+      signIn,
   );
 const money = (value: number) =>
   value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -59,18 +60,13 @@ export async function guidedConversionPage(request: Request) {
       return receiptRedirect(request);
     }
     const d = data.document,
-      expires = Date.now() + 3600000,
-      deadline = new Intl.DateTimeFormat("en-GB", {
-        timeZone: "Asia/Singapore",
-        dateStyle: "medium",
-        timeStyle: "medium",
-      }).format(expires);
+      expires = Date.now() + 3600000;
     return page(
       200,
       "Review official quotation PDF",
       `<p><strong>UAT · Internal review.</strong> Confirming creates one stored official PDF for this existing approved quotation. It does not create another lead or quotation, issue or send anything.</p>
  ${commercialReview(d, data.decision)}
- <p>Confirm by ${esc(deadline)} Singapore time. Reviewer notes, pricing reasons and internal comments are omitted.</p>
+ ${confirmBy(expires, "Reviewer notes, pricing reasons and internal comments are omitted.")}
  <form method="post"><button name="action" value="convert">Create official quotation PDF</button>
  <input type="hidden" name="csrf" value="${proof(data.digest + "." + expires)}"><input type="hidden" name="expires" value="${expires}"></form>`,
     );

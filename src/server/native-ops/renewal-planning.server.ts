@@ -352,6 +352,7 @@ export async function buildRenewalPlan(
   ctx: RequestAuthorization,
   input: RenewalPlanInput,
   now = new Date(),
+  requireCatalogue = false,
 ): Promise<Record<string, unknown>> {
   if (!renewalPlannerEnabled() || ctx.actor.role !== "sales" || ctx.actor.status !== "active")
     throw new AdminError("FORBIDDEN", "Renewal preview unavailable");
@@ -467,7 +468,8 @@ export async function buildRenewalPlan(
       currency: rate.currency,
       active: true,
     }));
-  } catch {
+  } catch (error) {
+    if (requireCatalogue) throw error;
     catalogueUnavailable = true;
   }
   const availableRates = rates.map((rate) => ({

@@ -115,6 +115,24 @@ export async function promotionOpportunityCurrent(db: Queryable, quoteId: string
   return row?.changed === false;
 }
 
+// Automatic vacuum or another save can hold one of these tables for a moment.
+// Retry for three seconds without queueing, which could deadlock or stall other writers.
+export const lockTablesSql = (tables: string) => `do $$ begin
+  for attempt in 1..30 loop
+    begin
+      lock table ${tables} in share row exclusive mode nowait;
+      return;
+    exception when lock_not_available then
+      if attempt = 30 then raise; end if;
+      perform pg_sleep(0.1);
+    end;
+  end loop;
+end $$`;
+
+// Conversion receipts and issued PDFs store this digest. The writer, the PDF check and
+// the session directory must hash the same columns in the same order.
+export const commercialDigestSql = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.approved_by,q.lead_id,q.client_id,q.account_id,q.deal_id,q.contact_id,q.currency,q.total_value,q.line_items,q.valid_until,q.quote_template_id,q.business_unit,q.cover_text,q.assumptions,q.payment_terms,q.terms_and_conditions,q.document_sections,q.parent_quote_id)::text,'UTF8')),'hex')`;
+
 export const salesDigestSql = `encode(sha256(convert_to(jsonb_build_array(q.id,q.number,q.created_by,q.lead_id,q.client_id,q.contact_id,q.account_id,q.deal_id,q.parent_quote_id,q.business_unit,q.quote_template_id,q.valid_until,q.currency,q.line_items,q.total_value,q.payment_terms,q.document_sections,q.assumptions,q.cover_text,q.terms_and_conditions,r.pricing,r.brief_version,r.replaces_id,r.over_budget,v.scope)::text,'UTF8')),'hex')`;
 // Only the commercial projection enters the digest. Mutable status fields must not invalidate a decision.
 export async function salesDigest(db: Queryable, id: string) {

@@ -167,11 +167,12 @@ export async function consultationCandidates(ctx: RequestAuthorization, id: stri
       });
   return rows;
 }
-export async function getSalesWorkspace(ctx: RequestAuthorization, target: Target) {
-  const subject = await resolveSubject(ctx, target);
+export async function getSalesWorkspace(ctx: RequestAuthorization, target: Target, db?: Queryable) {
+  const subject = await resolveSubject(ctx, target, db);
   const briefs = await query<BriefRow>(
     "select b.id,b.version,v.scope-'customer_name' as scope from sales_briefs b join sales_brief_versions v on v.brief_id=b.id and v.version=b.version where b.lead_id=$1 or b.client_id=$2 order by v.created_at desc",
     [subject.leadId, subject.clientId],
+    db,
   );
   const brief = target.briefId
     ? (briefs.find((b) => b.id === target.briefId) ?? null)

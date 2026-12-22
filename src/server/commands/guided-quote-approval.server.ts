@@ -1,8 +1,19 @@
 import { randomUUID } from "node:crypto";
+import {
+  boundReviewGuard,
+  replacementReviewId,
+  reviewHistory,
+  reviewStillLive,
+  reviewGuardDecision,
+  type ReviewRequest,
+} from "./review-guard.server";
+import { previewKey } from "./draft-preview.server";
+import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
+import { refFor } from "@/server/native-ops/briefing-access.server";
 import { AdminError } from "@/lib/admin/errors";
 import { OperationError } from "@/lib/operations/errors";
 import { scopeSchema, type Scope } from "@/lib/sales-scope";
-import { localDay } from "@/lib/sales-briefing";
+import { briefingDay, localDay } from "@/lib/sales-briefing";
 import type { Profile, QuoteStatus } from "@/lib/types";
 import {
   loadProfileAuthorizations,
@@ -12,6 +23,7 @@ import {
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
 import { draftAccess } from "./lead-draft.server";
+import { quotationEnabled } from "./quotation-draft.server";
 import {
   GUIDED_DECISION_SCOPE,
   guidedManagerReviewUrl,
@@ -1295,17 +1307,96 @@ async function evidencePermission(
   return evidence;
 }
 
+// The approval table has no consent column. Bind the immutable row to the
+// issuing grant using the existing keyed preview primitive. Keep the browser's
+// UUIDv4 wire format and leave the commercial digest and receipt protocol intact.
+function guardedApprovalId(
+  a: Access,
+  row: Pick<
+    ReviewRow,
+    "quote_id" | "reviewer_id" | "brief_version" | "snapshot_digest" | "created_at"
+  >,
+) {
+  const bytes = previewKey(a.c.key, [
+    "guarded-approval-id-v1",
+    a.c.owner,
+    a.c.client,
+    a.binding,
+    row.quote_id,
+    row.reviewer_id,
+    String(row.brief_version),
+    row.snapshot_digest,
+    new Date(row.created_at).toISOString(),
+  ]).subarray(0, 16);
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = bytes.toString("hex");
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join("-");
+}
+
+export function approvalPreparationStep(owner: string, id: string, number: string, digest: string) {
+  return clientSessionStepKey(owner, refFor(owner, "client-session:quotation:" + id), {
+    action: "prepare_quotation_draft",
+    owner: "You",
+    due: null,
+    label: "Prepare approval review",
+    reason: digest,
+    call: { name: "prepare_quotation_draft", arguments: { approval_quote_number: number } },
+  });
+}
+
+// Use the reader's actual ranked focus. A replacement carries its own
+// reason, and rolling the same link up to a parent changes the step key.
+async function matchesSubmissionFocus(
+  db: Queryable,
+  access: Access,
+  review: ReviewRow,
+  key: string,
+) {
+  const { loadClientSessionCatalog } =
+    await import("@/server/native-ops/client-session-directory.server");
+  const { readCommercialSalesEvidence } =
+    await import("@/server/native-ops/client-session-commercial.server");
+  const now = new Date().toISOString();
+  const day = { ...briefingDay(now, access.auth.session.profile.timezone), now };
+  const catalog = await loadClientSessionCatalog(access.auth, db, day);
+  if (!catalog.complete) return false;
+  const result = await readCommercialSalesEvidence(access.auth, db, day, catalog);
+  return (
+    !result.unavailable.length &&
+    result.evidence.some(
+      ({ locator, step }) =>
+        ((locator.source === "quote" && locator.id === review.quote_id) ||
+          locator.source === "deal" ||
+          locator.source === "engagement") &&
+        step?.action === "quotation_submission" &&
+        step.key === key &&
+        step.expectation?.review_id === review.id &&
+        step.link?.expires_at === iso(review.expires_at),
+    )
+  );
+}
+
 export async function prepareGuidedApprovalReview(
   owner: string,
   quoteId: string,
+  request?: ReviewRequest | null,
 ): Promise<GuidedApprovalReviewResult> {
   if (!guidedApprovalSubmissionEnabled()) return flagDisabled();
   try {
     return await transaction(async (db) => {
+      if (request) await db.query("set transaction isolation level read committed");
       const quote = await loadQuote(db, quoteId, true);
       if (!quote || quote.created_by !== owner) return unavailable();
       const access = await writeAccess(owner, db);
       if (!access || !quoteReadAllowed(access.auth, owner, quote)) return unavailable();
+      if (request && !quotationEnabled(access.auth)) return unavailable();
       if (!quote.sales_brief_id) {
         return blocked(
           "not_guided",
@@ -1324,6 +1415,7 @@ export async function prepareGuidedApprovalReview(
 
       const confirmed = await confirmedReviewForQuote(db, owner, quote.id);
       if (confirmed) {
+        if (request) return blocked("review_expired", "Recheck the selected quotation.");
         if (!(await linkApprovalPermission(db, access.auth, confirmed))) return unavailable();
         const view = await reviewView(db, confirmed, access.auth);
         if (view) return { state: "review", review: view };
@@ -1360,38 +1452,116 @@ export async function prepareGuidedApprovalReview(
       );
       if (!evidence.ok) return evidence;
       await db.query("select id from profiles where id=$1 for share", [evidence.reviewer.id]);
+      const lockedReviewer = await guidedApprovalReviewer(db, owner, quote.id);
+      if (!lockedReviewer || lockedReviewer.id !== evidence.reviewer.id)
+        return request
+          ? blocked("conflict", "Recheck the selected quotation.")
+          : reviewerUnavailable();
 
       const pending = await pendingReviewForQuote(db, owner, quote.id, true);
-      if (pending) {
+      const identical =
+        !!pending &&
+        !pending.expired &&
+        pending.reviewer_id === evidence.reviewer.id &&
+        pending.brief_version === brief.version &&
+        pending.snapshot_digest === evidence.digest;
+      if (request) {
+        const claims = await boundReviewGuard(access, request, {
+          parentKind: "quote",
+          parentId: quote.id,
+        });
+        if (claims === "gone") return blocked("review_expired", "Recheck the selected quotation.");
+        if (!claims) return blocked("conflict", "Recheck the selected quotation.");
+        const live = pending && !pending.expired ? pending : null;
+        if (!live && claims.expectedReviewId)
+          return blocked("review_expired", "Recheck the selected quotation.");
+        // A submission link authenticates only its exact, unchanged pending
+        // review. Only a fresh preparation step can change the evidence.
         if (
-          !pending.expired &&
-          pending.reviewer_id === evidence.reviewer.id &&
-          pending.brief_version === brief.version &&
-          pending.snapshot_digest === evidence.digest
-        ) {
+          claims.step !==
+            approvalPreparationStep(
+              owner,
+              quote.id,
+              evidence.summary.quoteNumber,
+              evidence.digest,
+            ) &&
+          (!live ||
+            claims.expectedReviewId !== live.id ||
+            !identical ||
+            !(await matchesSubmissionFocus(db, access, live, claims.step)))
+        )
+          return blocked("conflict", "Recheck the selected quotation.");
+        const history = await reviewHistory(db, access, "quote", claims, live?.id ?? null);
+        if (history === "changed")
+          return blocked(live ? "conflict" : "review_expired", "Recheck the selected quotation.");
+        // The immutable row must prove the current grant, either through its
+        // original approval ID or a verified replacement of this quote's review.
+        if (live && history !== "replacement" && guardedApprovalId(access, live) !== live.id)
+          return blocked("conflict", "Recheck the selected quotation.");
+        const choice = reviewGuardDecision({
+          expectedReviewId: claims.expectedReviewId,
+          currentReviewId: pending && !pending.expired ? pending.id : null,
+          replaceReviewId: request.replaceReviewId,
+          identical,
+        });
+        if (choice === "gone" || choice === "conflict")
+          return blocked(
+            choice === "gone" ? "review_expired" : "conflict",
+            "Recheck the selected quotation.",
+          );
+      }
+      if (pending) {
+        if (identical) {
           const view = await reviewView(db, pending, access.auth, {
             summary: evidence.summary,
             quoteStatus: quote.status,
           });
+          if (request && !(await reviewStillLive(db, owner, "quote", quote.id, pending.id)))
+            return blocked("review_expired", "Recheck the selected quotation.");
           if (view) return { state: "review", review: view };
           throw new Error("Pending approval review evidence is unavailable");
         }
-        await db.query(
-          "update guided_quote_approval_reviews set state='superseded' where id=$1 and state='pending'",
+        const replacing = request && !pending.expired;
+        const superseded = await db.query(
+          `update guided_quote_approval_reviews set state='superseded' where id=$1 and state='pending'
+           ${replacing ? "and expires_at>clock_timestamp()" : ""} returning id`,
           [pending.id],
         );
+        if (replacing && !superseded.rows.length)
+          return blocked("review_expired", "Recheck the selected quotation.");
       }
 
+      const createdAt = request ? new Date() : null;
+      const reviewId =
+        request && pending && !pending.expired
+          ? replacementReviewId(access, "quote", pending.id)
+          : createdAt
+            ? guardedApprovalId(access, {
+                quote_id: quote.id,
+                reviewer_id: evidence.reviewer.id,
+                brief_version: brief.version,
+                snapshot_digest: evidence.digest,
+                created_at: createdAt,
+              })
+            : randomUUID();
       const inserted = await queryOne<ReviewRow>(
         `insert into guided_quote_approval_reviews(
-           id,owner_id,quote_id,reviewer_id,brief_version,snapshot_digest,expires_at
+           id,owner_id,quote_id,reviewer_id,brief_version,snapshot_digest,created_at,expires_at
          )
-         select $1,$2,q.id,$3,$4,$5,
+         select $1,$2,q.id,$3,$4,$5,coalesce($7::timestamptz,clock_timestamp()),
            least(clock_timestamp() + interval '30 minutes',
              ((q.valid_until + 1)::timestamp at time zone 'Asia/Singapore'))
          from quotes q where q.id=$6 and q.created_by=$2
          returning *, (expires_at <= clock_timestamp()) expired`,
-        [randomUUID(), owner, evidence.reviewer.id, brief.version, evidence.digest, quote.id],
+        [
+          reviewId,
+          owner,
+          evidence.reviewer.id,
+          brief.version,
+          evidence.digest,
+          quote.id,
+          createdAt,
+        ],
         db,
       );
       if (!inserted) throw new Error("Failed to prepare guided approval review");

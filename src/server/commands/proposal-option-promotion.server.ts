@@ -6,11 +6,20 @@ import { OperationError } from "@/lib/operations/errors";
 import type { PricedProposalOption } from "@/lib/proposal-alternatives";
 import type { Scope } from "@/lib/sales-scope";
 import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
-import { visible } from "@/server/native-ops/briefing-access.server";
+import { refFor, visible } from "@/server/native-ops/briefing-access.server";
+import { clientSessionStepKey } from "@/server/native-ops/client-session-continuation.server";
+import {
+  checkCommercialReview,
+  reviewStillLive,
+  reviewPreparation,
+  reviewStopped,
+  supersedeCommercialReview,
+} from "./review-guard.server";
 import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
 import {
   canEdit,
   proposalAccess,
+  requireProposalReviewScope,
   proposalAlternativesEnabled,
   proposalDraftEligibleSql,
   proposalOpportunity,
@@ -329,56 +338,151 @@ function summaryFor({ snapshot, option: selected, destination }: Promotion) {
   };
 }
 
-export async function prepareProposalOptionPromotion(owner: string, raw: unknown) {
-  const parsed = promotionInput.safeParse(raw);
-  if (!parsed.success || !proposalAlternativesEnabled()) return blocked;
-  const selection = parsed.data;
-  try {
-    return await transaction(async (db) => {
-      const access = await proposalAccess(owner, db);
-      const current = await currentPromotion(db, access, selection);
-      if (!current || !proposalAlternativesEnabled()) return blocked;
-      const { snapshot, destination } = current;
-      const id = randomUUID();
-      const sealed = sealPreview(promotionKey(access, id, selection), { snapshot, destination });
-      await db.query(
-        `update proposal_option_promotion_reviews set state='superseded',sealed=null
-         where owner_id=$1 and opportunity_id=$2 and state='pending'`,
-        [owner, snapshot.opportunity.id],
-      );
-      const { rows } = await db.query<{ expires_at: Date | string }>(
-        `with prepared as (select clock_timestamp() as created)
+// The option is a later Sales decision, but the saved comparison is part
+// of the selected work. The reader and locked command must pin the same set.
+export function promotionPreparationStep(owner: string, opportunity: string, set: string) {
+  return clientSessionStepKey(owner, refFor(owner, "client-session:opportunity:" + opportunity), {
+    action: "proposal_comparison",
+    owner: "You",
+    due: null,
+    label: "Review the saved comparison and choose an option.",
+    reason: "Saved comparison awaiting your choice",
+    call: { name: "prepare_proposal_option_promotion", arguments: { option_set_id: set } },
+  });
+}
+
+function promotionStep(
+  owner: string,
+  opportunity: string,
+  pending: { id: string; expires_at: Date; origin: string },
+) {
+  return clientSessionStepKey(owner, refFor(owner, "client-session:opportunity:" + opportunity), {
+    action: "proposal_promotion",
+    owner: "You",
+    due: null,
+    label: "Confirm the chosen option in your browser.",
+    reason: "Option confirmation awaiting your browser review",
+    expectation: { review_id: pending.id },
+    link: {
+      label: "Continue option confirmation",
+      audience: "you",
+      url: pending.origin + "/api/proposal-option-promotion?id=" + pending.id,
+      expires_at: new Date(pending.expires_at).toISOString(),
+    },
+  });
+}
+
+export const prepareProposalOptionPromotion = reviewPreparation(
+  async (owner: string, raw: Record<string, unknown>, request) => {
+    const parsed = promotionInput.safeParse(raw);
+    if (!parsed.success || !proposalAlternativesEnabled()) return blocked;
+    const selection = parsed.data;
+    try {
+      return await transaction(async (db) => {
+        if (request) await db.query("set transaction isolation level read committed");
+        const access = await proposalAccess(owner, db);
+        const current = await currentPromotion(db, access, selection);
+        if (!current || !proposalAlternativesEnabled()) return blocked;
+        const { snapshot, destination } = current;
+        const deal = snapshot.opportunity.id;
+        if (request) {
+          // The owner and opportunity are locked. Compare before any review
+          // reuse, replacement or insertion, including a replay of an old guard.
+          const latest = await queryOne<{ id: string }>(
+            "select id from proposal_option_sets where owner_id=$1 and opportunity_id=$2 order by created_at desc,id desc limit 1",
+            [owner, deal],
+            db,
+          );
+          if (latest?.id !== selection.option_set_id) return reviewStopped();
+        }
+        const response = (id: string, expires: Date | string) => ({
+          status: "preview" as const,
+          saved: false as const,
+          review_id: id,
+          review_url: access.c.origin + "/api/proposal-option-promotion?id=" + id,
+          expires: new Date(expires).toISOString(),
+          summary: summaryFor(current),
+        });
+        const choice =
+          request &&
+          (await checkCommercialReview(
+            db,
+            access,
+            request,
+            "promotion",
+            deal,
+            promotionPreparationStep(owner, deal, selection.option_set_id),
+            (row) => {
+              if (row.option_set_id !== selection.option_set_id) return "stale";
+              const prior = promotionInput.parse({
+                option_set_id: row.option_set_id,
+                option_id: row.option_id,
+              });
+              const original = openPreview(promotionKey(access, row.id, prior), row.sealed);
+              // Explicit consent to change the chosen option cannot authorize
+              // overwriting an independently edited or redirected draft.
+              if (
+                row.target_draft_id !==
+                  (destination.mode === "update" ? destination.quote_id : null) ||
+                row.target_digest !== (destination.mode === "update" ? destination.digest : null) ||
+                !original ||
+                typeof original !== "object" ||
+                !("destination" in original) ||
+                !isDeepStrictEqual(original.destination, destination)
+              )
+                return "stale";
+              return (
+                isDeepStrictEqual(prior, selection) &&
+                isDeepStrictEqual(original, { snapshot, destination })
+              );
+            },
+            (row) => promotionStep(owner, deal, { ...row, origin: access.c.origin }),
+          ));
+        if (choice && !("id" in choice)) return choice;
+        if (request)
+          await requireProposalReviewScope(
+            db,
+            access,
+            snapshot.opportunity,
+            destination.mode === "update" ? destination : undefined,
+          );
+        if (choice?.status === "reuse") {
+          if (!(await reviewStillLive(db, owner, "promotion", deal, choice.id)))
+            return reviewStopped("gone");
+          return response(choice.id, choice.expires_at);
+        }
+        const id = choice?.id ?? randomUUID();
+        const sealed = sealPreview(promotionKey(access, id, selection), { snapshot, destination });
+        if (!(await supersedeCommercialReview(db, owner, "promotion", deal, choice)))
+          return reviewStopped("gone");
+        const { rows } = await db.query<{ expires_at: Date | string }>(
+          `with prepared as (select clock_timestamp() as created)
          insert into proposal_option_promotion_reviews
            (id,owner_id,option_set_id,option_id,opportunity_id,target_draft_id,target_digest,
             client_digest,consent_digest,sealed,created_at,expires_at)
          select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,created,created+interval '60 minutes' from prepared
          returning expires_at`,
-        [
-          id,
-          owner,
-          selection.option_set_id,
-          selection.option_id,
-          snapshot.opportunity.id,
-          destination.mode === "update" ? destination.quote_id : null,
-          destination.mode === "update" ? destination.digest : null,
-          access.c.client,
-          access.binding,
-          sealed,
-        ],
-      );
-      return {
-        status: "preview" as const,
-        saved: false as const,
-        review_url: `${access.c.origin}/api/proposal-option-promotion?id=${id}`,
-        expires: new Date(rows[0].expires_at).toISOString(),
-        summary: summaryFor(current),
-      };
-    });
-  } catch (error) {
-    if (refused(error)) return blocked;
-    throw error;
-  }
-}
+          [
+            id,
+            owner,
+            selection.option_set_id,
+            selection.option_id,
+            snapshot.opportunity.id,
+            destination.mode === "update" ? destination.quote_id : null,
+            destination.mode === "update" ? destination.digest : null,
+            access.c.client,
+            access.binding,
+            sealed,
+          ],
+        );
+        return response(id, rows[0].expires_at);
+      });
+    } catch (error) {
+      if (refused(error)) return blocked;
+      throw error;
+    }
+  },
+);
 
 function promotionResult(
   snapshot: StoredProposalSnapshot,
@@ -397,8 +501,17 @@ function promotionResult(
   };
 }
 
-async function savedPromotion(db: Queryable, access: ProposalAccess, review: Review) {
-  const set = await proposalOptionSet(db, access, review.option_set_id);
+export async function readSavedPromotion(db: Queryable, access: ProposalAccess, id: string) {
+  const review = await queryOne<Review>(
+    `select * from proposal_option_promotion_reviews where id=$1 and owner_id=$2 and client_digest=$3 and consent_digest=$4 and state='saved'`,
+    [id, access.c.owner, access.c.client, access.binding],
+    db,
+  );
+  return review ? savedPromotion(db, access, review, false) : stale;
+}
+
+async function savedPromotion(db: Queryable, access: ProposalAccess, review: Review, lock = true) {
+  const set = await proposalOptionSet(db, access, review.option_set_id, "set", lock);
   const option = set?.snapshot.options.find((entry) => entry.option_id === review.option_id);
   if (!set || !option || set.opportunity_id !== review.opportunity_id) return stale;
   const deal = set.snapshot.opportunity;

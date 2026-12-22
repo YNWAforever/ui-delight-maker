@@ -1,11 +1,14 @@
 import { outcomesEnabled, reviewOutcome } from "@/server/commands/callback-outcomes.server";
-import { escape, reviewPage } from "./browser-review-html.server";
+import { confirmBy, escape, reviewPage, signIn } from "./browser-review-html.server";
+import { closedReviewPage } from "./closed-review-page.server";
 import { receiptRedirect, signedReview } from "./sales-review-request.server";
 
 export async function outcomePage(request: Request) {
+  let viewer: Awaited<ReturnType<typeof signedReview>> | undefined;
   try {
     if (!outcomesEnabled()) throw new Error("Disabled");
-    const { owner, id, action, csrf } = await signedReview(request, "callback-outcome");
+    viewer = await signedReview(request, "callback-outcome");
+    const { owner, id, action, csrf } = viewer;
     const result = await reviewOutcome(owner, id, action);
     if (result.kind === "saved") {
       if (request.method === "POST") return receiptRedirect(request);
@@ -44,13 +47,18 @@ export async function outcomePage(request: Request) {
       "Review callback outcome",
       `<dl>${fields.map(([name, value]) => `<dt>${escape(name!)}</dt><dd>${escape(value!)}</dd>`).join("")}</dl>
        <p>This saves the outcome on the existing task. No lead or message will be created.</p>
-       <form method="post"><button name="action" value="save">Save outcome</button><button name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
+       ${confirmBy(result.expires)}
+      <form method="post"><button name="action" value="save">Save outcome</button><button name="action" value="cancel">Cancel</button><input type="hidden" name="csrf" value="${csrf}"></form>`,
     );
   } catch {
-    return reviewPage(
-      403,
-      "Outcome unavailable",
-      "<p>Check your UAT sign-in and ask Sasha for a fresh review.</p>",
+    return closedReviewPage(
+      viewer,
+      "outcome",
+      reviewPage(
+        403,
+        "Outcome unavailable",
+        "<p>Check your UAT sign-in and ask Sasha for a fresh review.</p>" + signIn,
+      ),
     );
   }
 }

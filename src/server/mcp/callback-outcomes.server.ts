@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { reviewGuardFields } from "@/server/commands/review-guard.server";
 import type { McpToolContext } from "@/lib/mcp/tools.server";
 import {
   listOutcomeTasks,
@@ -104,10 +105,17 @@ export function registerOutcomes(server: McpServer, context: McpToolContext) {
         title: "Prepare a browser review of a consultation scope revision",
         description:
           "Use only confirmed audience, timeline, KPI, budget and billable items. Share the exact signed-in review URL. Only Sales may save it in the browser.",
-        inputSchema: consultationRevisionInput,
+        inputSchema: consultationRevisionInput.extend(reviewGuardFields),
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       },
-      (input) => result(() => prepareConsultationPricing(owner, { kind: "revision", input })),
+      ({ review_guard, replace_review_id, ...input }) =>
+        result(() =>
+          prepareConsultationPricing(
+            owner,
+            { kind: "revision", input, review_guard, replace_review_id },
+            context,
+          ),
+        ),
     );
     server.registerTool(
       prepareQuote,
@@ -115,10 +123,17 @@ export function registerOutcomes(server: McpServer, context: McpToolContext) {
         title: "Prepare one unissued consultation quotation",
         description:
           "Use the original scope receipt and confirmed template, validity and terms. Exact catalogue rates take precedence. Only pass salesperson-authorized custom amounts and reasons. Report blockers or the returned signed-in review URL. Never save, request approval, issue, or send.",
-        inputSchema: consultationQuoteInput,
+        inputSchema: consultationQuoteInput.extend(reviewGuardFields),
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       },
-      (input) => result(() => prepareConsultationPricing(owner, { kind: "quote", input })),
+      ({ review_guard, replace_review_id, ...input }) =>
+        result(() =>
+          prepareConsultationPricing(
+            owner,
+            { kind: "quote", input, review_guard, replace_review_id },
+            context,
+          ),
+        ),
     );
     server.registerTool(
       pricingReceipt,
@@ -138,10 +153,10 @@ export function registerOutcomes(server: McpServer, context: McpToolContext) {
         title: "Prepare a WhatsApp campaign scope for the converted lead",
         description:
           "Use the exact saved conversion receipt. Propose one invitation and one reminder. Only include audience, timeline, KPI and budget when confirmed by the salesperson. Share blockers and the exact UAT browser review URL. Never save, schedule, send or price the scope in chat.",
-        inputSchema: consultationScopeInput,
+        inputSchema: consultationScopeInput.extend(reviewGuardFields),
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       },
-      (args) => result(() => prepareConsultationScope(owner, args)),
+      (args) => result(() => prepareConsultationScope(owner, args, context)),
     );
     server.registerTool(
       verifiedScope,
@@ -162,10 +177,10 @@ export function registerOutcomes(server: McpServer, context: McpToolContext) {
         title: "Check duplicates and prepare one consultation lead review",
         description:
           "Use the latest saved interested outcome receipt. Ask for the salesperson's confirmed company and enquiry. Never copy a private callback note or budget. Return only the duplicate-check status or the exact signed-in review URL and proposed decision. Only the signed-in salesperson may create or link a lead. Never open the link or submit the review.",
-        inputSchema: conversionInput,
+        inputSchema: conversionInput.extend(reviewGuardFields),
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       },
-      (args) => result(() => prepareConversion(owner, args)),
+      (args) => result(() => prepareConversion(owner, args, context)),
     );
     server.registerTool(
       verifiedConversion,
@@ -217,12 +232,16 @@ export function registerOutcomes(server: McpServer, context: McpToolContext) {
         (showActions
           ? " For a guided selection include its full action_reference with the fresh reference. Inspect or cancel an existing review before changing the facts."
           : ""),
-      inputSchema: showActions ? prepareOutcomeInput : legacyPrepare,
+      inputSchema: showActions ? prepareOutcomeInput.extend(reviewGuardFields) : legacyPrepare,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     (args) =>
       result(() =>
-        prepareOutcome(owner, (guided() ? prepareOutcomeInput : legacyPrepare).parse(args)),
+        prepareOutcome(
+          owner,
+          (guided() ? prepareOutcomeInput.extend(reviewGuardFields) : legacyPrepare).parse(args),
+          context,
+        ),
       ),
   );
 }

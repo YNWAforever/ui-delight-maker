@@ -1,4 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { visible } from "@/server/native-ops/briefing-access.server";
+import { lockOutcomeGrant, recheckCallbackScope } from "./callback-outcomes.server";
+import { isDeepStrictEqual } from "node:util";
+import {
+  checkCommercialReview,
+  reviewStillLive,
+  consultationPreparationStep,
+  reviewLink,
+  reviewPreparation,
+  reviewStopped,
+  supersedeCommercialReview,
+} from "./review-guard.server";
 import { z } from "zod";
 import {
   calculateSalesOffer,
@@ -15,7 +27,7 @@ import { consultationScopesEnabled } from "./consultation-scope.server";
 import { openPreview, previewKey, sealPreview } from "./draft-preview.server";
 import { saveBrief } from "./sales-brief.server";
 import { salesCatalog, saveSalesQuote } from "./sales-quote.server";
-import { eligibleReviewer } from "./sales-guard.server";
+import { eligibleReviewer, lockTablesSql } from "./sales-guard.server";
 
 export const consultationQuotesEnabled = () =>
   consultationScopesEnabled() && process.env.CLIENTOPS_CONSULTATION_QUOTES === "true";
@@ -201,47 +213,108 @@ async function preview(s: Source, request: Proposal, id: string, db: Queryable) 
   };
 }
 
-export async function prepareConsultationPricing(owner: string, raw: Proposal) {
-  const request = proposal.parse(raw);
-  return transaction(async (db) => {
-    const s = await sourceFor(owner, request.input.scope_receipt, db);
-    const id = randomUUID();
-    const result = await preview(s, request, id, db);
-    if (result.status !== "preview") return result;
-    await db.query(
-      `update consultation_quote_reviews set state='superseded',sealed=null
-      where brief_id=$1 and kind=$2 and owner_id=$3 and state='pending'`,
-      [s.brief.id, request.kind, owner],
-    );
-    const review = await queryOne<{ expires_at: string }>(
-      `insert into consultation_quote_reviews(id,owner_id,brief_id,scope_receipt_id,consent_digest,kind,sealed,expires_at)
+export const prepareConsultationPricing = reviewPreparation(
+  async (owner: string, raw: Proposal, guard) => {
+    const request = proposal.parse(raw);
+    return transaction(async (db) => {
+      if (guard) await db.query("set transaction isolation level read committed");
+      const s = await sourceFor(owner, request.input.scope_receipt, db);
+      const initialId = randomUUID();
+      const result = await preview(s, request, initialId, db);
+      // The quote draft carries its review UUID as the future command receipt
+      // key. Reconstruct that field for each persisted preview, never compare
+      // the throwaway UUID generated for a fresh calculation.
+      const content = (id: string) =>
+        result.status === "preview" && result.kind === "quote"
+          ? { ...result, draft: { ...result.draft, receiptId: id } }
+          : result;
+      const kind = request.kind === "quote" ? "pricing" : "revision";
+      const choice =
+        guard &&
+        (await checkCommercialReview(
+          db,
+          s.current,
+          guard,
+          kind,
+          s.brief.id,
+          consultationPreparationStep(
+            owner,
+            kind,
+            s.brief.id,
+            request.input.scope_receipt,
+            s.brief.version,
+          ),
+          (pending) => {
+            const prior = snapshot.parse(openPreview(key(s, pending.id), pending.sealed));
+            if (
+              pending.scope_receipt_id !== request.input.scope_receipt ||
+              prior.stamp !== s.stamp ||
+              prior.proposal.kind !== request.kind ||
+              prior.version !== s.brief.version
+            )
+              return unavailable();
+            return (
+              isDeepStrictEqual(prior.proposal, request) &&
+              isDeepStrictEqual(
+                JSON.parse(prior.fingerprint),
+                JSON.parse(JSON.stringify(content(pending.id))),
+              )
+            );
+          },
+        ));
+      if (choice && !("id" in choice)) return choice;
+      if (guard) {
+        const { auth } = await recheckCallbackScope(db, s.current, s.row, s.lead.id);
+        if (!visible(auth, "sales_brief", s.brief.id)) return unavailable();
+        requireResolvedCapability(auth, "quotes.view", {});
+        if (request.kind === "quote") {
+          requireResolvedCapability(auth, "quotes.create", {});
+          requireResolvedCapability(auth, "quotes.create", {
+            resourceType: "sales_brief",
+            resourceId: s.brief.id,
+            ownerProfileId: owner,
+          });
+        }
+        await lockOutcomeGrant(db, owner);
+      }
+      if (result.status !== "preview") return result;
+      const response = (id: string, expires: Date) => ({
+        ...reviewLink(s.current.c.origin, "/api/consultation-quote-review", id, expires),
+        kind: request.kind,
+      });
+      if (choice?.status === "reuse") {
+        if (!(await reviewStillLive(db, owner, kind, s.brief.id, choice.id)))
+          return reviewStopped("gone");
+        return response(choice.id, choice.expires_at);
+      }
+      const id = choice?.id ?? initialId;
+      if (!(await supersedeCommercialReview(db, owner, kind, s.brief.id, choice)))
+        return reviewStopped("gone");
+      const review = await queryOne<{ expires_at: Date }>(
+        `insert into consultation_quote_reviews(id,owner_id,brief_id,scope_receipt_id,consent_digest,kind,sealed,expires_at)
        values($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '1 hour') returning expires_at`,
-      [
-        id,
-        owner,
-        s.brief.id,
-        request.input.scope_receipt,
-        s.current.binding,
-        request.kind,
-        sealPreview(key(s, id), {
-          proposal: request,
-          version: s.brief.version,
-          stamp: s.stamp,
-          fingerprint: JSON.stringify(result),
-        }),
-      ],
-      db,
-    );
-    if (!review) return unavailable();
-    return {
-      status: "awaiting_browser",
-      kind: request.kind,
-      saved: false,
-      review_url: s.current.c.origin + "/api/consultation-quote-review?id=" + id,
-      expires_at: review.expires_at,
-    };
-  });
-}
+        [
+          id,
+          owner,
+          s.brief.id,
+          request.input.scope_receipt,
+          s.current.binding,
+          request.kind,
+          sealPreview(key(s, id), {
+            proposal: request,
+            version: s.brief.version,
+            stamp: s.stamp,
+            fingerprint: JSON.stringify(content(id)),
+          }),
+        ],
+        db,
+      );
+      if (!review) return unavailable();
+      if (guard) await lockOutcomeGrant(db, owner);
+      return response(id, review.expires_at);
+    });
+  },
+);
 
 async function savedResult(
   s: Source,
@@ -315,14 +388,15 @@ export async function reviewConsultationPricing(
       db,
     );
     if (!target) return unavailable();
-    const s = await sourceFor(owner, target.scope_receipt_id, db);
+    let s = await sourceFor(owner, target.scope_receipt_id, db);
     const review = await queryOne<{
       state: string;
       kind: Proposal["kind"];
       sealed: string | null;
       receipt_id: string | null;
+      expires_at: Date;
     }>(
-      `select state,kind,sealed,receipt_id from consultation_quote_reviews where id=$1 and owner_id=$2
+      `select state,kind,sealed,receipt_id,expires_at from consultation_quote_reviews where id=$1 and owner_id=$2
        and brief_id=$3 and consent_digest=$4 and (state='saved' or (state='pending' and expires_at>clock_timestamp())) for update`,
       [id, owner, s.brief.id, s.current.binding],
       db,
@@ -338,6 +412,11 @@ export async function reviewConsultationPricing(
       );
       return { status: "cancelled" as const };
     }
+    if (action === "save" && review.kind === "quote") {
+      await db.query(lockTablesSql("pricing_templates, quote_templates, quotes"));
+      // Permission, consent or campaign access can end during that wait.
+      s = await sourceFor(owner, target.scope_receipt_id, db);
+    }
     const stored = snapshot.parse(openPreview(key(s, id), review.sealed));
     if (
       stored.version !== s.brief.version ||
@@ -345,14 +424,15 @@ export async function reviewConsultationPricing(
       stored.proposal.kind !== review.kind
     )
       return unavailable();
-    if (action === "save" && review.kind === "quote")
-      await db.query(
-        "lock table pricing_templates, quote_templates, quotes in share row exclusive mode nowait",
-      );
     const fresh = await preview(s, stored.proposal, id, db);
     if (fresh.status !== "preview" || JSON.stringify(fresh) !== stored.fingerprint)
       return unavailable();
-    if (!action) return { ...fresh, company: s.lead.name };
+    if (!action)
+      return {
+        ...fresh,
+        company: s.lead.name,
+        expires: new Date(review.expires_at).getTime(),
+      };
     const receiptScope = fresh.kind === "revision" ? "sales.brief" : "sales.quote";
     if (fresh.kind === "revision")
       await saveBrief(
