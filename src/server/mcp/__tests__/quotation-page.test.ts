@@ -18,6 +18,7 @@ vi.mock("@/server/repositories/profiles", () => ({ getProfileById: f.profile }))
 vi.mock("@/server/commands/quotation-draft.server", () => ({
   reviewQuotation: f.review,
   managerQuotation: f.manager,
+  privateSubmissionWindow: 3600000,
 }));
 vi.mock("../lead-draft-access.server", () => ({
   leadConfig: () => ({
@@ -144,6 +145,51 @@ it("quotation approval requires an independent manager session and an unchanged 
     expect.objectContaining({ action: "approve", digest: "a".repeat(64) }),
     undefined,
   );
+});
+it("opens a fresh submission for an assigned saved draft and pins the form to that reviewer and expiry", async () => {
+  const assignedSubmission = { digest: "a".repeat(64), reviewerId: "manager" };
+  const draft = { offer, status: "draft", receipt, quotationId: id, assignedSubmission };
+  f.review.mockResolvedValue(draft);
+  const html = await (await quotationPage(new Request(sales))).text();
+  expect(html).toContain("Review and submit for approval");
+  expect(html).not.toContain("Save draft only");
+  const csrf = token(html);
+  const expires = html.match(/name="expires" value="(\d+)"/)![1];
+  expect(
+    (
+      await quotationPage(
+        post(sales, csrf, "submit-assigned", origin, {
+          expires: String(Number(expires) + 60000),
+        }),
+      )
+    ).status,
+  ).toBe(403);
+  f.review.mockResolvedValueOnce({
+    ...draft,
+    assignedSubmission: { ...assignedSubmission, reviewerId: "other" },
+  });
+  expect(
+    (await quotationPage(post(sales, csrf, "submit-assigned", origin, { expires }))).status,
+  ).toBe(403);
+  const submissionReceipt = "bac28135-d966-4758-a5f7-ece652af735a";
+  f.review.mockResolvedValueOnce(draft).mockResolvedValueOnce({
+    ...draft,
+    status: "pending_manager",
+    submissionReceipt,
+  });
+  expect(
+    (await quotationPage(post(sales, csrf, "submit-assigned", origin, { expires }))).status,
+  ).toBe(303);
+  expect(f.review).toHaveBeenCalledWith("sales", id, "submit-assigned", {
+    ...assignedSubmission,
+    expires: Number(expires),
+  });
+  f.review.mockResolvedValue({ ...draft, status: "pending_manager", submissionReceipt });
+  const saved = await (await quotationPage(new Request(sales))).text();
+  expect(saved).toContain(submissionReceipt);
+  expect(saved).toContain(receipt);
+  expect(saved).toContain(manager);
+  expect(saved).not.toContain("Submit for approval");
 });
 it("quotation pilot binds only the exact independent login, rejects revoked sessions and other verified logins", async () => {
   const { createHash } = await import("node:crypto");

@@ -451,8 +451,7 @@ async function buildCatalog(
           select q.id,q.brief_id,q.status,q.created_at,q.receipt_id,q.review_id
           from drafts q join briefs b on b.id=q.brief_id and b.receipt_id::text=q.offer->>'campaign_receipt'
           and b.hash=q.offer->>'source_hash' and b.company_name=q.offer->>'company'
-          where q.offer->>'brief_id'=q.brief_id::text and (q.offer->>'reviewer_id') is not distinct from q.reviewer_id
-          and (q.status in ('draft','pending_manager') or exists(
+          where (q.status in ('draft','pending_manager') or exists(
             select 1 from command_receipts c where c.id=q.decision_receipt and c.actor_id=q.reviewer_id
             and c.scope=$4 and c.idempotency_key=q.id::text and c.result->>'digest'=q.digest and c.result->>'status'=q.status))`,
             [owner, config.client, binding, "sales.quotation.decision", bindings],

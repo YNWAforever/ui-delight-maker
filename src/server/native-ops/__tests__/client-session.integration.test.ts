@@ -694,10 +694,11 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
     }
   });
 
-  async function privateQuotationReview() {
+  async function privateQuotationReview(assignManager = true) {
     const { owner } = actor;
     const manager = (await actor.actor("manager")).actor.profileId;
-    await sql("update profiles set manager_profile_id=$1 where id=$2", manager, owner);
+    if (assignManager)
+      await sql("update profiles set manager_profile_id=$1 where id=$2", manager, owner);
     const lead = await prepareLeadDraft(owner, {
       company: "Historical sample",
       source: "email",
@@ -749,8 +750,114 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("guided client sessions", () => 
         },
       ],
     });
-    return { owner, historical, quote };
+    return { owner, historical, quote, manager };
   }
+
+  it("submits a saved unassigned private quotation through a fresh review and preserves its draft receipt", async () => {
+    const { owner, quote, manager } = await privateQuotationReview(false);
+    const pending = await find("Historical webinar");
+    const draft = await reviewQuotation(owner, quote.review_id, "save");
+    expect(draft.offer?.reviewer_id).toBeNull();
+    const verifySave = {
+      move: "verify",
+      continuation: pending.continuation,
+      expected_review_id: quote.review_id,
+      receipt: draft.receipt,
+    };
+    const initial = await read(verifySave);
+    expect(initial.step?.label).toBe("Check the reviewer");
+    await sql(
+      "update sales_quotation_reviews set expires_at=now()-interval '1 hour' where id=$1",
+      quote.review_id,
+    );
+    await expect(reviewQuotation(owner, quote.review_id, "submit")).rejects.toThrow();
+    vi.stubEnv("CLIENTOPS_QUOTATION_REVIEWER", manager);
+    vi.stubEnv("CLIENTOPS_PRIVATE_QUOTATION_REVIEWER_DRAFTS", randomUUID());
+    expect((await turn(initial, "recheck")).step?.label).toBe("Check the reviewer");
+    vi.stubEnv("CLIENTOPS_PRIVATE_QUOTATION_REVIEWER_DRAFTS", draft.quotationId);
+    const ready = await turn(initial, "recheck");
+    expect(ready.step).toMatchObject({
+      action: "quotation_submission",
+      label: "Review and submit for approval",
+      link: { url: quote.review_url, audience: "you" },
+      expectation: { review_id: quote.review_id },
+    });
+    const view = await reviewQuotation(owner, quote.review_id);
+    expect(view.assignedSubmission?.reviewerId).toBe(manager);
+    expect(view.offer?.reviewer_id).toBe(manager);
+    const confirmation = { ...view.assignedSubmission!, expires: Date.now() + 60000 };
+    await expect(
+      reviewQuotation(owner, quote.review_id, "submit-assigned", {
+        ...confirmation,
+        expires: Date.now() - 1000,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      reviewQuotation(owner, quote.review_id, "submit-assigned", {
+        ...confirmation,
+        reviewerId: randomUUID(),
+      }),
+    ).rejects.toThrow();
+    const submitted = await reviewQuotation(
+      owner,
+      quote.review_id,
+      "submit-assigned",
+      confirmation,
+    );
+    expect(submitted).toMatchObject({ status: "pending_manager", receipt: draft.receipt });
+    expect(submitted.submissionReceipt).toEqual(expect.any(String));
+    expect(submitted.submissionReceipt).not.toBe(draft.receipt);
+    expect(
+      await reviewQuotation(owner, quote.review_id, "submit-assigned", confirmation),
+    ).toMatchObject({ submissionReceipt: submitted.submissionReceipt });
+    const verifySubmission = { ...verifySave, continuation: ready.continuation };
+    expect((await read(verifySubmission)).status).toBe("unverified");
+    const waiting = await read({ ...verifySubmission, receipt: submitted.submissionReceipt });
+    expect(waiting).toMatchObject({
+      status: "verified",
+      evidence: { receipt: submitted.submissionReceipt, resulting_stage: "pending_manager" },
+      step: { action: "waiting", owner: "Manager" },
+    });
+    expect(
+      await sql(
+        "select offer,receipt_id from sales_quotation_drafts where id=$1",
+        draft.quotationId,
+      ),
+    ).toEqual([{ offer: draft.offer, receipt_id: draft.receipt }]);
+    const separatePilot = randomUUID();
+    await expect(managerQuotation(owner, draft.quotationId!)).rejects.toThrow();
+    const managerView = await managerQuotation(
+      manager,
+      draft.quotationId!,
+      undefined,
+      separatePilot,
+    );
+    const decision = await managerQuotation(
+      manager,
+      draft.quotationId!,
+      {
+        action: "approve",
+        digest: managerView.digest,
+        notes: "Verified disposable quotation",
+      },
+      separatePilot,
+    );
+    expect(decision).toMatchObject({
+      status: "approved",
+      receipt: draft.receipt,
+      decisionReceipt: expect.any(String),
+    });
+    expect(await sql("select id from quotes where created_by=$1", owner)).toEqual([]);
+    expect(
+      (
+        await read({
+          ...verifySubmission,
+          continuation: waiting.continuation,
+          receipt: decision.decisionReceipt,
+        })
+      ).status,
+    ).toBe("verified");
+  });
 
   it("retains Back at 95 references and retires history at 96 without losing a private quotation save", async () => {
     const { owner, quote } = await privateQuotationReview();

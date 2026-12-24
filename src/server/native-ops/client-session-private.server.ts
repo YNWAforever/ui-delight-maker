@@ -22,6 +22,7 @@ import {
   saved,
 } from "@/server/commands/quotation-draft.server";
 import { salesCatalog } from "@/server/commands/sales-quote.server";
+import { privateQuotationAssignedReviewer } from "@/server/commands/private-quotation-reviewer.server";
 import { leadConfig, leadConsent, leadPermission } from "@/server/mcp/lead-draft-access.server";
 import { can } from "./access.server";
 import { clientSessionStepKey } from "./client-session-continuation.server";
@@ -46,6 +47,7 @@ type Draft = {
   status: "draft" | "pending_manager" | "approved" | "rejected";
   reviewer_id: string | null;
   submitted_at: string | null;
+  submission_receipt: string | null;
   decision_receipt: string | null;
   expires_at: string;
   currency: string;
@@ -112,7 +114,7 @@ async function draftFacts(db: Queryable, config: Config, binding: string, briefs
     `
     with verified as (${saved})
     select v.id is not null as verified,q.id,q.review_id,q.receipt_id,q.brief_id,q.status,q.reviewer_id,q.submitted_at,
-      q.decision_receipt,r.expires_at,q.offer->>'currency' currency,q.offer->'total' total,
+      q.decision_receipt,v.submission_receipt,r.expires_at,q.offer->>'currency' currency,q.offer->'total' total,
       m.quote_id,m.conversion_receipt,
       (rank() over (partition by q.brief_id order by (q.status<>'rejected') desc,q.decision_at desc))::int as position,
       count(*) over (partition by q.brief_id,(q.status<>'rejected'),q.decision_at)=1 as unique_position,
@@ -312,14 +314,19 @@ function draftOffer(
       expectation,
     };
   const draft = q.status === "draft";
-  if (draft && Date.parse(q.expires_at) <= Date.parse(now))
+  const freshSubmission = draft && q.reviewer_id === null;
+  if (draft && !freshSubmission && Date.parse(q.expires_at) <= Date.parse(now))
     return question("Check the saved draft", "The submission review has expired.");
   if (!draft && (!officialEnabled() || !q.ready))
     return question(
       "Check conversion eligibility",
       "Internal approval is recorded. Official conversion is unavailable.",
     );
-  const label = draft ? "Request manager approval" : "Review official conversion";
+  const label = freshSubmission
+    ? "Review and submit for approval"
+    : draft
+      ? "Request manager approval"
+      : "Review official conversion";
   return {
     action: draft ? "quotation_submission" : "quotation_pdf",
     label,
@@ -329,7 +336,7 @@ function draftOffer(
     reason: draft
       ? "Only the private draft is saved."
       : "Confirm creation of the official quotation and lead in your browser.",
-    due: draft ? q.expires_at : null,
+    due: draft && !freshSubmission ? q.expires_at : null,
     link: {
       label,
       audience: "you",
@@ -338,7 +345,7 @@ function draftOffer(
         (draft
           ? "/api/quotation-review?id=" + q.review_id
           : "/api/quotation-conversion?id=" + q.id),
-      ...(draft && { expires_at: q.expires_at }),
+      ...(draft && !freshSubmission && { expires_at: q.expires_at }),
     },
   };
 }
@@ -464,7 +471,10 @@ async function project(
     (t) => quotationInput.shape.business_unit.safeParse(t.business_unit).success,
   );
   const managers = await privateReviewers(db, owner, [
-    ...drafts,
+    ...drafts.map((q) => ({
+      ...q,
+      scoped: q.reviewer_id === null || !!q.submission_receipt,
+    })),
     ...pendingQuotes.map((r) => ({ id: r.id, brief_id: r.parent })),
   ]);
   // The browser recomputes the whole offer, including the displayed reviewer.
@@ -568,7 +578,14 @@ async function project(
       !/^[A-Z]{3}$/.test(q.currency)
     )
       continue;
-    const assigned = !!q.reviewer_id && q.reviewer_id === managers.get(q.id);
+    const currentReviewer = managers.get(q.id);
+    const assigned =
+      !!currentReviewer &&
+      (q.reviewer_id === currentReviewer ||
+        (q.status === "draft" &&
+          q.reviewer_id === null &&
+          privateQuotationAssignedReviewer(q.id) === currentReviewer &&
+          allowed(ctx, "private_quotation", id, "quotes.request_approval")));
     if (q.status !== "draft" && (!q.submitted_at || !q.reviewer_id)) continue;
     if (loc.source === "quote") {
       if (
@@ -763,7 +780,11 @@ export async function verifyPrivateSalesStep(
   if (action === "quotation_submission" && work.stage === "draft") {
     if (q.status === "draft" || !q.submitted_at || !q.reviewer_id || !source.assigned)
       return unverified;
-    return proof("Submitted for manager review", q.receipt_id, source.item.work.stage);
+    return proof(
+      "Submitted for manager review",
+      q.submission_receipt ?? q.receipt_id,
+      source.item.work.stage,
+    );
   }
   if (action === "quotation_pdf" && work.stage === "approved_internally") {
     if (loc.source !== "quote" || !q.conversion_receipt || q.quote_id !== loc.id)

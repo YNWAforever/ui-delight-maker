@@ -1,4 +1,4 @@
-import { officialEnabled } from "@/server/commands/quotation-draft.server";
+import { officialEnabled, privateSubmissionWindow } from "@/server/commands/quotation-draft.server";
 import { confirmBy, escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { closedReviewPage } from "./closed-review-page.server";
 import { receiptRedirect } from "./sales-review-request.server";
@@ -65,9 +65,24 @@ export async function quotationPage(request: Request) {
     const { actor, id, form, verify, proof, c } = await quotationRequest(request, false);
     viewer = { owner: actor, id };
     const csrf = proof("sales");
+    const assignedProof = (digest: string, reviewerId: string, expires: number) =>
+      proof(JSON.stringify(["private-quotation-submission", digest, reviewerId, expires]));
     let action: "save" | "submit" | "cancel" | undefined;
     if (form) {
       const choice = form.get("action");
+      if (choice === "submit-assigned") {
+        const expires = Number(form.get("expires"));
+        if (!Number.isSafeInteger(expires) || expires <= 0) return denied();
+        const { assignedSubmission } = await reviewQuotation(actor, id);
+        if (!assignedSubmission) return denied();
+        verify(assignedProof(assignedSubmission.digest, assignedSubmission.reviewerId, expires));
+        const saved = await reviewQuotation(actor, id, "submit-assigned", {
+          ...assignedSubmission,
+          expires,
+        });
+        return saved.submissionReceipt ? receiptRedirect(request) : denied();
+      }
+      if (form.has("expires")) return denied();
       if (choice !== "save" && choice !== "submit" && choice !== "cancel") return denied();
       verify(csrf);
       action = choice;
@@ -80,13 +95,29 @@ export async function quotationPage(request: Request) {
       if (form) return receiptRedirect(request);
       const link = c.origin + "/api/quotation-approval?id=" + r.quotationId;
       const pending = r.status === "pending_manager";
+      const assigned = r.status === "draft" ? r.assignedSubmission : undefined;
+      if (assigned) {
+        const expires = Date.now() + privateSubmissionWindow;
+        const token = assignedProof(assigned.digest, assigned.reviewerId, expires);
+        return page(
+          200,
+          "Review and submit for approval",
+          `${show(r.offer)}
+    ${details([["Draft receipt", r.receipt]])}
+    ${confirmBy(expires, "The assigned manager reviews this saved version separately.")}
+    <form method="post"><button name="action" value="submit-assigned">Submit for approval</button>
+    <input type="hidden" name="expires" value="${expires}"><input type="hidden" name="csrf" value="${token}"></form>`,
+        );
+      }
       const requestAgain =
         r.status === "draft" && r.offer.reviewer && r.expires && r.expires > Date.now();
       return page(
         200,
-        "Quotation draft saved",
+        pending && r.submissionReceipt
+          ? "Sent for the assigned manager’s approval"
+          : "Quotation draft saved",
         `<p><strong>${state(r.status)}</strong></p>
-    ${details([["Draft receipt", r.receipt], ...(r.decisionReceipt ? [["Decision receipt", r.decisionReceipt]] : []), ...(r.notes ? [["Manager notes", r.notes]] : [])])}
+    ${details([["Draft receipt", r.receipt], ...(r.submissionReceipt ? [["Submission receipt", r.submissionReceipt]] : []), ...(r.decisionReceipt ? [["Decision receipt", r.decisionReceipt]] : []), ...(r.notes ? [["Manager notes", r.notes]] : [])])}
     ${pending ? `<p>Share this link with the assigned manager for a separate sign-in. No message has been sent.</p><a href="${esc(link)}">Manager review</a>` : ""}
     ${r.status === "approved" && officialEnabled() ? `<p><a href="${esc(c.origin + "/api/quotation-conversion?id=" + r.quotationId)}">Review official quotation and PDF</a></p>` : ""}
     ${show(r.offer)}

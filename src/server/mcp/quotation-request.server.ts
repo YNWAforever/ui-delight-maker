@@ -124,7 +124,7 @@ export async function quotationRequest(request: Request, route: boolean | "conve
           k === "action" ||
           k === "csrf" ||
           (manager && k === "notes") ||
-          (route === "conversion" && k === "expires"),
+          ((route === "conversion" || route === false) && k === "expires"),
       )
     )
       return unavailable();
