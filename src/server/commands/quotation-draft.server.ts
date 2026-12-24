@@ -27,9 +27,12 @@ import { denied } from "./sales-brief.server";
 import { previewKey, openPreview, sealPreview } from "./draft-preview.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import { leadConfig } from "@/server/mcp/lead-draft-access.server";
+import { privateQuotationAssignedReviewer } from "./private-quotation-reviewer.server";
 
 const draftScope = "sales.quotation.draft",
-  decisionScope = "sales.quotation.decision";
+  decisionScope = "sales.quotation.decision",
+  submissionScope = "sales.quotation.submission";
+export const privateSubmissionWindow = 60 * 60 * 1000;
 const line = z.strictObject({
   service: reviewText(150),
   description: reviewText(500),
@@ -67,12 +70,28 @@ async function access(db: Queryable, owner: string) {
   return a;
 }
 type Access = Awaited<ReturnType<typeof access>>;
+export function quotationPreviewKey(
+  keyHex: string,
+  owner: string,
+  client: string,
+  binding: string,
+  id: string,
+  brief: string,
+) {
+  return previewKey(keyHex, ["quotation-preview-v1", owner, client, binding, id, brief]);
+}
 function key(a: Access, id: string, brief: string) {
-  return previewKey(a.c.key, ["quotation-preview-v1", a.c.owner, a.c.client, a.binding, id, brief]);
+  return quotationPreviewKey(a.c.key, a.c.owner, a.c.client, a.binding, id, brief);
 }
 // The pilot assignment grants access to a private review, never its underlying CRM records.
-async function reviewer(db: Queryable, a: Access, brief: string, approvalId?: string) {
-  return privateReviewer(db, a.c.owner, brief, approvalId, true);
+async function reviewer(
+  db: Queryable,
+  a: Access,
+  brief: string,
+  approvalId?: string,
+  scoped = false,
+) {
+  return privateReviewer(db, a.c.owner, brief, approvalId, true, scoped);
 }
 export async function privateReviewer(
   db: Queryable,
@@ -80,9 +99,12 @@ export async function privateReviewer(
   brief: string,
   approvalId?: string,
   lock = false,
+  scoped = false,
 ) {
-  const id = privateManagerId(owner, brief, await privateManagerAssignment(db, owner));
-  if (!id) return null;
+  const id = scoped
+    ? privateQuotationAssignedReviewer(approvalId)
+    : privateManagerId(owner, brief, await privateManagerAssignment(db, owner));
+  if (!id || id === owner) return null;
   const m = await queryOne<Profile>(
     `select * from profiles where id=$1 and role='manager' and status='active' ${lock ? "for share" : ""}`,
     [id],
@@ -131,14 +153,16 @@ function canReviewPrivateQuotation(auth: RequestAuthorization, id: string, appro
 export async function privateReviewers(
   db: Queryable,
   owner: string,
-  drafts: readonly { id: string; brief_id: string }[],
+  drafts: readonly { id: string; brief_id: string; scoped?: boolean }[],
 ) {
   const reviewers = new Map<string, string>();
   if (!drafts.length) return reviewers;
   const assigned = await privateManagerAssignment(db, owner);
   const candidates = drafts.flatMap((draft) => {
-    const id = privateManagerId(owner, draft.brief_id, assigned);
-    return id ? [{ approvalId: draft.id, id }] : [];
+    const id = draft.scoped
+      ? privateQuotationAssignedReviewer(draft.id)
+      : privateManagerId(owner, draft.brief_id, assigned);
+    return id && id !== owner ? [{ approvalId: draft.id, id }] : [];
   });
   const authorizations = await loadProfileAuthorizations(
     db,
@@ -352,7 +376,7 @@ export async function conversionSource(
     (!q.decision_receipt ||
       !q.reviewer_id ||
       q.reviewer_id === owner ||
-      (await reviewer(db, a, q.brief_id, q.id))?.id !== q.reviewer_id)
+      (await reviewer(db, a, q.brief_id, q.id, !!q.submission_receipt))?.id !== q.reviewer_id)
   )
     return denied();
   return { q, auth: a.auth, origin: a.c.origin };
@@ -367,22 +391,27 @@ type Draft = {
   status: Status;
   reviewer_id: string | null;
   receipt_id: string;
+  submission_receipt: string | null;
   decision_receipt: string | null;
   notes: string | null;
 };
-export const saved = `select q.*,encode(sha256(convert_to(q.offer::text,'UTF8')),'hex') as digest
+export const saved = `select q.*,s.id as submission_receipt,encode(sha256(convert_to(q.offer::text,'UTF8')),'hex') as digest
  from sales_quotation_drafts q join sales_quotation_reviews r on r.id=q.review_id and r.owner_id=q.owner_id and r.brief_id=q.brief_id
  join command_receipts c on c.id=q.receipt_id and c.actor_id=q.owner_id and c.scope='sales.quotation.draft'
  and c.idempotency_key=r.id::text and c.result->>'id'=q.id::text and c.result->>'digest'=encode(sha256(convert_to(q.offer::text,'UTF8')),'hex')
- where q.owner_id=$1 and r.state='saved' and r.client_digest=$2 and r.consent_digest=$3`;
+ left join command_receipts s on s.scope='${submissionScope}' and s.actor_id=q.owner_id
+ and s.idempotency_key=q.id::text and s.result=jsonb_build_object('id',q.id,'digest',c.result->>'digest','reviewerId',q.reviewer_id)
+ where q.owner_id=$1 and r.state='saved' and r.client_digest=$2 and r.consent_digest=$3
+ and q.offer->>'brief_id'=q.brief_id::text
+ and ((q.offer->>'reviewer_id') is not distinct from q.reviewer_id or
+      (q.offer->>'reviewer_id' is null and s.id is not null and q.status<>'draft'))`;
 async function getDraft(db: Queryable, a: Access, id: string, byReview = false) {
   const q = await queryOne<Draft>(
     saved + (byReview ? " and q.review_id=$4" : " and q.id=$4") + " for update of q",
     [a.c.owner, a.c.client, a.binding, id],
     db,
   );
-  if (!q || q.offer.reviewer_id !== q.reviewer_id || q.offer.brief_id !== q.brief_id)
-    return denied();
+  if (!q) return denied();
   const src = await quotationSource(db, a, q.offer.campaign_receipt);
   if (src.id !== q.brief_id || src.hash !== q.offer.source_hash) return denied();
   if (
@@ -396,13 +425,17 @@ async function getDraft(db: Queryable, a: Access, id: string, byReview = false) 
     return denied();
   return q;
 }
-function summary(q: Draft) {
+function summary(q: Draft, assignedReviewer?: { id: string; name: string | null } | null) {
   return {
-    offer: q.offer,
+    offer: assignedReviewer
+      ? { ...q.offer, reviewer: assignedReviewer.name, reviewer_id: assignedReviewer.id }
+      : q.offer,
     status: q.status,
     receipt: q.receipt_id,
     quotationId: q.id,
+    briefId: q.brief_id,
     decisionReceipt: q.decision_receipt,
+    submissionReceipt: q.submission_receipt,
     notes: q.notes,
   };
 }
@@ -411,13 +444,99 @@ type Result = {
   status?: Status | "preview";
   receipt?: string;
   quotationId?: string;
+  briefId?: string;
   expires?: number;
   cancelled?: boolean;
   decisionReceipt?: string | null;
+  submissionReceipt?: string | null;
+  assignedSubmission?: { digest: string; reviewerId: string };
   notes?: string | null;
 };
-type Choice = "save" | "submit" | "cancel" | "receipt";
-export async function reviewQuotation(owner: string, id: string, action?: Choice): Promise<Result> {
+type AssignedSubmission = NonNullable<Result["assignedSubmission"]> & { expires: number };
+type Choice = "save" | "submit" | "submit-assigned" | "cancel" | "receipt";
+
+// Reissue only an expired, unsaved preparation whose sealed offer still matches
+// the current source, catalogue, reviewer and permissions. A changed record
+// requires a fresh preparation from its current evidence instead of silently
+// reusing the old context.
+export async function reissueExpiredQuotationReview(owner: string, brief: string) {
+  return transaction(async (db) => {
+    const a = await access(db, owner);
+    const parent = await queryOne<{ draft_id: string }>(
+      "select draft_id from sales_campaign_briefs where id=$1 and owner_id=$2 for update",
+      [brief, owner],
+      db,
+    );
+    if (!parent) return denied();
+    if (
+      await queryOne(
+        "select id from sales_quotation_drafts where owner_id=$1 and brief_id=$2 and status<>'rejected'",
+        [owner, brief],
+        db,
+      )
+    )
+      return denied();
+    const r = await queryOne<{ id: string; sealed: string | null }>(
+      `select id,sealed from sales_quotation_reviews
+       where owner_id=$1 and brief_id=$2 and client_digest=$3 and consent_digest=$4
+         and state='pending' and sealed is not null and expires_at<=clock_timestamp()
+       order by created_at desc,id desc limit 1 for update`,
+      [owner, brief, a.c.client, a.binding],
+      db,
+    );
+    if (!r?.sealed) return denied();
+    let original: { input: unknown; offer: Offer };
+    try {
+      original = openPreview(key(a, r.id, brief), r.sealed) as {
+        input: unknown;
+        offer: Offer;
+      };
+    } catch {
+      return denied();
+    }
+    if (!original || typeof original !== "object") return denied();
+    const input = quotationInput.parse(original.input);
+    const offer = await price(db, a, input);
+    if (offer.brief_id !== brief || JSON.stringify(offer) !== JSON.stringify(original.offer))
+      return denied();
+    const src = await quotationSource(db, a, offer.campaign_receipt);
+    if (src.id !== brief || src.hash !== offer.source_hash) return denied();
+    for (const [resourceType, resourceId, capability] of [
+      ["sales_lead_draft", parent.draft_id, "leads.view"],
+      ["sales_campaign_brief", brief, "campaigns.view"],
+    ] as const) {
+      const target = { resourceType, resourceId, ownerProfileId: owner };
+      requireResolvedCapability(a.auth, capability, target);
+      requireResolvedCapability(a.auth, "agents.run", target);
+    }
+    const id = randomUUID();
+    await db.query(
+      "update sales_quotation_reviews set state='superseded',sealed=null where id=$1 and state='pending'",
+      [r.id],
+    );
+    const row = await queryOne<{ expires_at: string }>(
+      `insert into sales_quotation_reviews
+       (id,owner_id,brief_id,client_digest,consent_digest,sealed,expires_at,created_at)
+       values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '60 minutes',clock_timestamp())
+       returning expires_at`,
+      [id, owner, brief, a.c.client, a.binding, sealPreview(key(a, id, brief), { input, offer })],
+      db,
+    );
+    if (!row) return denied();
+    return {
+      reviewId: id,
+      reviewUrl: a.c.origin + "/api/quotation-review?id=" + id,
+      expiresAt: row.expires_at,
+    };
+  });
+}
+
+export async function reviewQuotation(
+  owner: string,
+  id: string,
+  action?: Choice,
+  confirmation?: AssignedSubmission,
+): Promise<Result> {
   return transaction(async (db) => {
     const a = await access(db, owner);
     const r = await queryOne<{
@@ -435,6 +554,65 @@ export async function reviewQuotation(owner: string, id: string, action?: Choice
     if (!r) return denied();
     if (r.state === "saved") {
       const q = await getDraft(db, a, id, true);
+      const scoped = !q.offer.reviewer_id && privateQuotationAssignedReviewer(q.id);
+      if (scoped && (q.status === "draft" || q.submission_receipt)) {
+        const assigned = await reviewer(db, a, q.brief_id, q.id, true);
+        if (assigned) {
+          const target = { resourceId: q.id, ownerProfileId: owner };
+          requireResolvedCapability(a.auth, "quotes.view", {
+            ...target,
+            resourceType: "sales_quotation_draft",
+          });
+          requireResolvedCapability(a.auth, "quotes.request_approval", {
+            ...target,
+            resourceType: "private_quotation",
+          });
+          requireResolvedCapability(a.auth, "approvals.view", {
+            ...target,
+            resourceType: "private_quotation",
+          });
+          const assignedSubmission = { digest: q.digest, reviewerId: assigned.id };
+          if (action === "submit-assigned") {
+            if (
+              !confirmation ||
+              confirmation.reviewerId !== assigned.id ||
+              confirmation.digest !== q.digest
+            )
+              return denied();
+            if (q.submission_receipt && q.reviewer_id === assigned.id)
+              return { ...summary(q, assigned), assignedSubmission };
+            if (
+              q.status !== "draft" ||
+              !Number.isSafeInteger(confirmation.expires) ||
+              confirmation.expires <= Date.now() ||
+              confirmation.expires > Date.now() + privateSubmissionWindow
+            )
+              return denied();
+            const payload = { id: q.id, ...assignedSubmission };
+            const ticket = await claimCommandReceipt(db, {
+              actorId: owner,
+              scope: submissionScope,
+              idempotencyKey: q.id,
+              payload,
+            });
+            if (ticket.kind !== "new") return denied();
+            const updated = await queryOne(
+              `update sales_quotation_drafts
+              set reviewer_id=$2,status='pending_manager',submitted_at=clock_timestamp()
+              where id=$1 and status='draft' and reviewer_id is null
+              and clock_timestamp()<to_timestamp($3::double precision/1000) returning id`,
+              [q.id, assigned.id, confirmation.expires],
+              db,
+            );
+            if (!updated) return denied();
+            await completeCommandReceipt(db, ticket.id, payload);
+            return summary(await getDraft(db, a, q.id), assigned);
+          }
+          if (!action || action === "receipt")
+            return { ...summary(q, assigned), assignedSubmission };
+        }
+      }
+      if (action === "submit-assigned") return denied();
       if (action === "submit" && q.status === "draft") {
         if (!q.reviewer_id || (await reviewer(db, a, q.brief_id, q.id))?.id !== q.reviewer_id)
           return denied();
@@ -449,6 +627,7 @@ export async function reviewQuotation(owner: string, id: string, action?: Choice
       }
       return { ...summary(q), expires: new Date(r.expires_at).getTime() };
     }
+    if (action === "submit-assigned") return denied();
     if (!r.sealed || action === "receipt") return denied();
     const original = openPreview(key(a, id, r.brief_id), r.sealed) as {
       input: unknown;
@@ -521,14 +700,18 @@ export async function managerQuotation(
   return transaction(async (db) => {
     const a = await access(db, config.owner);
     const q = await getDraft(db, a, id);
+    const assigned = await reviewer(db, a, q.brief_id, id, !!q.submission_receipt);
     if (
-      (pilot && q.brief_id !== pilot) ||
+      (pilot &&
+        q.brief_id !== pilot &&
+        !(q.submission_receipt && privateQuotationAssignedReviewer(q.id) === actor)) ||
       q.status === "draft" ||
       q.reviewer_id !== actor ||
-      (await reviewer(db, a, q.brief_id, id))?.id !== actor
+      assigned?.id !== actor
     )
       return denied();
-    if (!decision) return { ...summary(q), offer: q.offer, digest: q.digest };
+    if (!decision)
+      return { ...summary(q, q.submission_receipt ? assigned : null), digest: q.digest };
     const input = z
       .strictObject({
         action: z.enum(["approve", "reject"]),
@@ -540,7 +723,7 @@ export async function managerQuotation(
     const status = input.action === "approve" ? "approved" : "rejected";
     if (q.status !== "pending_manager") {
       if (q.status !== status || q.notes !== input.notes || !q.decision_receipt) return denied();
-      return { ...summary(q), offer: q.offer, digest: q.digest };
+      return { ...summary(q, q.submission_receipt ? assigned : null), digest: q.digest };
     }
     const receipt = await claimCommandReceipt(db, {
       actorId: actor,
@@ -558,7 +741,7 @@ export async function managerQuotation(
     if (!updated) return denied();
     await completeCommandReceipt(db, receipt.id, { status, digest: q.digest });
     const result = await getDraft(db, a, id);
-    return { ...summary(result), offer: result.offer, digest: q.digest };
+    return { ...summary(result, q.submission_receipt ? assigned : null), digest: q.digest };
   });
 }
 export async function listQuotationDrafts(owner: string, company?: string) {
@@ -573,6 +756,10 @@ export async function listQuotationDrafts(owner: string, company?: string) {
     const items = [];
     for (const row of rows) {
       const q = await getDraft(db, a, row.id);
+      const assigned =
+        !q.offer.reviewer_id && privateQuotationAssignedReviewer(q.id)
+          ? await privateReviewer(db, owner, q.brief_id, q.id, false, true)
+          : null;
       const {
         company,
         title,
@@ -595,7 +782,7 @@ export async function listQuotationDrafts(owner: string, company?: string) {
         business_unit,
         currency,
         total,
-        reviewer,
+        reviewer: assigned?.name ?? reviewer,
         budget,
         payment_terms,
         valid_days,
@@ -627,6 +814,7 @@ export async function listQuotationDrafts(owner: string, company?: string) {
           }),
         ),
         receipt: q.receipt_id,
+        ...(q.submission_receipt && { submission_receipt: q.submission_receipt }),
         status: q.status,
         notes: q.notes,
         decision_receipt: q.decision_receipt,

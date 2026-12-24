@@ -36,6 +36,7 @@ export type SalesAction = {
   why_now: string;
   amount?: SalesActionAmount;
   link?: SalesActionLink;
+  project_url?: string;
 };
 
 export type SalesActionPage = {
@@ -185,8 +186,20 @@ function project(
   candidate: ActionCandidate,
   calendar?: ReturnType<typeof localCalendar>,
 ): SalesAction {
-  const { reference, title, kind, reason, next, group, owner, due, urgency, amount, link } =
-    candidate;
+  const {
+    reference,
+    title,
+    kind,
+    reason,
+    next,
+    group,
+    owner,
+    due,
+    urgency,
+    amount,
+    link,
+    project_url,
+  } = candidate;
   return {
     reference,
     title,
@@ -209,6 +222,7 @@ function project(
     why_now: whyNow(candidate, calendar?.today),
     ...(amount && { amount: { currency: amount.currency, value: amount.value } }),
     ...(link && { link: { label: link.label, url: link.url, audience: link.audience } }),
+    ...(project_url && { project_url }),
   };
 }
 

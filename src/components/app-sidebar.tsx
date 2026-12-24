@@ -121,6 +121,13 @@ export function AppSidebar({
     if (items.length === 0) return null;
     return renderVisibleGroup(label, items);
   };
+  const convertNavigation =
+    profile?.role === "manager"
+      ? [
+          ...convertItems,
+          { title: "Quotation reviews", url: "/quotation-reviews", icon: ShieldCheck },
+        ]
+      : convertItems;
 
   const renderVisibleGroup = (label: string | null, items: SidebarItem[]) => (
     <SidebarGroup>
@@ -170,7 +177,7 @@ export function AppSidebar({
               )
             : null}
           {renderGroup("Acquire", acquireItems)}
-          {renderGroup("Convert", convertItems)}
+          {renderGroup("Convert", convertNavigation)}
           {renderGroup("Deliver", deliverItems)}
           {renderGroup("Retain & Grow", retainItems)}
           {renderGroup("Operate", operateItems)}

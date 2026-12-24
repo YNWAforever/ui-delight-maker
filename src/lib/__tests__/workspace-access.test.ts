@@ -9,6 +9,7 @@ describe("workspaceForPath", () => {
     expect(workspaceForPath("/leads")?.title).toBe("Leads");
     expect(workspaceForPath("/leads/0f1e2d3c")?.title).toBe("Leads");
     expect(workspaceForPath("/quotes/new")?.title).toBe("Quotes");
+    expect(workspaceForPath("/quotation-reviews")?.title).toBe("Quotation reviews");
     expect(workspaceForPath("/admin/people")?.title).toBe("Administration");
   });
 

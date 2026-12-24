@@ -27,6 +27,11 @@ export const WORKSPACES: readonly Workspace[] = [
   { url: "/ai-review", title: "AI Review", requires: ["approvals.view", "agents.view"] },
   { url: "/quotes", title: "Quotes", requires: ["quotes.view"] },
   { url: "/approvals", title: "Approvals", requires: ["approvals.view"] },
+  {
+    url: "/quotation-reviews",
+    title: "Quotation reviews",
+    requires: ["quotes.view", "approvals.view"],
+  },
   { url: "/job-sheets", title: "Job Sheets", requires: ["job_sheets.view"] },
   { url: "/accounts", title: "Accounts", requires: ["accounts.view"] },
   { url: "/clients", title: "Active Clients", requires: ["accounts.view"] },

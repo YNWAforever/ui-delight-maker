@@ -85,6 +85,8 @@ const ACKNOWLEDGED_UNGUARDED: Record<string, string> = {
     "actor-owned session and each resumed row rechecks current capability before any write",
   "import-sessions.ts::getImportResultFn":
     "returns only this actor's receipt statuses and IDs, without raw CSV fields",
+  "sales-project.ts::quotationReviewQueue":
+    "uses quotationManagerIdentity, which verifies the signed-in manager including the isolated UAT fallback, and listAssignedQuotationReviews rechecks active manager status and per-draft reviewer authorization",
 
   "agent-runs.ts::resumeQueuedReply":
     "the delivery claim requires the original approver and rechecks approvals.decide on the proposal and agents.run on the locked lead",

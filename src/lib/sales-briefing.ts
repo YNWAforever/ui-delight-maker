@@ -75,6 +75,7 @@ export type Signal = {
   /** Internal evidence for the action catalogue only. */
   sales_action?: {
     family?: string;
+    project_id?: string;
     stage: SalesActionStage;
     amount?: SalesActionAmount;
     work?: {

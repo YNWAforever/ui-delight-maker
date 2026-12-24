@@ -33,12 +33,19 @@ export function quotationAction(
   family: string,
   quote?: OwnedValue,
   work: Evidence["work"] = quote && { source: "quote", id: quote.id },
+  projectId?: string,
 ): Evidence {
   const amount =
     quote && (quote.brief_id ?? quote.id) === family && quote.total_value !== null && quote.currency
       ? validAmount({ currency: quote.currency, value: quote.total_value })
       : undefined;
-  return { stage, family, ...(amount && { amount }), ...(work && { work }) };
+  return {
+    stage,
+    family,
+    ...(amount && { amount }),
+    ...(work && { work }),
+    ...(projectId && uuid.test(projectId) && { project_id: projectId }),
+  };
 }
 
 type Rule = {
@@ -303,6 +310,10 @@ export function catalogActionCandidates(
     if (mismatch && !family) continue;
     const link = mismatch ? undefined : allowedLink(signal, rule, day.now);
     const amount = family && !mismatch ? validAmount(evidence.amount) : undefined;
+    const projectUrl =
+      evidence.project_id && uuid.test(evidence.project_id)
+        ? "/sales-projects/" + evidence.project_id
+        : undefined;
     const restriction = blocked && signal.owner === "Authorized reviewer";
     const next =
       locallyDue && link
@@ -344,6 +355,7 @@ export function catalogActionCandidates(
       urgency: urgency(waiting, due, day.date, link),
       ...(amount && { amount }),
       ...(link && { link }),
+      ...(projectUrl && { project_url: projectUrl }),
     };
     result.push(candidate);
     sources?.set(candidate, signal);

@@ -1,10 +1,11 @@
-import { officialEnabled } from "@/server/commands/quotation-draft.server";
+import { officialEnabled, privateSubmissionWindow } from "@/server/commands/quotation-draft.server";
 import { confirmBy, escape as esc, reviewPage, signIn } from "./browser-review-html.server";
 import { closedReviewPage } from "./closed-review-page.server";
 import { receiptRedirect } from "./sales-review-request.server";
 import { managerQuotation, reviewQuotation } from "@/server/commands/quotation-draft.server";
 import { quotationRequest } from "./quotation-request.server";
 type Offer = Awaited<ReturnType<typeof managerQuotation>>["offer"];
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const page = (code: number, title: string, body: string) =>
   reviewPage(code, title, body, "Internal quotation");
 const denied = (manager = false) =>
@@ -59,15 +60,43 @@ const state = (s: string) =>
     approved: "Approved internally",
     rejected: "Rejected",
   })[s] ?? "Unconfirmed";
+function projectRedirect(
+  request: Request,
+  origin: string,
+  briefId: string | undefined,
+  receipt: string | null | undefined,
+) {
+  if (!briefId || !uuid.test(briefId)) return receiptRedirect(request);
+  const location = new URL("/sales-projects/" + briefId, origin);
+  if (receipt && uuid.test(receipt)) location.searchParams.set("receipt", receipt);
+  return receiptRedirect(request, location.href);
+}
 export async function quotationPage(request: Request) {
   let viewer: { owner: string; id: string } | undefined;
   try {
     const { actor, id, form, verify, proof, c } = await quotationRequest(request, false);
     viewer = { owner: actor, id };
     const csrf = proof("sales");
+    const assignedProof = (digest: string, reviewerId: string, expires: number) =>
+      proof(JSON.stringify(["private-quotation-submission", digest, reviewerId, expires]));
     let action: "save" | "submit" | "cancel" | undefined;
     if (form) {
       const choice = form.get("action");
+      if (choice === "submit-assigned") {
+        const expires = Number(form.get("expires"));
+        if (!Number.isSafeInteger(expires) || expires <= 0) return denied();
+        const { assignedSubmission } = await reviewQuotation(actor, id);
+        if (!assignedSubmission) return denied();
+        verify(assignedProof(assignedSubmission.digest, assignedSubmission.reviewerId, expires));
+        const saved = await reviewQuotation(actor, id, "submit-assigned", {
+          ...assignedSubmission,
+          expires,
+        });
+        return saved.submissionReceipt
+          ? projectRedirect(request, c.origin, saved.briefId, saved.submissionReceipt)
+          : denied();
+      }
+      if (form.has("expires")) return denied();
       if (choice !== "save" && choice !== "submit" && choice !== "cancel") return denied();
       verify(csrf);
       action = choice;
@@ -77,18 +106,40 @@ export async function quotationPage(request: Request) {
     if (!r.offer || !r.status) return denied();
     const f = `<input type="hidden" name="csrf" value="${csrf}">`;
     if (r.receipt && r.quotationId) {
-      if (form) return receiptRedirect(request);
+      if (form)
+        return projectRedirect(request, c.origin, r.briefId, r.submissionReceipt ?? r.receipt);
       const link = c.origin + "/api/quotation-approval?id=" + r.quotationId;
       const pending = r.status === "pending_manager";
+      const assigned = r.status === "draft" ? r.assignedSubmission : undefined;
+      const projectLink = r.briefId
+        ? `<p><a href="${esc("/sales-projects/" + r.briefId)}">Back to sales project</a></p>`
+        : "";
+      if (assigned) {
+        const expires = Date.now() + privateSubmissionWindow;
+        const token = assignedProof(assigned.digest, assigned.reviewerId, expires);
+        return page(
+          200,
+          "Review and submit for approval",
+          `${show(r.offer)}
+    ${details([["Draft receipt", r.receipt]])}
+    ${confirmBy(expires, "The assigned manager reviews this saved version separately.")}
+    <form method="post"><button name="action" value="submit-assigned">Submit for approval</button>
+    <input type="hidden" name="expires" value="${expires}"><input type="hidden" name="csrf" value="${token}"></form>
+    ${projectLink}`,
+        );
+      }
       const requestAgain =
         r.status === "draft" && r.offer.reviewer && r.expires && r.expires > Date.now();
       return page(
         200,
-        "Quotation draft saved",
+        pending && r.submissionReceipt
+          ? "Sent for the assigned manager’s approval"
+          : "Quotation draft saved",
         `<p><strong>${state(r.status)}</strong></p>
-    ${details([["Draft receipt", r.receipt], ...(r.decisionReceipt ? [["Decision receipt", r.decisionReceipt]] : []), ...(r.notes ? [["Manager notes", r.notes]] : [])])}
+    ${details([["Draft receipt", r.receipt], ...(r.submissionReceipt ? [["Submission receipt", r.submissionReceipt]] : []), ...(r.decisionReceipt ? [["Decision receipt", r.decisionReceipt]] : []), ...(r.notes ? [["Manager notes", r.notes]] : [])])}
     ${pending ? `<p>Share this link with the assigned manager for a separate sign-in. No message has been sent.</p><a href="${esc(link)}">Manager review</a>` : ""}
     ${r.status === "approved" && officialEnabled() ? `<p><a href="${esc(c.origin + "/api/quotation-conversion?id=" + r.quotationId)}">Review official quotation and PDF</a></p>` : ""}
+    ${projectLink}
     ${show(r.offer)}
     ${requestAgain ? `<form method="post"><button name="action" value="submit">Request manager approval</button>${f}</form>` : ""}`,
       );
@@ -124,7 +175,9 @@ export async function managerPage(request: Request) {
         );
       const done = await managerQuotation(actor, id, { action, digest: view.digest, notes }, pilot);
       if (!done.decisionReceipt) return denied(true);
-      return receiptRedirect(request);
+      const location = new URL("/quotation-reviews", new URL(request.url).origin);
+      location.searchParams.set("receipt", done.decisionReceipt);
+      return receiptRedirect(request, location.href);
     }
     if (view.decisionReceipt)
       return page(
@@ -133,7 +186,8 @@ export async function managerPage(request: Request) {
         details([
           ["Decision receipt", view.decisionReceipt],
           ["Notes", view.notes || "None"],
-        ]) + "<p>No client quotation was issued or sent.</p>",
+        ]) +
+          '<p>No client quotation was issued or sent.</p><p><a href="/quotation-reviews">Assigned quotation reviews</a></p>',
       );
     if (view.status !== "pending_manager") return denied(true);
     return page(
