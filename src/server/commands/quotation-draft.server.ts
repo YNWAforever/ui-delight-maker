@@ -70,8 +70,18 @@ async function access(db: Queryable, owner: string) {
   return a;
 }
 type Access = Awaited<ReturnType<typeof access>>;
+export function quotationPreviewKey(
+  keyHex: string,
+  owner: string,
+  client: string,
+  binding: string,
+  id: string,
+  brief: string,
+) {
+  return previewKey(keyHex, ["quotation-preview-v1", owner, client, binding, id, brief]);
+}
 function key(a: Access, id: string, brief: string) {
-  return previewKey(a.c.key, ["quotation-preview-v1", a.c.owner, a.c.client, a.binding, id, brief]);
+  return quotationPreviewKey(a.c.key, a.c.owner, a.c.client, a.binding, id, brief);
 }
 // The pilot assignment grants access to a private review, never its underlying CRM records.
 async function reviewer(
@@ -423,6 +433,7 @@ function summary(q: Draft, assignedReviewer?: { id: string; name: string | null 
     status: q.status,
     receipt: q.receipt_id,
     quotationId: q.id,
+    briefId: q.brief_id,
     decisionReceipt: q.decision_receipt,
     submissionReceipt: q.submission_receipt,
     notes: q.notes,
@@ -433,6 +444,7 @@ type Result = {
   status?: Status | "preview";
   receipt?: string;
   quotationId?: string;
+  briefId?: string;
   expires?: number;
   cancelled?: boolean;
   decisionReceipt?: string | null;
@@ -442,6 +454,83 @@ type Result = {
 };
 type AssignedSubmission = NonNullable<Result["assignedSubmission"]> & { expires: number };
 type Choice = "save" | "submit" | "submit-assigned" | "cancel" | "receipt";
+
+// Reissue only an expired, unsaved preparation whose sealed offer still matches
+// the current source, catalogue, reviewer and permissions. A changed record
+// requires a fresh preparation from its current evidence instead of silently
+// reusing the old context.
+export async function reissueExpiredQuotationReview(owner: string, brief: string) {
+  return transaction(async (db) => {
+    const a = await access(db, owner);
+    const parent = await queryOne<{ draft_id: string }>(
+      "select draft_id from sales_campaign_briefs where id=$1 and owner_id=$2 for update",
+      [brief, owner],
+      db,
+    );
+    if (!parent) return denied();
+    if (
+      await queryOne(
+        "select id from sales_quotation_drafts where owner_id=$1 and brief_id=$2 and status<>'rejected'",
+        [owner, brief],
+        db,
+      )
+    )
+      return denied();
+    const r = await queryOne<{ id: string; sealed: string | null }>(
+      `select id,sealed from sales_quotation_reviews
+       where owner_id=$1 and brief_id=$2 and client_digest=$3 and consent_digest=$4
+         and state='pending' and sealed is not null and expires_at<=clock_timestamp()
+       order by created_at desc,id desc limit 1 for update`,
+      [owner, brief, a.c.client, a.binding],
+      db,
+    );
+    if (!r?.sealed) return denied();
+    let original: { input: unknown; offer: Offer };
+    try {
+      original = openPreview(key(a, r.id, brief), r.sealed) as {
+        input: unknown;
+        offer: Offer;
+      };
+    } catch {
+      return denied();
+    }
+    if (!original || typeof original !== "object") return denied();
+    const input = quotationInput.parse(original.input);
+    const offer = await price(db, a, input);
+    if (offer.brief_id !== brief || JSON.stringify(offer) !== JSON.stringify(original.offer))
+      return denied();
+    const src = await quotationSource(db, a, offer.campaign_receipt);
+    if (src.id !== brief || src.hash !== offer.source_hash) return denied();
+    for (const [resourceType, resourceId, capability] of [
+      ["sales_lead_draft", parent.draft_id, "leads.view"],
+      ["sales_campaign_brief", brief, "campaigns.view"],
+    ] as const) {
+      const target = { resourceType, resourceId, ownerProfileId: owner };
+      requireResolvedCapability(a.auth, capability, target);
+      requireResolvedCapability(a.auth, "agents.run", target);
+    }
+    const id = randomUUID();
+    await db.query(
+      "update sales_quotation_reviews set state='superseded',sealed=null where id=$1 and state='pending'",
+      [r.id],
+    );
+    const row = await queryOne<{ expires_at: string }>(
+      `insert into sales_quotation_reviews
+       (id,owner_id,brief_id,client_digest,consent_digest,sealed,expires_at,created_at)
+       values($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '60 minutes',clock_timestamp())
+       returning expires_at`,
+      [id, owner, brief, a.c.client, a.binding, sealPreview(key(a, id, brief), { input, offer })],
+      db,
+    );
+    if (!row) return denied();
+    return {
+      reviewId: id,
+      reviewUrl: a.c.origin + "/api/quotation-review?id=" + id,
+      expiresAt: row.expires_at,
+    };
+  });
+}
+
 export async function reviewQuotation(
   owner: string,
   id: string,

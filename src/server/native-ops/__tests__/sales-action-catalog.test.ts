@@ -393,6 +393,18 @@ describe("sales action catalogue", () => {
     ]);
     expect(ranked[2]).not.toHaveProperty("amount");
   });
+
+  it("projects a project link only from a valid private brief identifier", () => {
+    const linked = fixture("draft_review", {
+      sales_action: { stage: "draft_review", family: "brief", project_id: id },
+    });
+    expect(project([linked])[0].project_url).toBe("/sales-projects/" + id);
+    const unsafe = fixture("draft_review", {
+      sales_action: { stage: "draft_review", family: "brief", project_id: "not-a-uuid" },
+    });
+    expect(project([unsafe])[0]).not.toHaveProperty("project_url");
+  });
+
   it("does not revive an older button when the current stage or audience is unusable", () => {
     const previous = fixture("submission_review");
     const denied = fixture("manual_send", { owner: "Accounting" });

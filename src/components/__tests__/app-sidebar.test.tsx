@@ -227,4 +227,58 @@ describe("AppSidebar", () => {
     // The account footer is not navigation.
     expect(within(nav).queryByRole("button", { name: "Sign out" })).toBeNull();
   });
+
+  it("offers quotation reviews only to a signed-in manager", () => {
+    const manager = {
+      id: "manager-1",
+      email: "manager@example.com",
+      name: "Manager",
+      role: "manager" as const,
+      status: "active" as const,
+      avatar_url: null,
+      job_title: null,
+      phone: null,
+      locale: "en-HK",
+      timezone: "Asia/Singapore",
+      primary_department_id: null,
+      manager_profile_id: null,
+      last_active_at: null,
+      session_invalid_before: null,
+      suspended_at: null,
+      suspended_by: null,
+      suspension_reason: null,
+      deactivated_at: null,
+      deactivated_by: null,
+      deactivation_reason: null,
+      availability_status: "available" as const,
+      leave_starts_at: null,
+      leave_ends_at: null,
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const { rerender } = render(
+      <SidebarProvider>
+        <AppSidebar
+          profile={manager}
+          onSignOut={vi.fn()}
+          favorites={[]}
+          capabilities={["quotes.view", "approvals.view"]}
+        />
+      </SidebarProvider>,
+    );
+    expect(screen.getByRole("link", { name: "Quotation reviews" }).getAttribute("href")).toBe(
+      "/quotation-reviews",
+    );
+
+    rerender(
+      <SidebarProvider>
+        <AppSidebar
+          profile={{ ...manager, role: "sales" }}
+          onSignOut={vi.fn()}
+          favorites={[]}
+          capabilities={["quotes.view", "approvals.view"]}
+        />
+      </SidebarProvider>,
+    );
+    expect(screen.queryByRole("link", { name: "Quotation reviews" })).toBeNull();
+  });
 });

@@ -53,6 +53,16 @@ function ActionRow({ item }: { item: SalesAction }) {
               </div>
             )}
           </dl>
+          {item.project_url && (
+            <p className="text-sm">
+              <a
+                href={item.project_url}
+                className="font-medium text-primary underline underline-offset-4"
+              >
+                Open project
+              </a>
+            </p>
+          )}
         </div>
         {salesLink && (
           <Button
@@ -138,6 +148,9 @@ export function SalesActionCentre({ actorId }: { actorId: string }) {
         title="Sales action centre"
         status={data && <CheckedAt data={data} />}
         secondaryActions={[
+          <Button asChild variant="outline" size="sm">
+            <a href="/sales-projects">My projects</a>
+          </Button>,
           <Button
             variant="outline"
             size="sm"

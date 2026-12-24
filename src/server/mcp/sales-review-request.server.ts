@@ -62,11 +62,11 @@ export async function signedReview(
 
   return { owner: c.owner, id, csrf, action };
 }
-export function receiptRedirect(request: Request) {
+export function receiptRedirect(request: Request, location = request.url) {
   return new Response(null, {
     status: 303,
     headers: {
-      location: request.url,
+      location,
       "cache-control": "private, no-store",
       "referrer-policy": "same-origin",
     },

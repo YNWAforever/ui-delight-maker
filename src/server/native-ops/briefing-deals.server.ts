@@ -201,16 +201,21 @@ export const draftSignals: Reader = async (ctx, _day, db, snapshot) => {
     status: string;
     created: string;
     reviewer_id: string;
+    offer_reviewer_id: string | null;
+    submission_receipt: string | null;
     company: string;
     total_value: number | null;
     currency: string | null;
   }>(
     `with briefs as (${verifiedBriefSql}), drafts as (${saved})
-     select q.id,q.review_id,b.draft_id,q.brief_id,q.status,coalesce(q.decision_at,q.submitted_at) created,q.reviewer_id,b.company_name company,
+     select q.id,q.review_id,b.draft_id,q.brief_id,q.status,coalesce(q.decision_at,q.submitted_at) created,q.reviewer_id,
+        q.offer->>'reviewer_id' offer_reviewer_id,q.submission_receipt,b.company_name company,
         q.offer->'total' total_value,q.offer->>'currency' currency
      from drafts q join briefs b on b.id=q.brief_id and b.receipt_id::text=q.offer->>'campaign_receipt'
      and b.hash=q.offer->>'source_hash' and b.company_name=q.offer->>'company'
-     where q.offer->>'brief_id'=q.brief_id::text and q.offer->>'reviewer_id'=q.reviewer_id
+     where q.offer->>'brief_id'=q.brief_id::text
+     and ((q.offer->>'reviewer_id') is not distinct from q.reviewer_id
+       or (q.offer->>'reviewer_id' is null and q.submission_receipt is not null and q.status<>'draft'))
      and (q.status='pending_manager' or (q.status='rejected' and exists(
        select 1 from command_receipts c where c.id=q.decision_receipt and c.actor_id=q.reviewer_id
        and c.scope=$4 and c.idempotency_key=q.id::text and c.result->>'digest'=q.digest and c.result->>'status'=q.status)))
@@ -222,7 +227,13 @@ export const draftSignals: Reader = async (ctx, _day, db, snapshot) => {
   const visibleDrafts = privateDrafts.filter((row) => privateDraftPermissions(ctx, row));
   const reviewers = snapshot?.lifecycle
     ? await snapshot.lifecycle.privateReviewers(
-        visibleDrafts.filter((row) => row.status === "pending_manager"),
+        visibleDrafts
+          .filter((row) => row.status === "pending_manager")
+          .map((row) => ({
+            id: row.id,
+            brief_id: row.brief_id,
+            scoped: !row.offer_reviewer_id && !!row.submission_receipt,
+          })),
       )
     : null;
   for (const row of visibleDrafts) {
@@ -231,7 +242,16 @@ export const draftSignals: Reader = async (ctx, _day, db, snapshot) => {
       ? undefined
       : reviewers
         ? reviewers.get(row.id)
-        : (await privateReviewer(db, owner, row.brief_id, row.id))?.id;
+        : (
+            await privateReviewer(
+              db,
+              owner,
+              row.brief_id,
+              row.id,
+              false,
+              !row.offer_reviewer_id && !!row.submission_receipt,
+            )
+          )?.id;
     const waiting = pending && reviewer === row.reviewer_id;
     items.push({
       key: "private-quote:" + row.brief_id,
@@ -240,6 +260,7 @@ export const draftSignals: Reader = async (ctx, _day, db, snapshot) => {
         row.brief_id,
         row,
         { source: "private_quotation", id: row.id },
+        row.brief_id,
       ),
       kind: "review",
       priority: 2,

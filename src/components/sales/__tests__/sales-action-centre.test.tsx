@@ -107,6 +107,9 @@ it("renders the server's order and only its public action facts in each section"
   expect(screen.getByText("19 Dec 2026, 00:15").closest("p")?.textContent).toBe(
     "Checked 19 Dec 2026, 00:15 · Asia/Singapore",
   );
+  expect(screen.getByRole("link", { name: "My projects" }).getAttribute("href")).toBe(
+    "/sales-projects",
+  );
   const [first, second] = within(
     screen.getByRole("region", { name: "My next actions" }),
   ).getAllByRole("listitem");
@@ -260,4 +263,18 @@ it("keeps a server notice in place of either empty message", async () => {
   expect(await screen.findByText(notice)).toBeTruthy();
   expect(screen.queryByText("No sales actions to show.")).toBeNull();
   expect(screen.queryByText("No sales actions on this page.")).toBeNull();
+});
+
+it("links a private quotation action to its stable project page", async () => {
+  api.salesActionCentre.mockResolvedValue(
+    page([
+      action("Private quotation", {
+        project_url: "/sales-projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      }),
+    ]),
+  );
+  mount();
+  expect((await screen.findByRole("link", { name: "Open project" })).getAttribute("href")).toBe(
+    "/sales-projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  );
 });

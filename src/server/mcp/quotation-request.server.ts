@@ -13,7 +13,7 @@ function unavailable(): never {
 
 // A single isolated reviewer login is bound by its immutable provider identity.
 // This route does not sign anyone in, link email addresses or modify workspace roles.
-async function managerIdentity(owner: string) {
+export async function quotationManagerIdentity(owner: string) {
   const reviewer = process.env.CLIENTOPS_QUOTATION_REVIEWER;
   const expected = process.env.CLIENTOPS_QUOTATION_SIGNER;
   const pilot = process.env.CLIENTOPS_QUOTATION_PILOT_BRIEF;
@@ -88,7 +88,7 @@ export async function quotationRequest(request: Request, route: boolean | "conve
   )
     return unavailable();
   const identity: { actor: string; session: string; pilot?: string } = manager
-    ? await managerIdentity(c.owner)
+    ? await quotationManagerIdentity(c.owner)
     : { actor: c.owner, session: user!.session.id! };
   const proof = (digest: string) =>
     createHmac("sha256", Buffer.from(c.key, "hex"))

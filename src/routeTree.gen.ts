@@ -22,12 +22,14 @@ import { Route as JobSheetsRouteImport } from './routes/job-sheets'
 import { Route as LeadsRouteImport } from './routes/leads'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as NotificationsRouteImport } from './routes/notifications'
+import { Route as QuotationReviewsRouteImport } from './routes/quotation-reviews'
 import { Route as QuotesRouteImport } from './routes/quotes'
 import { Route as RelationshipsRouteImport } from './routes/relationships'
 import { Route as RenewalsRouteImport } from './routes/renewals'
 import { Route as ReportsRouteImport } from './routes/reports'
 import { Route as RevenueDeskRouteImport } from './routes/revenue-desk'
 import { Route as SalesActionsRouteImport } from './routes/sales-actions'
+import { Route as SalesProjectsRouteImport } from './routes/sales-projects'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as TasksRouteImport } from './routes/tasks'
 import { Route as AccountsIdRouteImport } from './routes/accounts.$id'
@@ -81,6 +83,7 @@ import { Route as LeadsImportRouteImport } from './routes/leads.import'
 import { Route as LoginAuthPathRouteImport } from './routes/login.$authPath'
 import { Route as QuotesIdRouteImport } from './routes/quotes.$id'
 import { Route as QuotesNewRouteImport } from './routes/quotes.new'
+import { Route as SalesProjectsIdRouteImport } from './routes/sales-projects.$id'
 import { Route as AdminPeopleIdRouteImport } from './routes/admin.people.$id'
 import { Route as AdminTeamsIdRouteImport } from './routes/admin.teams.$id'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
@@ -165,6 +168,11 @@ const NotificationsRoute = NotificationsRouteImport.update({
   path: '/notifications',
   getParentRoute: () => rootRouteImport,
 } as any)
+const QuotationReviewsRoute = QuotationReviewsRouteImport.update({
+  id: '/quotation-reviews',
+  path: '/quotation-reviews',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const QuotesRoute = QuotesRouteImport.update({
   id: '/quotes',
   path: '/quotes',
@@ -193,6 +201,11 @@ const RevenueDeskRoute = RevenueDeskRouteImport.update({
 const SalesActionsRoute = SalesActionsRouteImport.update({
   id: '/sales-actions',
   path: '/sales-actions',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SalesProjectsRoute = SalesProjectsRouteImport.update({
+  id: '/sales-projects',
+  path: '/sales-projects',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsRoute = SettingsRouteImport.update({
@@ -471,6 +484,11 @@ const QuotesNewRoute = QuotesNewRouteImport.update({
   path: '/new',
   getParentRoute: () => QuotesRoute,
 } as any)
+const SalesProjectsIdRoute = SalesProjectsIdRouteImport.update({
+  id: '/$id',
+  path: '/$id',
+  getParentRoute: () => SalesProjectsRoute,
+} as any)
 const AdminPeopleIdRoute = AdminPeopleIdRouteImport.update({
   id: '/$id',
   path: '/$id',
@@ -581,12 +599,14 @@ export interface FileRoutesByFullPath {
   '/leads': typeof LeadsRouteWithChildren
   '/login': typeof LoginRouteWithChildren
   '/notifications': typeof NotificationsRoute
+  '/quotation-reviews': typeof QuotationReviewsRoute
   '/quotes': typeof QuotesRouteWithChildren
   '/relationships': typeof RelationshipsRoute
   '/renewals': typeof RenewalsRoute
   '/reports': typeof ReportsRoute
   '/revenue-desk': typeof RevenueDeskRoute
   '/sales-actions': typeof SalesActionsRoute
+  '/sales-projects': typeof SalesProjectsRouteWithChildren
   '/settings': typeof SettingsRoute
   '/tasks': typeof TasksRoute
   '/accounts/$id': typeof AccountsIdRoute
@@ -639,6 +659,7 @@ export interface FileRoutesByFullPath {
   '/login/$authPath': typeof LoginAuthPathRoute
   '/quotes/$id': typeof QuotesIdRoute
   '/quotes/new': typeof QuotesNewRoute
+  '/sales-projects/$id': typeof SalesProjectsIdRoute
   '/admin/': typeof AdminIndexRoute
   '/admin/people/$id': typeof AdminPeopleIdRoute
   '/admin/teams/$id': typeof AdminTeamsIdRoute
@@ -672,12 +693,14 @@ export interface FileRoutesByTo {
   '/leads': typeof LeadsRouteWithChildren
   '/login': typeof LoginRouteWithChildren
   '/notifications': typeof NotificationsRoute
+  '/quotation-reviews': typeof QuotationReviewsRoute
   '/quotes': typeof QuotesRouteWithChildren
   '/relationships': typeof RelationshipsRoute
   '/renewals': typeof RenewalsRoute
   '/reports': typeof ReportsRoute
   '/revenue-desk': typeof RevenueDeskRoute
   '/sales-actions': typeof SalesActionsRoute
+  '/sales-projects': typeof SalesProjectsRouteWithChildren
   '/settings': typeof SettingsRoute
   '/tasks': typeof TasksRoute
   '/accounts/$id': typeof AccountsIdRoute
@@ -730,6 +753,7 @@ export interface FileRoutesByTo {
   '/login/$authPath': typeof LoginAuthPathRoute
   '/quotes/$id': typeof QuotesIdRoute
   '/quotes/new': typeof QuotesNewRoute
+  '/sales-projects/$id': typeof SalesProjectsIdRoute
   '/admin': typeof AdminIndexRoute
   '/admin/people/$id': typeof AdminPeopleIdRoute
   '/admin/teams/$id': typeof AdminTeamsIdRoute
@@ -765,12 +789,14 @@ export interface FileRoutesById {
   '/leads': typeof LeadsRouteWithChildren
   '/login': typeof LoginRouteWithChildren
   '/notifications': typeof NotificationsRoute
+  '/quotation-reviews': typeof QuotationReviewsRoute
   '/quotes': typeof QuotesRouteWithChildren
   '/relationships': typeof RelationshipsRoute
   '/renewals': typeof RenewalsRoute
   '/reports': typeof ReportsRoute
   '/revenue-desk': typeof RevenueDeskRoute
   '/sales-actions': typeof SalesActionsRoute
+  '/sales-projects': typeof SalesProjectsRouteWithChildren
   '/settings': typeof SettingsRoute
   '/tasks': typeof TasksRoute
   '/accounts/$id': typeof AccountsIdRoute
@@ -823,6 +849,7 @@ export interface FileRoutesById {
   '/login/$authPath': typeof LoginAuthPathRoute
   '/quotes/$id': typeof QuotesIdRoute
   '/quotes/new': typeof QuotesNewRoute
+  '/sales-projects/$id': typeof SalesProjectsIdRoute
   '/admin/': typeof AdminIndexRoute
   '/admin/people/$id': typeof AdminPeopleIdRoute
   '/admin/teams/$id': typeof AdminTeamsIdRoute
@@ -859,12 +886,14 @@ export interface FileRouteTypes {
     | '/leads'
     | '/login'
     | '/notifications'
+    | '/quotation-reviews'
     | '/quotes'
     | '/relationships'
     | '/renewals'
     | '/reports'
     | '/revenue-desk'
     | '/sales-actions'
+    | '/sales-projects'
     | '/settings'
     | '/tasks'
     | '/accounts/$id'
@@ -917,6 +946,7 @@ export interface FileRouteTypes {
     | '/login/$authPath'
     | '/quotes/$id'
     | '/quotes/new'
+    | '/sales-projects/$id'
     | '/admin/'
     | '/admin/people/$id'
     | '/admin/teams/$id'
@@ -950,12 +980,14 @@ export interface FileRouteTypes {
     | '/leads'
     | '/login'
     | '/notifications'
+    | '/quotation-reviews'
     | '/quotes'
     | '/relationships'
     | '/renewals'
     | '/reports'
     | '/revenue-desk'
     | '/sales-actions'
+    | '/sales-projects'
     | '/settings'
     | '/tasks'
     | '/accounts/$id'
@@ -1008,6 +1040,7 @@ export interface FileRouteTypes {
     | '/login/$authPath'
     | '/quotes/$id'
     | '/quotes/new'
+    | '/sales-projects/$id'
     | '/admin'
     | '/admin/people/$id'
     | '/admin/teams/$id'
@@ -1042,12 +1075,14 @@ export interface FileRouteTypes {
     | '/leads'
     | '/login'
     | '/notifications'
+    | '/quotation-reviews'
     | '/quotes'
     | '/relationships'
     | '/renewals'
     | '/reports'
     | '/revenue-desk'
     | '/sales-actions'
+    | '/sales-projects'
     | '/settings'
     | '/tasks'
     | '/accounts/$id'
@@ -1100,6 +1135,7 @@ export interface FileRouteTypes {
     | '/login/$authPath'
     | '/quotes/$id'
     | '/quotes/new'
+    | '/sales-projects/$id'
     | '/admin/'
     | '/admin/people/$id'
     | '/admin/teams/$id'
@@ -1135,12 +1171,14 @@ export interface RootRouteChildren {
   LeadsRoute: typeof LeadsRouteWithChildren
   LoginRoute: typeof LoginRouteWithChildren
   NotificationsRoute: typeof NotificationsRoute
+  QuotationReviewsRoute: typeof QuotationReviewsRoute
   QuotesRoute: typeof QuotesRouteWithChildren
   RelationshipsRoute: typeof RelationshipsRoute
   RenewalsRoute: typeof RenewalsRoute
   ReportsRoute: typeof ReportsRoute
   RevenueDeskRoute: typeof RevenueDeskRoute
   SalesActionsRoute: typeof SalesActionsRoute
+  SalesProjectsRoute: typeof SalesProjectsRouteWithChildren
   SettingsRoute: typeof SettingsRoute
   TasksRoute: typeof TasksRoute
   ApiBuildRoute: typeof ApiBuildRoute
@@ -1286,6 +1324,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof NotificationsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/quotation-reviews': {
+      id: '/quotation-reviews'
+      path: '/quotation-reviews'
+      fullPath: '/quotation-reviews'
+      preLoaderRoute: typeof QuotationReviewsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/quotes': {
       id: '/quotes'
       path: '/quotes'
@@ -1326,6 +1371,13 @@ declare module '@tanstack/react-router' {
       path: '/sales-actions'
       fullPath: '/sales-actions'
       preLoaderRoute: typeof SalesActionsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sales-projects': {
+      id: '/sales-projects'
+      path: '/sales-projects'
+      fullPath: '/sales-projects'
+      preLoaderRoute: typeof SalesProjectsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings': {
@@ -1699,6 +1751,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof QuotesNewRouteImport
       parentRoute: typeof QuotesRoute
     }
+    '/sales-projects/$id': {
+      id: '/sales-projects/$id'
+      path: '/$id'
+      fullPath: '/sales-projects/$id'
+      preLoaderRoute: typeof SalesProjectsIdRouteImport
+      parentRoute: typeof SalesProjectsRoute
+    }
     '/admin/people/$id': {
       id: '/admin/people/$id'
       path: '/$id'
@@ -1969,6 +2028,18 @@ const QuotesRouteChildren: QuotesRouteChildren = {
 const QuotesRouteWithChildren =
   QuotesRoute._addFileChildren(QuotesRouteChildren)
 
+interface SalesProjectsRouteChildren {
+  SalesProjectsIdRoute: typeof SalesProjectsIdRoute
+}
+
+const SalesProjectsRouteChildren: SalesProjectsRouteChildren = {
+  SalesProjectsIdRoute: SalesProjectsIdRoute,
+}
+
+const SalesProjectsRouteWithChildren = SalesProjectsRoute._addFileChildren(
+  SalesProjectsRouteChildren,
+)
+
 interface InviteTokenRouteChildren {
   InviteTokenCompleteRoute: typeof InviteTokenCompleteRoute
 }
@@ -1995,12 +2066,14 @@ const rootRouteChildren: RootRouteChildren = {
   LeadsRoute: LeadsRouteWithChildren,
   LoginRoute: LoginRouteWithChildren,
   NotificationsRoute: NotificationsRoute,
+  QuotationReviewsRoute: QuotationReviewsRoute,
   QuotesRoute: QuotesRouteWithChildren,
   RelationshipsRoute: RelationshipsRoute,
   RenewalsRoute: RenewalsRoute,
   ReportsRoute: ReportsRoute,
   RevenueDeskRoute: RevenueDeskRoute,
   SalesActionsRoute: SalesActionsRoute,
+  SalesProjectsRoute: SalesProjectsRouteWithChildren,
   SettingsRoute: SettingsRoute,
   TasksRoute: TasksRoute,
   ApiBuildRoute: ApiBuildRoute,
@@ -2058,15 +2131,11 @@ export const routeTree = rootRouteImport
   ._addFileTypes<FileRouteTypes>()
 
 import type { getRouter } from './router.tsx'
-
 import type { startInstance } from './start.ts'
-
 declare module '@tanstack/react-start' {
   interface Register {
     ssr: true
-
     router: Awaited<ReturnType<typeof getRouter>>
-
     config: Awaited<ReturnType<typeof startInstance.getOptions>>
   }
 }
