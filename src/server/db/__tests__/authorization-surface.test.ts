@@ -255,7 +255,10 @@ import { describe, expect, it } from "vitest";
 // Client 360 uses the same agents.run gate before checking individual records.
 // The callback preview requires agents.run before validating the current campaign and member.
 // The native Sales action centre adds one agents.run entry gate.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 281;
+// Sales projects add four server functions: three explicit two-capability gates and the
+// quotation manager queue, which verifies its dedicated manager identity inside the command.
+// The shared helper import accounts for the remaining lexical match.
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 288;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {
