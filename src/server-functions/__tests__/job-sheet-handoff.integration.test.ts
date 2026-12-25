@@ -57,8 +57,10 @@ import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import {
   acceptJobSheet,
+  getJobSheet,
   getJobSheetOperationsRead,
   listJobSheetsPage,
+  replaceJobSheetPortions,
   updateJobSheetHeader,
 } from "@/server/repositories/job-sheets";
 import {
@@ -67,6 +69,8 @@ import {
 } from "@/server/repositories/assignable-profiles";
 import { getJobSheetRead } from "@/server-functions/operations";
 import { listQuotesPage } from "@/server/repositories/quotes";
+import { createQuote, updateQuote } from "@/server/repositories/quotes";
+import { toPortionDrafts, buildPortionSavePayload } from "@/lib/job-sheet-editor";
 import { searchWorkspace } from "@/server/repositories/workspace-search";
 import { productionBulkHandler } from "@/server/operations/bulk-actions.server";
 
@@ -171,6 +175,142 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
     await pool().query("delete from profiles where id=any($1::text[])", [[actorId, inactiveId]]);
     await pool().end();
     holder.pool = null;
+  });
+
+  it.runIf(hasDatabase)(
+    "refuses to lock a cancelled or foreign-currency billing plan",
+    async () => {
+      for (const [status, currency] of [
+        ["cancelled", "HKD"],
+        ["planned", "USD"],
+      ] as const) {
+        const sheet = await seedJobSheet({ accountingOwner: actorId, poNumber: "PO-LOCK" });
+        await db().query(
+          "update job_sheet_portions set status=$2, currency=$3, target_invoice_date='2026-12-25' where job_sheet_id=$1",
+          [sheet, status, currency],
+        );
+        await expect(acceptJobSheet(sheet, { accepted_by: actorId })).rejects.toThrow();
+        const saved = await getJobSheet(sheet);
+        expect(saved.jobSheet.status).toBe("accounting_review");
+        expect(saved.jobSheet.locked_at).toBeNull();
+      }
+    },
+  );
+
+  it.runIf(hasDatabase)("rejects a stale billing save and keeps the newer split", async () => {
+    const sheet = await seedJobSheet({ accountingOwner: actorId, poNumber: "PO-SPLIT" });
+    const opened = await getJobSheet(sheet);
+    const original = opened.portions[0];
+    await replaceJobSheetPortions(
+      sheet,
+      [
+        {
+          id: original.id,
+          name: "First",
+          source_quote_line_item_ids: [],
+          description: "",
+          amount: 60,
+          currency: "HKD",
+          target_invoice_date: null,
+          billing_type: "progress",
+          status: "planned",
+          sort_order: 0,
+        },
+        {
+          name: "Second",
+          source_quote_line_item_ids: [],
+          description: "",
+          amount: 40,
+          currency: "HKD",
+          target_invoice_date: null,
+          billing_type: "progress",
+          status: "planned",
+          sort_order: 1,
+        },
+      ],
+      undefined,
+      opened.jobSheet.row_version,
+    );
+    await expect(
+      replaceJobSheetPortions(
+        sheet,
+        [
+          {
+            id: original.id,
+            name: original.name,
+            source_quote_line_item_ids: original.source_quote_line_item_ids,
+            description: "Stale edit",
+            amount: 100,
+            currency: "HKD",
+            target_invoice_date: null,
+            billing_type: original.billing_type,
+            status: "planned",
+            sort_order: 0,
+          },
+        ],
+        undefined,
+        opened.jobSheet.row_version,
+      ),
+    ).rejects.toThrow(/changed since it was opened/);
+    const saved = await getJobSheet(sheet);
+    expect(saved.portions.map((portion) => portion.amount)).toEqual([60, 40]);
+  });
+
+  it.runIf(hasDatabase)(
+    "keeps a planned invoice date when only the description changes",
+    async () => {
+      const sheet = await seedJobSheet({ accountingOwner: actorId });
+      await db().query(
+        "update job_sheet_portions set target_invoice_date='2026-12-25' where job_sheet_id=$1",
+        [sheet],
+      );
+      const opened = await getJobSheet(sheet);
+      const drafts = toPortionDrafts(opened.portions);
+      drafts[0].description = "Description only";
+      await replaceJobSheetPortions(
+        sheet,
+        buildPortionSavePayload(drafts, opened.portions),
+        undefined,
+        opened.jobSheet.row_version,
+      );
+      const stored = (
+        await db().query(
+          "select target_invoice_date::text as day from job_sheet_portions where job_sheet_id=$1",
+          [sheet],
+        )
+      ).rows[0].day;
+      expect(drafts[0].target_invoice_date).toBe("2026-12-25");
+      expect(stored).toBe("2026-12-25");
+    },
+  );
+
+  it.runIf(hasDatabase)("recomputes the quote total when only the lines change", async () => {
+    const lead = (
+      await db().query(
+        "insert into leads(company_name,status,source) values('Total check','new','manual') returning id",
+      )
+    ).rows[0].id;
+    const quote = await createQuote({
+      lead_id: lead,
+      currency: "HKD",
+      created_by: actorId,
+      line_items: [
+        { id: "line-1", service: "Research", description: "", qty: 1, unit_price: 9.99 },
+      ],
+      total_value: 9.99,
+    });
+    const updated = await updateQuote(quote.id, {
+      line_items: [
+        {
+          id: quote.line_items[0].id,
+          service: "Research",
+          description: "",
+          qty: 2,
+          unit_price: 9.99,
+        },
+      ],
+    });
+    expect(updated.total_value).toBe(19.98);
   });
 
   it.runIf(hasDatabase)(
@@ -510,6 +650,7 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
       const lockedPreview = await productionBulkHandler.preview(context(), locked.id, action);
       expect(openPreview.eligible).toBe(true);
       expect(lockedPreview).toMatchObject({ eligible: false, status: "stale" });
+      const before = await getJobSheet(unlockedSheet);
       await productionBulkHandler.apply(
         context(),
         open.id,
@@ -517,6 +658,16 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
         openPreview.version,
         db() as unknown as Queryable,
       );
+      const drafts = toPortionDrafts(before.portions);
+      drafts[0].description = "Edited before the bulk change";
+      await expect(
+        replaceJobSheetPortions(
+          unlockedSheet,
+          buildPortionSavePayload(drafts, before.portions),
+          undefined,
+          before.jobSheet.row_version,
+        ),
+      ).rejects.toThrow(/changed since it was opened/);
       const after = await db().query(
         "select target_invoice_date::text as target_invoice_date from job_sheet_portions where id=$1",
         [open.id],

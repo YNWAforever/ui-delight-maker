@@ -50,6 +50,17 @@ describe("calculateQuoteTotal", () => {
 });
 
 describe("calculateQuoteLineTotal", () => {
+  it("matches PostgreSQL half-cent rounding for fractional quantities", () => {
+    expect(calculateQuoteLineTotal({ qty: 1.5, unit_price: 1.45 })).toBe(2.18);
+    expect(calculateQuoteLineTotal({ qty: 2.3, unit_price: 1.15 })).toBe(2.65);
+    expect(
+      calculateQuoteTotal([
+        { qty: 1.5, unit_price: 1.45 },
+        { qty: 2.3, unit_price: 1.15 },
+      ]),
+    ).toBe(4.83);
+  });
+
   it("preserves cents for decimal-priced lines", () => {
     expect(calculateQuoteLineTotal({ qty: 1, unit_price: 99.99 })).toBe(99.99);
     expect(calculateQuoteLineTotal({ qty: 1, unit_price: 10.49 })).toBe(10.49);
@@ -171,6 +182,34 @@ describe("canAcceptJobSheet", () => {
     ).toEqual({
       ok: false,
       reasons: ["PO number or client order number is required before acceptance."],
+    });
+  });
+
+  it("ignores cancelled portions when reconciling the accepted total", () => {
+    expect(
+      canAcceptJobSheet({
+        totalAmount: 100,
+        portions: [{ amount: 100, status: "cancelled", currency: "HKD" }],
+        requirePoNumber: false,
+        currency: "HKD",
+      }),
+    ).toEqual({
+      ok: false,
+      reasons: ["Billing portions are short by HKD 100.00."],
+    });
+  });
+
+  it("blocks acceptance when a billable portion uses another currency", () => {
+    expect(
+      canAcceptJobSheet({
+        totalAmount: 100,
+        portions: [{ amount: 100, status: "planned", currency: "USD" }],
+        requirePoNumber: false,
+        currency: "HKD",
+      }),
+    ).toEqual({
+      ok: false,
+      reasons: ["Billing portions must use the job sheet currency."],
     });
   });
 });

@@ -287,6 +287,7 @@ export const productionBulkHandler: BulkActionHandler = {
         db,
       );
       if (!updated) throw new BulkItemError("stale", "LOCKED", "Billing portion is locked", false);
+      await db.query("update job_sheets set updated_at=now() where id=$1", [row.job_sheet_id]);
       await db.query(
         "insert into job_sheet_activity(job_sheet_id,actor_id,action,diff_data) values($1,$2,'bulk_invoice_date_updated',$3::jsonb)",
         [

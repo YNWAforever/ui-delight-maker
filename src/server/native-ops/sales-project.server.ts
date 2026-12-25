@@ -4,6 +4,7 @@ import { AdminError } from "@/lib/admin/errors";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Capability } from "@/lib/admin/types";
 import { localDay } from "@/lib/sales-briefing";
+import { pageWindow } from "@/lib/pagination";
 import type {
   AssignedQuotationReview,
   SalesProjectAction,
@@ -13,10 +14,11 @@ import type {
   SalesProjectView,
 } from "@/lib/sales-project";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
-import { openPreview } from "@/server/commands/draft-preview.server";
 import {
+  officialEnabled,
   privateReviewer,
-  quotationPreviewKey,
+  privateReviewers,
+  quotationReviewContextCurrent,
   quotationEnabled,
   saved,
 } from "@/server/commands/quotation-draft.server";
@@ -24,9 +26,11 @@ import { verifiedBriefSql } from "@/server/commands/campaign-brief.server";
 import { draftAccess } from "@/server/commands/lead-draft.server";
 import { privateQuotationAssignedReviewer } from "@/server/commands/private-quotation-reviewer.server";
 import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
+import { readProjectCommercial } from "./sales-project-commercial.server";
 
 const decisionScope = "sales.quotation.decision";
 const fallbackTimeZone = "Asia/Singapore";
+export const LIST_PAGE_SIZE = 25;
 
 function unavailable(): never {
   throw new AdminError("FORBIDDEN", "Sales project unavailable");
@@ -274,6 +278,16 @@ async function readReview(db: Queryable, a: Access, briefId: string) {
   );
 }
 
+async function storedDraftBriefs(db: Queryable, owner: string, briefIds: string[]) {
+  if (!briefIds.length) return new Set<string>();
+  const rows = await query<{ brief_id: string }>(
+    "select distinct brief_id from sales_quotation_drafts where owner_id=$1 and brief_id=any($2::uuid[])",
+    [owner, briefIds],
+    db,
+  );
+  return new Set(rows.map((row) => row.brief_id));
+}
+
 async function readReviews(db: Queryable, a: Access) {
   const rows = await query<ReviewRecord>(
     `select distinct on (brief_id) id,brief_id,state,sealed,created_at,expires_at,
@@ -325,35 +339,7 @@ async function refreshContextCurrent(
   review: ReviewRecord,
 ) {
   if (!review.sealed) return false;
-  let original: unknown;
-  try {
-    original = openPreview(
-      quotationPreviewKey(a.c.key, a.c.owner, a.c.client, a.binding, review.id, brief.id),
-      review.sealed,
-    );
-  } catch {
-    return false;
-  }
-  const offer = z
-    .object({
-      brief_id: z.string(),
-      source_hash: z.string(),
-      campaign_receipt: z.string(),
-      company: z.string(),
-      reviewer_id: z.string().nullable().optional(),
-    })
-    .passthrough()
-    .safeParse((original as { offer?: unknown } | null)?.offer);
-  if (
-    !offer.success ||
-    offer.data.brief_id !== brief.id ||
-    offer.data.source_hash !== brief.hash ||
-    offer.data.campaign_receipt !== brief.receipt_id ||
-    offer.data.company !== brief.company_name
-  )
-    return false;
-  const currentManager = await privateReviewer(db, a.c.owner, brief.id, review.id, false, false);
-  return (offer.data.reviewer_id ?? null) === (currentManager?.id ?? null);
+  return quotationReviewContextCurrent(db, a.c.owner, brief.id, review.id, review.sealed);
 }
 
 function draftTimeline(brief: BriefRecord, drafts: readonly DraftView[]) {
@@ -404,7 +390,6 @@ function draftTimeline(brief: BriefRecord, drafts: readonly DraftView[]) {
       });
     }
   });
-  events.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id));
   return events;
 }
 
@@ -416,7 +401,19 @@ function lastReceipt(events: readonly SalesProjectEvent[]) {
   return last;
 }
 
-function labelForStage(stage: SalesProjectStage) {
+type PrivateStage = Exclude<
+  SalesProjectStage,
+  | "conversion_required"
+  | "issuance_required"
+  | "acceptance_required"
+  | "accounting_review"
+  | "ready_for_accounting"
+  | "accounting_accepted"
+  | "quotation_expired"
+  | "reconciliation_required"
+>;
+
+function labelForStage(stage: PrivateStage) {
   switch (stage) {
     case "brief_only":
       return "Campaign brief saved";
@@ -442,11 +439,12 @@ async function projectView(
   drafts: readonly DraftView[],
   review: ReviewRecord | null,
   calendar: { as_of: string; local_date: string; timezone: string },
+  unverified = false,
 ): Promise<SalesProjectView> {
   const currentDraft = drafts.find((draft) => draft.row.status !== "rejected") ?? drafts[0];
   const refreshable = review && isCurrentReview(review, currentDraft) ? review : null;
   const timeline = draftTimeline(brief, drafts);
-  let stage: SalesProjectStage = "brief_only";
+  let stage: PrivateStage = "brief_only";
   let nextOwner = "You";
   let nextStep = "Ask Sasha to prepare a quotation draft for this campaign brief.";
   let waiting = false;
@@ -479,6 +477,11 @@ async function projectView(
     }
   } else if (!currentDraft) {
     stage = "brief_only";
+    if (unverified) {
+      attention = true;
+      nextStep =
+        "Saved quotation evidence could not be verified. Do not prepare a new quotation until the record is checked.";
+    }
   } else {
     const draft = currentDraft;
     amount = { currency: draft.offer.currency, value: draft.offer.total };
@@ -488,10 +491,7 @@ async function projectView(
       const assigned = await currentReviewer(db, a.c.owner, draft);
       stage = "draft";
       reviewer = assigned?.name ?? reviewer;
-      const freshSubmission =
-        !draft.offer.reviewer_id &&
-        (!!draft.row.submission_receipt || !!privateQuotationAssignedReviewer(draft.row.id));
-      if (assigned && (freshSubmission || !review?.expired)) {
+      if (assigned) {
         nextStep =
           "Review the draft and submit it to " +
           (assigned.name || "the assigned manager") +
@@ -501,10 +501,6 @@ async function projectView(
           label: "Review and submit for approval",
           url: a.c.origin + "/api/quotation-review?id=" + draft.row.review_id,
         };
-      } else if (assigned) {
-        attention = true;
-        nextStep =
-          "The saved submission review expired. Ask Sasha to prepare a fresh review for this draft.";
       } else {
         attention = true;
         nextStep =
@@ -537,6 +533,20 @@ async function projectView(
     }
   }
 
+  const projection =
+    stage === "approved" &&
+    currentDraft &&
+    process.env.CLIENTOPS_SALES_PROJECT_HANDOFF === "true" &&
+    officialEnabled()
+      ? await readProjectCommercial(db, a.auth, {
+          draftId: currentDraft.row.id,
+          origin: a.c.origin,
+        })
+      : null;
+  const { events, ...commercial } = projection ?? { events: [] };
+  timeline.push(...events);
+  timeline.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id));
+
   return {
     read_only: true,
     ...calendar,
@@ -556,6 +566,7 @@ async function projectView(
     },
     stage,
     stage_label: labelForStage(stage),
+    ...(unverified && !currentDraft ? { stage_label: "Quotation evidence needs review" } : {}),
     next_owner: nextOwner,
     next_step: nextStep,
     waiting,
@@ -566,6 +577,8 @@ async function projectView(
     last_receipt: lastReceipt(timeline),
     timeline,
     primary_action: primaryAction,
+    ...commercial,
+    ...(projection?.stage === "conversion_required" && { amount }),
   };
 }
 
@@ -586,6 +599,7 @@ export async function getSalesProject(
     if (!brief) unavailable();
     const drafts = await readDrafts(db, a, id);
     const review = await readReview(db, a, id);
+    const stored = drafts.length ? false : (await storedDraftBriefs(db, a.c.owner, [id])).has(id);
     return projectView(
       db,
       a,
@@ -593,11 +607,15 @@ export async function getSalesProject(
       drafts,
       review,
       await snapshotTime(db, a.auth.session.profile.timezone),
+      stored,
     );
   });
 }
 
-export async function listSalesProjects(ctx: RequestAuthorization): Promise<SalesProjectList> {
+export async function listSalesProjects(
+  ctx: RequestAuthorization,
+  requestedPage = 1,
+): Promise<SalesProjectList> {
   if (
     ctx.actor.role !== "sales" ||
     ctx.actor.status !== "active" ||
@@ -610,6 +628,11 @@ export async function listSalesProjects(ctx: RequestAuthorization): Promise<Sale
     const drafts = await readDrafts(db, a);
     const reviews = await readReviews(db, a);
     const calendar = await snapshotTime(db, a.auth.session.profile.timezone);
+    const stored = await storedDraftBriefs(
+      db,
+      a.c.owner,
+      briefs.map((brief) => brief.id),
+    );
     const draftsByBrief = new Map<string, DraftView[]>();
     for (const draft of drafts) {
       const entries = draftsByBrief.get(draft.row.brief_id) ?? [];
@@ -618,10 +641,11 @@ export async function listSalesProjects(ctx: RequestAuthorization): Promise<Sale
     }
     const items = briefs.map((brief) => {
       const briefDrafts = draftsByBrief.get(brief.id) ?? [];
+      const unverified = !briefDrafts.length && stored.has(brief.id);
       const current =
         briefDrafts.find((draft) => draft.row.status !== "rejected") ?? briefDrafts[0];
       const review = reviews.get(brief.id) ?? null;
-      let stage: SalesProjectStage = "brief_only";
+      let stage: PrivateStage = "brief_only";
       if (isCurrentReview(review, current))
         stage = review?.expired ? "review_expired" : "review_ready";
       else if (current) stage = current.row.status;
@@ -637,7 +661,7 @@ export async function listSalesProjects(ctx: RequestAuthorization): Promise<Sale
         company: brief.company_name,
         title: brief.view.title,
         stage,
-        stage_label: labelForStage(stage),
+        stage_label: unverified ? "Quotation evidence needs review" : labelForStage(stage),
         next_owner: stage === "pending_manager" ? "Assigned manager" : "You",
         updated_at: new Date(latest).toISOString(),
         amount: current ? { currency: current.offer.currency, value: current.offer.total } : null,
@@ -646,7 +670,16 @@ export async function listSalesProjects(ctx: RequestAuthorization): Promise<Sale
     items.sort(
       (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || a.id.localeCompare(b.id),
     );
-    return { read_only: true, ...calendar, items: items.slice(0, 25) };
+    const window = pageWindow(items.length, requestedPage, LIST_PAGE_SIZE);
+    return {
+      read_only: true,
+      ...calendar,
+      items: items.slice(window.start, window.end),
+      total: items.length,
+      page: window.page,
+      page_size: LIST_PAGE_SIZE,
+      has_more: window.hasMore,
+    };
   });
 }
 
@@ -654,6 +687,7 @@ export async function listAssignedQuotationReviews(
   owner: string,
   actor: string,
   pilot?: string,
+  pages: { pendingPage?: number; decidedPage?: number } = {},
 ): Promise<{
   read_only: true;
   as_of: string;
@@ -661,6 +695,14 @@ export async function listAssignedQuotationReviews(
   timezone: string;
   pending: AssignedQuotationReview[];
   decided: AssignedQuotationReview[];
+  pending_total: number;
+  decided_total: number;
+  pending_page: number;
+  pending_page_size: number;
+  pending_has_more: boolean;
+  decided_page: number;
+  decided_page_size: number;
+  decided_has_more: boolean;
 }> {
   if (actor === owner) unavailable();
   return snapshot(async (db) => {
@@ -675,25 +717,22 @@ export async function listAssignedQuotationReviews(
     const calendar = await snapshotTime(db, profile.timezone);
     const pending: AssignedQuotationReview[] = [];
     const decided: AssignedQuotationReview[] = [];
-    for (const draft of rows) {
-      if (draft.row.reviewer_id !== actor || draft.row.status === "draft") continue;
-      const pilotAllowed =
-        !pilot ||
-        draft.row.brief_id === pilot ||
-        (!!draft.row.submission_receipt &&
-          privateQuotationAssignedReviewer(draft.row.id) === actor);
-      if (!pilotAllowed) continue;
-      const scoped = !draft.offer.reviewer_id && !!draft.row.submission_receipt;
-      const assigned = await privateReviewer(
-        db,
-        owner,
-        draft.row.brief_id,
-        draft.row.id,
-        false,
-        scoped,
-      );
-      const eligible = assigned?.id === actor;
-      if (!eligible) continue;
+    const candidates = rows.filter(
+      (draft) => draft.row.reviewer_id === actor && draft.row.status !== "draft",
+    );
+    const reviewers = await privateReviewers(
+      db,
+      owner,
+      candidates.map((draft) => ({
+        id: draft.row.id,
+        brief_id: draft.row.brief_id,
+        scoped: !draft.offer.reviewer_id && !!draft.row.submission_receipt,
+      })),
+      pilot,
+    );
+    for (const draft of candidates) {
+      if (reviewers.get(draft.row.id) !== actor) continue;
+      if (draft.row.status === "draft") continue;
       const item: AssignedQuotationReview = {
         id: draft.row.id,
         company: draft.offer.company,
@@ -724,11 +763,21 @@ export async function listAssignedQuotationReviews(
         left.company.localeCompare(right.company) ||
         left.id.localeCompare(right.id),
     );
+    const pendingWindow = pageWindow(pending.length, pages.pendingPage, LIST_PAGE_SIZE);
+    const decidedWindow = pageWindow(decided.length, pages.decidedPage, LIST_PAGE_SIZE);
     return {
       read_only: true,
       ...calendar,
-      pending: pending.slice(0, 25),
-      decided: decided.slice(0, 25),
+      pending: pending.slice(pendingWindow.start, pendingWindow.end),
+      decided: decided.slice(decidedWindow.start, decidedWindow.end),
+      pending_total: pending.length,
+      decided_total: decided.length,
+      pending_page: pendingWindow.page,
+      pending_page_size: LIST_PAGE_SIZE,
+      pending_has_more: pendingWindow.hasMore,
+      decided_page: decidedWindow.page,
+      decided_page_size: LIST_PAGE_SIZE,
+      decided_has_more: decidedWindow.hasMore,
     };
   });
 }

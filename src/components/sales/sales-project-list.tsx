@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 
@@ -18,9 +19,10 @@ function CheckedAt({ data }: { data: SalesProjectListRead }) {
 }
 
 export function SalesProjectList({ actorId }: { actorId: string }) {
+  const [page, setPage] = useState(1);
   const result = useQuery({
-    queryKey: ["sales-projects", actorId],
-    queryFn: () => salesProjects(),
+    queryKey: ["sales-projects", actorId, page],
+    queryFn: () => salesProjects({ data: { page } }),
     retry: false,
     gcTime: 0,
     staleTime: 0,
@@ -67,7 +69,7 @@ export function SalesProjectList({ actorId }: { actorId: string }) {
             </Button>
           </div>
         )}
-        {data && !data.items.length && (
+        {data && data.total === 0 && (
           <p role="status" className="rounded-lg border border-border bg-card p-4 text-sm">
             No saved campaign projects yet.
           </p>
@@ -106,6 +108,32 @@ export function SalesProjectList({ actorId }: { actorId: string }) {
               </li>
             ))}
           </ul>
+        )}
+        {data && data.total > data.page_size && (
+          <nav
+            aria-label="Sales project pages"
+            className="flex flex-wrap items-center gap-2 text-sm"
+          >
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={result.isFetching || data.page <= 1}
+              onClick={() => setPage(data.page - 1)}
+            >
+              Previous page
+            </Button>
+            <span role="status" className="text-muted-foreground">
+              Page {data.page} of {Math.ceil(data.total / data.page_size)} · {data.total} projects
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={result.isFetching || !data.has_more}
+              onClick={() => setPage(data.page + 1)}
+            >
+              Next page
+            </Button>
+          </nav>
         )}
       </div>
     </>

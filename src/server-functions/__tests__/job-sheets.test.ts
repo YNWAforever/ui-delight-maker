@@ -116,7 +116,6 @@ describe("job sheet server functions", () => {
 
     await getJobSheet({ data: { id: "job-1" } });
 
-    expect(requireNeonAuthSessionMock).toHaveBeenCalled();
     expect(getJobSheetRepositoryMock).toHaveBeenCalledWith("job-1");
   });
 
@@ -126,6 +125,7 @@ describe("job sheet server functions", () => {
     await updateJobSheetPortions({
       data: {
         id: "job-1",
+        expectedVersion: 0,
         portions: [
           {
             name: "Strategy",
@@ -142,20 +142,24 @@ describe("job sheet server functions", () => {
       },
     });
 
-    expect(requireNeonAuthSessionMock).toHaveBeenCalled();
-    expect(replaceJobSheetPortionsMock).toHaveBeenCalledWith("job-1", [
-      {
-        name: "Strategy",
-        source_quote_line_item_ids: ["11111111-1111-4111-8111-111111111111"],
-        description: "Planning",
-        amount: 120000,
-        currency: "HKD",
-        target_invoice_date: "2026-07-31",
-        billing_type: "progress",
-        status: "planned",
-        sort_order: 0,
-      },
-    ]);
+    expect(replaceJobSheetPortionsMock).toHaveBeenCalledWith(
+      "job-1",
+      [
+        {
+          name: "Strategy",
+          source_quote_line_item_ids: ["11111111-1111-4111-8111-111111111111"],
+          description: "Planning",
+          amount: 120000,
+          currency: "HKD",
+          target_invoice_date: "2026-07-31",
+          billing_type: "progress",
+          status: "planned",
+          sort_order: 0,
+        },
+      ],
+      undefined,
+      0,
+    );
   });
 
   it("passes the accounting user into job sheet acceptance", async () => {
@@ -167,8 +171,7 @@ describe("job sheet server functions", () => {
       resourceType: "job_sheet",
       resourceId: "job-1",
     });
-    expect(requireNeonAuthSessionMock).toHaveBeenCalled();
-    expect(acceptJobSheetMock).toHaveBeenCalledWith("job-1", { accepted_by: "acct-1" });
+    expect(acceptJobSheetMock).toHaveBeenCalledWith("job-1", { accepted_by: "user-1" });
   });
 
   it("authorizes a scoped note save without confirming an invoice", async () => {

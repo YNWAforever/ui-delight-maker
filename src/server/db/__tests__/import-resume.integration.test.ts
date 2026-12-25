@@ -174,11 +174,22 @@ describe("durable import receipts on isolated PostgreSQL", () => {
         previewHash: prepared.previewHash,
         idempotencyKey: key,
       });
+      const stamped = new Date("2026-01-01T00:00:00.000Z");
+      await pool().query("update import_sessions set completed_at=$2 where id=$1", [
+        prepared.sessionId,
+        stamped,
+      ]);
       const replay = await service.commitImport(context(), {
         sessionId: prepared.sessionId,
         previewHash: prepared.previewHash,
         idempotencyKey: key,
       });
+      const completed = (
+        await pool().query("select completed_at from import_sessions where id=$1", [
+          prepared.sessionId,
+        ])
+      ).rows[0].completed_at as Date;
+      expect(completed.toISOString()).toBe(stamped.toISOString());
       expect(replay.rows).toEqual([expect.objectContaining({ status: "succeeded" })]);
       expect(
         (
@@ -228,6 +239,13 @@ describe("durable import receipts on isolated PostgreSQL", () => {
       "update import_sessions set preview_expires_at=now()-interval '1 second' where id=$1",
       [prepared.sessionId],
     );
+    expect(
+      (await service.getImportResult(context(), { sessionId: prepared.sessionId })).state,
+    ).toBe("expired");
+    expect(
+      (await pool().query("select state from import_sessions where id=$1", [prepared.sessionId]))
+        .rows[0].state,
+    ).toBe("preview");
     await expect(
       service.commitImport(context(), {
         sessionId: prepared.sessionId,
@@ -235,6 +253,22 @@ describe("durable import receipts on isolated PostgreSQL", () => {
         idempotencyKey: randomUUID(),
       }),
     ).rejects.toThrow(/expired/i);
+    await expect(
+      service.resumeImport(context(), { sessionId: prepared.sessionId }),
+    ).resolves.toMatchObject({ state: "expired" });
+    await pool().query(
+      "update import_sessions set retain_until=now()-interval '1 second' where id=$1",
+      [prepared.sessionId],
+    );
+    expect(await cleanupExpiredImportSessions(100)).toBeGreaterThanOrEqual(1);
+    const scrubbed = (
+      await pool().query(
+        "select s.state, r.values_json from import_sessions s join import_session_rows r on r.session_id=s.id where s.id=$1",
+        [prepared.sessionId],
+      )
+    ).rows[0];
+    expect(scrubbed.state).toBe("expired");
+    expect(scrubbed.values_json).toEqual({});
   });
 
   it.runIf(hasDatabase)("scrubs expired rows in a bounded maintenance sweep", async () => {

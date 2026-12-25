@@ -6,6 +6,7 @@ import { CheckCircle2, RefreshCw, TriangleAlert } from "lucide-react";
 import { WorkspaceHeader } from "@/components/sales/workspace-header";
 import { Button } from "@/components/ui/button";
 import { formatCurrencyAmount, formatDateTime } from "@/lib/format";
+import { getJobSheetStatusLabel } from "@/lib/job-sheet-status";
 import type { SalesProjectView } from "@/lib/sales-project";
 import { renewSalesProjectReview, salesProject } from "@/server-functions/sales-project";
 
@@ -61,6 +62,24 @@ function ProjectStatus({
             <dd className="font-medium break-words">{data.reviewer}</dd>
           </div>
         )}
+        {data.official_quote && (
+          <div>
+            <dt className="text-muted-foreground">Official quotation</dt>
+            <dd className="font-medium break-words">
+              {data.official_quote.number}
+              {data.official_quote.issued_version !== null &&
+                ` · Issued version ${data.official_quote.issued_version}`}
+            </dd>
+          </div>
+        )}
+        {data.job_sheet && (
+          <div>
+            <dt className="text-muted-foreground">Job sheet</dt>
+            <dd className="font-medium break-words">
+              {data.job_sheet.number} · {getJobSheetStatusLabel(data.job_sheet.status)}
+            </dd>
+          </div>
+        )}
         <div className="sm:col-span-2">
           <dt className="text-muted-foreground">Next step</dt>
           <dd className="break-words">{data.next_step}</dd>
@@ -82,7 +101,7 @@ function ProjectStatus({
           This step needs attention before it can continue.
         </p>
       )}
-      {data.waiting && !data.attention && (
+      {data.stage === "pending_manager" && data.waiting && !data.attention && (
         <p
           role="status"
           className="mt-4 rounded-lg border border-border bg-background p-3 text-sm text-muted-foreground"
@@ -96,6 +115,27 @@ function ProjectStatus({
           <Button asChild>
             <a href={action.url}>{action.label}</a>
           </Button>
+        )}
+        {action?.kind === "navigate" && (
+          <>
+            <Button asChild>
+              <a
+                href={action.url}
+                aria-describedby={
+                  action.audience === "accounting"
+                    ? "sales-project-accounting-link-note"
+                    : undefined
+                }
+              >
+                {action.label}
+              </a>
+            </Button>
+            {action.audience === "accounting" && (
+              <p id="sales-project-accounting-link-note" className="text-sm text-muted-foreground">
+                For Accounting. Open with a separate Accounting sign-in.
+              </p>
+            )}
+          </>
         )}
         {action?.kind === "refresh_review" && (
           <Button disabled={renewing} onClick={onRenew}>
@@ -206,7 +246,12 @@ export function SalesProject({
     staleTime: 0,
     refetchOnMount: "always",
     refetchOnWindowFocus: true,
-    refetchInterval: (query) => (query.state.data?.waiting ? 6_000 : false),
+    refetchInterval: (query) =>
+      query.state.status !== "error" &&
+      query.state.data?.stage === "pending_manager" &&
+      query.state.data.waiting
+        ? 6_000
+        : false,
     refetchIntervalInBackground: false,
   });
   const data = result.isError ? undefined : result.data;
@@ -229,7 +274,7 @@ export function SalesProject({
       <WorkspaceHeader
         context="Sales"
         title={data ? data.project.company + " · " + data.project.title : "Sales project"}
-        description="Save the quotation, submit it to the manager, and see each recorded receipt here."
+        description="Follow the quotation, manager decision, and Accounting handoff here."
         backHref={{ to: "/sales-projects", label: "All sales projects" }}
         status={data && <CheckedAt data={data} />}
         secondaryActions={[

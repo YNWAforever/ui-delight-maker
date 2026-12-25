@@ -1,4 +1,5 @@
 import { formatCurrencyAmount } from "@/lib/format";
+import { calculateQuoteLineTotal } from "@/lib/quote-to-cash";
 import type { QuoteLineItem } from "@/lib/types";
 
 type QuoteLineItemsViewProps = {
@@ -38,7 +39,7 @@ export function QuoteLineItemsView({ items, currency, total }: QuoteLineItemsVie
                   {item.qty} × {money(item.unit_price)}
                 </span>
                 <span className={`font-medium ${MONEY_CLASS}`}>
-                  {money(item.qty * item.unit_price)}
+                  {money(calculateQuoteLineTotal(item))}
                 </span>
               </div>
             </li>
@@ -80,7 +81,7 @@ export function QuoteLineItemsView({ items, currency, total }: QuoteLineItemsVie
                 <td className={`py-3 pl-4 text-right ${MONEY_CLASS}`}>{item.qty}</td>
                 <td className={`py-3 pl-4 text-right ${MONEY_CLASS}`}>{money(item.unit_price)}</td>
                 <td className={`py-3 pl-4 text-right font-medium ${MONEY_CLASS}`}>
-                  {money(item.qty * item.unit_price)}
+                  {money(calculateQuoteLineTotal(item))}
                 </td>
               </tr>
             ))}

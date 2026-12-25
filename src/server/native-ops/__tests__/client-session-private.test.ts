@@ -235,7 +235,10 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("private client sessions"
     expect((await check(item, id, saved.receipt)).outcome).toBe("unverified");
     const submitted = await reviewQuotation(f.owner, id, "submit");
     expect(submitted.receipt).toBe(saved.receipt);
-    expect(await check(item, id, saved.receipt)).toMatchObject({
+    expect(submitted.submissionReceipt).toEqual(expect.any(String));
+    expect(submitted.submissionReceipt).not.toBe(saved.receipt);
+    expect((await check(item, id, saved.receipt)).outcome).toBe("unverified");
+    expect(await check(item, id, submitted.submissionReceipt!)).toMatchObject({
       outcome: "verified",
       evidence: { resulting_stage: "pending_manager" },
     });
@@ -251,9 +254,10 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("private client sessions"
     });
     expect((await check(waiting, id, saved.receipt)).outcome).toBe("unverified");
     expect((await check(waiting, id, approval.decisionReceipt!)).outcome).toBe("verified");
-    expect((await check(item, id, saved.receipt)).evidence?.resulting_stage).toBe(
+    expect((await check(item, id, submitted.submissionReceipt!)).evidence?.resulting_stage).toBe(
       "approved_internally",
     );
+    expect((await check(item, id, saved.receipt)).outcome).toBe("unverified");
     const approved = await find("Private quotation");
     expect(approved.step?.link?.url).toContain("/api/quotation-conversion?");
     expect((await check(approved, id, approval.decisionReceipt!)).outcome).not.toBe("verified");

@@ -13,13 +13,20 @@ import {
 } from "@/server/native-ops/sales-project.server";
 
 const projectInput = z.strictObject({ id: z.uuid() });
-
-export const salesProjects = createServerFn({ method: "POST" }).handler(async () => {
-  const ctx = await loadRequestAuthorization();
-  await requireCapability("leads.view", {}, ctx);
-  await requireCapability("agents.run", {}, ctx);
-  return listSalesProjects(ctx);
+const projectPageInput = z.strictObject({ page: z.number().int().min(1).max(10000).optional() });
+const reviewQueueInput = z.strictObject({
+  pendingPage: z.number().int().min(1).max(10000).optional(),
+  decidedPage: z.number().int().min(1).max(10000).optional(),
 });
+
+export const salesProjects = createServerFn({ method: "POST" })
+  .validator((value: unknown) => projectPageInput.parse(value ?? {}))
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("leads.view", {}, ctx);
+    await requireCapability("agents.run", {}, ctx);
+    return listSalesProjects(ctx, data.page);
+  });
 
 export const salesProject = createServerFn({ method: "POST" })
   .validator((value: unknown) => projectInput.parse(value))
@@ -40,15 +47,17 @@ export const renewSalesProjectReview = createServerFn({ method: "POST" })
     return { review_url: result.reviewUrl, expires_at: result.expiresAt };
   });
 
-export const quotationReviewQueue = createServerFn({ method: "POST" }).handler(async () => {
-  const config = leadConfig();
-  if (!config)
-    throw new AdminError("FORBIDDEN", "Quotation reviews are unavailable in this browser");
-  try {
-    const identity = await quotationManagerIdentity(config.owner);
-    return await listAssignedQuotationReviews(config.owner, identity.actor, identity.pilot);
-  } catch (error) {
-    if (error instanceof AdminError) throw error;
-    throw new AdminError("FORBIDDEN", "Quotation reviews are unavailable in this browser");
-  }
-});
+export const quotationReviewQueue = createServerFn({ method: "POST" })
+  .validator((value: unknown) => reviewQueueInput.parse(value ?? {}))
+  .handler(async ({ data }) => {
+    const config = leadConfig();
+    if (!config)
+      throw new AdminError("FORBIDDEN", "Quotation reviews are unavailable in this browser");
+    try {
+      const identity = await quotationManagerIdentity(config.owner);
+      return await listAssignedQuotationReviews(config.owner, identity.actor, identity.pilot, data);
+    } catch (error) {
+      if (error instanceof AdminError) throw error;
+      throw new AdminError("FORBIDDEN", "Quotation reviews are unavailable in this browser");
+    }
+  });

@@ -3,6 +3,7 @@ import { getNeonAuthSession, type AppSession } from "@/lib/auth/neon-auth.server
 import { loadAuthenticatedShell } from "@/server/app-shell/loaders";
 import { getAdminNavigationForContext } from "@/server/admin/navigation.server";
 import { listWorkspaceFavorites } from "@/server/repositories/workspace-preferences";
+import { leadConfig } from "@/server/mcp/lead-draft-access.server";
 import {
   effectiveCapabilitiesWithContext,
   loadRequestAuthorization,
@@ -35,5 +36,6 @@ export const getAppShellRead = createServerFn({ method: "GET" }).handler(() => {
     }),
     getAdminNavigation: async () => getAdminNavigationForContext(await context()),
     getCapabilities: async () => effectiveCapabilitiesWithContext(await context()),
+    getQuotationReviewsAvailable: () => leadConfig() !== null,
   });
 });

@@ -40,7 +40,11 @@ describe("quotes repository line items", () => {
     mockQueryOne
       .mockResolvedValueOnce({ id: "quote-1", line_items: [] })
       .mockResolvedValueOnce(normalizedLineItem)
-      .mockResolvedValueOnce({ id: "quote-1", line_items: [normalizedLineItem] });
+      .mockResolvedValueOnce({
+        id: "quote-1",
+        total_value: 120000,
+        line_items: [normalizedLineItem],
+      });
     mockQuery.mockResolvedValueOnce([]);
     const { createQuote } = await import("../quotes");
 
@@ -194,7 +198,12 @@ describe("quotes repository line items", () => {
     mockQueryOne
       .mockResolvedValueOnce({ id: "quote-1", status: "draft", line_items: [] })
       .mockResolvedValueOnce(normalizedLineItem)
-      .mockResolvedValueOnce({ id: "quote-1", status: "draft", line_items: [normalizedLineItem] });
+      .mockResolvedValueOnce({
+        id: "quote-1",
+        status: "draft",
+        total_value: 30000,
+        line_items: [normalizedLineItem],
+      });
     mockQuery.mockResolvedValueOnce([]);
     const { updateQuote } = await import("../quotes");
 

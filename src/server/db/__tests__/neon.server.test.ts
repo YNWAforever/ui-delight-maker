@@ -77,4 +77,48 @@ describe("Neon database query helpers", () => {
 
     expect(task).toEqual({ id: "task-1", due_date: "2026-07-12T00:00:00.000Z" });
   });
+
+  it("keeps the original error when rollback also fails", async () => {
+    const client = {
+      query: vi
+        .fn()
+        .mockResolvedValueOnce({ rows: [] })
+        .mockRejectedValueOnce(new Error("rollback failed")),
+      release: vi.fn(),
+    };
+    connectMock.mockResolvedValueOnce(client);
+
+    const { transaction } = await import("../neon.server");
+
+    await expect(
+      transaction(async () => {
+        throw new Error("write failed");
+      }),
+    ).rejects.toThrow("write failed");
+    expect(client.release).toHaveBeenCalledWith(expect.any(Error));
+  });
+
+  it("counts a transaction query once", async () => {
+    const client = {
+      query: vi
+        .fn()
+        .mockResolvedValueOnce({ rows: [] })
+        .mockResolvedValueOnce({ rows: [{ id: "task-1" }] })
+        .mockResolvedValueOnce({ rows: [] }),
+      release: vi.fn(),
+    };
+    connectMock.mockResolvedValueOnce(client);
+
+    const { query, transaction } = await import("../neon.server");
+    const { withQueryMetrics } = await import("../query-metrics.server");
+
+    const { metrics } = await withQueryMetrics(async () =>
+      transaction(async (db) => {
+        await query("select 1", [], db);
+        return null;
+      }),
+    );
+
+    expect(metrics.queryCount).toBe(1);
+  });
 });

@@ -68,7 +68,11 @@ export function defaultQuoteValidUntil(
 }
 
 export function calculateQuoteLineTotal(item: Pick<QuoteLineItem, "qty" | "unit_price">): number {
-  return roundToMoney((Number(item.qty) || 0) * (Number(item.unit_price) || 0));
+  const qty = Math.round((Number(item.qty) || 0) * 100);
+  const price = Math.round((Number(item.unit_price) || 0) * 100);
+  const product = qty * price;
+  const sign = product < 0 ? -1 : 1;
+  return (sign * Math.round(Math.abs(product) / 100)) / 100;
 }
 
 export function calculateQuoteTotal(
@@ -95,10 +99,11 @@ export function buildDefaultPortionsFromLineItems(
 
 export function getPortionReconciliation(
   totalAmount: number,
-  portions: Array<{ amount: number }>,
+  portions: Array<{ amount: number; status?: string }>,
 ): PortionReconciliation {
+  const billable = portions.filter((portion) => portion.status !== "cancelled");
   const portionTotal = roundToMoney(
-    portions.reduce((sum, portion) => sum + (Number(portion.amount) || 0), 0),
+    billable.reduce((sum, portion) => sum + (Number(portion.amount) || 0), 0),
   );
   const roundedTotalAmount = roundToMoney(Number(totalAmount) || 0);
   const delta = roundToMoney(roundedTotalAmount - portionTotal);
@@ -112,7 +117,7 @@ export function getPortionReconciliation(
 
 export function canAcceptJobSheet(input: {
   totalAmount: number;
-  portions: Array<{ amount: number }>;
+  portions: Array<{ amount: number; status?: string; currency?: string | null }>;
   requirePoNumber: boolean;
   requirePoOrReason?: boolean;
   poNumber?: string | null;
@@ -126,7 +131,17 @@ export function canAcceptJobSheet(input: {
   currency?: string | null;
 }): JobSheetAcceptanceCheck {
   const reasons: string[] = [];
-  const reconciliation = getPortionReconciliation(input.totalAmount, input.portions);
+  const billable = input.portions.filter((portion) => portion.status !== "cancelled");
+  const sheetCurrency = input.currency?.trim() || "HKD";
+  if (
+    billable.some(
+      (portion) =>
+        portion.currency && portion.currency.trim() && portion.currency !== sheetCurrency,
+    )
+  ) {
+    reasons.push("Billing portions must use the job sheet currency.");
+  }
+  const reconciliation = getPortionReconciliation(input.totalAmount, billable);
 
   if (!reconciliation.reconciled) {
     const direction = reconciliation.delta > 0 ? "short by" : "over by";

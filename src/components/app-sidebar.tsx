@@ -98,6 +98,8 @@ interface AppSidebarProps {
    * not offered (see `canOpenWorkspace`); an empty set hides nothing.
    */
   capabilities?: readonly Capability[];
+  /** Private quotation review is a UAT pilot surface and is hidden when that pilot is off. */
+  quotationReviewsAvailable?: boolean;
 }
 
 export function AppSidebar({
@@ -106,6 +108,7 @@ export function AppSidebar({
   favorites,
   adminNavigation = [],
   capabilities = [],
+  quotationReviewsAvailable = false,
 }: AppSidebarProps) {
   const currentPath = useRouterState({
     select: (s) => s.location.pathname,
@@ -122,7 +125,7 @@ export function AppSidebar({
     return renderVisibleGroup(label, items);
   };
   const convertNavigation =
-    profile?.role === "manager"
+    profile?.role === "manager" && quotationReviewsAvailable
       ? [
           ...convertItems,
           { title: "Quotation reviews", url: "/quotation-reviews", icon: ShieldCheck },

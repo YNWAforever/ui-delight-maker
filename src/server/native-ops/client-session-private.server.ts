@@ -46,6 +46,7 @@ type Draft = {
   brief_id: string;
   status: "draft" | "pending_manager" | "approved" | "rejected";
   reviewer_id: string | null;
+  offer_reviewer_id: string | null;
   submitted_at: string | null;
   submission_receipt: string | null;
   decision_receipt: string | null;
@@ -115,6 +116,7 @@ async function draftFacts(db: Queryable, config: Config, binding: string, briefs
     with verified as (${saved})
     select v.id is not null as verified,q.id,q.review_id,q.receipt_id,q.brief_id,q.status,q.reviewer_id,q.submitted_at,
       q.decision_receipt,v.submission_receipt,r.expires_at,q.offer->>'currency' currency,q.offer->'total' total,
+      q.offer->>'reviewer_id' offer_reviewer_id,
       m.quote_id,m.conversion_receipt,
       (rank() over (partition by q.brief_id order by (q.status<>'rejected') desc,q.decision_at desc))::int as position,
       count(*) over (partition by q.brief_id,(q.status<>'rejected'),q.decision_at)=1 as unique_position,
@@ -473,7 +475,7 @@ async function project(
   const managers = await privateReviewers(db, owner, [
     ...drafts.map((q) => ({
       ...q,
-      scoped: q.reviewer_id === null || !!q.submission_receipt,
+      scoped: q.reviewer_id === null || (!q.offer_reviewer_id && !!q.submission_receipt),
     })),
     ...pendingQuotes.map((r) => ({ id: r.id, brief_id: r.parent })),
   ]);

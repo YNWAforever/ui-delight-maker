@@ -29,7 +29,9 @@ const NUMERIC_TYPE_PARSER = {
   getTypeParser: ((oid: number, format?: "text" | "binary") =>
     oid === NUMERIC_OID
       ? Number
-      : pgTypes.getTypeParser(oid, format)) as typeof pgTypes.getTypeParser,
+      : oid === 1082
+        ? (value: string) => value
+        : pgTypes.getTypeParser(oid, format)) as typeof pgTypes.getTypeParser,
 };
 
 function normalizeDbValue(value: unknown): unknown {
@@ -60,12 +62,21 @@ function normalizeRows<T>(rows: T[]) {
 }
 
 function withNormalizedRows(db: Queryable): Queryable {
+  if (normalizedClients.has(db)) return db;
   return {
     async query<T = unknown>(text: string, values?: readonly unknown[]) {
       const result = await measureQuery(() => db.query<T>(text, values));
       return { ...result, rows: normalizeRows(result.rows) };
     },
   };
+}
+
+const normalizedClients = new WeakSet<object>();
+
+function rememberNormalized(db: Queryable): Queryable {
+  const wrapped = withNormalizedRows(db);
+  normalizedClients.add(wrapped);
+  return wrapped;
 }
 
 export function getDatabaseUrl() {
@@ -93,7 +104,7 @@ export async function query<T>(
   values: readonly unknown[] = [],
   db: Queryable = getPool(),
 ) {
-  const result = await withNormalizedRows(db).query<T>(text, values);
+  const result = await rememberNormalized(db).query<T>(text, values);
   return result.rows;
 }
 
@@ -104,15 +115,21 @@ export async function queryOne<T>(text: string, values: readonly unknown[] = [],
 
 export async function transaction<T>(work: (client: Queryable) => Promise<T>) {
   const client = await getPool().connect();
+  let released = false;
   try {
     await client.query("begin");
-    const result = await work(withNormalizedRows(client));
+    const result = await work(rememberNormalized(client));
     await client.query("commit");
     return result;
   } catch (error) {
-    await client.query("rollback");
+    try {
+      await client.query("rollback");
+    } catch (rollbackError) {
+      client.release(rollbackError instanceof Error ? rollbackError : true);
+      released = true;
+    }
     throw error;
   } finally {
-    client.release();
+    if (!released) client.release();
   }
 }

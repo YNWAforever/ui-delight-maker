@@ -262,6 +262,7 @@ describe("AppSidebar", () => {
           onSignOut={vi.fn()}
           favorites={[]}
           capabilities={["quotes.view", "approvals.view"]}
+          quotationReviewsAvailable
         />
       </SidebarProvider>,
     );
@@ -273,6 +274,46 @@ describe("AppSidebar", () => {
       <SidebarProvider>
         <AppSidebar
           profile={{ ...manager, role: "sales" }}
+          onSignOut={vi.fn()}
+          favorites={[]}
+          capabilities={["quotes.view", "approvals.view"]}
+          quotationReviewsAvailable
+        />
+      </SidebarProvider>,
+    );
+    expect(screen.queryByRole("link", { name: "Quotation reviews" })).toBeNull();
+  });
+
+  it("hides quotation reviews when the UAT pilot is unavailable", () => {
+    render(
+      <SidebarProvider>
+        <AppSidebar
+          profile={{
+            id: "manager-1",
+            email: "manager@example.com",
+            name: "Manager",
+            role: "manager",
+            status: "active",
+            avatar_url: null,
+            job_title: null,
+            phone: null,
+            locale: "en-HK",
+            timezone: "Asia/Singapore",
+            primary_department_id: null,
+            manager_profile_id: null,
+            last_active_at: null,
+            session_invalid_before: null,
+            suspended_at: null,
+            suspended_by: null,
+            suspension_reason: null,
+            deactivated_at: null,
+            deactivated_by: null,
+            deactivation_reason: null,
+            availability_status: "available",
+            leave_starts_at: null,
+            leave_ends_at: null,
+            created_at: "2026-01-01T00:00:00Z",
+          }}
           onSignOut={vi.fn()}
           favorites={[]}
           capabilities={["quotes.view", "approvals.view"]}

@@ -84,7 +84,6 @@ export const getJobSheet = createServerFn({ method: "GET" })
   .validator((data: unknown) => parseOperationInput(IdSchema, data))
   .handler(async ({ data }) => {
     await requireCapability("job_sheets.view", { resourceType: "job_sheet", resourceId: data.id });
-    await requireNeonAuthSession();
     return getJobSheetFromRepository(data.id);
   });
 
@@ -95,8 +94,7 @@ export const updateJobSheetPortions = createServerFn({ method: "POST" })
       resourceType: "job_sheet",
       resourceId: data.id,
     });
-    await requireNeonAuthSession();
-    return replaceJobSheetPortions(data.id, data.portions);
+    return replaceJobSheetPortions(data.id, data.portions, undefined, data.expectedVersion);
   });
 
 const JobSheetHeaderSchema = z.strictObject({
@@ -126,11 +124,10 @@ export const updateJobSheetHeader = createServerFn({ method: "POST" })
 export const acceptJobSheetForAccounting = createServerFn({ method: "POST" })
   .validator((data: unknown) => parseOperationInput(IdSchema, data))
   .handler(async ({ data }) => {
-    await requireCapability("job_sheets.accept", {
+    const session = await requireCapability("job_sheets.accept", {
       resourceType: "job_sheet",
       resourceId: data.id,
     });
-    const session = await requireNeonAuthSession();
     return acceptJobSheetInRepository(data.id, { accepted_by: session.profile.id });
   });
 

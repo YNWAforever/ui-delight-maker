@@ -42,6 +42,7 @@ import { formatCurrencyAmount, formatDateTime } from "@/lib/format";
 import {
   buildPortionSavePayload,
   buildPreviewPortions,
+  portionAmountError,
   getXeroEvidenceState,
   canShowAcceptAndLockAction,
   createPortionDraft,
@@ -169,8 +170,8 @@ function JobSheetDetailPage() {
   const { jobSheet, portions, quote, client, companyName, salesOwnerName, accountingOwnerName } =
     jobSheetQuery.data;
   const [billingDraftsByJobSheetId, setBillingDraftsByJobSheetId] = useState<
-    Record<string, PortionDraft[]>
-  >(() => ({ [jobSheet.id]: toPortionDrafts(portions) }));
+    Record<string, { drafts: PortionDraft[]; expectedVersion: number }>
+  >({});
   const [xeroDraftsByJobSheetId, setXeroDraftsByJobSheetId] = useState<
     Record<string, Record<string, XeroDraft>>
   >(() => ({ [jobSheet.id]: toXeroDrafts(portions) }));
@@ -185,15 +186,19 @@ function JobSheetDetailPage() {
   const [xeroErrors, setXeroErrors] = useState<Record<string, string>>({});
   const [xeroCorrectionReasons, setXeroCorrectionReasons] = useState<Record<string, string>>({});
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
-  const portionDrafts = billingDraftsByJobSheetId[jobSheet.id] ?? toPortionDrafts(portions);
+  const billingDraft = billingDraftsByJobSheetId[jobSheet.id];
+  const portionDrafts = billingDraft?.drafts ?? toPortionDrafts(portions);
   const xeroDrafts = xeroDraftsByJobSheetId[jobSheet.id] ?? toXeroDrafts(portions);
 
   useEffect(() => {
     const previousBaseline = serverPortionBaselinesByJobSheetId.current[jobSheet.id] ?? portions;
-    setBillingDraftsByJobSheetId((current) => ({
-      ...current,
-      [jobSheet.id]: rebaseBillingDrafts(current[jobSheet.id], previousBaseline, portions),
-    }));
+    setBillingDraftsByJobSheetId((current) => {
+      const previous = current[jobSheet.id];
+      const drafts = rebaseBillingDrafts(previous?.drafts, previousBaseline, portions);
+      if (drafts === previous?.drafts && hasUnsavedBillingDraftChanges(drafts, portions))
+        return current;
+      return { ...current, [jobSheet.id]: { drafts, expectedVersion: jobSheet.row_version } };
+    });
     setXeroDraftsByJobSheetId((current) => ({
       ...current,
       [jobSheet.id]: rebaseXeroDrafts(current[jobSheet.id], previousBaseline, portions),
@@ -202,13 +207,20 @@ function JobSheetDetailPage() {
       ...serverPortionBaselinesByJobSheetId.current,
       [jobSheet.id]: portions,
     };
-  }, [jobSheet.id, portions]);
+  }, [jobSheet.id, jobSheet.row_version, portions]);
 
   const setPortionDrafts = (nextState: SetStateAction<PortionDraft[]>) => {
     setBillingDraftsByJobSheetId((previousDrafts) => {
-      const currentDrafts = previousDrafts[jobSheet.id] ?? toPortionDrafts(portions);
-      const nextDrafts = typeof nextState === "function" ? nextState(currentDrafts) : nextState;
-      return { ...previousDrafts, [jobSheet.id]: nextDrafts };
+      const previous = previousDrafts[jobSheet.id];
+      const currentDrafts = previous?.drafts ?? toPortionDrafts(portions);
+      const drafts = typeof nextState === "function" ? nextState(currentDrafts) : nextState;
+      const expectedVersion =
+        previous &&
+        previous.expectedVersion !== jobSheet.row_version &&
+        hasUnsavedBillingDraftChanges(drafts, portions)
+          ? previous.expectedVersion
+          : jobSheet.row_version;
+      return { ...previousDrafts, [jobSheet.id]: { drafts, expectedVersion } };
     });
   };
 
@@ -350,6 +362,14 @@ function JobSheetDetailPage() {
       return;
     }
 
+    const expectedVersion = billingDraft?.expectedVersion ?? jobSheet.row_version;
+    if (expectedVersion !== jobSheet.row_version) {
+      setBillingError(
+        "The billing plan changed. Discard billing changes and reapply your edits to the latest plan.",
+      );
+      return;
+    }
+
     if (hasUnsavedXeroChanges) {
       setBillingError("Save or discard the Xero references before saving the billing plan.");
       return;
@@ -359,13 +379,11 @@ function JobSheetDetailPage() {
     // at a corner toast that names no row.
     const fieldErrors: Record<string, string> = {};
     for (const portion of portionDrafts) {
-      const amount = Number(portion.amount);
+      const amountError = portionAmountError(portion.amount);
       if (!portion.name.trim()) {
         fieldErrors[portion.id] = "Give this portion a name before saving.";
-      } else if (!Number.isFinite(amount)) {
-        fieldErrors[portion.id] = "Amount must be a number.";
-      } else if (amount < 0) {
-        fieldErrors[portion.id] = "Amount cannot be negative.";
+      } else if (amountError) {
+        fieldErrors[portion.id] = amountError;
       }
     }
     if (Object.keys(fieldErrors).length > 0) {
@@ -378,7 +396,7 @@ function JobSheetDetailPage() {
     setSavingPortions(true);
     try {
       const savedPortions = await updateJobSheetPortions({
-        data: { id: jobSheet.id, portions: payload },
+        data: { id: jobSheet.id, expectedVersion, portions: payload },
       });
       setPortionDrafts(toPortionDrafts(savedPortions));
       setXeroDrafts(toXeroDrafts(savedPortions));
@@ -906,15 +924,13 @@ function JobSheetDetailPage() {
                       )}
 
                       {/*
-                        `getPortionReconciliation` sums every portion regardless of status, so a
-                        cancelled portion keeps its amount in "Planned billing" and the acceptance
-                        gate keeps failing. Until that is fixed in the reconciliation itself, say
-                        so where the user made the choice.
+                        Cancelled portions are excluded from planned billing. A leftover amount
+                        is kept for the record and does not block acceptance.
                       */}
                       {cancelledWithAmount && (
                         <p className="mt-3 text-xs text-tone-warning-fg">
-                          Cancelled portions still count toward planned billing. Set this amount to
-                          0 for the plan to reconcile.
+                          Cancelled portions are left out of planned billing. This amount is kept
+                          for the record.
                         </p>
                       )}
 

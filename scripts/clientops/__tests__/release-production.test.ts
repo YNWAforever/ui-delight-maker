@@ -135,7 +135,13 @@ describe("release execution", () => {
     const smoke = calls.find(
       (call) => call.command === "bun" && call.args[0] === "scripts/clientops/smoke-production.ts",
     );
-    expect(smoke?.args).toEqual(["scripts/clientops/smoke-production.ts", "--expect", SHA]);
+    expect(smoke?.args).toEqual([
+      "scripts/clientops/smoke-production.ts",
+      "--expect",
+      SHA,
+      "--base",
+      "https://ui-delight-maker.vercel.app",
+    ]);
     // two hold writes, both cleaned up
     expect(cleanupCalls).toHaveLength(2);
   });
@@ -180,6 +186,60 @@ describe("release execution", () => {
       (call) => call.command === "vercel" && call.args.includes("--method"),
     );
     expect(holdWrites.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("restores the hold when clearing it succeeds but the reply is lost", async () => {
+    let clears = 0;
+    const { io, calls } = makeIo({
+      exec: (command, args) => {
+        if (command === "git" && args[0] === "rev-parse") return SHA;
+        if (command === "git" && args[0] === "status") return "";
+        calls.push({ command, args });
+        if (command === "vercel" && args.includes("--method") && clears === 0) {
+          clears += 1;
+          throw new Error("update response lost");
+        }
+        return "";
+      },
+    });
+
+    await expect(
+      runRelease(io, { sha: SHA, deploymentId: DEPLOYMENT, dryRun: false }),
+    ).rejects.toThrow(/update response lost/);
+
+    const holdWrites = calls.filter(
+      (call) => call.command === "vercel" && call.args.includes("--method"),
+    );
+    expect(holdWrites).toHaveLength(2);
+  });
+
+  it("fails an otherwise successful release if restoration fails", async () => {
+    const { io, cleanupCalls } = makeIo();
+    const execute = io.exec;
+    io.exec = (command, args) => {
+      if (args.includes("--method") && cleanupCalls.length === 1) throw new Error("restore failed");
+      return execute(command, args);
+    };
+
+    await expect(
+      runRelease(io, { sha: SHA, deploymentId: DEPLOYMENT, dryRun: false }),
+    ).rejects.toThrow(/restore failed/);
+    expect(cleanupCalls).toHaveLength(2);
+  });
+
+  it("keeps the original failure if restoring the hold also fails", async () => {
+    const { io, cleanupCalls } = makeIo();
+    const execute = io.exec;
+    io.exec = (command, args) => {
+      if (args[0] === "redeploy") throw new Error("redeploy failed");
+      if (args.includes("--method") && cleanupCalls.length === 1) throw new Error("restore failed");
+      return execute(command, args);
+    };
+
+    await expect(
+      runRelease(io, { sha: SHA, deploymentId: DEPLOYMENT, dryRun: false }),
+    ).rejects.toThrow(/redeploy failed/);
+    expect(cleanupCalls).toHaveLength(2);
   });
 
   it("fails when production never serves the expected sha", async () => {

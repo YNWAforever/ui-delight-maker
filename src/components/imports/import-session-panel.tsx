@@ -122,9 +122,18 @@ function ImportSessionPanelContent({
   const busyRef = useRef(false);
 
   useEffect(() => {
+    setPreview(null);
+    setResult(null);
+    setFileName(null);
+    setError(null);
+    setPage(1);
     const pending = readSaved(storageKey);
-    if (!pending) return;
     setSaved(pending);
+    if (!pending) {
+      busyRef.current = false;
+      setBusy(false);
+      return;
+    }
     let disposed = false;
     busyRef.current = true;
     setBusy(true);
@@ -307,6 +316,11 @@ function ImportSessionPanelContent({
             <Button variant="outline" disabled={busy} onClick={() => void check()}>
               Retry loading result
             </Button>
+            {error && (
+              <Button variant="ghost" disabled={busy} onClick={clear}>
+                Discard saved import
+              </Button>
+            )}
           </div>
         )}
         {current && (

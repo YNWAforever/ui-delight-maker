@@ -186,7 +186,7 @@ export async function runRelease(io: ReleaseIo, config: ReleaseConfig): Promise<
     return result;
   }
 
-  let failure: unknown = null;
+  let failure: { error: unknown } | undefined;
   try {
     setHold(io, "");
     result.holdCleared = true;
@@ -196,18 +196,32 @@ export async function runRelease(io: ReleaseIo, config: ReleaseConfig): Promise<
     // A release is not done when the hash matches: the strict headers, the rotating nonce and the
     // signed-out guards must still hold. Failing here rolls the report back to "failed" and the
     // hold is restored in `finally`, so a broken deployment is never left unguarded.
-    io.exec("bun", ["scripts/clientops/smoke-production.ts", "--expect", sha]);
+    io.exec("bun", [
+      "scripts/clientops/smoke-production.ts",
+      "--expect",
+      sha,
+      "--base",
+      PRODUCTION_ORIGIN,
+    ]);
     result.smokePassed = true;
   } catch (error) {
-    failure = error;
-    throw error;
+    failure = { error };
   } finally {
-    if (result.holdCleared) {
+    try {
       setHold(io, HOLD_COMMAND);
       result.holdRestored = true;
+    } catch (error) {
+      failure ??= { error };
     }
     console.log(JSON.stringify(result));
-    if (failure) console.error("release failed; the hold was restored");
+  }
+  if (failure) {
+    console.error(
+      result.holdRestored
+        ? "release failed; the hold was restored"
+        : "release failed; verify the production build hold immediately",
+    );
+    throw failure.error;
   }
 
   return result;

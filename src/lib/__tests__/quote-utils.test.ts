@@ -18,6 +18,12 @@ describe("calculateTotal", () => {
     const items = [{ id: "1", service: "A", description: "", qty: 0, unit_price: 50000 }];
     expect(calculateTotal(items)).toBe(0);
   });
+
+  it("rounds a fractional line to money", () => {
+    expect(
+      calculateTotal([{ id: "1", service: "A", description: "", qty: 1.5, unit_price: 9.99 }]),
+    ).toBe(14.99);
+  });
 });
 
 describe("newLineItem", () => {

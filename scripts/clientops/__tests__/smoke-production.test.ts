@@ -39,7 +39,8 @@ function makeIo(overrides: Partial<SmokeIo> = {}) {
       if (new URL(url).pathname.startsWith("/login")) {
         return new Response("ok", { status: 200 });
       }
-      return redirectResponse("https://example.test/login?next=%2Fquotes");
+      const next = new URL(url).searchParams.get("next") ?? new URL(url).pathname;
+      return redirectResponse(`https://app.test/login?next=${encodeURIComponent(next)}`);
     },
     log: () => {},
     ...overrides,
@@ -75,11 +76,11 @@ describe("production smoke", () => {
       "https://app.test/login/sign-in",
       "https://app.test/login/sign-in",
       "https://app.test/quotes",
-      "https://example.test/login?next=%2Fquotes",
+      "https://app.test/login?next=%2Fquotes",
       "https://app.test/job-sheets",
-      "https://example.test/login?next=%2Fquotes",
+      "https://app.test/login?next=%2Fjob-sheets",
       "https://app.test/admin",
-      "https://example.test/login?next=%2Fquotes",
+      "https://app.test/login?next=%2Fadmin",
     ]);
   });
 
@@ -127,5 +128,80 @@ describe("production smoke", () => {
     const checks = await runSmoke(io, { baseUrl: "https://app.test", expectedSha: SHA });
     expect(checks.find((check) => check.name === "no unsafe-eval")?.ok).toBe(false);
     expect(checks.find((check) => check.name === "signed-out redirect /quotes")?.ok).toBe(false);
+  });
+
+  it("fails when the second login response is not a successful page", async () => {
+    let logins = 0;
+    const { io } = makeIo({
+      fetch: async (url) => {
+        if (url.endsWith("/api/build")) {
+          return new Response(JSON.stringify({ commitSha: SHA }), { status: 200 });
+        }
+        if (url.endsWith("/login/sign-in")) {
+          logins += 1;
+          return logins === 1 ? loginResponse("nonce-1") : new Response("nope", { status: 500 });
+        }
+        if (new URL(url).pathname.startsWith("/login")) return new Response("ok", { status: 200 });
+        return redirectResponse("https://app.test/login");
+      },
+    });
+    const checks = await runSmoke(io, { baseUrl: "https://app.test", expectedSha: SHA });
+    expect(checks.find((check) => check.name === "login responds")?.ok).toBe(false);
+  });
+
+  it("fails when a signed-out redirect leaves the deployment or never settles", async () => {
+    const foreign = makeIo({
+      fetch: async (url) => {
+        if (url.endsWith("/api/build")) {
+          return new Response(JSON.stringify({ commitSha: SHA }), { status: 200 });
+        }
+        if (url.endsWith("/login/sign-in")) return loginResponse(`n-${Math.random()}`);
+        if (url.startsWith("https://elsewhere.test/")) return new Response("ok", { status: 200 });
+        return redirectResponse("https://elsewhere.test/login");
+      },
+    });
+    const foreignChecks = await runSmoke(foreign.io, {
+      baseUrl: "https://app.test",
+      expectedSha: SHA,
+    });
+    expect(foreignChecks.find((check) => check.name === "signed-out redirect /quotes")?.ok).toBe(
+      false,
+    );
+
+    const looping = makeIo({
+      fetch: async (url) => {
+        if (url.endsWith("/api/build")) {
+          return new Response(JSON.stringify({ commitSha: SHA }), { status: 200 });
+        }
+        if (url.endsWith("/login/sign-in")) return loginResponse(`n-${Math.random()}`);
+        return redirectResponse("https://app.test/login?loop=1");
+      },
+    });
+    const loopChecks = await runSmoke(looping.io, {
+      baseUrl: "https://app.test",
+      expectedSha: SHA,
+    });
+    expect(loopChecks.find((check) => check.name === "signed-out redirect /quotes")?.ok).toBe(
+      false,
+    );
+  });
+
+  it("rejects a login lookalike and stops before following an off-site hop", async () => {
+    const { io } = makeIo();
+    const fetchPage = io.fetch;
+    const requested: string[] = [];
+    io.fetch = async (url, init) => {
+      requested.push(url);
+      if (url.endsWith("/quotes")) return redirectResponse("/login-error");
+      if (url.endsWith("/admin")) return redirectResponse("https://other.test/hop");
+      if (url.endsWith("/hop")) return redirectResponse("https://app.test/login");
+      return fetchPage(url, init);
+    };
+    const checks = await runSmoke(io, { baseUrl: "https://app.test", expectedSha: SHA });
+    expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual([
+      "signed-out redirect /quotes",
+      "signed-out redirect /admin",
+    ]);
+    expect(requested).not.toContain("https://other.test/hop");
   });
 });

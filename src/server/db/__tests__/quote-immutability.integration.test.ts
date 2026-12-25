@@ -32,7 +32,7 @@ vi.mock("@/server/db/neon.server", () => ({
 
 import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
-import { updateQuote } from "@/server/repositories/quotes";
+import { createQuote, updateQuote } from "@/server/repositories/quotes";
 import { createQuoteVersion } from "@/server/repositories/quote-versions";
 import { createQuoteRevisionInTransaction } from "@/server/commands/quote-revision.server";
 import { resolveQuotePdfSource } from "@/lib/quote-pdf-source";
@@ -112,6 +112,75 @@ describe("quote commercial and version immutability on isolated PostgreSQL", () 
     await client.query("rollback");
     client.release();
   });
+
+  it.runIf(hasDatabase)("keeps a fractional line-only edit and its header in sync", async () => {
+    const id = await quote("draft", 9.99);
+    const edited = await updateQuote(
+      id,
+      {
+        line_items: [
+          { id: "local-line", service: "Planning", description: "", qty: 1.5, unit_price: 9.99 },
+        ],
+      },
+      client as unknown as Queryable,
+    );
+    const stored = await client.query(
+      `select q.total_value::text as header, sum(li.total)::text as lines
+       from quotes q join quote_line_items li on li.quote_id=q.id
+       where q.id=$1 group by q.id`,
+      [id],
+    );
+    expect(Number(edited.total_value)).toBe(14.99);
+    expect(stored.rows[0]).toEqual({ header: "14.99", lines: "14.99" });
+  });
+
+  it.runIf(hasDatabase)("stores the same half-cent line total PostgreSQL generates", async () => {
+    const id = await quote("draft", 2.18);
+    const edited = await updateQuote(
+      id,
+      {
+        line_items: [
+          { id: "half-cent", service: "Planning", description: "", qty: 1.5, unit_price: 1.45 },
+        ],
+      },
+      client as unknown as Queryable,
+    );
+    const stored = await client.query(
+      `select q.total_value::text as header, li.total::text as line
+       from quotes q join quote_line_items li on li.quote_id=q.id
+       where q.id=$1`,
+      [id],
+    );
+    expect(Number(edited.total_value)).toBe(2.18);
+    expect(stored.rows[0]).toEqual({ header: "2.18", line: "2.18" });
+  });
+
+  it.runIf(hasDatabase)(
+    "replaces a mismatched create total with the stored line total",
+    async () => {
+      const leadId = randomUUID();
+      await client.query(
+        "insert into leads (id,company_name,status,source) values ($1,'Create Total Fixture','new','manual')",
+        [leadId],
+      );
+      const created = await createQuote(
+        {
+          lead_id: leadId,
+          currency: "HKD",
+          total_value: 2.17,
+          line_items: [
+            { id: "half-cent", service: "Planning", description: "", qty: 1.5, unit_price: 1.45 },
+          ],
+        },
+        client as unknown as Queryable,
+      );
+      const stored = await client.query(
+        "select total_value::text as header from quotes where id=$1",
+        [created.id],
+      );
+      expect(stored.rows[0].header).toBe("2.18");
+    },
+  );
 
   it.runIf(hasDatabase)(
     "rejects repository commercial edits after approval and after issue",
