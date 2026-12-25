@@ -39,6 +39,19 @@ type NormalizedXeroSavePayload = {
   xero_notes: string | null;
 };
 
+function calendarDate(value: string | Date | null | undefined) {
+  if (!value) return "";
+  if (typeof value === "string") {
+    const day = value.slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : "";
+  }
+  const date = value;
+  if (Number.isNaN(date.getTime())) return "";
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
 export const toPortionDrafts = (portions: JobSheetPortion[]): PortionDraft[] =>
   portions.map((portion) => ({
     id: portion.id,
@@ -46,7 +59,7 @@ export const toPortionDrafts = (portions: JobSheetPortion[]): PortionDraft[] =>
     description: portion.description ?? "",
     amount: String(portion.amount ?? 0),
     currency: portion.currency,
-    target_invoice_date: portion.target_invoice_date?.slice(0, 10) ?? "",
+    target_invoice_date: calendarDate(portion.target_invoice_date),
     billing_type: portion.billing_type,
     status: portion.status,
     sort_order: portion.sort_order,
@@ -60,7 +73,7 @@ export const toXeroDrafts = (portions: JobSheetPortion[]): Record<string, XeroDr
       {
         xero_invoice_number: portion.xero_invoice_number ?? "",
         xero_invoice_reference: portion.xero_invoice_reference ?? "",
-        xero_invoice_date: portion.xero_invoice_date?.slice(0, 10) ?? "",
+        xero_invoice_date: calendarDate(portion.xero_invoice_date),
         xero_notes: portion.xero_notes ?? "",
       },
     ]),
@@ -212,10 +225,19 @@ export function buildPortionSavePayload(
   }));
 }
 
+export function portionAmountError(amount: string): string | null {
+  if (amount.trim() === "") return "Enter a billing amount before saving.";
+  const value = Number(amount);
+  if (!Number.isFinite(value)) return "Amount must be a number.";
+  if (value < 0) return "Amount cannot be negative.";
+  return null;
+}
+
 export function hasUnsavedBillingDraftChanges(
   drafts: PortionDraft[],
   originals: JobSheetPortion[],
 ): boolean {
+  if (drafts.some((draft) => draft.amount.trim() === "")) return true;
   const savedPayload = buildPortionSavePayload(drafts, originals);
   const currentPayload = buildPortionSavePayload(toPortionDrafts(originals), originals);
   return JSON.stringify(savedPayload) !== JSON.stringify(currentPayload);
@@ -231,7 +253,7 @@ export const buildXeroSavePayload = (draft: XeroDraft): NormalizedXeroSavePayloa
 const getPersistedXeroPayload = (portion: JobSheetPortion): NormalizedXeroSavePayload => ({
   xero_invoice_number: portion.xero_invoice_number ?? null,
   xero_invoice_reference: portion.xero_invoice_reference ?? null,
-  xero_invoice_date: portion.xero_invoice_date?.slice(0, 10) ?? null,
+  xero_invoice_date: calendarDate(portion.xero_invoice_date) || null,
   xero_notes: portion.xero_notes ?? null,
 });
 

@@ -626,6 +626,7 @@ function CampaignDetailRoute() {
             )}
             {!sessionOnly && (
               <ImportSessionPanel
+                key={campaign.id}
                 kind="event"
                 campaignId={campaign.id}
                 title="Import attendee CSV"

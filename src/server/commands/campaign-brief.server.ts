@@ -210,13 +210,19 @@ export const prepareCampaignBrief = reviewPreparation(
 );
 
 // Private quotation drafts must resolve the original tenant, consent and both receipts.
-export async function quotationSource(db: Queryable, a: Access, receipt: string, guarded = false) {
+export async function quotationSource(
+  db: Queryable,
+  a: Access,
+  receipt: string,
+  guarded = false,
+  lock = true,
+) {
   const row = await queryOne<{ id: string; draft_id: string; brief: unknown; hash: string }>(
     `select b.id,b.draft_id,b.brief,
    encode(sha256(convert_to(b.brief::text,'UTF8')),'hex') as hash
    ${leads} ${confirmed} and b.receipt_id=$4
    and b.brief->>'company'=d.company_name and b.brief->>'enquiry'=d.enquiry_text
-   and b.brief->>'next_step'=d.next_step for share of d,lr,lc,b,r,cr`,
+   and b.brief->>'next_step'=d.next_step${lock ? " for share of d,lr,lc,b,r,cr" : ""}`,
     [a.c.owner, a.c.client, a.binding, receipt, a.savedBindings],
     db,
   );

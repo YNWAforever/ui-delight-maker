@@ -15,6 +15,7 @@ export type AppShellRead = {
    * `hasCapability` from `@/lib/admin/capabilities`.
    */
   capabilities: readonly Capability[];
+  quotationReviewsAvailable: boolean;
 };
 
 type AuthenticatedSession = {
@@ -27,6 +28,7 @@ type AuthenticatedShellDependencies = {
   getPreferences: () => Promise<{ favorites: WorkspaceFavorite[] }>;
   getAdminNavigation: () => Promise<readonly AdminNavigationItem[]>;
   getCapabilities: () => Promise<readonly Capability[]>;
+  getQuotationReviewsAvailable?: () => boolean;
 };
 
 export async function loadAuthenticatedShell({
@@ -34,6 +36,7 @@ export async function loadAuthenticatedShell({
   getPreferences,
   getAdminNavigation,
   getCapabilities,
+  getQuotationReviewsAvailable,
 }: AuthenticatedShellDependencies): Promise<AppShellRead> {
   const session = await getSession();
   if (!session) {
@@ -63,5 +66,6 @@ export async function loadAuthenticatedShell({
     favorites: preferences.favorites,
     adminNavigation: [...adminNavigation],
     capabilities,
+    quotationReviewsAvailable: getQuotationReviewsAvailable?.() ?? false,
   };
 }

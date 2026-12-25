@@ -64,8 +64,8 @@ export function quotationEnabled(auth: RequestAuthorization) {
     return false;
   }
 }
-async function access(db: Queryable, owner: string) {
-  const a = await draftAccess(owner, db);
+async function access(db: Queryable, owner: string, lock = true) {
+  const a = await draftAccess(owner, db, lock ? "update" : "none");
   if (!quotationEnabled(a.auth)) return denied();
   return a;
 }
@@ -90,8 +90,9 @@ async function reviewer(
   brief: string,
   approvalId?: string,
   scoped = false,
+  lock = true,
 ) {
-  return privateReviewer(db, a.c.owner, brief, approvalId, true, scoped);
+  return privateReviewer(db, a.c.owner, brief, approvalId, lock, scoped);
 }
 export async function privateReviewer(
   db: Queryable,
@@ -100,10 +101,11 @@ export async function privateReviewer(
   approvalId?: string,
   lock = false,
   scoped = false,
+  pilotBrief?: string,
 ) {
   const id = scoped
     ? privateQuotationAssignedReviewer(approvalId)
-    : privateManagerId(owner, brief, await privateManagerAssignment(db, owner));
+    : privateManagerId(owner, brief, await privateManagerAssignment(db, owner), pilotBrief);
   if (!id || id === owner) return null;
   const m = await queryOne<Profile>(
     `select * from profiles where id=$1 and role='manager' and status='active' ${lock ? "for share" : ""}`,
@@ -125,9 +127,15 @@ async function privateManagerAssignment(db: Queryable, owner: string) {
   )?.manager_profile_id;
 }
 
-function privateManagerId(owner: string, brief: string, assigned: string | null | undefined) {
-  const pilot = process.env.CLIENTOPS_QUOTATION_PILOT_BRIEF;
-  const id = assigned || (pilot === brief ? process.env.CLIENTOPS_QUOTATION_REVIEWER : null);
+function privateManagerId(
+  owner: string,
+  brief: string,
+  assigned: string | null | undefined,
+  pilotBrief?: string,
+) {
+  const pilot =
+    process.env.CLIENTOPS_QUOTATION_PILOT_BRIEF === brief && (!pilotBrief || pilotBrief === brief);
+  const id = assigned || (pilot ? process.env.CLIENTOPS_QUOTATION_REVIEWER : null);
   return id && id !== owner ? id : null;
 }
 
@@ -154,6 +162,7 @@ export async function privateReviewers(
   db: Queryable,
   owner: string,
   drafts: readonly { id: string; brief_id: string; scoped?: boolean }[],
+  pilotBrief?: string,
 ) {
   const reviewers = new Map<string, string>();
   if (!drafts.length) return reviewers;
@@ -161,7 +170,7 @@ export async function privateReviewers(
   const candidates = drafts.flatMap((draft) => {
     const id = draft.scoped
       ? privateQuotationAssignedReviewer(draft.id)
-      : privateManagerId(owner, draft.brief_id, assigned);
+      : privateManagerId(owner, draft.brief_id, assigned, pilotBrief);
     return id && id !== owner ? [{ approvalId: draft.id, id }] : [];
   });
   const authorizations = await loadProfileAuthorizations(
@@ -180,8 +189,8 @@ export async function privateReviewers(
   return reviewers;
 }
 
-async function price(db: Queryable, a: Access, p: Proposal, guarded = false) {
-  const src = await quotationSource(db, a, p.campaign_receipt, guarded);
+async function price(db: Queryable, a: Access, p: Proposal, guarded = false, lock = true) {
+  const src = await quotationSource(db, a, p.campaign_receipt, guarded, lock);
   const f = src.fields;
   const { rates, templates } = await salesCatalog(a.auth, db);
   const template = templates.find((t) => t.business_unit === p.business_unit);
@@ -221,7 +230,7 @@ async function price(db: Queryable, a: Access, p: Proposal, guarded = false) {
   });
   const computed = calculateSalesOffer(scope, prices, rates);
   if (computed.total <= 0) return denied();
-  const manager = await reviewer(db, a, src.id);
+  const manager = await reviewer(db, a, src.id, undefined, false, lock);
   return {
     campaign_receipt: p.campaign_receipt,
     source_hash: src.hash,
@@ -320,7 +329,7 @@ export const prepareQuotation = reviewPreparation(async (owner: string, raw: Pro
     await noCurrent(db, owner, brief);
     if (pending?.status === "reuse") return response(pending.id, pending.expires_at);
     const id = pending?.id ?? randomUUID();
-    await cleanExpiredReviews(db, "campaign_brief", owner);
+    await cleanExpiredReviews(db, "campaign_brief", owner, brief);
     await db.query(
       "update sales_quotation_reviews set state='superseded',sealed=null where owner_id=$1 and brief_id=$2 and state='pending'",
       [owner, brief],
@@ -358,8 +367,22 @@ export async function conversionSource(
   id: string,
   byReceipt = false,
 ) {
+  return resolveConversionSource(db, owner, id, byReceipt, true);
+}
+
+export async function readConversionSource(db: Queryable, owner: string, id: string) {
+  return resolveConversionSource(db, owner, id, false, false);
+}
+
+async function resolveConversionSource(
+  db: Queryable,
+  owner: string,
+  id: string,
+  byReceipt: boolean,
+  lock: boolean,
+) {
   if (!officialEnabled()) return denied();
-  const a = await access(db, owner);
+  const a = await access(db, owner, lock);
   const draftId = byReceipt
     ? (
         await queryOne<{ id: string }>(
@@ -370,13 +393,22 @@ export async function conversionSource(
       )?.id
     : id;
   if (!draftId) return denied();
-  const q = await getDraft(db, a, draftId);
+  const q = await getDraft(db, a, draftId, false, lock);
   if (
     q.status === "approved" &&
     (!q.decision_receipt ||
       !q.reviewer_id ||
       q.reviewer_id === owner ||
-      (await reviewer(db, a, q.brief_id, q.id, !!q.submission_receipt))?.id !== q.reviewer_id)
+      (
+        await reviewer(
+          db,
+          a,
+          q.brief_id,
+          q.id,
+          !q.offer.reviewer_id && !!q.submission_receipt,
+          lock,
+        )
+      )?.id !== q.reviewer_id)
   )
     return denied();
   return { q, auth: a.auth, origin: a.c.origin };
@@ -405,14 +437,14 @@ export const saved = `select q.*,s.id as submission_receipt,encode(sha256(conver
  and q.offer->>'brief_id'=q.brief_id::text
  and ((q.offer->>'reviewer_id') is not distinct from q.reviewer_id or
       (q.offer->>'reviewer_id' is null and s.id is not null and q.status<>'draft'))`;
-async function getDraft(db: Queryable, a: Access, id: string, byReview = false) {
+async function getDraft(db: Queryable, a: Access, id: string, byReview = false, lock = true) {
   const q = await queryOne<Draft>(
-    saved + (byReview ? " and q.review_id=$4" : " and q.id=$4") + " for update of q",
+    saved + (byReview ? " and q.review_id=$4" : " and q.id=$4") + (lock ? " for update of q" : ""),
     [a.c.owner, a.c.client, a.binding, id],
     db,
   );
   if (!q) return denied();
-  const src = await quotationSource(db, a, q.offer.campaign_receipt);
+  const src = await quotationSource(db, a, q.offer.campaign_receipt, false, lock);
   if (src.id !== q.brief_id || src.hash !== q.offer.source_hash) return denied();
   if (
     q.decision_receipt &&
@@ -424,6 +456,19 @@ async function getDraft(db: Queryable, a: Access, id: string, byReview = false) 
   )
     return denied();
   return q;
+}
+async function recordSubmission(db: Queryable, owner: string, q: Draft) {
+  if (!q.reviewer_id) return denied();
+  const payload = { id: q.id, digest: q.digest, reviewerId: q.reviewer_id };
+  const ticket = await claimCommandReceipt(db, {
+    actorId: owner,
+    scope: submissionScope,
+    idempotencyKey: q.id,
+    payload,
+  });
+  if (ticket.kind === "replay") return;
+  if (ticket.kind !== "new") return denied();
+  await completeCommandReceipt(db, ticket.id, payload);
 }
 function summary(q: Draft, assignedReviewer?: { id: string; name: string | null } | null) {
   return {
@@ -531,6 +576,32 @@ export async function reissueExpiredQuotationReview(owner: string, brief: string
   });
 }
 
+// Read-only counterpart of reissue: the project page may offer a refresh only when
+// repricing the sealed offer would still match. A read-only snapshot cannot take
+// the reviewer row lock that a write uses.
+export async function quotationReviewContextCurrent(
+  db: Queryable,
+  owner: string,
+  brief: string,
+  reviewId: string,
+  sealed: string,
+) {
+  try {
+    const a = await draftAccess(owner, db, "none");
+    if (!quotationEnabled(a.auth)) return false;
+    const original = openPreview(key(a, reviewId, brief), sealed) as {
+      input: unknown;
+      offer: Offer;
+    };
+    if (!original || typeof original !== "object") return false;
+    const input = quotationInput.parse(original.input);
+    const offer = await price(db, a, input, false, false);
+    return offer.brief_id === brief && JSON.stringify(offer) === JSON.stringify(original.offer);
+  } catch {
+    return false;
+  }
+}
+
 export async function reviewQuotation(
   owner: string,
   id: string,
@@ -618,11 +689,13 @@ export async function reviewQuotation(
           return denied();
         const ok = await queryOne(
           `update sales_quotation_drafts set status='pending_manager',submitted_at=clock_timestamp()
-      where id=$1 and status='draft' and exists(select 1 from sales_quotation_reviews where id=$2 and expires_at>clock_timestamp()) returning id`,
-          [q.id, id],
+      where id=$1 and status='draft' returning id`,
+          [q.id],
           db,
         );
         if (!ok) return denied();
+        const submitted = await getDraft(db, a, id, true);
+        await recordSubmission(db, owner, submitted);
         return summary(await getDraft(db, a, id, true));
       }
       return { ...summary(q), expires: new Date(r.expires_at).getTime() };
@@ -685,6 +758,8 @@ export async function reviewQuotation(
       ))
     )
       return denied();
+    const savedDraft = await getDraft(db, a, id, true);
+    if (submit) await recordSubmission(db, owner, savedDraft);
     return summary(await getDraft(db, a, id, true));
   });
 }
@@ -700,10 +775,18 @@ export async function managerQuotation(
   return transaction(async (db) => {
     const a = await access(db, config.owner);
     const q = await getDraft(db, a, id);
-    const assigned = await reviewer(db, a, q.brief_id, id, !!q.submission_receipt);
+    const assigned = await reviewer(
+      db,
+      a,
+      q.brief_id,
+      id,
+      !q.offer.reviewer_id && !!q.submission_receipt,
+    );
+    const lineManager = (await privateManagerAssignment(db, config.owner)) === actor;
     if (
       (pilot &&
         q.brief_id !== pilot &&
+        !lineManager &&
         !(q.submission_receipt && privateQuotationAssignedReviewer(q.id) === actor)) ||
       q.status === "draft" ||
       q.reviewer_id !== actor ||

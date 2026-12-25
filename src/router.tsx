@@ -16,6 +16,7 @@ export type RouterContext = {
   favorites?: WorkspaceFavorite[];
   adminNavigation?: readonly AdminNavigationItem[];
   capabilities?: readonly Capability[];
+  quotationReviewsAvailable?: boolean;
 };
 
 export const getRouter = () => {

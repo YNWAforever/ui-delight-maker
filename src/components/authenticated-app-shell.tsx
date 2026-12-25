@@ -19,6 +19,7 @@ type AuthenticatedAppShellProps = {
   favorites: Array<Pick<WorkspaceFavorite, "id" | "label" | "href">>;
   adminNavigation: readonly AdminNavigationItem[];
   capabilities?: readonly Capability[];
+  quotationReviewsAvailable?: boolean;
 };
 
 export function AuthenticatedAppShell({
@@ -27,6 +28,7 @@ export function AuthenticatedAppShell({
   favorites,
   adminNavigation,
   capabilities = [],
+  quotationReviewsAvailable = false,
 }: AuthenticatedAppShellProps) {
   const router = useRouter();
   return (
@@ -39,6 +41,7 @@ export function AuthenticatedAppShell({
           favorites={favorites}
           adminNavigation={adminNavigation}
           capabilities={capabilities}
+          quotationReviewsAvailable={quotationReviewsAvailable}
           onSignOut={async () => {
             try {
               await signOut();

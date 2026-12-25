@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Clock3, RefreshCw } from "lucide-react";
 
@@ -126,9 +127,11 @@ function ReviewCard({
 }
 
 export function QuotationReviews({ actorId, receiptId }: { actorId: string; receiptId?: string }) {
+  const [pendingPage, setPendingPage] = useState(1);
+  const [decidedPage, setDecidedPage] = useState(1);
   const result = useQuery({
-    queryKey: ["quotation-review-queue", actorId],
-    queryFn: () => quotationReviewQueue(),
+    queryKey: ["quotation-review-queue", actorId, pendingPage, decidedPage],
+    queryFn: () => quotationReviewQueue({ data: { pendingPage, decidedPage } }),
     retry: false,
     gcTime: 0,
     staleTime: 0,
@@ -172,9 +175,8 @@ export function QuotationReviews({ actorId, receiptId }: { actorId: string; rece
             className="space-y-3 rounded-lg border border-border bg-card p-4 text-sm"
           >
             <p>
-              Quotation reviews are unavailable in this browser. Sign in as the assigned manager and
-              reload. If you expected a decision here and do not see one, it was not recorded under
-              this account.
+              Quotation reviews could not be loaded. Sign in as the assigned manager and try again.
+              A failed read does not mean a decision was or was not recorded.
             </p>
             <Button variant="outline" size="sm" onClick={() => void result.refetch()}>
               Try again
@@ -224,6 +226,62 @@ export function QuotationReviews({ actorId, receiptId }: { actorId: string; rece
               ))}
             </ul>
           </section>
+        )}
+        {data && data.pending_total > data.pending_page_size && (
+          <nav
+            aria-label="Pending quotation review pages"
+            className="flex flex-wrap items-center gap-2 text-sm"
+          >
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={result.isFetching || data.pending_page <= 1}
+              onClick={() => setPendingPage(data.pending_page - 1)}
+            >
+              Previous page
+            </Button>
+            <span role="status" className="text-muted-foreground">
+              Pending page {data.pending_page} of{" "}
+              {Math.ceil(data.pending_total / data.pending_page_size)} · {data.pending_total}{" "}
+              waiting
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={result.isFetching || !data.pending_has_more}
+              onClick={() => setPendingPage(data.pending_page + 1)}
+            >
+              Next page
+            </Button>
+          </nav>
+        )}
+        {data && data.decided_total > data.decided_page_size && (
+          <nav
+            aria-label="Recorded quotation decision pages"
+            className="flex flex-wrap items-center gap-2 text-sm"
+          >
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={result.isFetching || data.decided_page <= 1}
+              onClick={() => setDecidedPage(data.decided_page - 1)}
+            >
+              Previous page
+            </Button>
+            <span role="status" className="text-muted-foreground">
+              Decisions page {data.decided_page} of{" "}
+              {Math.ceil(data.decided_total / data.decided_page_size)} · {data.decided_total}{" "}
+              recorded
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={result.isFetching || !data.decided_has_more}
+              onClick={() => setDecidedPage(data.decided_page + 1)}
+            >
+              Next page
+            </Button>
+          </nav>
         )}
       </div>
     </>

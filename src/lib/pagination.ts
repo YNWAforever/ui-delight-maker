@@ -14,3 +14,10 @@ export function clampPageNumber(page: number, total: number, limit: number): num
   if (!Number.isFinite(page)) return 1;
   return Math.min(Math.max(Math.trunc(page), 1), totalPageCount(total, limit));
 }
+
+export function pageWindow(total: number, page: number | undefined, limit: number) {
+  const safeLimit = Math.max(1, limit);
+  const safePage = clampPageNumber(page ?? 1, total, safeLimit);
+  const start = (safePage - 1) * safeLimit;
+  return { page: safePage, start, end: start + safeLimit, hasMore: start + safeLimit < total };
+}

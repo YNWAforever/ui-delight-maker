@@ -92,7 +92,7 @@ const ID = "11111111-1111-4111-8111-111111111111";
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.requireCapability.mockResolvedValue(undefined);
+  mocks.requireCapability.mockResolvedValue({ profile: { id: ID } });
   mocks.requireNeonAuthSession.mockResolvedValue({ profile: { id: ID } });
   mocks.createQuote.mockResolvedValue({ id: ID });
   mocks.updateQuote.mockResolvedValue({ id: ID });
@@ -143,12 +143,36 @@ describe("commercial and approval input boundaries", () => {
       updateJobSheetPortions({
         data: {
           id: ID,
+          expectedVersion: 0,
           portions: [
             {
               name: "Deposit",
               source_quote_line_item_ids: [],
               description: "",
               amount: Number.POSITIVE_INFINITY,
+              currency: "HKD",
+              billing_type: "deposit",
+              status: "planned",
+              sort_order: 0,
+            },
+          ],
+        },
+      }),
+    ).rejects.toThrow();
+    expect(mocks.replaceJobSheetPortions).not.toHaveBeenCalled();
+  });
+
+  it("rejects a billing plan save that does not name the version it loaded", async () => {
+    await expect(
+      updateJobSheetPortions({
+        data: {
+          id: ID,
+          portions: [
+            {
+              name: "Deposit",
+              source_quote_line_item_ids: [],
+              description: "",
+              amount: 100,
               currency: "HKD",
               billing_type: "deposit",
               status: "planned",

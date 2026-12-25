@@ -8,6 +8,7 @@ import { canAcceptJobSheet } from "@/lib/quote-to-cash";
 import type { JobSheet, JobSheetPortion } from "@/lib/types";
 import {
   buildPortionSavePayload,
+  portionAmountError,
   buildPreviewPortions,
   canShowAcceptAndLockAction,
   getAcceptBlockedReason,
@@ -236,7 +237,7 @@ describe("job sheet accounting workspace behavior", () => {
     });
 
     expect(acceptance.ok).toBe(false);
-    expect(acceptance.reasons).toContain("Billing portions are short by HKD 100.00.");
+    expect(acceptance.reasons).toContain("Billing portions are short by HKD 550.00.");
   });
 
   it("builds the save payload with target invoice dates and without downgrading entered rows", () => {
@@ -586,4 +587,11 @@ it("compares normalized invoice dates against ISO readback without inventing uns
   const original = makePortion({ xero_invoice_date: "2026-10-01T00:00:00.000Z" });
   const draft = { ...toXeroDrafts([original])[original.id], xero_invoice_date: "2026-10-01" };
   expect(hasUnsavedXeroDraftChanges({ [original.id]: draft }, [original])).toBe(false);
+});
+
+it("rejects a cleared billing amount instead of saving it as zero", () => {
+  expect(portionAmountError("")).toBe("Enter a billing amount before saving.");
+  expect(portionAmountError("   ")).toBe("Enter a billing amount before saving.");
+  expect(portionAmountError("0")).toBeNull();
+  expect(portionAmountError("12.50")).toBeNull();
 });

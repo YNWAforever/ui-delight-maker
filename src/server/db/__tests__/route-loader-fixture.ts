@@ -61,7 +61,7 @@ const STATEMENTS: string[] = [
   // job_sheets.accepted_quote_version_id is NOT NULL, so a job sheet needs a quote_versions
   // row first. Without these the job-sheets.$id entry could only budget its not-found path.
   `insert into job_sheets (id, number, quote_id, accepted_quote_version_id, status) values
-     ('00000000-0000-4000-8000-000000001001','JS-FIX-001','00000000-0000-4000-8000-000000000601','00000000-0000-4000-8000-000000000f01','draft'),
+     ('00000000-0000-4000-8000-000000001001','JS-FIX-901','00000000-0000-4000-8000-000000000601','00000000-0000-4000-8000-000000000f01','draft'),
      ('00000000-0000-4000-8000-000000001002','JS-FIX-002','00000000-0000-4000-8000-000000000602','00000000-0000-4000-8000-000000000f02','accounting_review'),
      ('00000000-0000-4000-8000-000000001003','JS-FIX-003','00000000-0000-4000-8000-000000000603','00000000-0000-4000-8000-000000000f03','accepted')
      on conflict do nothing`,

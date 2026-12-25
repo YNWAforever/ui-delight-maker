@@ -135,4 +135,24 @@ describe("saved CSV result read recovery", () => {
       expect(api.resumeImportFn).not.toHaveBeenCalled();
     },
   );
+
+  it("lets the user discard an unreadable saved import", async () => {
+    const key = "clientops-import:lead:";
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        sessionId: "saved-session",
+        previewHash: "same-hash",
+        previewExpiresAt: "2099-01-01T00:00:00Z",
+      }),
+    );
+    api.getImportResultFn.mockRejectedValue(new Error("Network interrupted"));
+    render(<ImportSessionPanel kind="lead" />);
+    await screen.findByRole("alert");
+    fireEvent.click(screen.getByRole("button", { name: "Discard saved import" }));
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(
+      (screen.getByLabelText("CSV file (up to 5 MiB and 5,000 rows)") as HTMLInputElement).disabled,
+    ).toBe(false);
+  });
 });

@@ -316,12 +316,16 @@ export async function replaceJobSheetPortions(
   jobSheetId: string,
   portions: NewJobSheetPortion[],
   db?: Queryable,
+  expectedVersion?: number,
 ): Promise<JobSheetPortion[]> {
   const work = async (client: Queryable) => {
     const jobSheet = await getJobSheetByIdWithOptions(jobSheetId, client, { forUpdate: true });
 
     if (jobSheet.status === "accepted" || jobSheet.locked_at) {
       throw new Error("Accepted job sheet commercial fields are immutable");
+    }
+    if (expectedVersion !== undefined && jobSheet.row_version !== expectedVersion) {
+      throw new Error("Billing plan changed since it was opened");
     }
 
     const existing =
@@ -457,6 +461,8 @@ export async function replaceJobSheetPortions(
         client,
       );
     }
+
+    await query("update job_sheets set updated_at = now() where id = $1", [jobSheetId], client);
 
     return saved;
   };

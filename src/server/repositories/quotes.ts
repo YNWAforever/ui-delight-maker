@@ -1,5 +1,6 @@
 import { buildFilters, buildUpdate } from "@/server/db/query-builders";
 import { escapeLikePattern } from "@/lib/sql-like";
+import { calculateQuoteTotal } from "@/lib/quote-to-cash";
 import { BUSINESS_TIME_ZONE } from "@/lib/business-date";
 import { OperationError } from "@/lib/operations/errors";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
@@ -355,7 +356,10 @@ export async function createQuote(input: CreateQuoteInput, db?: Queryable) {
     }
 
     const normalizedLineItems = await replaceQuoteLineItems(quote.id, input.line_items, client);
-    return syncQuoteLineItemsColumn(quote.id, normalizedLineItems, client);
+    const synced = await syncQuoteLineItemsColumn(quote.id, normalizedLineItems, client);
+    const total = calculateQuoteTotal(normalizedLineItems);
+    if (Number(synced.total_value) === total) return synced;
+    return updateQuoteRow(quote.id, { total_value: total }, ["total_value"], client);
   };
 
   return db ? work(db) : transaction(work);
@@ -392,7 +396,10 @@ export async function updateQuote(id: string, updates: Partial<Quote>, db?: Quer
     }
 
     const normalizedLineItems = await replaceQuoteLineItems(id, updates.line_items ?? [], client);
-    return syncQuoteLineItemsColumn(id, normalizedLineItems, client);
+    const synced = await syncQuoteLineItemsColumn(id, normalizedLineItems, client);
+    const total = calculateQuoteTotal(normalizedLineItems);
+    if (synced.total_value === total) return synced;
+    return updateQuoteRow(id, { total_value: total }, ["total_value"], client);
   };
 
   if (db || updates.line_items === undefined) {

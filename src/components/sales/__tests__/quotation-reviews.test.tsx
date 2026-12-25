@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import type { AssignedQuotationReviewQueue } from "@/lib/sales-project";
@@ -62,6 +62,14 @@ const queue = (
     },
   ],
   ...overrides,
+  pending_total: overrides.pending_total ?? overrides.pending?.length ?? 1,
+  decided_total: overrides.decided_total ?? overrides.decided?.length ?? 1,
+  pending_page: overrides.pending_page ?? 1,
+  pending_page_size: overrides.pending_page_size ?? 25,
+  pending_has_more: overrides.pending_has_more ?? false,
+  decided_page: overrides.decided_page ?? 1,
+  decided_page_size: overrides.decided_page_size ?? 25,
+  decided_has_more: overrides.decided_has_more ?? false,
 });
 
 function mount(receiptId?: string) {
@@ -113,8 +121,8 @@ it("explains missing access and hides stale review details after a failed refres
   await screen.findByRole("heading", { name: "Waiting for your decision" });
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   const alert = await screen.findByRole("alert");
-  expect(alert.textContent).toMatch(/unavailable in this browser/i);
-  expect(alert.textContent).toMatch(/not recorded under this account/i);
+  expect(alert.textContent).toMatch(/could not be loaded/i);
+  expect(alert.textContent).not.toMatch(/not recorded under this account/i);
   expect(screen.queryByText("Atlas Studio · Launch webinar")).toBeNull();
   expect(screen.queryByText("internal database detail")).toBeNull();
 });
@@ -125,4 +133,42 @@ it("says clearly when no reviews are assigned to this signed-in manager account"
   expect((await screen.findByText(/No quotation reviews are assigned/i)).textContent).toMatch(
     /No quotation reviews are assigned to this signed-in manager account/i,
   );
+});
+
+it("pages pending reviews with their total without losing the decided page", async () => {
+  const second = {
+    ...queue().pending[0],
+    id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    company: "Second Studio",
+    title: "Second webinar",
+  };
+  api.quotationReviewQueue.mockImplementation(
+    async (input?: { data?: { pendingPage?: number; decidedPage?: number } }) => {
+      const pendingPage = input?.data?.pendingPage ?? 1;
+      return queue({
+        pending: pendingPage === 2 ? [second] : queue().pending,
+        pending_total: 26,
+        pending_page: pendingPage,
+        pending_page_size: 25,
+        pending_has_more: pendingPage < 2,
+      });
+    },
+  );
+  mount();
+  await screen.findByRole("heading", { name: "Waiting for your decision" });
+  expect(api.quotationReviewQueue).toHaveBeenLastCalledWith({
+    data: { pendingPage: 1, decidedPage: 1 },
+  });
+  const pages = screen.getByRole("navigation", { name: "Pending quotation review pages" });
+  expect(pages.textContent).toContain("Pending page 1 of 2");
+  fireEvent.click(within(pages).getByRole("button", { name: "Next page" }));
+  await waitFor(() =>
+    expect(api.quotationReviewQueue).toHaveBeenLastCalledWith({
+      data: { pendingPage: 2, decidedPage: 1 },
+    }),
+  );
+  expect(await screen.findByText("Second Studio · Second webinar")).toBeTruthy();
+  expect(
+    screen.getByRole("navigation", { name: "Pending quotation review pages" }).textContent,
+  ).toContain("Pending page 2 of 2");
 });

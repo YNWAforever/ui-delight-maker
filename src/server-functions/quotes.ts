@@ -21,7 +21,6 @@ import {
 } from "@/server/commands/quote-revision.server";
 import { loadAgentPolicies } from "@/server/repositories/agent-policy";
 import { createServerFn } from "@tanstack/react-start";
-import { requireNeonAuthSession } from "@/lib/auth/neon-auth.server";
 import { getN8nDispatchConfig, n8nFailureOutcome } from "@/lib/n8n";
 import { dispatchAgentWorkflow } from "@/server/workflows/n8n-dispatch.server";
 import { buildQuoteDraftPayload } from "@/lib/workflows/payloads";
@@ -127,7 +126,6 @@ export const getQuotes = createServerFn({ method: "GET" })
   .validator((data: unknown) => (data ?? {}) as GetQuotesInput)
   .handler(async ({ data }) => {
     await requireCapability("quotes.view");
-    await requireNeonAuthSession();
     return listQuotes(data);
   });
 
@@ -205,15 +203,13 @@ export const getQuote = createServerFn({ method: "GET" })
   .validator((data: unknown) => parseOperationInput(IdSchema, data))
   .handler(async ({ data }) => {
     await requireCapability("quotes.view", { resourceType: "quote", resourceId: data.id });
-    await requireNeonAuthSession();
     return getQuoteFromNeon(data.id);
   });
 
 export const createQuote = createServerFn({ method: "POST" })
   .validator((data: unknown) => parseOperationInput(QuoteCreateSchema, data))
   .handler(async ({ data }) => {
-    await requireCapability("quotes.create");
-    const session = await requireNeonAuthSession();
+    const session = await requireCapability("quotes.create");
     const { idempotencyKey, duplicate_source_id, ...values } = data;
     if (duplicate_source_id)
       await assertCopySource(await loadRequestAuthorization(), duplicate_source_id);
@@ -284,8 +280,10 @@ export const requestQuoteApproval = createServerFn({ method: "POST" })
 export const triggerQuoteAgent = createServerFn({ method: "POST" })
   .validator((data: unknown) => parseOperationInput(LeadIdSchema, data))
   .handler(async ({ data }) => {
-    await requireCapability("agents.run", { resourceType: "lead", resourceId: data.leadId });
-    const session = await requireNeonAuthSession();
+    const session = await requireCapability("agents.run", {
+      resourceType: "lead",
+      resourceId: data.leadId,
+    });
     if (nativeCutover()) {
       const preview = await salesPreview(
         await loadRequestAuthorization(),
@@ -359,19 +357,16 @@ export const triggerQuoteAgent = createServerFn({ method: "POST" })
 
 export const getPricingTemplates = createServerFn({ method: "GET" }).handler(async () => {
   await requireCapability("quotes.view");
-  await requireNeonAuthSession();
   return listActivePricingTemplates() as Promise<PricingTemplate[]>;
 });
 
 export const getQuoteTemplates = createServerFn({ method: "GET" }).handler(async () => {
   await requireCapability("quotes.view");
-  await requireNeonAuthSession();
   return listQuoteTemplates();
 });
 
 export const getQuotePdfTemplates = createServerFn({ method: "GET" }).handler(async () => {
   await requireCapability("quotes.view");
-  await requireNeonAuthSession();
   return listPdfTemplates("quote");
 });
 

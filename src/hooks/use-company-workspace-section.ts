@@ -34,13 +34,25 @@ export function useCompanyWorkspaceSection<S extends CompanyWorkspaceSection>(
     refetchOnWindowFocus: true,
     retry: false,
     queryFn: async () => {
-      const first = await fetchSection();
-      if (first.status !== "error" || !first.error.retryable) {
-        return retainLastSuccessfulData(first);
-      }
+      try {
+        const first = await fetchSection();
+        if (first.status !== "error" || !first.error.retryable) {
+          return retainLastSuccessfulData(first);
+        }
 
-      await new Promise((resolve) => setTimeout(resolve, transientRetryDelayMs));
-      return retainLastSuccessfulData(await fetchSection());
+        await new Promise((resolve) => setTimeout(resolve, transientRetryDelayMs));
+        return retainLastSuccessfulData(await fetchSection());
+      } catch {
+        return retainLastSuccessfulData({
+          status: "error",
+          error: {
+            code: "query_failed",
+            requestId: "query-error",
+            retryable: true,
+            section,
+          },
+        });
+      }
     },
   });
 }

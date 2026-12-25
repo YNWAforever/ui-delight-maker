@@ -1,4 +1,5 @@
 import { formatCurrencyAmount, formatDate } from "@/lib/format";
+import { calculateQuoteLineTotal } from "@/lib/quote-to-cash";
 import { normalizeQuoteDocumentSections } from "@/lib/quote-document";
 import { QUOTE_BUSINESS_UNIT_NAMES } from "@/lib/quote-business-units";
 import type { QuotePdfQuote, QuotePdfSourceError } from "@/lib/quote-pdf-source";
@@ -92,7 +93,7 @@ export function QuotePdfPreview({ quote, lineItems, clientName }: QuotePdfPrevie
                   {formatCurrencyAmount(item.unit_price, quote.currency)}
                 </td>
                 <td className="py-2 text-right">
-                  {formatCurrencyAmount(item.qty * item.unit_price, quote.currency)}
+                  {formatCurrencyAmount(calculateQuoteLineTotal(item), quote.currency)}
                 </td>
               </tr>
             ))}

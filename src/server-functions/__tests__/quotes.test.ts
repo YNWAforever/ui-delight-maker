@@ -229,9 +229,8 @@ describe("quote server functions", () => {
 
     await getQuoteTemplates();
 
-    expect(requireNeonAuthSessionMock).toHaveBeenCalled();
     expect(listQuoteTemplatesMock).toHaveBeenCalled();
-    expect(requireNeonAuthSessionMock.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(requireCapabilityMock.mock.invocationCallOrder[0]).toBeLessThan(
       listQuoteTemplatesMock.mock.invocationCallOrder[0],
     );
   });
@@ -268,7 +267,6 @@ describe("quote server functions", () => {
       },
     });
 
-    expect(requireNeonAuthSessionMock).toHaveBeenCalled();
     expect(createQuoteMock).toHaveBeenCalledWith({
       number: "Q-1001",
       lead_id: "lead-1",
@@ -289,7 +287,7 @@ describe("quote server functions", () => {
       document_sections: [{ title: "Scope", body: "Planning" }],
       created_by: "user-1",
     });
-    expect(requireNeonAuthSessionMock.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(requireCapabilityMock.mock.invocationCallOrder[0]).toBeLessThan(
       createQuoteMock.mock.invocationCallOrder[0],
     );
   });
@@ -355,9 +353,8 @@ describe("quote server functions", () => {
 
     await getQuotePdfTemplates();
 
-    expect(requireNeonAuthSessionMock).toHaveBeenCalled();
     expect(listPdfTemplatesMock).toHaveBeenCalledWith("quote");
-    expect(requireNeonAuthSessionMock.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(requireCapabilityMock.mock.invocationCallOrder[0]).toBeLessThan(
       listPdfTemplatesMock.mock.invocationCallOrder[0],
     );
   });

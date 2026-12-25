@@ -166,8 +166,14 @@ function RootShell({ children }: { children: React.ReactNode }) {
 }
 
 function RootComponent() {
-  const { queryClient, profile, favorites, adminNavigation, capabilities } =
-    Route.useRouteContext();
+  const {
+    queryClient,
+    profile,
+    favorites,
+    adminNavigation,
+    capabilities,
+    quotationReviewsAvailable,
+  } = Route.useRouteContext();
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   });
@@ -198,6 +204,7 @@ function RootComponent() {
           favorites={favorites ?? []}
           adminNavigation={adminNavigation ?? []}
           capabilities={capabilities ?? []}
+          quotationReviewsAvailable={quotationReviewsAvailable ?? false}
         />
       </Suspense>
     </QueryClientProvider>

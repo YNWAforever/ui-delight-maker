@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { crmQueryKeys } from "@/lib/query-keys";
 import type { JobSheet, JobSheetPortion } from "@/lib/types";
 
 const acceptJobSheetMock = vi.hoisted(() => vi.fn());
@@ -139,11 +140,12 @@ function renderDetail(
   });
   vi.spyOn(queryClient, "invalidateQueries").mockResolvedValue();
   const Component = Route.options.component as ComponentType;
-  return render(
+  render(
     <QueryClientProvider client={queryClient}>
       <Component />
     </QueryClientProvider>,
   );
+  return queryClient;
 }
 
 beforeEach(() => {
@@ -166,6 +168,52 @@ afterEach(() => {
 });
 
 describe("Accept & lock is confirmed, and the confirmation says what is lost", () => {
+  it("keeps a dirty plan tied to its original version across background refreshes", async () => {
+    const client = renderDetail([portion({})]);
+    fireEvent.change(screen.getByLabelText("Portion 1"), { target: { value: "Local edit" } });
+    const split = [
+      portion({ amount: 6000 }),
+      portion({ id: "p-2", name: "Final", sort_order: 1, amount: 4000 }),
+    ];
+    client.setQueryData(crmQueryKeys.jobSheets.detail(jobSheet.id), {
+      ...Route.useLoaderData(),
+      jobSheet: { ...jobSheet, row_version: 1, number: "JS-2042" },
+      portions: split,
+    });
+    await screen.findByText("JS-2042");
+    expect(screen.getByDisplayValue("Local edit")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save billing plan" }));
+    expect(updatePortionsMock).not.toHaveBeenCalled();
+    expect(screen.getByText(/billing plan changed/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Discard billing changes" }));
+    expect(screen.getByDisplayValue("Final")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Portion 1"), { target: { value: "New edit" } });
+    updatePortionsMock.mockResolvedValue(split);
+    fireEvent.click(screen.getByRole("button", { name: "Save billing plan" }));
+    expect(updatePortionsMock).toHaveBeenCalledWith({
+      data: {
+        id: jobSheet.id,
+        expectedVersion: 1,
+        portions: [
+          expect.objectContaining({ name: "New edit", amount: 6000 }),
+          expect.objectContaining({ name: "Final", amount: 4000 }),
+        ],
+      },
+    });
+    await waitFor(() => expect(invalidateRouterMock).toHaveBeenCalled());
+  });
+
+  it("treats a cleared zero as incomplete until explicitly re-entered", () => {
+    renderDetail([portion({ amount: 0 })]);
+    fireEvent.change(screen.getByLabelText("Amount"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save billing plan" }));
+    expect(screen.getByText("Enter a billing amount before saving.")).toBeTruthy();
+    expect(updatePortionsMock).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText("Amount"), { target: { value: "0" } });
+    expect(screen.queryByRole("button", { name: "Discard billing changes" })).toBeNull();
+  });
+
   it("does not accept on the first click — it asks, naming the consequence", async () => {
     renderDetail([portion({})]);
 

@@ -479,16 +479,21 @@ export async function cleanExpiredReviews(
   db: Queryable,
   kind: Exclude<SlotKind, "quote" | CommercialKind>,
   owner: string,
+  parentId?: string,
 ) {
   const table = reviewTables[kind];
+  const scoped = kind === "campaign_brief" && Boolean(parentId);
   await db.query(
     `with removed as (
        delete from ${table} where owner_id=$1 and state<>'saved'
          and expires_at<$2
      )
      update ${table} set state='superseded', sealed=null where owner_id=$1
-       and state='pending' and expires_at<=clock_timestamp() and expires_at >= $2`,
-    [owner, new Date(Date.now() - 2 * guardLifetime)],
+       and state='pending' and expires_at<=clock_timestamp() and expires_at >= $2
+       ${scoped ? "and brief_id=$3" : ""}`,
+    scoped
+      ? [owner, new Date(Date.now() - 2 * guardLifetime), parentId]
+      : [owner, new Date(Date.now() - 2 * guardLifetime)],
   );
 }
 

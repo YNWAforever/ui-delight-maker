@@ -11,6 +11,7 @@ import { lockQuoteAndAuthorize } from "./quote-revision.server";
 import { acceptQuoteInTransaction } from "./quote-lifecycle.server";
 import { denied } from "./sales-brief.server";
 import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
+import { calculateQuoteLineTotal } from "@/lib/quote-to-cash";
 import type { JsonValue } from "@/lib/types";
 
 export const handoffEnabled = () =>
@@ -41,6 +42,7 @@ export async function needsAccountingReview(id: string, db?: Queryable) {
 type Issued = {
   id: string;
   version_number: number;
+  issued_at: string;
   snapshot: JsonValue;
   valid: boolean;
   matches: boolean;
@@ -49,7 +51,7 @@ export async function issuedRecord(db: Queryable, id: string) {
   // Bind the current issued snapshot to the official conversion, its owner,
   // its approved private version and the sales-approved validity period.
   return queryOne<Issued>(
-    `select i.id,i.version_number,i.snapshot,
+    `select i.id,i.version_number,i.created_at issued_at,i.snapshot,
  (i.created_at+make_interval(days=>(d.offer->>'valid_days')::int)>clock_timestamp()
   and (q.valid_until is null or q.valid_until>=(now() at time zone 'Asia/Hong_Kong')::date)) as valid,
  (i.snapshot->>'id'=q.id::text and i.snapshot->>'number'=q.number and i.snapshot->>'currency'=q.currency
@@ -207,7 +209,7 @@ export async function accountingInTransaction(
     !parsed ||
     !parsed.lineItems.length ||
     !q.number ||
-    parsed.lineItems.reduce((sum, l) => sum + Math.round(l.qty * l.unit_price * 100), 0) !==
+    parsed.lineItems.reduce((sum, l) => sum + Math.round(calculateQuoteLineTotal(l) * 100), 0) !==
       Math.round(Number(q.total_value) * 100)
   )
     return denied();
@@ -270,8 +272,17 @@ export function acceptedSheet(
   version: string,
   proof?: { reference: string; kind: string },
 ) {
-  return queryOne<{ id: string; number: string; status: string; receipt: string }>(
-    `select j.id,coalesce(j.job_number,j.number) as number,j.status,c.id as receipt
+  return queryOne<{
+    id: string;
+    number: string;
+    status: string;
+    receipt: string;
+    accepted_snapshot_at: string | null;
+    sheet_accepted_at: string | null;
+    locked_at: string | null;
+  }>(
+    `select j.id,coalesce(j.job_number,j.number) as number,j.status,c.id as receipt,
+      a.snapshot->>'accepted_at' accepted_snapshot_at,j.accepted_at sheet_accepted_at,j.locked_at
    from quotes q join quote_versions a on a.id=q.accepted_version_id and a.quote_id=q.id and a.reason='accepted'
    join job_sheets j on j.accepted_quote_version_id=a.id and j.quote_id=q.id and j.sales_owner=q.created_by
    join command_receipts c on c.actor_id=q.accepted_by and c.scope='quote.accept' and c.idempotency_key=$2::text

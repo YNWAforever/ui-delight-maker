@@ -7,7 +7,15 @@ export type SalesProjectStage =
   | "draft"
   | "pending_manager"
   | "approved"
-  | "rejected";
+  | "rejected"
+  | "conversion_required"
+  | "issuance_required"
+  | "acceptance_required"
+  | "accounting_review"
+  | "ready_for_accounting"
+  | "accounting_accepted"
+  | "quotation_expired"
+  | "reconciliation_required";
 
 export type SalesProjectAction =
   | {
@@ -18,11 +26,26 @@ export type SalesProjectAction =
   | {
       kind: "refresh_review";
       label: string;
+    }
+  | {
+      kind: "navigate";
+      label: string;
+      url: string;
+      audience: "you" | "accounting";
     };
 
 export type SalesProjectEvent = {
   id: string;
-  kind: "brief_saved" | "draft_saved" | "submitted" | "approved" | "rejected";
+  kind:
+    | "brief_saved"
+    | "draft_saved"
+    | "submitted"
+    | "approved"
+    | "rejected"
+    | "official_converted"
+    | "quotation_issued"
+    | "client_acceptance_verified"
+    | "job_sheet_locked";
   label: string;
   at: string;
   receipt: string | null;
@@ -63,6 +86,8 @@ export type SalesProjectView = {
   amount: SalesActionAmount | null;
   reviewer: string | null;
   manager_notes: string | null;
+  official_quote?: { number: string; issued_version: number | null };
+  job_sheet?: { number: string; status: string };
   last_receipt: SalesProjectLastReceipt | null;
   timeline: SalesProjectEvent[];
   primary_action: SalesProjectAction | null;
@@ -85,6 +110,10 @@ export type SalesProjectList = {
   local_date: string;
   timezone: string;
   items: SalesProjectListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  has_more: boolean;
 };
 
 export type AssignedQuotationReview = {
@@ -110,4 +139,12 @@ export type AssignedQuotationReviewQueue = {
   timezone: string;
   pending: AssignedQuotationReview[];
   decided: AssignedQuotationReview[];
+  pending_total: number;
+  decided_total: number;
+  pending_page: number;
+  pending_page_size: number;
+  pending_has_more: boolean;
+  decided_page: number;
+  decided_page_size: number;
+  decided_has_more: boolean;
 };

@@ -137,4 +137,18 @@ describe("useCompanyWorkspaceSection", () => {
       });
     });
   });
+
+  it("turns a failed section request into a retryable error state", async () => {
+    getCompanyWorkspaceSectionMock.mockRejectedValue(new Error("network down"));
+    const { result } = renderHook(() => useCompanyWorkspaceSection("account-1", "activity"), {
+      wrapper: createQueryWrapper(),
+    });
+
+    await waitFor(() => {
+      expect(result.current.data).toMatchObject({
+        status: "error",
+        error: { code: "query_failed", retryable: true, section: "activity" },
+      });
+    });
+  });
 });

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { AdminError } from "@/lib/admin/errors";
 import { transaction, queryOne, type Queryable } from "@/server/db/neon.server";
 import { requireResolvedCapability } from "@/server/auth/authorization.server";
 import { createLead } from "@/server/repositories/leads";
@@ -6,7 +7,7 @@ import { createQuote, updateQuoteLifecycle } from "@/server/repositories/quotes"
 import { readQuoteBusinessUnit } from "@/lib/quote-business-units";
 import { QuoteCreateSchema } from "@/lib/operations/input-schemas";
 import { denied } from "./sales-brief.server";
-import { conversionSource, officialEnabled } from "./quotation-draft.server";
+import { conversionSource, officialEnabled, readConversionSource } from "./quotation-draft.server";
 import { claimCommandReceipt, completeCommandReceipt } from "./receipts.server";
 import type { OfficialDocument } from "./quotation-pdf.server";
 import { commercialDigestSql as commercial } from "./sales-guard.server";
@@ -29,6 +30,9 @@ type Stored = {
   official_status: string;
   issued: boolean;
   number: string;
+  currency: string;
+  total_value: number;
+  converted_at: string;
   receipt: string;
   doc: OfficialDocument;
   bytes?: Buffer;
@@ -36,6 +40,19 @@ type Stored = {
   lead_id: string;
   assigned_to: string;
 };
+export type OfficialConversionRead =
+  | { state: "ready" }
+  | {
+      state: "converted";
+      id: string;
+      number: string;
+      status: string;
+      currency: string;
+      total: number;
+      conversionReceipt: string;
+      convertedAt: string;
+    }
+  | { state: "unavailable" };
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const download = (source: Source) => source.origin + "/api/quotation-pdf?id=" + source.q.id;
 const snapshot = (s: Source, number: string): OfficialDocument => {
@@ -79,7 +96,9 @@ const snapshot = (s: Source, number: string): OfficialDocument => {
 };
 export async function stored(db: Queryable, s: Source, includeBytes: boolean) {
   const v = await queryOne<Stored>(
-    `select q.id quote_id,q.status as official_status,q.issued_version_id is not null as issued,q.number,l.company_name company,l.assigned_to,l.id lead_id,m.snapshot doc,m.conversion_receipt receipt${includeBytes ? ",m.pdf as bytes" : ""}
+    `select q.id quote_id,q.status as official_status,q.issued_version_id is not null as issued,
+ q.number,q.currency,q.total_value,m.created_at converted_at,l.company_name company,l.assigned_to,l.id lead_id,
+ m.snapshot doc,m.conversion_receipt receipt${includeBytes ? ",m.pdf as bytes" : ""}
  from official_quotation_conversions m join quotes q on q.id=m.quote_id and q.created_by=m.owner_id and q.approved_by=$4 and q.lead_id=m.lead_id
  join leads l on l.id=m.lead_id and l.assigned_to=m.owner_id
  join command_receipts c on c.id=m.conversion_receipt and c.actor_id=m.owner_id and c.scope=$5 and c.idempotency_key=m.draft_id::text
@@ -122,22 +141,24 @@ function result(s: Source, v: Stored): Result {
     url: download(s),
   };
 }
-async function prepare(db: Queryable, s: Source) {
+async function prepare(db: Queryable, s: Source, lock = true) {
   const { auth, q } = s,
     owner = auth.actor.profileId;
   requireResolvedCapability(auth, "leads.create", { ownerProfileId: owner });
   requireResolvedCapability(auth, "quotes.create", { ownerProfileId: owner });
   const template = await queryOne(
-    `select id from quote_templates where id=$1 and business_unit=$2 and active for share`,
+    `select id from quote_templates where id=$1 and business_unit=$2 and active${lock ? " for share" : ""}`,
     [q.offer.template_id, q.offer.business_unit],
     db,
   );
   if (!template) return denied();
   // A matching CRM account must be reconciled deliberately. Never auto-link by name.
-  await db.query("select pg_advisory_xact_lock(hashtext($1))", [owner + ":sales-intake"]);
-  await db.query("select pg_advisory_xact_lock(hashtext(lower(trim($1::text))))", [
-    q.offer.company,
-  ]);
+  if (lock) {
+    await db.query("select pg_advisory_xact_lock(hashtext($1))", [owner + ":sales-intake"]);
+    await db.query("select pg_advisory_xact_lock(hashtext(lower(trim($1::text))))", [
+      q.offer.company,
+    ]);
+  }
   if (
     await queryOne(
       `select 1 from (select company_name from leads union all select company_name from clients) t
@@ -149,6 +170,37 @@ async function prepare(db: Queryable, s: Source) {
     return denied();
   return snapshot(s, "");
 }
+
+export async function readOfficialConversion(
+  db: Queryable,
+  owner: string,
+  draftId: string,
+): Promise<OfficialConversionRead> {
+  try {
+    const source = await readConversionSource(db, owner, draftId);
+    if (source.q.status !== "approved") return { state: "unavailable" };
+    const record = await stored(db, source, false);
+    if (!record) {
+      await prepare(db, source, false);
+      return { state: "ready" };
+    }
+    return {
+      state: "converted",
+      id: record.quote_id,
+      number: record.number,
+      status: record.official_status,
+      currency: record.currency,
+      total: Number(record.total_value),
+      conversionReceipt: record.receipt,
+      convertedAt: new Date(record.converted_at).toISOString(),
+    };
+  } catch (error) {
+    if (error instanceof AdminError && ["FORBIDDEN", "OUTSIDE_SCOPE"].includes(error.code))
+      return { state: "unavailable" };
+    throw error;
+  }
+}
+
 export async function conversion(
   owner: string,
   id: string,

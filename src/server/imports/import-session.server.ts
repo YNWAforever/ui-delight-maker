@@ -188,7 +188,8 @@ export function createImportService(options: { handler: ImportHandler }) {
         ).rows[0] ?? null,
         context,
       );
-      if (!datePassed(session.retain_until) || session.state === "expired") return;
+      if (session.state === "expired") return;
+      if (!datePassed(session.retain_until)) return;
       // Receipts and their source line survive. Raw customer fields do not.
       await db.query("update import_session_rows set values_json='{}'::jsonb where session_id=$1", [
         sessionId,
@@ -212,7 +213,10 @@ export function createImportService(options: { handler: ImportHandler }) {
     );
     return {
       sessionId: session.id,
-      state: session.state,
+      state:
+        session.state === "preview" && datePassed(session.preview_expires_at)
+          ? "expired"
+          : session.state,
       processed: rows.filter((row) => row.status !== null).length,
       total: session.total,
       rows: rows.map(asRowResult),
@@ -444,7 +448,11 @@ export function createImportService(options: { handler: ImportHandler }) {
         ).rows[0] ?? null,
         context,
       );
-      if (session.state === "preview") throw new Error("Import preview has not been committed");
+      if (session.state === "preview") {
+        if (!datePassed(session.preview_expires_at))
+          throw new Error("Import preview has not been committed");
+        return { session, claimed: [] as StoredRow[] };
+      }
       if (session.state === "expired" || session.state === "completed")
         return { session, claimed: [] as StoredRow[] };
       await db.query("update import_sessions set state='running' where id=$1", [sessionId]);
@@ -486,7 +494,12 @@ export function createImportService(options: { handler: ImportHandler }) {
         ).rows[0] ?? null,
         context,
       );
-      if (current.state === "expired") return;
+      if (
+        current.state === "expired" ||
+        current.state === "completed" ||
+        current.state === "preview"
+      )
+        return;
       const counts = (
         await db.query<{ remaining: string; active: string }>(
           `select count(*) filter (where status is null or (status='failed' and retryable))::text as remaining,

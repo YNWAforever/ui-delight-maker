@@ -52,6 +52,7 @@ describe("localized safe write validation across the error transport", () => {
   it("names an invalid portion invoice date without printing raw object paths", () => {
     const error = invalid(JobSheetMutationSchema, {
       id: "11111111-1111-4111-8111-111111111111",
+      expectedVersion: 0,
       portions: [
         {
           id: "11111111-1111-4111-8111-111111111111",

@@ -128,8 +128,7 @@ export async function quotationPage(request: Request) {
     ${projectLink}`,
         );
       }
-      const requestAgain =
-        r.status === "draft" && r.offer.reviewer && r.expires && r.expires > Date.now();
+      const requestAgain = r.status === "draft" && !!r.offer.reviewer;
       return page(
         200,
         pending && r.submissionReceipt

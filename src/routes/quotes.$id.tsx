@@ -53,6 +53,7 @@ import { getStatusLabel } from "@/lib/status-labels";
 import { formatCurrencyAmount, formatDate, formatDateTime } from "@/lib/format";
 import { QuoteLineItemsView } from "@/components/quotes/quote-line-items";
 import { calculateTotal, newLineItem, toQuoteCommercialLineItems } from "@/lib/quote-utils";
+import { calculateQuoteLineTotal } from "@/lib/quote-to-cash";
 import {
   acceptQuoteAndCreateJobSheet,
   approveQuote,
@@ -949,11 +950,12 @@ function QuoteDetail() {
                                       aria-label={`Quantity for ${li.service}`}
                                       name={`line-${idx}-qty`}
                                       type="number"
-                                      inputMode="numeric"
+                                      inputMode="decimal"
                                       min={1}
+                                      step="0.01"
                                       value={li.qty}
                                       onChange={(e) =>
-                                        updateItemQty(idx, parseInt(e.target.value, 10) || 1)
+                                        updateItemQty(idx, Number(e.target.value) || 1)
                                       }
                                       className="h-8 w-16 text-right tabular-nums"
                                     />
@@ -963,8 +965,9 @@ function QuoteDetail() {
                                       aria-label={`Unit price for ${li.service}`}
                                       name={`line-${idx}-unit-price`}
                                       type="number"
-                                      inputMode="numeric"
+                                      inputMode="decimal"
                                       min={0}
+                                      step="0.01"
                                       value={li.unit_price}
                                       onChange={(e) =>
                                         updateItemPrice(idx, parseFloat(e.target.value) || 0)
@@ -973,7 +976,10 @@ function QuoteDetail() {
                                     />
                                   </td>
                                   <td className="py-3 text-right font-medium tabular-nums">
-                                    {formatCurrencyAmount(li.qty * li.unit_price, quote.currency)}
+                                    {formatCurrencyAmount(
+                                      calculateQuoteLineTotal(li),
+                                      quote.currency,
+                                    )}
                                   </td>
                                   <td className="py-3 text-right">
                                     <Button

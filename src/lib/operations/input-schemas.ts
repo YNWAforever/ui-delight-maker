@@ -245,6 +245,7 @@ const JobSheetPortionSchema = z.strictObject({
 
 export const JobSheetMutationSchema = z.strictObject({
   id: UuidSchema,
+  expectedVersion: z.number().int().nonnegative(),
   portions: z.array(JobSheetPortionSchema).max(500),
 });
 

@@ -1,10 +1,11 @@
 import type { QuoteLineItem, PricingTemplate } from "@/lib/types";
+import { calculateQuoteTotal } from "@/lib/quote-to-cash";
 
 /**
  * Compute the sum of (qty * unit_price) for all line items.
  */
 export function calculateTotal(items: QuoteLineItem[]): number {
-  return items.reduce((sum, li) => sum + (Number(li.qty) || 0) * (Number(li.unit_price) || 0), 0);
+  return calculateQuoteTotal(items);
 }
 
 /**

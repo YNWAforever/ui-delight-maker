@@ -176,7 +176,7 @@ function QuoteBuilder() {
   // role-baseline guess). Gates the commit controls below; the server still decides.
   const canCreate = hasCapability(capabilities ?? [], "quotes.create");
 
-  const subtotal = useMemo(() => items.reduce((sum, i) => sum + i.qty * i.unit_price, 0), [items]);
+  const subtotal = useMemo(() => calculateQuoteTotal(items), [items]);
 
   /**
    * The discount is applied to the line items themselves, not just to the headline total.
@@ -638,8 +638,9 @@ function QuoteBuilder() {
                         id={`item-${item.id}-qty`}
                         name={`item-${item.id}-qty`}
                         type="number"
-                        inputMode="numeric"
+                        inputMode="decimal"
                         min={1}
+                        step="0.01"
                         className="mt-1"
                         value={item.qty}
                         onChange={(e) => updateItem(item.id, { qty: Number(e.target.value) || 0 })}
@@ -655,6 +656,7 @@ function QuoteBuilder() {
                         type="number"
                         inputMode="decimal"
                         min={0}
+                        step="0.01"
                         className="mt-1"
                         value={item.unit_price}
                         onChange={(e) =>

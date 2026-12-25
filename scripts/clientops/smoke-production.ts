@@ -58,7 +58,10 @@ export async function runSmoke(io: SmokeIo, config: SmokeConfig): Promise<Check[
     io.log(`${ok ? "PASS" : "FAIL"} ${name}${detail && !ok ? `: ${detail}` : ""}`);
   };
 
-  const build = await io.fetch(`${config.baseUrl}/api/build`, { cache: "no-store" });
+  const build = await io.fetch(`${config.baseUrl}/api/build`, {
+    cache: "no-store",
+    redirect: "manual",
+  });
   const buildBody = (await build.json().catch(() => null)) as { commitSha?: string } | null;
   record(
     "served commit",
@@ -73,7 +76,11 @@ export async function runSmoke(io: SmokeIo, config: SmokeConfig): Promise<Check[
   const firstNonce = nonceOf(firstPolicy);
   const secondNonce = nonceOf(secondPolicy);
 
-  record("login responds", first.status === 200, `HTTP ${first.status}`);
+  record(
+    "login responds",
+    first.status === 200 && second.status === 200,
+    `HTTP ${first.status}/${second.status}`,
+  );
   record("csp nonce present", Boolean(firstNonce) && Boolean(secondNonce));
   record("csp nonce rotates", Boolean(firstNonce) && firstNonce !== secondNonce);
   record("no unsafe-eval", !/unsafe-eval/.test(firstPolicy ?? ""));
@@ -82,21 +89,29 @@ export async function runSmoke(io: SmokeIo, config: SmokeConfig): Promise<Check[
     /camera=\(\)/.test(first.headers.get("permissions-policy") ?? ""),
   );
 
+  const expectedOrigin = new URL(config.baseUrl).origin;
   for (const path of ["/quotes", "/job-sheets", "/admin"]) {
     // Routes first canonicalise to their own URL (adding default query) and then redirect to
     // /login, so a single manual hop would mistake the canonicalisation for a broken guard.
     let url = `${config.baseUrl}${path}`;
     let status = 0;
+    let settled = false;
     for (let hop = 0; hop < 4; hop += 1) {
       const response = await io.fetch(url, { redirect: "manual" });
       status = response.status;
       const next = response.headers.get("location");
-      if (status < 300 || status >= 400 || !next) break;
-      url = new URL(next, url).toString();
+      if (status < 300 || status >= 400 || !next) {
+        settled = true;
+        break;
+      }
+      const destination = new URL(next, url);
+      if (destination.origin !== expectedOrigin) break;
+      url = destination.toString();
     }
+    const pathname = new URL(url).pathname.replace(/\/$/, "");
     record(
       `signed-out redirect ${path}`,
-      new URL(url).pathname.startsWith("/login"),
+      settled && status === 200 && (pathname === "/login" || pathname === "/login/sign-in"),
       `ended at ${status} ${url}`,
     );
   }
