@@ -1040,9 +1040,25 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
   it.runIf(hasDatabase)("blocks direct SQL commercial header edits after acceptance", async () => {
     const id = await seedJobSheet({ poNumber: "PO-ORIGINAL", accountingOwner: actorId });
     await acceptJobSheet(id, { accepted_by: actorId });
+    await db().query("savepoint reject_po_change");
     await expect(
       db().query("update job_sheets set po_number='PO-CHANGED' where id=$1", [id]),
     ).rejects.toThrow(/locked|accepted|commercial/i);
+    await db().query("rollback to savepoint reject_po_change");
+    const alternateOwner = `direct-sql-accounting-${randomUUID()}`;
+    await db().query(
+      "insert into profiles(id,email,name,role,status) values($1,$2,'Alternate Direct SQL Owner','accounting','active')",
+      [alternateOwner, alternateOwner + "@audit.invalid"],
+    );
+    await db().query("savepoint reject_owner_change");
+    await expect(
+      db().query("update job_sheets set accounting_owner=$2 where id=$1", [id, alternateOwner]),
+    ).rejects.toThrow(/locked|accepted|commercial/i);
+    await db().query("rollback to savepoint reject_owner_change");
+    expect(
+      (await db().query("select accounting_owner from job_sheets where id=$1", [id])).rows[0]
+        .accounting_owner,
+    ).toBe(actorId);
   });
 
   it.runIf(hasDatabase)("rejects an inactive accounting owner before acceptance", async () => {

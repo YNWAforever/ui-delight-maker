@@ -8,7 +8,6 @@ import { verifyClientOpsDatabase } from "../clientops-schema-contract";
 
 const reviewed = "neon/migrations/062_sales_call_reviews.sql";
 const alternate = "neon/migrations/062_sales_call_logs.sql";
-const bridge = "neon/migrations/063_reconcile_sales_call_reviews.sql";
 
 describe.runIf(Boolean(process.env.DATABASE_TEST_URL))(
   "Sales call migration reconciliation",
@@ -116,7 +115,9 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))(
             )
           ).rows;
 
-          expect((await runClientOpsMigrations(pool, migrations)).applied).toEqual([bridge]);
+          expect((await runClientOpsMigrations(pool, migrations)).applied).toEqual(
+            migrations.slice(reviewedIndex + 1).map((migration) => migration.path),
+          );
           expect(await readReviews()).toEqual(previousReviews);
           expect(
             (await pool.query("select * from command_receipts where id=$1", [receipt])).rows,

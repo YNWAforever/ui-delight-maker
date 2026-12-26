@@ -71,6 +71,7 @@ export const CLIENTOPS_MIGRATION_PATHS = [
   "neon/migrations/061_proposal_alternatives.sql",
   reviewedSalesCallMigration,
   "neon/migrations/063_reconcile_sales_call_reviews.sql",
+  "neon/migrations/064_lock_accepted_job_sheet_accounting_owner.sql",
 ] as const;
 
 export function canonicalClientOpsMigrationPath(path: string) {

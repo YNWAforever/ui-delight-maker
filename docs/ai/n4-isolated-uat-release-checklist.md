@@ -23,8 +23,8 @@ Grok OAuth remain to be checked. The Sales header fix is local.
   target for native cutover; this is **not** the customer production project.
 - [ ] Confirm the app and Auth point to the independently approved Neon `clientops_uat`
   database, branch, endpoint, and issuer. Use redacted identifiers, not connection strings.
-  Confirm migrations through `063` in the ledger and run `bun run clientops:verify-schema`
-  with read-only access to the verified UAT database. If `063` is missing or the contract
+  Confirm migrations through `064` in the ledger and run `bun run clientops:verify-schema`
+  with read-only access to the verified UAT database. If `064` is missing or the contract
   fails, stop and obtain separate database-owner approval. The deploy must not migrate or seed.
 - [ ] Keep the customer production build hold, N2/N3 permissions, and native cutover
   unchanged. Do not enable the skipped GitHub sync as a workaround. Keep legacy n8n, native

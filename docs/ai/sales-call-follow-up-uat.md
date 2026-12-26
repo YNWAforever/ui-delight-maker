@@ -12,10 +12,11 @@ workflow; they do not get a second call reminder from expiry.
 Use the [isolated N4 release checklist](n4-isolated-uat-release-checklist.md) to pin and
 verify the hosted build before starting this walkthrough.
 
-- Verify through `063_reconcile_sales_call_reviews.sql` with the standard schema contract.
+- Verify through `064_lock_accepted_job_sheet_accounting_owner.sql` with the standard schema contract.
   New databases use `062_sales_call_reviews.sql`; the runner recognizes a previously recorded
   `062_sales_call_logs.sql` as its alternate, not as a second migration. Migration 063 keeps
   existing reviews and receipts while adding or retaining immutable call history and campaign-to-task links.
+  Migration 064 keeps the reviewed Accounting owner immutable after acceptance, including direct SQL.
 - This code remains off unless `CLIENTOPS_SALES_CALL_LOG=true`, `CLIENTOPS_SALES_ACTIONS=true`
   and the existing native cutover and isolated UAT controls permit it. Call confirmation also
   requires the designated Sales owner, its existing approved Grok connection and current consent.
