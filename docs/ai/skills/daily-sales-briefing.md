@@ -37,6 +37,12 @@ If `get_client_session` is absent, use the existing named specialist read or Dai
 
 Call `whoami` first on the original ClientOps UAT Sales OAuth connection. Check the active salesperson, read scope and advertised tools. Stop on identity or scope failure. For general priorities such as “What should I handle today?”, call `get_daily_sales_briefing` with `view=guide` alone. Use `view=actions` for the explicit five-row detailed queue and individual reference rechecks, and `view=deals` for commercial detail. If guide mode is unavailable, say so and use the existing briefing fallback with no arguments. Call it the ordinary briefing. Resume the guide with a fresh start when supported.
 
+### Log a completed call
+
+For a separate request to log an actual call, use `prepare_call_log` only when it is advertised. Confirm one exact owned engagement or lead, the time the call occurred (with timezone), the factual outcome, the note and the next follow-up date. Don't infer an engagement from a company name or reuse a callback review.
+
+Show the returned **Review call** link once. The signed-in salesperson confirms it in the browser. Preparation does not save a call, create a task or send anything. When the salesperson supplies the browser receipt, use `get_call_receipt` to verify the saved call and next task. If verification fails, don't report a save or prepare a duplicate.
+
 ### One reply per turn
 
 - Omit the move or use `move=start` without continuation for a new conversation or “start over”. For later moves carry the latest continuation from an `ok` turn privately. Use `move=refresh` for current unskipped priorities and `move=recheck` for the same focus. Never combine guide with `page` or `reference`.
