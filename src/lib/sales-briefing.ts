@@ -92,6 +92,8 @@ export type Signal = {
   };
   /** Recorded action timestamp when created is only the legacy briefing sort key. */
   action_evidence_at?: string;
+  /** Calendar day of the latest qualifying contact, when the reader can establish it. */
+  last_contact_at?: string;
   key: string;
   priority: 1 | 2 | 3 | 4;
   created: string;

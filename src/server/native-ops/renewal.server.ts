@@ -36,7 +36,11 @@ export async function renewalFindings(
     [owner, localDate ?? null],
     db,
   );
-  const found: (FindingInput & { observed: string; renewalDate: string | null })[] = [];
+  const found: (FindingInput & {
+    observed: string;
+    renewalDate: string | null;
+    lastContactAt: string | null;
+  })[] = [];
   for (const e of rows) {
     if (
       !permitted(ctx, "engagement", e.id, owner) ||
@@ -51,6 +55,7 @@ export async function renewalFindings(
         rule,
         observed: e.updated_at,
         renewalDate: e.renewal_date,
+        lastContactAt: e.last_touch_at,
         subjectId: e.id,
         targetId: e.client_id,
         label: e.name + " · " + e.id.slice(0, 8),

@@ -170,6 +170,21 @@ describe("buildRevenueActions", () => {
     });
   });
 
+  it("orders equal pending approvals oldest first", () => {
+    const actions = buildRevenueActions({
+      leads: [],
+      tasks: [],
+      quotes: [],
+      approvals: [
+        approval({ id: "newer", created_at: "2026-12-01T00:00:00.000Z" }),
+        approval({ id: "older", created_at: "2026-11-02T00:00:00.000Z" }),
+      ],
+      today: "2026-12-01",
+    });
+
+    expect(actions.map((action) => action.id)).toEqual(["approval:older", "approval:newer"]);
+  });
+
   it("normalizes ISO due dates before identifying tasks due today", () => {
     const actions = buildRevenueActions({
       leads: [lead({ id: "lead-iso", company_name: "ISO Lead Co" })],

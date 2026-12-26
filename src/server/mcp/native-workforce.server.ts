@@ -10,6 +10,7 @@ import {
   getClientSession,
 } from "@/server/native-ops/client-session.server";
 import { briefingInput, salesEnabledBriefingInput } from "@/lib/sales-briefing";
+import { salesCallLogEnabled } from "@/lib/sales-call-log";
 import { leadReader } from "./lead-draft-access.server";
 import {
   guidedIssueEnabled,
@@ -318,7 +319,13 @@ const handoff: McpTool = {
         ...(current && input.include_copy && plan.follow_up_due ? followUpCopy(current) : {}),
         ...followthrough,
         ...revision,
-        checks: plan.checks,
+        checks: plan.checks.map(({ label, ok, detail }) => ({
+          label: label
+            .replace("Accounting owner", "Reviewer assigned")
+            .replace("Billing instructions", "Billing guidance"),
+          ok,
+          detail,
+        })),
         next_action: plan.next,
         guidance:
           "Use the returned status. A null sheet is not proof that a sheet is missing. Never infer acceptance or ask to create a duplicate.",
@@ -369,6 +376,8 @@ const briefingActionsDescription =
   "Use only returned urgency, dates, amounts and links. Keep results private. Never schedule reminders, open review links, submit, decide or send. ";
 const briefingActionRenewalDescription =
   "Use list_my_renewal_drafts for saved renewal and handoff progress. ";
+const briefingCallDescription =
+  "Prioritize overdue promises, stale leads, expiring quotations and renewals due within 60 days in the order returned. Show last contact only when returned. For an item with call_log_target, collect the actual call time with timezone, outcome, short factual summary, next task and date. Call prepare_call_log with the exact action reference and show its signed-in review link once. Do not infer that a call occurred or ask for manager approval. For a call and next task, verify with get_call_receipt and refresh actions before advancing; do not use quotation issuance or acceptance checks as proof that a call was saved. ";
 const briefingActionApprovalDescription =
   "Use get_quotation_approval_status with the exact owned quotation number to verify a claimed submission or manager decision. ";
 function briefingTool(context?: McpToolContext): McpTool {
@@ -385,6 +394,7 @@ function briefingTool(context?: McpToolContext): McpTool {
         briefingIntro +
         (showActions
           ? briefingActionsDescription +
+            (salesCallLogEnabled() ? briefingCallDescription : "") +
             (renewalDraftEnabled() ? briefingActionRenewalDescription : "") +
             (showApprovalGuidance ? briefingActionApprovalDescription : "")
           : legacyBriefingDefault) +

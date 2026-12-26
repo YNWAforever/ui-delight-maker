@@ -15,8 +15,20 @@ import {
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import { guard } from "./repository.server";
-import { tasks, actionTasks, leads, consultations, replies } from "./briefing-inbox.server";
-import { commercial, commercialWithGuidedApproval, renewals } from "./briefing-sales.server";
+import {
+  tasks,
+  actionTasks,
+  leads,
+  consultations,
+  replies,
+  expiringQuotes,
+} from "./briefing-inbox.server";
+import {
+  actionRenewals,
+  commercial,
+  commercialWithGuidedApproval,
+  renewals,
+} from "./briefing-sales.server";
 import { proposalChoices } from "./briefing-proposals.server";
 import { refFor, type Reader } from "./briefing-access.server";
 import {
@@ -43,6 +55,8 @@ import {
 } from "./sales-guide.server";
 import { openGuide, sealGuide, type GuideBinding } from "./sales-guide-continuation.server";
 import { catalogActionCandidates } from "./sales-action-catalog.server";
+import { salesFollowUps } from "./sales-followups.server";
+import { salesCallLogEnabled } from "@/lib/sales-call-log";
 import {
   attachGuidedApprovalDecisionEvidence,
   attachGuidedRevisionEvidence,
@@ -57,6 +71,7 @@ const readers = {
   consultations,
   replies,
   leads,
+  expiringQuotes,
   renewals,
 };
 type BriefingReaders = Partial<Record<keyof typeof readers, Reader>>;
@@ -187,11 +202,17 @@ export async function readRankedSalesActions(
   db: Queryable,
 ) {
   const owner = ctx.actor.profileId;
+  const callPilot = salesCallLogEnabled() && leadConfig()?.owner === owner;
   const { candidates, unavailable, snapshot } = await readCurrentSignals(
     ctx,
     day,
     db,
-    { ...guidedBriefingReaders(), tasks: actionTasks, proposalChoices },
+    {
+      ...guidedBriefingReaders(),
+      tasks: actionTasks,
+      proposalChoices,
+      ...(callPilot ? { leads: async () => [], renewals: actionRenewals, salesFollowUps } : {}),
+    },
     undefined,
     true,
   );
@@ -248,6 +269,9 @@ export async function getSalesActionCentre(
       page,
       next_page: start + 5 < rows.length ? page + 1 : null,
       items: rows.slice(start, start + 5),
+      ...(salesCallLogEnabled() && leadConfig()?.owner === owner && can(ctx, "tasks.create")
+        ? { call_logging: true }
+        : {}),
       ...referenceNotice(reference, rows.length, unavailable),
     };
   });
@@ -267,7 +291,18 @@ export type SalesGuidePage = Pick<
 
 function guideRow(owner: string, action: SalesAction): GuideRow {
   // Only changes to the public step reset progress. Age and the check time are display data.
-  const { kind, title, group, owner: ownerLabel, reason, next, due, amount, link } = action;
+  const {
+    kind,
+    title,
+    group,
+    owner: ownerLabel,
+    reason,
+    next,
+    due,
+    amount,
+    link,
+    call_log_target,
+  } = action;
   const step = refFor(
     owner,
     JSON.stringify([
@@ -280,6 +315,7 @@ function guideRow(owner: string, action: SalesAction): GuideRow {
       due,
       amount ?? null,
       link ?? null,
+      ...(call_log_target ? [call_log_target] : []),
     ]),
   );
   return { action, step };

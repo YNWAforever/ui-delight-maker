@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { salesCallLogEnabled } from "@/lib/sales-call-log";
 import {
   requireCapability,
   requireCapabilityChecks,
@@ -70,7 +71,8 @@ export const getCampaignWorkspaceRead = createServerFn({ method: "GET" })
       resourceType: "campaign",
       resourceId: data.id,
     });
-    return getCampaignWithAttendeeSummary(data.id);
+    const read = await getCampaignWithAttendeeSummary(data.id);
+    return salesCallLogEnabled() ? { ...read, datedSalesHandoff: true as const } : read;
   });
 
 export const getCampaignWorkspaceSection = createServerFn({ method: "GET" })

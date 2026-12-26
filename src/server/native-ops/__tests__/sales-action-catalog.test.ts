@@ -72,6 +72,7 @@ type Case = [
 ];
 const cases: Record<SalesActionStage, Case> = {
   task_due: ["task", "You", "due_now", day.date],
+  stale_lead_followup: ["lead", "You", "needs_review", null],
   callback_outcome_review: [
     "task",
     "You",
@@ -126,6 +127,8 @@ const cases: Record<SalesActionStage, Case> = {
   ],
   manual_send: ["quote", "You", "ready_now", null, "send_url", "Record manual send", "you"],
   client_waiting: ["quote", "Client", "waiting", "2026-12-23"],
+  quote_expiring: ["quote", "You", "upcoming", "2026-12-23"],
+  quote_expiry: ["quote", "You", "needs_review", null],
   outcome_review: [
     "quote",
     "You",
