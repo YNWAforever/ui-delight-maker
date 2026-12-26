@@ -286,6 +286,39 @@ describe.runIf(enabled)("N4 owner-confirmed sales calls on isolated PostgreSQL",
     );
   });
 
+  it("keeps a legacy confirmed lead call as the contact anchor after its task closes", async () => {
+    const ctx = await newSales();
+    const owner = ctx.actor.profileId;
+    enable(owner);
+    const lead = await newLead(owner, "legacy lead contact", 30);
+    const prior = await rank(ctx);
+    expect(
+      prior.ranked.find(
+        (item) =>
+          item.kind === "lead" &&
+          prior.winners.get(item.reference)?.sales_action?.work?.id === lead,
+      ),
+    ).toMatchObject({ reason: expect.stringMatching(/No recorded contact/) });
+    const due = (
+      await db().query("select ((now() at time zone 'Asia/Singapore')::date+3)::text due")
+    ).rows[0].due as string;
+    const saved = await confirmSalesCall(ctx, {
+      leadId: lead,
+      note: "Legacy lead call confirmed today.",
+      occurredAt: new Date().toISOString(),
+      nextDate: due,
+      idempotencyKey: randomUUID(),
+    });
+    await db().query("update tasks set status='done' where id=$1", [saved.taskId]);
+    const after = await rank(ctx);
+    const contact = after.ranked.find(
+      (item) =>
+        item.kind === "lead" && after.winners.get(item.reference)?.sales_action?.work?.id === lead,
+    );
+    expect(contact).toMatchObject({ kind: "lead", reason: "No recorded next step" });
+    expect(contact?.reason).not.toMatch(/No recorded contact/);
+  });
+
   it("never promotes an unissued or superseded quotation and invalidates its old call review", async () => {
     const ctx = await newSales();
     const owner = ctx.actor.profileId;

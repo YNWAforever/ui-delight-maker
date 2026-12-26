@@ -169,10 +169,18 @@ export const salesFollowUps: Reader = async (ctx, day, db, snapshot) => {
       }
     >(
       `select l.id,l.created_at::text created,${leadColumns},
-         (select max(c.occurred_at)::text from sales_call_logs c
-           where c.actor_id=$1 and c.outcome in (${contactOutcomes}) and (c.target_kind='lead' and c.target_id=l.id
-             or c.target_kind='quote' and exists(
-               select 1 from quotes called where called.id=c.target_id and called.lead_id=l.id))) last_call,
+         (select max(c.occurred_at)::text from (
+           select call.occurred_at from sales_call_logs call
+           where call.actor_id=$1 and call.outcome in (${contactOutcomes})
+             and (call.target_kind='lead' and call.target_id=l.id
+               or call.target_kind='quote' and exists(
+                 select 1 from quotes called where called.id=call.target_id and called.lead_id=l.id))
+           union all
+           select coalesce((receipt.result->>'occurredAt')::timestamptz,receipt.created_at)
+           from command_receipts receipt
+           where receipt.scope='sales.call' and receipt.actor_id=$1
+             and receipt.result->>'leadId'=l.id::text
+         ) c) last_call,
          nullif(btrim(l.qualification_data->>'next_action'),'') next_action,
          exists(select 1 from quotes q where q.lead_id=l.id
            and q.status in ('draft','pending_approval','approved','sent','viewed','accepted')) active_quotes,
