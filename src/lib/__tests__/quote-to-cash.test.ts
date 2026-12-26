@@ -130,11 +130,12 @@ describe("getPortionReconciliation", () => {
 });
 
 describe("canAcceptJobSheet", () => {
+  const scheduled = { status: "planned", currency: "HKD", target_invoice_date: "2026-12-01" };
   it("allows acceptance when totals reconcile and PO/order info is present", () => {
     expect(
       canAcceptJobSheet({
         totalAmount: 120000,
-        portions: [{ amount: 120000 }],
+        portions: [{ ...scheduled, amount: 120000 }],
         requirePoNumber: true,
         poNumber: "PO-123",
       }),
@@ -145,7 +146,7 @@ describe("canAcceptJobSheet", () => {
     expect(
       canAcceptJobSheet({
         totalAmount: 120000,
-        portions: [{ amount: 120000 }],
+        portions: [{ ...scheduled, amount: 120000 }],
         requirePoNumber: true,
         clientOrderNumber: "CO-123",
       }),
@@ -156,7 +157,7 @@ describe("canAcceptJobSheet", () => {
     expect(
       canAcceptJobSheet({
         totalAmount: 120000,
-        portions: [{ amount: 100000 }],
+        portions: [{ ...scheduled, amount: 100000 }],
         requirePoNumber: false,
       }),
     ).toEqual({ ok: false, reasons: ["Billing portions are short by HKD 20,000.00."] });
@@ -166,7 +167,7 @@ describe("canAcceptJobSheet", () => {
     expect(
       canAcceptJobSheet({
         totalAmount: 100000,
-        portions: [{ amount: 120000 }],
+        portions: [{ ...scheduled, amount: 120000 }],
         requirePoNumber: false,
       }),
     ).toEqual({ ok: false, reasons: ["Billing portions are over by HKD 20,000.00."] });
@@ -176,7 +177,7 @@ describe("canAcceptJobSheet", () => {
     expect(
       canAcceptJobSheet({
         totalAmount: 120000,
-        portions: [{ amount: 120000 }],
+        portions: [{ ...scheduled, amount: 120000 }],
         requirePoNumber: true,
       }),
     ).toEqual({
@@ -195,7 +196,7 @@ describe("canAcceptJobSheet", () => {
       }),
     ).toEqual({
       ok: false,
-      reasons: ["Billing portions are short by HKD 100.00."],
+      reasons: ["Add an active billing portion.", "Billing portions are short by HKD 100.00."],
     });
   });
 
@@ -203,7 +204,7 @@ describe("canAcceptJobSheet", () => {
     expect(
       canAcceptJobSheet({
         totalAmount: 100,
-        portions: [{ amount: 100, status: "planned", currency: "USD" }],
+        portions: [{ ...scheduled, amount: 100, currency: "USD" }],
         requirePoNumber: false,
         currency: "HKD",
       }),

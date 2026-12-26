@@ -431,15 +431,24 @@ describe("job sheets repository", () => {
         quote_id: "quote-1",
         accepted_quote_version_id: "version-1",
         accounting_owner: "acct-1",
+        special_billing_instructions: "Invoice at completion",
         total_amount: 120000,
         currency: "HKD",
         po_number: "PO-1",
         client_order_number: null,
       })
       .mockResolvedValueOnce({ id: "acct-1" })
-      .mockResolvedValueOnce({ snapshot: { total_value: 120000, currency: "HKD" } })
+      .mockResolvedValueOnce({ id: "version-1" })
       .mockResolvedValueOnce({ id: "job-1", status: "accepted" });
-    mockQuery.mockResolvedValueOnce([{ id: "portion-1", amount: 120000, currency: "HKD" }]);
+    mockQuery.mockResolvedValueOnce([
+      {
+        id: "portion-1",
+        status: "planned",
+        amount: 120000,
+        currency: "HKD",
+        target_invoice_date: "2026-12-01",
+      },
+    ]);
     const { acceptJobSheet } = await import("../job-sheets");
 
     await acceptJobSheet("job-1", { accepted_by: "acct-1" });
@@ -453,7 +462,7 @@ describe("job sheets repository", () => {
     expect(mockQueryOne).toHaveBeenNthCalledWith(
       3,
       expect.stringContaining("from quote_versions"),
-      ["version-1", "quote-1"],
+      ["job-1"],
       expect.any(Object),
     );
     expect(mockQuery).toHaveBeenCalledWith(
@@ -503,14 +512,23 @@ describe("job sheets repository", () => {
         quote_id: "quote-1",
         accepted_quote_version_id: "version-1",
         accounting_owner: "acct-1",
+        special_billing_instructions: "Invoice at completion",
         total_amount: 120000,
         currency: "HKD",
         po_number: "PO-1",
         client_order_number: null,
       })
       .mockResolvedValueOnce({ id: "acct-1" })
-      .mockResolvedValueOnce({ snapshot: { total_value: 120000, currency: "HKD" } });
-    mockQuery.mockResolvedValueOnce([{ id: "portion-1", amount: 100000, currency: "HKD" }]);
+      .mockResolvedValueOnce({ id: "version-1" });
+    mockQuery.mockResolvedValueOnce([
+      {
+        id: "portion-1",
+        status: "planned",
+        amount: 100000,
+        currency: "HKD",
+        target_invoice_date: "2026-12-01",
+      },
+    ]);
     const { acceptJobSheet } = await import("../job-sheets");
 
     await expect(acceptJobSheet("job-1", { accepted_by: "acct-1" })).rejects.toThrow(

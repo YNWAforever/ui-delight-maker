@@ -243,9 +243,12 @@ const JobSheetPortionSchema = z.strictObject({
   sort_order: z.number().int().min(0),
 });
 
-export const JobSheetMutationSchema = z.strictObject({
+export const JobSheetVersionSchema = z.strictObject({
   id: UuidSchema,
   expectedVersion: z.number().int().nonnegative(),
+});
+
+export const JobSheetMutationSchema = JobSheetVersionSchema.extend({
   portions: z.array(JobSheetPortionSchema).max(500),
 });
 

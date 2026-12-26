@@ -68,6 +68,11 @@ import {
   resolveAssignableProfile,
 } from "@/server/repositories/assignable-profiles";
 import { getJobSheetRead } from "@/server-functions/operations";
+import {
+  acceptJobSheetForAccounting,
+  updateJobSheetHeader as saveHeader,
+  updateJobSheetPortions as savePlan,
+} from "@/server-functions/job-sheets";
 import { listQuotesPage } from "@/server/repositories/quotes";
 import { createQuote, updateQuote } from "@/server/repositories/quotes";
 import { toPortionDrafts, buildPortionSavePayload } from "@/lib/job-sheet-editor";
@@ -124,8 +129,9 @@ async function seedJobSheet(
     "insert into quote_versions(id,quote_id,version_number,reason,snapshot,created_by) values($1,$2,1,'accepted',$4::jsonb,$3)",
     [versionId, quoteId, actorId, JSON.stringify({ total_value: 100, currency: "HKD" })],
   );
+  await db().query("update quotes set accepted_version_id=$1 where id=$2", [versionId, quoteId]);
   await db().query(
-    "insert into job_sheets(id,number,quote_id,accepted_quote_version_id,status,total_amount,currency,po_number,accounting_owner) values($1,$2,$3,$4,'accounting_review',$5,'HKD',$6,$7)",
+    "insert into job_sheets(id,number,quote_id,accepted_quote_version_id,status,total_amount,currency,po_number,accounting_owner,special_billing_instructions) values($1,$2,$3,$4,'accounting_review',$5,'HKD',$6,$7,'Bill on completion')",
     [
       sheetId,
       "JS-AUDIT-" + sheetId,
@@ -137,17 +143,26 @@ async function seedJobSheet(
     ],
   );
   await db().query(
-    "insert into job_sheet_portions(job_sheet_id,name,amount,currency) values($1,'First portion',100,'HKD')",
+    "insert into job_sheet_portions(job_sheet_id,name,amount,currency,target_invoice_date) values($1,'First portion',100,'HKD','2026-12-25')",
     [sheetId],
   );
   return sheetId;
 }
 
 describe("Job Sheet handoff on isolated PostgreSQL", () => {
+  const database = `clientops_handoff_${randomUUID().replaceAll("-", "")}`;
+  let admin: Pool | undefined;
   beforeAll(async () => {
     if (!hasDatabase) return;
+    const url = new URL(process.env.DATABASE_TEST_URL!);
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || url.search) {
+      throw new Error("Expected disposable local PostgreSQL");
+    }
+    admin = new Pool({ connectionString: url.href });
+    await admin.query(`create database "${database}"`);
+    url.pathname = `/${database}`;
     holder.pool = new Pool({
-      connectionString: process.env.DATABASE_TEST_URL,
+      connectionString: url.href,
       types: numericTypes,
     });
     const migrations = await Promise.all(
@@ -171,10 +186,105 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
     holder.client = null;
   });
   afterAll(async () => {
-    if (!holder.pool) return;
-    await pool().query("delete from profiles where id=any($1::text[])", [[actorId, inactiveId]]);
-    await pool().end();
+    await holder.pool?.end();
     holder.pool = null;
+    if (admin) {
+      await admin.query(`drop database if exists "${database}"`);
+      await admin.end();
+    }
+  });
+
+  it.runIf(hasDatabase)(
+    "replays header, split and sign-off without duplicating writes",
+    async () => {
+      holder.session = context().session;
+      const id = await seedJobSheet({ accountingOwner: actorId });
+      const header = {
+        id,
+        expectedVersion: 0,
+        accountingOwner: actorId,
+        poNumber: "PO-REPLAY",
+        noPoReason: null,
+        clientOrder: null,
+        billingInstructions: "Bill on completion",
+      };
+      const first = await saveHeader({ data: header });
+      expect(await saveHeader({ data: header })).toEqual(first);
+      const current = await getJobSheet(id);
+      expect(current.jobSheet.row_version).toBe(1);
+      const portions = buildPortionSavePayload(toPortionDrafts(current.portions), current.portions);
+      const plan = { id, expectedVersion: 1, portions: [{ ...portions[0], name: "Ready" }] };
+      const saved = await savePlan({ data: plan });
+      expect(await savePlan({ data: plan })).toEqual(saved);
+      expect((await getJobSheet(id)).jobSheet.row_version).toBe(2);
+      await expect(saveHeader({ data: { ...header, poNumber: "STALE" } })).rejects.toThrow(
+        /changed|conflict/i,
+      );
+      const confirmation = { data: { id, expectedVersion: 2 } };
+      const locked = await acceptJobSheetForAccounting(confirmation);
+      expect(locked).toMatchObject({
+        jobSheetId: id,
+        rowVersion: 3,
+        receiptId: expect.any(String),
+      });
+      await expect(acceptJobSheetForAccounting(confirmation)).resolves.toEqual(locked);
+      const receipts = await db().query(
+        "select result from command_receipts where result->>'jobSheetId'=$1",
+        [id],
+      );
+      expect(receipts.rows).toHaveLength(3);
+      expect(JSON.stringify(receipts.rows)).not.toContain("PO-REPLAY");
+      await db().query("update profiles set status='deactivated' where id=$1", [actorId]);
+      await expect(acceptJobSheetForAccounting(confirmation)).rejects.toThrow();
+    },
+  );
+
+  it.runIf(hasDatabase)("rejects sign-off waiting behind a concurrent plan edit", async () => {
+    holder.session = context().session;
+    const id = await seedJobSheet({ accountingOwner: actorId, poNumber: "PO-RACE" });
+    const { jobSheet, portions } = await getJobSheet(id);
+    const editor = holder.client!;
+    await editor.query("commit");
+    holder.client = null;
+    try {
+      await editor.query("begin");
+      const drafts = toPortionDrafts(portions);
+      drafts[0].target_invoice_date = "2027-01-05";
+      await replaceJobSheetPortions(
+        id,
+        buildPortionSavePayload(drafts, portions),
+        editor,
+        jobSheet.row_version,
+      );
+      const pending = acceptJobSheetForAccounting({
+        data: { id, expectedVersion: jobSheet.row_version },
+      }).then(
+        () => "locked",
+        (error: Error) => error.message,
+      );
+      await vi.waitFor(
+        async () => {
+          await editor.query("select pg_stat_clear_snapshot()");
+          const waiters = await editor.query(
+            `select 1 from pg_stat_activity where datname=current_database()
+           and pg_backend_pid()=any(pg_blocking_pids(pid))`,
+          );
+          expect(waiters.rowCount).toBeGreaterThan(0);
+        },
+        { timeout: 5000 },
+      );
+      await editor.query("commit");
+      expect(await pending).toMatch(/changed|reload/i);
+      const after = await getJobSheet(id);
+      expect(after.jobSheet.locked_at).toBeNull();
+      expect(after.portions[0].target_invoice_date).toBe("2027-01-05");
+      expect(
+        (await pool().query("select 1 from command_receipts where actor_id=$1", [actorId]))
+          .rowCount,
+      ).toBe(0);
+    } finally {
+      holder.client = editor;
+    }
   });
 
   it.runIf(hasDatabase)(
@@ -196,6 +306,58 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
       }
     },
   );
+
+  it.runIf(hasDatabase)(
+    "requires a complete active schedule and retains cancelled history",
+    async () => {
+      const id = await seedJobSheet({ accountingOwner: actorId, poNumber: "PO-SCHEDULE" });
+      await db().query(
+        `insert into job_sheet_portions(job_sheet_id,name,amount,currency,status)
+       values($1,'Cancelled',40,'USD','cancelled')`,
+        [id],
+      );
+      for (const [amount, date, reason] of [
+        [60, "2026-12-25", /short by/i],
+        [100, null, /invoice date/i],
+      ] as const) {
+        await db().query(
+          "update job_sheet_portions set amount=$2,target_invoice_date=$3 where job_sheet_id=$1 and status='planned'",
+          [id, amount, date],
+        );
+        await expect(acceptJobSheet(id, { accepted_by: actorId })).rejects.toThrow(reason);
+        expect((await getJobSheet(id)).jobSheet.locked_at).toBeNull();
+      }
+      await db().query(
+        "update job_sheet_portions set target_invoice_date=current_date where job_sheet_id=$1 and status='planned'",
+        [id],
+      );
+      await expect(acceptJobSheet(id, { accepted_by: actorId })).resolves.toMatchObject({
+        status: "accepted",
+      });
+      expect((await getJobSheet(id)).portions).toContainEqual(
+        expect.objectContaining({
+          status: "cancelled",
+          amount: 40,
+          currency: "USD",
+          target_invoice_date: null,
+        }),
+      );
+    },
+  );
+
+  it.runIf(hasDatabase)("refuses blank instructions and a mismatched customer", async () => {
+    const id = await seedJobSheet({ accountingOwner: actorId, poNumber: "PO-LINK" });
+    await db().query("update job_sheets set special_billing_instructions='  ' where id=$1", [id]);
+    await expect(acceptJobSheet(id, { accepted_by: actorId })).rejects.toThrow(/instructions/i);
+    const { rows } = await db().query(
+      "insert into accounts(name) values('Other account') returning id",
+    );
+    await db().query(
+      "update job_sheets set special_billing_instructions='Invoice at delivery',account_id=$2 where id=$1",
+      [id, rows[0].id],
+    );
+    await expect(acceptJobSheet(id, { accepted_by: actorId })).rejects.toThrow(/snapshot/i);
+  });
 
   it.runIf(hasDatabase)("rejects a stale billing save and keeps the newer split", async () => {
     const sheet = await seedJobSheet({ accountingOwner: actorId, poNumber: "PO-SPLIT" });
@@ -254,6 +416,20 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
     ).rejects.toThrow(/changed since it was opened/);
     const saved = await getJobSheet(sheet);
     expect(saved.portions.map((portion) => portion.amount)).toEqual([60, 40]);
+  });
+
+  it.runIf(hasDatabase)("prevents dropping or reviving saved cancellation history", async () => {
+    const id = await seedJobSheet({ accountingOwner: actorId, poNumber: "PO-HISTORY" });
+    await db().query("update job_sheet_portions set status='cancelled' where job_sheet_id=$1", [
+      id,
+    ]);
+    const { portions } = await getJobSheet(id);
+    const drafts = buildPortionSavePayload(toPortionDrafts(portions), portions);
+    await expect(replaceJobSheetPortions(id, [])).rejects.toThrow(/cancelled/i);
+    await expect(
+      replaceJobSheetPortions(id, [{ ...drafts[0], status: "planned" }]),
+    ).rejects.toThrow(/cancelled/i);
+    expect((await getJobSheet(id)).portions).toEqual(portions);
   });
 
   it.runIf(hasDatabase)(
@@ -786,6 +962,24 @@ describe("Job Sheet handoff on isolated PostgreSQL", () => {
       expect(before.portions[0]?.xero_confirmed_at).toBeNull();
       expect(before.portions[0]?.xero_corrected_at).toBeNull();
       await acceptJobSheet(id, { accepted_by: actorId });
+      const alternateOwner = `alternate-accounting-${randomUUID()}`;
+      await db().query(
+        "insert into profiles(id,email,name,role,status) values($1,$2,'Alternate Accounting','accounting','active')",
+        [alternateOwner, alternateOwner + "@audit.invalid"],
+      );
+      await expect(
+        updateJobSheetHeader(
+          id,
+          {
+            accountingOwner: alternateOwner,
+            poNumber: "PO-HYDRATE",
+            noPoReason: null,
+            clientOrder: "CLIENT-ORDER",
+            billingInstructions: "Milestone invoice",
+          },
+          actorId,
+        ),
+      ).rejects.toThrow(/locked/i);
       await expect(
         updateJobSheetHeader(
           id,

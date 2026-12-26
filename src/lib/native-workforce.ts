@@ -38,9 +38,20 @@ export type CampaignPlan = {
   note: string;
   steps: CampaignStep[];
 };
-export type Check = { label: string; ok: boolean; detail: string };
+export type Check = {
+  code: import("@/lib/quote-to-cash").BillingCheck["code"] | "reviewer" | "issued" | "acceptance";
+  label: string;
+  ok: boolean;
+  detail: string;
+};
 export type HandoffPlan = {
   kind: "handoff";
+  accountingStage:
+    | "accounting_review"
+    | "ready_for_accounting"
+    | "accounting_accepted"
+    | "reconciliation_required"
+    | null;
   quoteStatus: string;
   sheetStatus: string | null;
   title: string;

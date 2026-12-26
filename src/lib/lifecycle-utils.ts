@@ -27,17 +27,20 @@ export interface ForecastDeal {
   value: number | null;
   probability: number | null;
   expected_close_date?: string | null;
+  currency?: string | null;
 }
 
 export interface ForecastStageSummary {
-  openValue: number;
-  weightedValue: number;
+  openValue: number | null;
+  weightedValue: number | null;
   count: number;
 }
 
 export interface WeightedForecast {
-  openValue: number;
-  weightedValue: number;
+  openValue: number | null;
+  weightedValue: number | null;
+  openByCurrency: Record<string, number>;
+  byCurrency: Record<string, number>;
   byStage: Record<string, ForecastStageSummary>;
 }
 
@@ -46,14 +49,31 @@ export interface CampaignAttributionDeal {
   source_campaign_id: string | null;
   status: "open" | "won" | "lost";
   value: number | null;
+  currency?: string | null;
 }
 
 export interface CampaignAttribution {
   campaignId: string;
-  wonRevenue: number;
-  openPipeline: number;
+  wonRevenue: number | null;
+  openPipeline: number | null;
   wonDeals: number;
   openDeals: number;
+  byCurrency: Record<string, number>;
+  pipelineByCurrency: Record<string, number>;
+}
+
+function currencyKey(currency: string | null | undefined) {
+  const key = currency?.trim().toUpperCase() ?? "";
+  return /^[A-Z]{3}$/.test(key) ? key : "UNSPECIFIED";
+}
+
+function addAmount(totals: Record<string, number>, currency: string, amount: number) {
+  totals[currency] = (totals[currency] ?? 0) + amount;
+}
+
+function singleCurrencyTotal(totals: Record<string, number>) {
+  const amounts = Object.values(totals);
+  return amounts.length > 1 ? null : (amounts[0] ?? 0);
 }
 
 export interface ProjectSourceDeal {
@@ -138,55 +158,71 @@ export function findIdentityMatch(
 }
 
 export function calculateWeightedForecast(deals: ForecastDeal[]): WeightedForecast {
-  return deals.reduce<WeightedForecast>(
-    (forecast, deal) => {
-      if (deal.status !== "open") return forecast;
-
-      const openValue = deal.value ?? 0;
-      const probability = Math.min(Math.max(deal.probability ?? 0, 0), 100);
-      const weightedValue = openValue * (probability / 100);
-      const stageSummary = forecast.byStage[deal.stage] ?? {
-        openValue: 0,
-        weightedValue: 0,
-        count: 0,
-      };
-
-      forecast.openValue += openValue;
-      forecast.weightedValue += weightedValue;
-      forecast.byStage[deal.stage] = {
-        openValue: stageSummary.openValue + openValue,
-        weightedValue: stageSummary.weightedValue + weightedValue,
-        count: stageSummary.count + 1,
-      };
-
-      return forecast;
-    },
-    { openValue: 0, weightedValue: 0, byStage: {} },
-  );
+  const byCurrency: Record<string, number> = {};
+  const openByCurrency: Record<string, number> = {};
+  const stages = new Map<
+    string,
+    { open: Record<string, number>; weighted: Record<string, number>; count: number }
+  >();
+  for (const deal of deals) {
+    if (deal.status !== "open") continue;
+    const currency = currencyKey(deal.currency);
+    const value = deal.value ?? 0;
+    const probability = Math.min(Math.max(deal.probability ?? 0, 0), 100);
+    const weighted = value * (probability / 100);
+    addAmount(openByCurrency, currency, value);
+    addAmount(byCurrency, currency, weighted);
+    const stage = stages.get(deal.stage) ?? { open: {}, weighted: {}, count: 0 };
+    addAmount(stage.open, currency, value);
+    addAmount(stage.weighted, currency, weighted);
+    stage.count++;
+    stages.set(deal.stage, stage);
+  }
+  return {
+    openValue: singleCurrencyTotal(openByCurrency),
+    weightedValue: singleCurrencyTotal(byCurrency),
+    openByCurrency,
+    byCurrency,
+    byStage: Object.fromEntries(
+      Array.from(stages, ([name, stage]) => [
+        name,
+        {
+          openValue: singleCurrencyTotal(stage.open),
+          weightedValue: singleCurrencyTotal(stage.weighted),
+          count: stage.count,
+        },
+      ]),
+    ),
+  };
 }
 
 export function attributeCampaignRevenue(
   campaignId: string,
   deals: CampaignAttributionDeal[],
 ): CampaignAttribution {
-  return deals.reduce<CampaignAttribution>(
-    (attribution, deal) => {
-      if (deal.source_campaign_id !== campaignId) return attribution;
-
-      if (deal.status === "won") {
-        attribution.wonRevenue += deal.value ?? 0;
-        attribution.wonDeals += 1;
-      }
-
-      if (deal.status === "open") {
-        attribution.openPipeline += deal.value ?? 0;
-        attribution.openDeals += 1;
-      }
-
-      return attribution;
-    },
-    { campaignId, wonRevenue: 0, openPipeline: 0, wonDeals: 0, openDeals: 0 },
-  );
+  const byCurrency: Record<string, number> = {};
+  const pipelineByCurrency: Record<string, number> = {};
+  let wonDeals = 0;
+  let openDeals = 0;
+  for (const deal of deals) {
+    if (deal.source_campaign_id !== campaignId) continue;
+    if (deal.status === "won") {
+      addAmount(byCurrency, currencyKey(deal.currency), deal.value ?? 0);
+      wonDeals++;
+    } else if (deal.status === "open") {
+      addAmount(pipelineByCurrency, currencyKey(deal.currency), deal.value ?? 0);
+      openDeals++;
+    }
+  }
+  return {
+    campaignId,
+    wonRevenue: singleCurrencyTotal(byCurrency),
+    openPipeline: singleCurrencyTotal(pipelineByCurrency),
+    wonDeals,
+    openDeals,
+    byCurrency,
+    pipelineByCurrency,
+  };
 }
 
 export function buildProjectFromWonDeal(deal: ProjectSourceDeal): ProjectDraft | null {

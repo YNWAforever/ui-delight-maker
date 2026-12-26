@@ -4,7 +4,7 @@ import {
   requireResolvedCapability,
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
-import { handoffPlan } from "@/server/native-ops/handoff.server";
+import { handoffPlan, passedHandoffCheck } from "@/server/native-ops/handoff.server";
 import { officialEnabled, conversionSource } from "./quotation-draft.server";
 import { stored, verifiedConversionForIssue } from "./official-quotation.server";
 import { lockQuoteAndAuthorize } from "./quote-revision.server";
@@ -127,7 +127,7 @@ export async function salesHandoffInTransaction(db: Queryable, owner: string, re
   if (plan.quoteStatus === "expired")
     return { ...detail, stage: "expired", responsible_role: "Sales" };
   const i = await issuedRecord(db, record.quote_id);
-  if (!i?.matches || !plan.checks[0]?.ok)
+  if (!i?.matches || !passedHandoffCheck(plan, "issued"))
     return {
       ...detail,
       next: "Verify the issued version with the quote owner. Do not record acceptance.",
@@ -148,7 +148,12 @@ export async function salesHandoffInTransaction(db: Queryable, owner: string, re
       next: "Accounting must verify client evidence against the issued version. Do not send proof in chat.",
     };
   }
-  if (plan.quoteStatus !== "accepted" || !plan.checks[1]?.ok || !plan.sheet || !plan.sheetStatus)
+  if (
+    plan.quoteStatus !== "accepted" ||
+    !passedHandoffCheck(plan, "acceptance") ||
+    !plan.sheet ||
+    !plan.sheetStatus
+  )
     return issued;
   const sheet = {
     ...issued,
@@ -156,12 +161,15 @@ export async function salesHandoffInTransaction(db: Queryable, owner: string, re
     job_number: plan.sheet,
     job_status: plan.sheetStatus,
   };
-  if (plan.sheetStatus === "accounting_review")
+  if (
+    plan.accountingStage === "accounting_review" ||
+    plan.accountingStage === "ready_for_accounting"
+  )
     return {
       ...sheet,
-      stage: plan.checks.every((c) => c.ok) ? "ready_for_accounting" : "accounting_review",
+      stage: plan.accountingStage,
     };
-  if (plan.sheetStatus === "accepted" && plan.title === "Accounting accepted")
+  if (plan.accountingStage === "accounting_accepted")
     return { ...sheet, stage: "accounting_accepted", accounting_accepted: true };
   return sheet;
 }

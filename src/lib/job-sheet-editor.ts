@@ -191,6 +191,7 @@ export function getPortionRemovalBlockedReason(
     "status" | "xero_invoice_number" | "xero_invoice_reference" | "xero_invoice_date" | "xero_notes"
   >,
 ): string | null {
+  if (portion.status === "cancelled") return "Cancelled portions are retained for billing history.";
   const hasXeroData =
     portion.status === "entered_in_xero" ||
     Boolean(
@@ -380,6 +381,13 @@ export function getAcceptanceGateAlertConfig(input: {
   description: string;
 } {
   if (input.commercialLocked) {
+    if (!input.acceptanceOk) {
+      return {
+        variant: "destructive",
+        title: "Commercial fields locked · reconciliation needed",
+        description: input.acceptanceReasons.join(" "),
+      };
+    }
     return {
       variant: "default",
       title: "Commercial fields locked",

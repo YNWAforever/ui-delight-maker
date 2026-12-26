@@ -5,7 +5,7 @@ import {
   getJobSheetPortionStatusLabel,
   getXeroEvidenceState,
 } from "@/lib/job-sheet-editor";
-import { getPortionReconciliation } from "@/lib/quote-to-cash";
+import { evaluateBillingPlan } from "@/lib/quote-to-cash";
 import type { JobSheetPortion } from "@/lib/types";
 
 type BillingPortionsTableProps = {
@@ -34,7 +34,8 @@ export function BillingPortionsTable({
   currency,
   portions,
 }: BillingPortionsTableProps) {
-  const reconciliation = getPortionReconciliation(totalAmount, portions);
+  const { reconciliation, blockers } = evaluateBillingPlan({ totalAmount, currency, portions });
+  const mixedCurrency = blockers.some((blocker) => blocker.code === "currency");
 
   const columns: ColumnDef<JobSheetPortion>[] = [
     {
@@ -109,16 +110,19 @@ export function BillingPortionsTable({
         <div className="mt-2 flex items-center justify-between gap-3">
           <span className="text-muted-foreground">Planned billing</span>
           <span className="whitespace-nowrap tabular-nums">
-            {formatCurrencyAmount(reconciliation.portionTotal, currency)}
+            {mixedCurrency
+              ? "Check currency"
+              : formatCurrencyAmount(reconciliation.portionTotal, currency)}
           </span>
         </div>
         <p
           className={`mt-2 text-sm ${
-            reconciliation.reconciled ? "text-tone-success-fg" : "text-tone-danger-fg"
+            !blockers.length ? "text-tone-success-fg" : "text-tone-danger-fg"
           }`}
         >
-          Reconciliation delta: {formatCurrencyAmount(reconciliation.delta, currency)}
-          {reconciliation.reconciled
+          Reconciliation delta:{" "}
+          {mixedCurrency ? "Unavailable" : formatCurrencyAmount(reconciliation.delta, currency)}
+          {!blockers.length
             ? " · Billing plan reconciles with the accepted quote total."
             : " · Resolve before acceptance."}
         </p>

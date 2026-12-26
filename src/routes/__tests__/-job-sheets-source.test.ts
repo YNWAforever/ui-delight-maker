@@ -87,6 +87,20 @@ const makeJobSheet = (overrides: Partial<JobSheet>): JobSheet => ({
 });
 
 describe("job sheet accounting workspace behavior", () => {
+  it("does not present a wrong-currency or undated schedule as reconciled", () => {
+    for (const change of [{ currency: "USD" }, { target_invoice_date: null }]) {
+      const markup = renderToStaticMarkup(
+        createElement(BillingPortionsTable, {
+          totalAmount: 1000,
+          currency: "HKD",
+          portions: [makePortion({ amount: 1000, ...change })],
+        }),
+      );
+      expect(markup).not.toContain("Billing plan reconciles");
+      expect(markup).toContain("Resolve before acceptance");
+    }
+  });
+
   it("renders billing totals, reconciled state, and fallback table content from live props", () => {
     const markup = renderToStaticMarkup(
       createElement(BillingPortionsTable, {
@@ -115,6 +129,20 @@ describe("job sheet accounting workspace behavior", () => {
     expect(markup).toContain("Progress");
     expect(markup).toContain("10 Jul 2026");
     expect(markup).toContain("01 Aug 2026");
+  });
+
+  it("never labels an undated or mixed-currency schedule as reconciled", () => {
+    for (const changes of [{ target_invoice_date: null }, { currency: "USD" }]) {
+      const markup = renderToStaticMarkup(
+        createElement(BillingPortionsTable, {
+          totalAmount: 100,
+          currency: "HKD",
+          portions: [makePortion({ amount: 100, ...changes })],
+        }),
+      );
+      expect(markup).not.toContain("Billing plan reconciles");
+      if (changes.currency) expect(markup).not.toContain("Reconciliation delta:");
+    }
   });
 
   it("surfaces unreconciled billing as both UI output and an acceptance failure", () => {

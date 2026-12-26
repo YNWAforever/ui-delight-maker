@@ -1,6 +1,6 @@
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { buildVisibilityScope } from "@/server/auth/visibility-scope.server";
-import { buildDefaultPortionsFromLineItems, canAcceptJobSheet } from "@/lib/quote-to-cash";
+import { buildDefaultPortionsFromLineItems, jobSheetChecks } from "@/lib/quote-to-cash";
 import type { NewJobSheetPortion } from "@/lib/quote-to-cash";
 import { escapeLikePattern } from "@/lib/sql-like";
 import type { JobSheet, JobSheetPortion, JsonValue, QuoteLineItemRecord } from "@/lib/types";
@@ -74,16 +74,21 @@ function readQuoteVersionLineItems(snapshot: JsonValue): QuoteLineItemRecord[] {
   return Array.isArray(line_items) ? (line_items as unknown as QuoteLineItemRecord[]) : [];
 }
 
-async function listJobSheetPortions(
+export async function listJobSheetPortions(
   jobSheetId: string,
   db?: Queryable,
 ): Promise<JobSheetPortion[]> {
   return query<JobSheetPortion>(
     `
-      select *
+      select id, job_sheet_id, name, source_quote_line_item_ids, description,
+             amount, currency, target_invoice_date::text, billing_type, status,
+             xero_invoice_number, xero_invoice_reference, xero_invoice_date,
+             xero_confirmed_at, xero_confirmed_by, xero_corrected_at,
+             xero_corrected_by, xero_correction_reason,
+             xero_notes, internal_note, sort_order, row_version, created_at, updated_at
       from job_sheet_portions
       where job_sheet_id = $1
-      order by sort_order, created_at
+      order by sort_order, created_at, id
     `,
     [jobSheetId],
     db,
@@ -332,10 +337,7 @@ export async function replaceJobSheetPortions(
       (await query<JobSheetPortion>(
         `
           /* Stable updates replace the former delete from job_sheet_portions rewrite. */
-          select id, job_sheet_id, name, source_quote_line_item_ids, description,
-                 amount, currency, target_invoice_date, billing_type, status,
-                 xero_invoice_number, xero_invoice_reference, xero_invoice_date,
-                 xero_notes, internal_note, sort_order, created_at, updated_at
+          select *
           from job_sheet_portions
           where job_sheet_id = $1
           order by sort_order, created_at
@@ -360,6 +362,9 @@ export async function replaceJobSheetPortions(
       return { portion, current };
     });
     const removed = existing.filter((portion) => !usedIds.has(portion.id));
+    if (removed.some((portion) => portion.status === "cancelled")) {
+      throw new Error("Cancelled billing history cannot be removed");
+    }
     const hasXeroData = (portion: JobSheetPortion) =>
       portion.status === "entered_in_xero" ||
       Boolean(
@@ -374,6 +379,12 @@ export async function replaceJobSheetPortions(
 
     const saved: JobSheetPortion[] = [];
     for (const { portion, current } of matched) {
+      if (current?.status === "cancelled") {
+        if (portion.status !== "cancelled")
+          throw new Error("Cancelled billing history cannot be reopened");
+        saved.push(current);
+        continue;
+      }
       if (current) {
         const row = await queryOne<JobSheetPortion>(
           /*
@@ -489,8 +500,9 @@ export async function updateJobSheetHeader(
   id: string,
   input: UpdateJobSheetHeaderInput,
   actorId: string,
+  connection?: Queryable,
 ): Promise<JobSheet> {
-  return transaction(async (db) => {
+  const work = async (db: Queryable) => {
     const current = await getJobSheetByIdWithOptions(id, db, { forUpdate: true });
     await requireActiveAccountingOwner(input.accountingOwner, db);
     const poNumber = trimmed(input.poNumber, 100);
@@ -521,6 +533,7 @@ export async function updateJobSheetHeader(
       (current.status === "accepted" || current.locked_at) &&
       changedFields.some((field) =>
         [
+          "accounting_owner",
           "job_number",
           "po_number",
           "no_po_reason",
@@ -554,11 +567,38 @@ export async function updateJobSheetHeader(
       db,
     );
     return getJobSheetOrThrow(updated);
-  });
+  };
+  return connection ? work(connection) : transaction(work);
 }
 
-export async function acceptJobSheet(id: string, input: AcceptJobSheetInput): Promise<JobSheet> {
-  return transaction(async (client) => {
+const acceptedSnapshotMatches = `
+  q.status='accepted' and q.accepted_version_id=js.accepted_quote_version_id
+  and qv.quote_id=q.id and qv.id=q.accepted_version_id and qv.reason='accepted'
+  and q.account_id is not distinct from js.account_id
+  and q.contact_id is not distinct from js.contact_id
+  and q.client_id is not distinct from js.client_id
+  and q.total_value=js.total_amount and q.currency=js.currency
+  and qv.snapshot->'total_value'=to_jsonb(js.total_amount)
+  and qv.snapshot->>'currency'=js.currency
+  and (q.issued_version_id is null or (
+    qv.snapshot->>'issued_version_id'=q.issued_version_id::text
+    and qv.snapshot->>'id'=q.id::text and qv.snapshot->'line_items'=q.line_items
+    and qv.snapshot->>'number'=q.number
+    and qv.snapshot->>'accepted_by'=q.accepted_by and q.accepted_at is not null
+    and jsonb_typeof(qv.snapshot#>'{acceptance_evidence,reference}')='string'
+    and nullif(btrim(qv.snapshot#>>'{acceptance_evidence,reference}'),'') is not null
+    and (qv.snapshot->>'lead_id') is not distinct from q.lead_id::text
+    and (qv.snapshot->>'account_id') is not distinct from js.account_id::text
+    and (qv.snapshot->>'client_id') is not distinct from js.client_id::text
+    and (qv.snapshot->>'contact_id') is not distinct from js.contact_id::text
+  ))`;
+
+export async function acceptJobSheet(
+  id: string,
+  input: AcceptJobSheetInput,
+  connection?: Queryable,
+): Promise<JobSheet> {
+  const work = async (client: Queryable) => {
     const jobSheet = await getJobSheetByIdWithOptions(id, client, { forUpdate: true });
 
     if (jobSheet.status !== "accounting_review" || jobSheet.locked_at) {
@@ -570,41 +610,18 @@ export async function acceptJobSheet(id: string, input: AcceptJobSheetInput): Pr
     }
     await requireActiveAccountingOwner(jobSheet.accounting_owner, client);
 
-    const version = await queryOne<{ snapshot: JsonValue }>(
-      "select snapshot from quote_versions where id=$1 and quote_id=$2 and reason='accepted'",
-      [jobSheet.accepted_quote_version_id, jobSheet.quote_id],
+    const version = await queryOne<{ id: string }>(
+      `select qv.id from quote_versions qv
+       join quotes q on q.id=qv.quote_id join job_sheets js on js.quote_id=q.id
+       where js.id=$1 and ${acceptedSnapshotMatches} for share of q, qv`,
+      [id],
       client,
     );
-    const snapshot = version?.snapshot;
-    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-      throw new Error("Accepted quote snapshot needs reconciliation");
-    }
-    const acceptedAmount = (snapshot as Record<string, unknown>).total_value;
-    const acceptedCurrency = (snapshot as Record<string, unknown>).currency;
-    if (
-      typeof acceptedAmount !== "number" ||
-      !Number.isFinite(acceptedAmount) ||
-      acceptedAmount !== jobSheet.total_amount ||
-      acceptedCurrency !== jobSheet.currency
-    ) {
-      throw new Error("Job Sheet total and currency must match the accepted quote snapshot");
-    }
+    if (!version) throw new Error("Job sheet must match the accepted quote snapshot");
 
     const portions = await listJobSheetPortions(id, client);
-    const acceptance = canAcceptJobSheet({
-      totalAmount: jobSheet.total_amount,
-      portions,
-      requirePoNumber: false,
-      requirePoOrReason: true,
-      poNumber: jobSheet.po_number,
-      noPoReason: jobSheet.no_po_reason,
-      clientOrderNumber: jobSheet.client_order_number,
-      currency: jobSheet.currency,
-    });
-
-    if (!acceptance.ok) {
-      throw new Error(acceptance.reasons.join(" "));
-    }
+    const blockers = jobSheetChecks(jobSheet, portions, true).filter((check) => !check.ok);
+    if (blockers.length) throw new Error(blockers.map((check) => check.detail).join(" "));
 
     const acceptedJobSheet = await queryOne<JobSheet>(
       `
@@ -627,7 +644,8 @@ export async function acceptJobSheet(id: string, input: AcceptJobSheetInput): Pr
     }
 
     return acceptedJobSheet;
-  });
+  };
+  return connection ? work(connection) : transaction(work);
 }
 
 type JobSheetOperationsRow = JobSheet & {
@@ -638,6 +656,8 @@ type JobSheetOperationsRow = JobSheet & {
   company_name: string | null;
   sales_owner_name: string | null;
   accounting_owner_name: string | null;
+  accounting_owner_active: boolean;
+  accepted_snapshot_matches: boolean;
 };
 
 export type JobSheetOperationsRead = JobSheetDetail & {
@@ -651,6 +671,8 @@ export type JobSheetOperationsRead = JobSheetDetail & {
   companyName: string | null;
   salesOwnerName: string | null;
   accountingOwnerName: string | null;
+  accountingOwnerActive: boolean;
+  acceptedSnapshotMatches: boolean;
 };
 
 export async function getJobSheetOperationsRead(id: string): Promise<JobSheetOperationsRead> {
@@ -667,7 +689,9 @@ export async function getJobSheetOperationsRead(id: string): Promise<JobSheetOpe
              qv.version_number as accepted_version_number,
              c.company_name as client_company_name,
              coalesce(c.company_name,a.name,l.company_name) as company_name,
-             sp.name as sales_owner_name,ap.name as accounting_owner_name
+             sp.name as sales_owner_name,ap.name as accounting_owner_name,
+             coalesce(ap.status='active' and ap.role in ('accounting','admin','super_admin'),false) accounting_owner_active,
+             coalesce(${acceptedSnapshotMatches},false) accepted_snapshot_matches
       from job_sheets js
       left join quotes q on q.id = js.quote_id
       left join quote_versions qv on qv.id = js.accepted_quote_version_id
@@ -690,22 +714,11 @@ export async function getJobSheetOperationsRead(id: string): Promise<JobSheetOpe
     company_name,
     sales_owner_name,
     accounting_owner_name,
+    accounting_owner_active,
+    accepted_snapshot_matches,
     ...jobSheet
   } = row;
-  const portions = await query<JobSheetPortion>(
-    `
-      select id, job_sheet_id, name, source_quote_line_item_ids, description,
-             amount, currency, target_invoice_date, billing_type, status,
-             xero_invoice_number, xero_invoice_reference, xero_invoice_date,
-             xero_confirmed_at, xero_confirmed_by, xero_corrected_at,
-             xero_corrected_by, xero_correction_reason,
-             xero_notes, internal_note, sort_order, row_version, created_at, updated_at
-      from job_sheet_portions
-      where job_sheet_id = $1
-      order by sort_order asc, created_at asc, id asc
-    `,
-    [id],
-  );
+  const portions = await listJobSheetPortions(id);
 
   return {
     jobSheet,
@@ -713,6 +726,8 @@ export async function getJobSheetOperationsRead(id: string): Promise<JobSheetOpe
     companyName: company_name,
     salesOwnerName: sales_owner_name,
     accountingOwnerName: accounting_owner_name,
+    accountingOwnerActive: accounting_owner_active,
+    acceptedSnapshotMatches: accepted_snapshot_matches,
     quote: jobSheet.quote_id
       ? {
           id: jobSheet.quote_id,
