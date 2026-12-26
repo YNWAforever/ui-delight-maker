@@ -107,7 +107,7 @@ function ActionRow({
             Log call
           </Button>
         )}
-        {item.engagement_id && item.group === "my_actions" && (
+        {item.engagement_id && item.group === "my_actions" && onLogCall && (
           <CallConfirm engagementId={item.engagement_id} />
         )}
         {handoff && (

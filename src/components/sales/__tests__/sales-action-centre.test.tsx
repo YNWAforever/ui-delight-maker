@@ -180,13 +180,16 @@ it("shows an empty state only for a healthy empty queue", async () => {
 
 it("confirms a submitted call and reuses the request key after an uncertain save", async () => {
   api.salesActionCentre.mockResolvedValue(
-    page([
-      action("Engagement", {
-        kind: "renewal",
-        reason: "Renewal within 60 days",
-        engagement_id: "11111111-1111-4111-8111-111111111111",
-      }),
-    ]),
+    page(
+      [
+        action("Engagement", {
+          kind: "renewal",
+          reason: "Renewal within 60 days",
+          engagement_id: "11111111-1111-4111-8111-111111111111",
+        }),
+      ],
+      { call_logging: true },
+    ),
   );
   api.confirmOwnedSalesCall
     .mockRejectedValueOnce(new Error("Connection dropped"))
@@ -395,9 +398,17 @@ it("offers general call logging without exceeding the header action limit", asyn
 
 it("does not expose call logging without the owner-scoped release flag", async () => {
   api.salesActionCentre.mockResolvedValue(
-    page([action("Stale lead", { kind: "lead", call_log_target: "lead" })]),
+    page([
+      action("Stale lead", { kind: "lead", call_log_target: "lead" }),
+      action("Renewal", {
+        kind: "renewal",
+        engagement_id: "11111111-1111-4111-8111-111111111111",
+      }),
+    ]),
   );
   mount();
   await screen.findByRole("heading", { name: "Stale lead" });
   expect(screen.queryByRole("button", { name: "Log call" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Confirm call" })).toBeNull();
+  expect(screen.queryByLabelText("Call note")).toBeNull();
 });
