@@ -4,6 +4,7 @@ import { loadAuthorizationForProfile } from "@/server/auth/authorization.server"
 import type { Queryable } from "@/server/db/neon.server";
 import { parseAgentActionProposalPayload } from "@/server/repositories/agent-action-proposals";
 import { createNotification } from "@/server/repositories/notifications";
+import { approvalRoutes } from "@/server/commands/approval-routing.server";
 import type { ApprovalType, Profile } from "@/lib/types";
 
 type Review = {
@@ -83,6 +84,8 @@ async function canReceiveApproval(db: Queryable, profileId: string, review: Revi
 }
 
 export async function eligibleApprovalReviewer(db: Queryable, review: Review) {
+  const routed = (await approvalRoutes(db, [review.id])).get(review.id)?.reviewer;
+  if (routed) return routed;
   const proposer = review.requested_by_profile_id ?? review.requested_by;
   const candidates = [review.assigned_to];
   if (proposer) {

@@ -95,7 +95,7 @@ function eligible(ctx: RequestAuthorization, row: Review, subject: OwnedTarget) 
   const target = {
     resourceType: "human_approval",
     resourceId: row.id,
-    ownerProfileId: row.assigned_to ?? undefined,
+    ownerProfileId: row.assigned_to ?? subject.owner,
   };
   if (
     !(["approvals.view", "approvals.decide"] as const).every(

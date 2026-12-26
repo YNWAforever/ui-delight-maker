@@ -7,6 +7,9 @@ import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-migrations";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
 import { loadAuthorizationForProfile } from "@/server/auth/authorization.server";
 import { getProfileById } from "@/server/repositories/profiles";
+import { createApproval, notifyPendingApproval } from "@/server/repositories/approvals";
+import { approvalRoutes } from "@/server/commands/approval-routing.server";
+import { notifyApprovalReviewer } from "@/server/workflows/approval-routing.server";
 import { scan } from "../checks.server";
 import { requestCheck, runDueJobs, runJob } from "../worker.server";
 
@@ -39,6 +42,10 @@ const admin = randomUUID();
 const clientId = randomUUID();
 const leadId = randomUUID();
 const tokenId = randomUUID();
+const productId = randomUUID();
+const engagementId = randomUUID();
+const fixtureApprovalIds: string[] = [];
+const fixtureRunIds: string[] = [];
 const sql = () => holder.pool!;
 
 async function actor(id: string) {
@@ -102,6 +109,15 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("approval routing", () =>
       "insert into leads(id,company_name,assigned_to,status) values($1,'Routing lead',$2,'new')",
       [leadId, sales],
     );
+    await sql().query(
+      "insert into products(id,name,billing_type) values($1,'Routing product','retainer')",
+      [productId],
+    );
+    await sql().query(
+      `insert into engagements(id,client_id,product_id,owner,billing_period,start_date,status,value)
+       values($1,$2,$3,$4,'monthly',current_date,'active',12000)`,
+      [engagementId, clientId, productId, sales],
+    );
   }, 60_000);
 
   afterAll(async () => {
@@ -127,6 +143,22 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("approval routing", () =>
       "delete from activity_logs where object_type='approval' and object_id in (select id from human_approvals where requested_by=$1)",
       [sales],
     );
+    if (fixtureApprovalIds.length) {
+      await holder.pool.query("delete from notifications where object_id=any($1::uuid[])", [
+        fixtureApprovalIds,
+      ]);
+      await holder.pool.query(
+        "delete from activity_logs where object_type='approval' and object_id=any($1::uuid[])",
+        [fixtureApprovalIds],
+      );
+      await holder.pool.query("delete from human_approvals where id=any($1::uuid[])", [
+        fixtureApprovalIds,
+      ]);
+    }
+    if (fixtureRunIds.length)
+      await holder.pool.query("delete from agent_runs where id=any($1::uuid[])", [fixtureRunIds]);
+    await holder.pool.query("delete from engagements where id=$1", [engagementId]);
+    await holder.pool.query("delete from products where id=$1", [productId]);
     await holder.pool.query("delete from human_approvals where requested_by=$1", [sales]);
     await holder.pool.query("delete from clients where id=$1", [clientId]);
     await holder.pool.query("delete from leads where id=$1", [leadId]);
@@ -170,7 +202,7 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("approval routing", () =>
     );
   });
 
-  it("routes approvals from a separate scheduled owner and records exceptions without deciding", async () => {
+  it("routes assigned and unassigned approvals from a separate scheduled owner without deciding", async () => {
     const id = await insertProposal(
       proposal("propose_agent_dispatch", { lead_id: leadId, workflow_type: "draft_reply" }),
       manager,
@@ -196,20 +228,111 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("approval routing", () =>
     await runDueJobs(5, now);
     await runDueJobs(5, now + 15 * 60_000);
     expect((await notices(id)).rows).toEqual([{ user_id: manager, type: "approval_escalated" }]);
-    expect((await notices(unassigned)).rows).toEqual([]);
+    expect((await notices(unassigned)).rows).toEqual([
+      { user_id: manager, type: "approval_escalated" },
+    ]);
     const exceptions = await sql().query(
       "select action from activity_logs where object_id=$1 and action='approval routing exception'",
       [unassigned],
     );
-    expect(exceptions.rowCount).toBe(1);
+    expect(exceptions.rowCount).toBe(0);
     expect(
       (await scan(await actor(admin), "approvals")).some(
-        (row) => row.subjectId === unassigned && row.rule === "missing_owner",
+        (row) => row.subjectId === unassigned && row.rule === "overdue",
       ),
     ).toBe(true);
     expect(
       (await sql().query("select status,sla_escalated_at from human_approvals where id=$1", [id]))
         .rows[0],
     ).toMatchObject({ status: "pending" });
+  });
+
+  it("notifies an agent-backed reply approval only after the run enters waiting_approval", async () => {
+    const runId = randomUUID();
+    fixtureRunIds.push(runId);
+    await sql().query(
+      `insert into agent_runs(id,agent_name,workflow_type,subject_type,subject_id,status)
+       values($1,'Reply Draft Agent','draft_reply','lead',$2,'running')`,
+      [runId, leadId],
+    );
+    const approval = await createApproval({
+      agent_run_id: runId,
+      approval_type: "message_send",
+      requested_by: "Reply Draft Agent",
+      context_data: { lead_id: leadId, draft_message: "Disposable draft" },
+      deferNotification: true,
+    });
+    fixtureApprovalIds.push(approval.id);
+    const notices = () =>
+      sql().query("select user_id,type from notifications where object_id=$1 order by user_id", [
+        approval.id,
+      ]);
+    expect((await notices()).rows).toEqual([]);
+    await notifyPendingApproval(approval);
+    expect((await notices()).rows).toEqual([]);
+    await sql().query("update agent_runs set status='waiting_approval' where id=$1", [runId]);
+    const route = (await approvalRoutes(sql() as unknown as Queryable, [approval.id])).get(
+      approval.id,
+    );
+    expect(route?.reviewer).toBe(manager);
+    await notifyPendingApproval(approval);
+    expect((await notices()).rows).toEqual([{ user_id: manager, type: "approval_pending" }]);
+    await sql().query("update agent_runs set status='completed' where id=$1", [runId]);
+  });
+
+  it("escalates unassigned agent approvals to the subject owner's eligible manager", async () => {
+    const runId = randomUUID();
+    fixtureRunIds.push(runId);
+    await sql().query(
+      `insert into agent_runs(id,agent_name,workflow_type,subject_type,subject_id,status)
+       values($1,'Reply Draft Agent','draft_reply','lead',$2,'waiting_approval')`,
+      [runId, leadId],
+    );
+    const replyApproval = await createApproval({
+      agent_run_id: runId,
+      approval_type: "message_send",
+      requested_by: "Reply Draft Agent",
+      context_data: { lead_id: leadId, draft_message: "Disposable draft" },
+      deferNotification: true,
+    });
+    const riskApproval = await createApproval({
+      approval_type: "cs_risk_review",
+      requested_by: "Renewal Risk Agent",
+      context_data: { engagement_id: engagementId },
+      deferNotification: true,
+    });
+    fixtureApprovalIds.push(replyApproval.id, riskApproval.id);
+    const notices = (approval: string) =>
+      sql().query("select user_id,type from notifications where object_id=$1 order by user_id", [
+        approval,
+      ]);
+    const forReview = (approval: typeof replyApproval) => ({
+      id: approval.id,
+      assigned_to: approval.assigned_to ?? null,
+      requested_by_profile_id: approval.requested_by_profile_id ?? null,
+      requested_by: approval.requested_by ?? null,
+      approval_type: approval.approval_type ?? null,
+      context_data: approval.context_data,
+    });
+    await expect(
+      notifyApprovalReviewer(
+        sql() as unknown as Queryable,
+        forReview(replyApproval),
+        "Approval overdue: Message send",
+      ),
+    ).resolves.toBe("notified");
+    await expect(
+      notifyApprovalReviewer(
+        sql() as unknown as Queryable,
+        forReview(riskApproval),
+        "Approval overdue: CS risk review",
+      ),
+    ).resolves.toBe("notified");
+    expect((await notices(replyApproval.id)).rows).toEqual([
+      { user_id: manager, type: "approval_escalated" },
+    ]);
+    expect((await notices(riskApproval.id)).rows).toEqual([
+      { user_id: manager, type: "approval_escalated" },
+    ]);
   });
 });
