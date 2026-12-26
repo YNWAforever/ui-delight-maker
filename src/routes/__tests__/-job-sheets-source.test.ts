@@ -117,6 +117,20 @@ describe("job sheet accounting workspace behavior", () => {
     expect(markup).toContain("01 Aug 2026");
   });
 
+  it("never labels an undated or mixed-currency schedule as reconciled", () => {
+    for (const changes of [{ target_invoice_date: null }, { currency: "USD" }]) {
+      const markup = renderToStaticMarkup(
+        createElement(BillingPortionsTable, {
+          totalAmount: 100,
+          currency: "HKD",
+          portions: [makePortion({ amount: 100, ...changes })],
+        }),
+      );
+      expect(markup).not.toContain("Billing plan reconciles");
+      if (changes.currency) expect(markup).not.toContain("Reconciliation delta:");
+    }
+  });
+
   it("surfaces unreconciled billing as both UI output and an acceptance failure", () => {
     const portions = [
       makePortion({ id: "portion-1", amount: 400 }),

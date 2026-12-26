@@ -298,14 +298,18 @@ function JobSheetDetailPage() {
       clientOrderNumber: jobSheet.client_order_number,
       currency: jobSheet.currency,
     });
-    return jobSheet.accounting_owner
-      ? gate
-      : {
-          ok: false,
-          reasons: [...gate.reasons, "Assign an active accounting owner before acceptance."],
-        };
+    const reasons = [...gate.reasons];
+    if (!jobSheetQuery.data.accountingOwnerActive)
+      reasons.push("Assign an active accounting owner before acceptance.");
+    if (!jobSheet.special_billing_instructions?.trim())
+      reasons.push("Confirm the billing instructions before acceptance.");
+    if (!jobSheetQuery.data.acceptedSnapshotMatches)
+      reasons.push("Accepted quote snapshot needs reconciliation.");
+    return { ok: reasons.length === 0, reasons };
   }, [
-    jobSheet.accounting_owner,
+    jobSheetQuery.data.accountingOwnerActive,
+    jobSheetQuery.data.acceptedSnapshotMatches,
+    jobSheet.special_billing_instructions,
     jobSheet.client_order_number,
     jobSheet.currency,
     jobSheet.no_po_reason,
@@ -395,7 +399,7 @@ function JobSheetDetailPage() {
 
     setSavingPortions(true);
     try {
-      const savedPortions = await updateJobSheetPortions({
+      const { result: savedPortions } = await updateJobSheetPortions({
         data: { id: jobSheet.id, expectedVersion, portions: payload },
       });
       setPortionDrafts(toPortionDrafts(savedPortions));
@@ -429,7 +433,9 @@ function JobSheetDetailPage() {
 
     setAccepting(true);
     try {
-      await acceptJobSheetForAccounting({ data: { id: jobSheet.id } });
+      await acceptJobSheetForAccounting({
+        data: { id: jobSheet.id, expectedVersion: jobSheet.row_version },
+      });
       toast.success("Job sheet accepted and locked");
       await invalidateJobSheetReads("accept");
     } catch (error) {
@@ -1236,7 +1242,9 @@ function JobSheetDetailPage() {
             jobSheet={jobSheet}
             editable={jobSheetQuery.data.canUpdateHeader}
             onSave={async (input) => {
-              await updateJobSheetHeader({ data: { id: jobSheet.id, ...input } });
+              await updateJobSheetHeader({
+                data: { id: jobSheet.id, expectedVersion: jobSheet.row_version, ...input },
+              });
               await invalidateJobSheetReads("header");
               toast.success("Handoff header saved");
             }}

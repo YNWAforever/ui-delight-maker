@@ -464,8 +464,18 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("sales project reads", () => {
       },
       accountant,
     );
+    await expect(read()).resolves.toMatchObject({ stage: "accounting_review" });
+    await expect(acceptJobSheet(accepted.job_id!, { accepted_by: accountant })).rejects.toThrow(
+      /invoice date/i,
+    );
     await sql(
-      "update job_sheet_portions set target_invoice_date=current_date+7 where job_sheet_id=$1",
+      `insert into job_sheet_portions(job_sheet_id,name,amount,currency,status)
+       values($1,'Historical portion',40,'USD','cancelled')`,
+      accepted.job_id,
+    );
+    await sql(
+      `update job_sheet_portions set target_invoice_date=current_date+7
+       where job_sheet_id=$1 and status='planned'`,
       accepted.job_id,
     );
     await expect(read()).resolves.toMatchObject({ stage: "ready_for_accounting" });
@@ -490,6 +500,13 @@ describe.runIf(!!process.env.DATABASE_TEST_URL)("sales project reads", () => {
       ]),
     });
     expect(JSON.stringify(locked)).not.toContain("INTERNAL-TEST-BILLING-INSTRUCTIONS");
+    expect(
+      await sql(
+        `select status,amount,currency,target_invoice_date from job_sheet_portions
+         where job_sheet_id=$1 and status='cancelled'`,
+        accepted.job_id,
+      ),
+    ).toEqual([{ status: "cancelled", amount: 40, currency: "USD", target_invoice_date: null }]);
     expect(
       await sql(
         `select

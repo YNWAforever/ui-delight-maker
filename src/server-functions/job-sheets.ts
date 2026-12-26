@@ -8,18 +8,21 @@ import {
   CommercialReferenceSchema,
   IdSchema,
   JobSheetMutationSchema,
+  JobSheetVersionSchema,
   XeroConfirmSchema,
   XeroCorrectSchema,
   XeroNotesSchema,
 } from "@/lib/operations/input-schemas";
 import {
-  acceptJobSheet as acceptJobSheetInRepository,
   getJobSheet as getJobSheetFromRepository,
   listJobSheets,
   listJobSheetsPage,
-  replaceJobSheetPortions,
-  updateJobSheetHeader as updateJobSheetHeaderInRepository,
 } from "@/server/repositories/job-sheets";
+import {
+  saveJobSheetHeader,
+  saveJobSheetPortions,
+  signOffJobSheet,
+} from "@/server/commands/job-sheet.server";
 import {
   confirmXeroEntryCommand,
   correctXeroEntryCommand,
@@ -90,15 +93,14 @@ export const getJobSheet = createServerFn({ method: "GET" })
 export const updateJobSheetPortions = createServerFn({ method: "POST" })
   .validator((data: unknown) => parseOperationInput(JobSheetMutationSchema, data))
   .handler(async ({ data }) => {
-    await requireCapability("job_sheets.update_billing", {
+    const session = await requireCapability("job_sheets.update_billing", {
       resourceType: "job_sheet",
       resourceId: data.id,
     });
-    return replaceJobSheetPortions(data.id, data.portions, undefined, data.expectedVersion);
+    return saveJobSheetPortions(session.profile.id, data);
   });
 
-const JobSheetHeaderSchema = z.strictObject({
-  id: z.string().uuid(),
+const JobSheetHeaderSchema = JobSheetVersionSchema.extend({
   accountingOwner: z.string().min(1).max(200),
   jobNumber: CommercialReferenceSchema.optional(),
   poNumber: z.string().max(100).nullable(),
@@ -118,17 +120,17 @@ export const updateJobSheetHeader = createServerFn({ method: "POST" })
       { resourceType: "job_sheet", resourceId: data.id },
       context,
     );
-    return updateJobSheetHeaderInRepository(data.id, data, session.profile.id);
+    return saveJobSheetHeader(session.profile.id, data);
   });
 
 export const acceptJobSheetForAccounting = createServerFn({ method: "POST" })
-  .validator((data: unknown) => parseOperationInput(IdSchema, data))
+  .validator((data: unknown) => parseOperationInput(JobSheetVersionSchema, data))
   .handler(async ({ data }) => {
     const session = await requireCapability("job_sheets.accept", {
       resourceType: "job_sheet",
       resourceId: data.id,
     });
-    return acceptJobSheetInRepository(data.id, { accepted_by: session.profile.id });
+    return signOffJobSheet(session.profile.id, data);
   });
 
 export const updateXeroNotes = createServerFn({ method: "POST" })

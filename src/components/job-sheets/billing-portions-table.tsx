@@ -5,7 +5,7 @@ import {
   getJobSheetPortionStatusLabel,
   getXeroEvidenceState,
 } from "@/lib/job-sheet-editor";
-import { getPortionReconciliation } from "@/lib/quote-to-cash";
+import { evaluateBillingPlan } from "@/lib/quote-to-cash";
 import type { JobSheetPortion } from "@/lib/types";
 
 type BillingPortionsTableProps = {
@@ -34,7 +34,8 @@ export function BillingPortionsTable({
   currency,
   portions,
 }: BillingPortionsTableProps) {
-  const reconciliation = getPortionReconciliation(totalAmount, portions);
+  const { reconciliation, blockers } = evaluateBillingPlan({ totalAmount, currency, portions });
+  const mixedCurrency = blockers.some((blocker) => blocker.code === "currency_mismatch");
 
   const columns: ColumnDef<JobSheetPortion>[] = [
     {
@@ -109,18 +110,23 @@ export function BillingPortionsTable({
         <div className="mt-2 flex items-center justify-between gap-3">
           <span className="text-muted-foreground">Planned billing</span>
           <span className="whitespace-nowrap tabular-nums">
-            {formatCurrencyAmount(reconciliation.portionTotal, currency)}
+            {mixedCurrency
+              ? "Check currencies"
+              : formatCurrencyAmount(reconciliation.portionTotal, currency)}
           </span>
         </div>
         <p
           className={`mt-2 text-sm ${
-            reconciliation.reconciled ? "text-tone-success-fg" : "text-tone-danger-fg"
+            blockers.length === 0 ? "text-tone-success-fg" : "text-tone-danger-fg"
           }`}
         >
-          Reconciliation delta: {formatCurrencyAmount(reconciliation.delta, currency)}
-          {reconciliation.reconciled
+          {!mixedCurrency &&
+            `Reconciliation delta: ${formatCurrencyAmount(reconciliation.delta, currency)}`}
+          {blockers.length === 0
             ? " · Billing plan reconciles with the accepted quote total."
-            : " · Resolve before acceptance."}
+            : mixedCurrency
+              ? "Billing portions must use the job sheet currency."
+              : " · Resolve before acceptance."}
         </p>
         {/* Progress as a sentence, never a bar: "2 of 3" says which two are left to raise. */}
         <p className="mt-1 text-xs text-muted-foreground">{describeBillingProgress(portions)}</p>

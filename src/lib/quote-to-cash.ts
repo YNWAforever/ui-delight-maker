@@ -1,6 +1,7 @@
 import { getBusinessDateKey } from "@/lib/business-date";
 import { formatCurrencyAmount } from "@/lib/format";
 import { roundToMoney } from "@/lib/money";
+import { DateOnlySchema } from "@/lib/operations/input-schemas";
 import type {
   JobSheetBillingType,
   JobSheetPortionStatus,
@@ -99,13 +100,20 @@ export function buildDefaultPortionsFromLineItems(
 
 export function getPortionReconciliation(
   totalAmount: number,
-  portions: Array<{ amount: number; status?: string }>,
+  portions: readonly { amount: number; status?: string }[],
 ): PortionReconciliation {
-  const billable = portions.filter((portion) => portion.status !== "cancelled");
+  return reconcileActive(totalAmount, portions.filter(isActivePortion));
+}
+
+function isActivePortion(portion: { status?: string }) {
+  return portion.status !== "cancelled";
+}
+
+function reconcileActive(totalAmount: number, active: readonly { amount: number }[]) {
   const portionTotal = roundToMoney(
-    billable.reduce((sum, portion) => sum + (Number(portion.amount) || 0), 0),
+    active.reduce((sum, part) => sum + roundToMoney(part.amount), 0),
   );
-  const roundedTotalAmount = roundToMoney(Number(totalAmount) || 0);
+  const roundedTotalAmount = roundToMoney(totalAmount);
   const delta = roundToMoney(roundedTotalAmount - portionTotal);
   return {
     totalAmount: roundedTotalAmount,
@@ -115,45 +123,74 @@ export function getPortionReconciliation(
   };
 }
 
-export function canAcceptJobSheet(input: {
+type BillingPlan = {
   totalAmount: number;
-  portions: Array<{ amount: number; status?: string; currency?: string | null }>;
-  requirePoNumber: boolean;
-  requirePoOrReason?: boolean;
-  poNumber?: string | null;
-  noPoReason?: string | null;
-  clientOrderNumber?: string | null;
-  /**
-   * The job sheet's own currency. Optional, defaulting to HKD, so the many existing callers
-   * keep their exact wording — but a USD job sheet used to be told "short by HKD 1,234"
-   * while the billing table directly above it formatted the same delta in USD.
-   */
   currency?: string | null;
-}): JobSheetAcceptanceCheck {
-  const reasons: string[] = [];
-  const billable = input.portions.filter((portion) => portion.status !== "cancelled");
-  const sheetCurrency = input.currency?.trim() || "HKD";
-  if (
-    billable.some(
-      (portion) =>
-        portion.currency && portion.currency.trim() && portion.currency !== sheetCurrency,
-    )
-  ) {
-    reasons.push("Billing portions must use the job sheet currency.");
-  }
-  const reconciliation = getPortionReconciliation(input.totalAmount, billable);
+  portions: readonly {
+    amount: number;
+    status?: string;
+    currency: string | null;
+    target_invoice_date?: string | null;
+  }[];
+};
 
-  if (!reconciliation.reconciled) {
+type BillingBlocker = {
+  code:
+    | "no_active_portions"
+    | "invalid_amount"
+    | "currency_mismatch"
+    | "allocation"
+    | "invoice_date";
+  reason: string;
+};
+
+export function evaluateBillingPlan(input: BillingPlan) {
+  const active = input.portions.filter(isActivePortion);
+  const reconciliation = reconcileActive(input.totalAmount, active);
+  const currency = input.currency === undefined ? "HKD" : input.currency;
+  const blockers: BillingBlocker[] = [];
+  if (!active.length) {
+    blockers.push({ code: "no_active_portions", reason: "Add an active billing portion." });
+  }
+  if (active.some((part) => roundToMoney(part.amount) <= 0)) {
+    blockers.push({ code: "invalid_amount", reason: "Active billing amounts must be positive." });
+  }
+  if (!currency?.trim() || active.some((part) => part.currency !== currency)) {
+    blockers.push({
+      code: "currency_mismatch",
+      reason: "Billing portions must use the job sheet currency.",
+    });
+  } else if (!reconciliation.reconciled) {
     const direction = reconciliation.delta > 0 ? "short by" : "over by";
-    reasons.push(
-      `Billing portions are ${direction} ${formatCurrencyAmount(
+    blockers.push({
+      code: "allocation",
+      reason: `Billing portions are ${direction} ${formatCurrencyAmount(
         Math.abs(reconciliation.delta),
-        input.currency ?? "HKD",
+        currency,
       )}.`,
-    );
+    });
   }
+  if (active.some((part) => !DateOnlySchema.safeParse(part.target_invoice_date).success)) {
+    blockers.push({ code: "invoice_date", reason: "Confirm each target invoice date." });
+  }
+  return { activeCount: active.length, reconciliation, blockers };
+}
 
-  if (input.requirePoOrReason && !input.poNumber?.trim() && !input.noPoReason?.trim()) {
+export function hasPoOrException(poNumber?: string | null, noPoReason?: string | null) {
+  return Boolean(poNumber?.trim() || noPoReason?.trim());
+}
+
+export function canAcceptJobSheet(
+  input: BillingPlan & {
+    requirePoNumber: boolean;
+    requirePoOrReason?: boolean;
+    poNumber?: string | null;
+    noPoReason?: string | null;
+    clientOrderNumber?: string | null;
+  },
+): JobSheetAcceptanceCheck {
+  const reasons = evaluateBillingPlan(input).blockers.map((blocker) => blocker.reason);
+  if (input.requirePoOrReason && !hasPoOrException(input.poNumber, input.noPoReason)) {
     reasons.push("PO number or documented reason is required before acceptance.");
   }
 

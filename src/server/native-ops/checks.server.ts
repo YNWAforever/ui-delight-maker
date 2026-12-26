@@ -111,6 +111,23 @@ export async function scan(
     );
   };
   const blocked = await query<Row & Subject>(missingReviewerSql(), [id], db);
+  const targetDb = db ?? {
+    query: async <T>(sql: string, values: readonly unknown[] = []) => ({
+      rows: await query<T>(sql, values),
+    }),
+  };
+  const { targetedApprovalFindings } = await import("@/server/commands/approval-routing.server");
+  const dueIds = await query<{ id: string }>(
+    `select id from human_approvals where status='pending' and superseded_by is null
+       and created_at <= $1::timestamptz order by created_at,id`,
+    [new Date(Date.now() - SLA_HOURS * 3600000).toISOString()],
+    targetDb,
+  );
+  const pending = await targetedApprovalFindings(
+    targetDb,
+    ctx,
+    dueIds.map(({ id }) => id),
+  );
   const reviews = await query<Row & Subject & { requested_by: string; claimable: boolean }>(
     `
  select case when a.status='escalated' then 'changes' else 'overdue' end as rule,a.id,a.id as target,'Review '||left(a.id::text,8) as label,a.row_version::text revision,a.assigned_to as owner,a.requested_by,
@@ -133,32 +150,34 @@ export async function scan(
     [id, SLA_HOURS],
     db,
   );
-  return [
+  const existing = reviews.filter((r) => {
+    if (!current(r) || !r.source_owner) return false;
+    const involved =
+      r.source_owner === id ||
+      (r.owner === id && (isOperator(ctx) || ctx.actor.directReportIds.includes(r.source_owner)));
+    if (r.owner) return involved && permitted(ctx, "human_approval", r.id, r.owner);
+    if (!r.claimable || !(isOperator(ctx) || ctx.actor.directReportIds.includes(r.source_owner)))
+      return false;
+    return (
+      permitted(ctx, "human_approval", r.id, r.source_owner) &&
+      evaluateAuthorization({
+        actor: ctx.actor,
+        capability: "approvals.decide",
+        overrides: ctx.overrides,
+        now: ctx.now,
+        target: {
+          resourceType: "human_approval",
+          resourceId: r.id,
+          ownerProfileId: r.source_owner,
+        },
+      }).allowed
+    );
+  });
+  const byId = [
     ...blocked.filter(current),
-    ...reviews.filter((r) => {
-      if (!current(r) || !r.source_owner) return false;
-      const involved =
-        r.source_owner === id ||
-        (r.owner === id && (isOperator(ctx) || ctx.actor.directReportIds.includes(r.source_owner)));
-      if (r.owner) return involved && permitted(ctx, "human_approval", r.id, r.owner);
-      if (!r.claimable || !(isOperator(ctx) || ctx.actor.directReportIds.includes(r.source_owner)))
-        return false;
-      return (
-        permitted(ctx, "human_approval", r.id, r.source_owner) &&
-        evaluateAuthorization({
-          actor: ctx.actor,
-          capability: "approvals.decide",
-          overrides: ctx.overrides,
-          now: ctx.now,
-          target: {
-            resourceType: "human_approval",
-            resourceId: r.id,
-            ownerProfileId: r.source_owner,
-          },
-        }).allowed
-      );
-    }),
-  ].map(finding);
+    ...pending.filter((row) => !existing.some((review) => review.id === row.id)),
+  ];
+  return [...byId, ...existing].map(finding);
 }
 
 // Shared by the approval scan and the briefing. Both apply the current actor's record gates.

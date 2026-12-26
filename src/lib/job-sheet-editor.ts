@@ -380,6 +380,13 @@ export function getAcceptanceGateAlertConfig(input: {
   description: string;
 } {
   if (input.commercialLocked) {
+    if (!input.acceptanceOk) {
+      return {
+        variant: "destructive",
+        title: "Locked sheet needs reconciliation",
+        description: input.acceptanceReasons.join(" "),
+      };
+    }
     return {
       variant: "default",
       title: "Commercial fields locked",

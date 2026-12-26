@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
 import { CLIENTOPS_SCHEMA_CONTRACT, verifyClientOpsDatabase } from "../clientops-schema-contract";
 
 function contractQueryStub(
@@ -7,6 +8,9 @@ function contractQueryStub(
 ) {
   return {
     query: vi.fn(async (text: string) => {
+      if (text.includes("from public.clientops_schema_migrations")) {
+        return { rows: CLIENTOPS_MIGRATION_PATHS.map((path) => ({ path })) };
+      }
       if (text.includes("information_schema.tables")) {
         return {
           rows: CLIENTOPS_SCHEMA_CONTRACT.relations
@@ -61,6 +65,26 @@ function contractQueryStub(
 }
 
 describe("verifyClientOpsDatabase", () => {
+  it("gates the ledger, pilot tables and receipt links through migration 062", async () => {
+    const required = [
+      "clientops_schema_migrations",
+      "job_sheet_portions",
+      "campaign_sessions",
+      "sales_quotation_drafts",
+      "guided_quotation_acceptances",
+      "proposal_option_sets",
+      "sales_call_reviews",
+      "sales_call_logs",
+      "campaign_sales_task_links",
+    ];
+    const result = await verifyClientOpsDatabase(contractQueryStub({}, required));
+    expect(result).toMatchObject({
+      ready: false,
+      mismatches: expect.arrayContaining(
+        required.map((name) => ({ category: "missing_relation", object: `public.${name}` })),
+      ),
+    });
+  });
   it("reports missing relations without throwing raw database output", async () => {
     const db = {
       query: vi.fn().mockResolvedValue({ rows: [] }),

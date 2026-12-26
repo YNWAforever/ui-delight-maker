@@ -1,9 +1,12 @@
 import { briefingQuotes, dealFollowUp, quoteLink, readyDrafts } from "./briefing-deals.server";
 import { SLA_HOURS } from "@/lib/approval-sla";
 import { AdminError } from "@/lib/admin/errors";
-import { localDay, type Signal } from "@/lib/sales-briefing";
-import { query } from "@/server/db/neon.server";
-import { loadProfileAuthorizations } from "@/server/auth/authorization.server";
+import { localDay, type BriefingDay, type Signal } from "@/lib/sales-briefing";
+import { query, type Queryable } from "@/server/db/neon.server";
+import {
+  loadProfileAuthorizations,
+  type RequestAuthorization,
+} from "@/server/auth/authorization.server";
 import { approvalViewAllowed } from "@/server/commands/guided-quote-approval.server";
 import { salesEnabled } from "@/server/commands/sales-brief.server";
 import { guidedDecisionBrowserConfig } from "@/server/mcp/guided-quote-request.server";
@@ -39,10 +42,43 @@ import {
   type LeadLinks,
 } from "./briefing-access.server";
 
-export const renewals: Reader = async (ctx, day, db) => {
+export const renewals: Reader = (ctx, day, db) => renewalSignals(ctx, day, db, false);
+export const actionRenewals: Reader = (ctx, day, db) => renewalSignals(ctx, day, db, true);
+
+async function renewalSignals(
+  ctx: RequestAuthorization,
+  day: BriefingDay,
+  db: Queryable,
+  detailed: boolean,
+) {
   if (!can(ctx, "engagements.view") || !can(ctx, "accounts.view")) return [];
   const rows = await renewalFindings(ctx, db, day.date);
+  const promised = new Set(
+    detailed
+      ? (
+          await query<{ target_id: string }>(
+            `select c.target_id from sales_call_logs c join tasks t on t.id=c.task_id
+             where c.actor_id=$1 and c.target_kind='engagement'
+               and t.assigned_to=$1 and t.status<>'done' and t.due_date is not null`,
+            [ctx.actor.profileId],
+            db,
+          )
+        ).map((row) => row.target_id)
+      : [],
+  );
+  const dated = new Set(
+    rows
+      .filter((row) => row.rule !== "inactive_touch" && row.rule !== "renewal_90")
+      .map((row) => row.subjectId),
+  );
   return rows
+    .filter(
+      (finding) =>
+        !detailed ||
+        (!promised.has(finding.subjectId) &&
+          finding.rule !== "renewal_90" &&
+          (finding.rule !== "inactive_touch" || !dated.has(finding.subjectId))),
+    )
     .filter((f) => visible(ctx, "engagement", f.subjectId) && visible(ctx, "client", f.targetId))
     .map<Signal>((f) => {
       const inactive = f.rule === "inactive_touch",
@@ -59,6 +95,9 @@ export const renewals: Reader = async (ctx, day, db) => {
         priority: overdue ? 1 : 4,
         created: stamp(f.observed),
         due: inactive ? null : f.renewalDate,
+        ...(detailed && f.lastContactAt
+          ? { last_contact_at: localDay(f.lastContactAt, day.zone) }
+          : {}),
         label: displayRef(ctx, "Engagement", f.subjectId),
         reason: inactive
           ? "No recorded contact for 30 days"
@@ -71,7 +110,7 @@ export const renewals: Reader = async (ctx, day, db) => {
         owner: "You",
       };
     });
-};
+}
 
 type Approval = {
   id: string;
@@ -436,11 +475,7 @@ async function commercialReader(
       try {
         const plan = acceptedPlans ? acceptedPlans.get(q.id) : await handoffPlan(ctx, q.id, db);
         if (!plan) continue;
-        if (
-          ["Accounting accepted", "Job sheet cancelled", "Ready for Accounting review"].includes(
-            plan.title,
-          )
-        )
+        if (["accounting_accepted", "cancelled", "ready_for_accounting"].includes(plan.sheetStage))
           continue;
         results.push({
           ...common,

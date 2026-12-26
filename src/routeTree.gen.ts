@@ -72,6 +72,7 @@ import { Route as ApiQuotationPdfRouteImport } from './routes/api/quotation-pdf'
 import { Route as ApiQuotationReviewRouteImport } from './routes/api/quotation-review'
 import { Route as ApiRenewalAcceptanceRouteImport } from './routes/api/renewal-acceptance'
 import { Route as ApiRenewalReviewRouteImport } from './routes/api/renewal-review'
+import { Route as ApiSalesCallReviewRouteImport } from './routes/api/sales-call-review'
 import { Route as AuthConsentRouteImport } from './routes/auth.consent'
 import { Route as CampaignsIdRouteImport } from './routes/campaigns.$id'
 import { Route as ClientsIdRouteImport } from './routes/clients.$id'
@@ -429,6 +430,11 @@ const ApiRenewalReviewRoute = ApiRenewalReviewRouteImport.update({
   path: '/api/renewal-review',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiSalesCallReviewRoute = ApiSalesCallReviewRouteImport.update({
+  id: '/api/sales-call-review',
+  path: '/api/sales-call-review',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AuthConsentRoute = AuthConsentRouteImport.update({
   id: '/auth/consent',
   path: '/auth/consent',
@@ -648,6 +654,7 @@ export interface FileRoutesByFullPath {
   '/api/quotation-review': typeof ApiQuotationReviewRoute
   '/api/renewal-acceptance': typeof ApiRenewalAcceptanceRoute
   '/api/renewal-review': typeof ApiRenewalReviewRoute
+  '/api/sales-call-review': typeof ApiSalesCallReviewRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
@@ -742,6 +749,7 @@ export interface FileRoutesByTo {
   '/api/quotation-review': typeof ApiQuotationReviewRoute
   '/api/renewal-acceptance': typeof ApiRenewalAcceptanceRoute
   '/api/renewal-review': typeof ApiRenewalReviewRoute
+  '/api/sales-call-review': typeof ApiSalesCallReviewRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
@@ -838,6 +846,7 @@ export interface FileRoutesById {
   '/api/quotation-review': typeof ApiQuotationReviewRoute
   '/api/renewal-acceptance': typeof ApiRenewalAcceptanceRoute
   '/api/renewal-review': typeof ApiRenewalReviewRoute
+  '/api/sales-call-review': typeof ApiSalesCallReviewRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
@@ -935,6 +944,7 @@ export interface FileRouteTypes {
     | '/api/quotation-review'
     | '/api/renewal-acceptance'
     | '/api/renewal-review'
+    | '/api/sales-call-review'
     | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
@@ -1029,6 +1039,7 @@ export interface FileRouteTypes {
     | '/api/quotation-review'
     | '/api/renewal-acceptance'
     | '/api/renewal-review'
+    | '/api/sales-call-review'
     | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
@@ -1124,6 +1135,7 @@ export interface FileRouteTypes {
     | '/api/quotation-review'
     | '/api/renewal-acceptance'
     | '/api/renewal-review'
+    | '/api/sales-call-review'
     | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
@@ -1213,6 +1225,7 @@ export interface RootRouteChildren {
   ApiQuotationReviewRoute: typeof ApiQuotationReviewRoute
   ApiRenewalAcceptanceRoute: typeof ApiRenewalAcceptanceRoute
   ApiRenewalReviewRoute: typeof ApiRenewalReviewRoute
+  ApiSalesCallReviewRoute: typeof ApiSalesCallReviewRoute
   AuthConsentRoute: typeof AuthConsentRoute
   InviteTokenRoute: typeof InviteTokenRouteWithChildren
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
@@ -1674,6 +1687,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiRenewalReviewRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/sales-call-review': {
+      id: '/api/sales-call-review'
+      path: '/api/sales-call-review'
+      fullPath: '/api/sales-call-review'
+      preLoaderRoute: typeof ApiSalesCallReviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/auth/consent': {
       id: '/auth/consent'
       path: '/auth/consent'
@@ -2108,6 +2128,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiQuotationReviewRoute: ApiQuotationReviewRoute,
   ApiRenewalAcceptanceRoute: ApiRenewalAcceptanceRoute,
   ApiRenewalReviewRoute: ApiRenewalReviewRoute,
+  ApiSalesCallReviewRoute: ApiSalesCallReviewRoute,
   AuthConsentRoute: AuthConsentRoute,
   InviteTokenRoute: InviteTokenRouteWithChildren,
   ApiAuthSplatRoute: ApiAuthSplatRoute,

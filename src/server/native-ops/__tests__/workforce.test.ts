@@ -15,7 +15,7 @@ it("distinguishes launch, invitations, reminders and confirmed attendance follow
     assistantInput.safeParse({ action: "list", kind: "campaign", owner: "other" }).success,
   ).toBe(false);
 });
-it("blocks missing invoice dates, inactive owners, cancelled portions and mixed currencies", () => {
+it("blocks missing dates, inactive owners, empty schedules and mixed currencies", () => {
   const sheet = {
     id: "s",
     number: "1",
@@ -38,8 +38,8 @@ it("blocks missing invoice dates, inactive owners, cancelled portions and mixed 
   expect(incomplete({ status: "cancelled" })).toContain("Billing allocation");
   expect(
     billingChecks(sheet, [part, { ...part, status: "cancelled", amount: 20 }]).find(
-      (c) => c.label === "Billing allocation",
+      (c) => c.code === "allocation",
     )?.ok,
-  ).toBe(false);
+  ).toBe(true);
   expect(incomplete({ amount: 199.99 })).toContain("Billing allocation");
 });

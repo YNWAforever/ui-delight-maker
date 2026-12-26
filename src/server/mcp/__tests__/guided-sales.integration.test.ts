@@ -2555,14 +2555,12 @@ describe.runIf(hasDatabase)("guided sales", () => {
     ]) {
       expect(matchesCommercialSnapshot(originalQuote, { ...issued, ...delta })).toBe(false);
     }
-    expect(sheetStage(originalQuote, { ...acceptance.jobSheet, status: "draft" })).toBe(
-      "Draft job sheet",
-    );
+    expect(sheetStage(originalQuote, { ...acceptance.jobSheet, status: "draft" })).toBe("draft");
     expect(
       sheetStage(originalQuote, { ...acceptance.jobSheet, locked_at: new Date().toISOString() }),
-    ).toBe("Job sheet locked");
+    ).toBe("locked");
     expect(sheetStage(originalQuote, { ...acceptance.jobSheet, client_id: randomUUID() })).toBe(
-      "Job sheet mismatch",
+      "mismatch",
     );
     await db().query("update job_sheet_portions set amount=amount+1 where job_sheet_id=$1", [
       sheet,

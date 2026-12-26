@@ -38,11 +38,31 @@ export type CampaignPlan = {
   note: string;
   steps: CampaignStep[];
 };
-export type Check = { label: string; ok: boolean; detail: string };
+export type Check = {
+  code:
+    | "reviewer"
+    | "issued_version"
+    | "acceptance_evidence"
+    | "po"
+    | "accounting_owner"
+    | "instructions"
+    | "allocation"
+    | "invoice_dates";
+  label: string;
+  ok: boolean;
+  detail: string;
+};
 export type HandoffPlan = {
   kind: "handoff";
   quoteStatus: string;
   sheetStatus: string | null;
+  sheetStage:
+    | "unverified"
+    | "cancelled"
+    | "accounting_review"
+    | "ready_for_accounting"
+    | "accounting_accepted"
+    | "reconciliation_required";
   title: string;
   number: string;
   next: string;

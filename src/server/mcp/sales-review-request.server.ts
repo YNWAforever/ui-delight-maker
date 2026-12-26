@@ -11,7 +11,8 @@ export async function signedReview(
     | "callback-outcome"
     | "consultation-conversion"
     | "consultation-scope"
-    | "consultation-quote",
+    | "consultation-quote"
+    | "sales-call",
 ) {
   const c = leadConfig(),
     url = new URL(request.url),

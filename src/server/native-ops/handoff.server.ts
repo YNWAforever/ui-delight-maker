@@ -4,7 +4,7 @@ import { readQuotePdfSnapshot } from "@/lib/quote-pdf-source";
 import type { JsonValue } from "@/lib/types";
 import { isDeepStrictEqual } from "node:util";
 import { evaluateAuthorization } from "@/lib/admin/policy";
-import { canAcceptJobSheet } from "@/lib/quote-to-cash";
+import { evaluateBillingPlan, hasPoOrException } from "@/lib/quote-to-cash";
 import type { HandoffPlan, Check } from "@/lib/native-workforce";
 import {
   requireResolvedCapability,
@@ -29,6 +29,8 @@ type Candidate = {
   linked_account: string | null;
   client_account: string | null;
   updated_at: string;
+  valid_until: string | null;
+  parent_quote_id: string | null;
   brief_id: string | null;
   id: string;
   number: string | null;
@@ -50,7 +52,7 @@ type Candidate = {
 export async function ownedQuotes(ctx: RequestAuthorization, id?: string, db?: Queryable) {
   const owner = ctx.actor.profileId;
   const rows = await query<Candidate>(
-    `select q.id,q.deal_id,d.account_id deal_account,l.account_id linked_account,c.account_id client_account,q.updated_at,q.sales_brief_id as brief_id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,ac.account_id contact_account,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
+    `select q.id,q.deal_id,d.account_id deal_account,l.account_id linked_account,c.account_id client_account,q.updated_at,q.valid_until::text,q.parent_quote_id,q.sales_brief_id as brief_id,q.number,q.status,q.lead_id,q.client_id,q.account_id,q.contact_id,ac.account_id contact_account,case when $2::uuid is not null then q.line_items end as line_items,q.total_value,q.currency,
  q.issued_version_id,q.accepted_version_id,b.issued_quote_id,b.accepted_quote_id,q.sales_brief_id is not null guided,
  ${issueStageSql()} issue_stage
  from quotes q join profiles p on p.id=q.created_by and p.status='active'
@@ -124,53 +126,51 @@ type Portion = {
   status: string;
 };
 export function billingChecks(sheet: Sheet, portions: Portion[]): Check[] {
-  const active = portions.filter((p) => p.status !== "cancelled");
-  const allocation = canAcceptJobSheet({
+  const { activeCount, blockers } = evaluateBillingPlan({
     totalAmount: Number(sheet.total_amount),
     currency: sheet.currency,
-    portions: active,
-    requirePoNumber: false,
+    portions,
   });
-  const valid =
-    active.length === portions.length &&
-    active.length > 0 &&
-    active.every(
-      (p) =>
-        p.currency === sheet.currency && Number.isFinite(Number(p.amount)) && Number(p.amount) > 0,
-    );
-  const complete = active.length > 0 && active.every((p) => p.target_invoice_date);
-  const po = !!(sheet.po_number?.trim() || sheet.no_po_reason?.trim());
+  const allocation = blockers.filter((blocker) => blocker.code !== "invoice_date");
+  const date = blockers.find((blocker) => blocker.code === "invoice_date");
+  const po = hasPoOrException(sheet.po_number, sheet.no_po_reason);
   return [
     {
+      code: "po",
       label: "PO or exception",
       ok: po,
       detail: po ? "Recorded" : "Add a purchase order number or document an exception.",
     },
     {
+      code: "accounting_owner",
       label: "Accounting owner",
       ok: sheet.owner_active,
       detail: sheet.owner_active ? "Active owner" : "Assign an active accounting owner.",
     },
     {
+      code: "instructions",
       label: "Billing instructions",
       ok: sheet.instructions,
       detail: sheet.instructions ? "Recorded" : "Confirm the billing instructions.",
     },
     {
+      code: "allocation",
       label: "Billing allocation",
-      ok: valid && allocation.ok,
-      detail: !valid
-        ? "Check amounts, currency and active portions."
-        : allocation.ok
-          ? active.length + " active portions reconcile"
-          : allocation.reasons.join(" "),
+      ok: allocation.length === 0,
+      detail: allocation.length
+        ? allocation.map((blocker) => blocker.reason).join(" ")
+        : activeCount + " active portions reconcile",
     },
     {
+      code: "invoice_dates",
       label: "Invoice dates",
-      ok: complete,
-      detail: complete ? "All active portions have dates." : "Confirm each target invoice date.",
+      ok: !date,
+      detail: date?.reason ?? "All active portions have dates.",
     },
   ];
+}
+export function passedCheck(plan: HandoffPlan, code: Check["code"]) {
+  return plan.checks.some((check) => check.code === code && check.ok);
 }
 export function matchesCommercialSnapshot(q: Candidate, raw: JsonValue | null) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || !readQuotePdfSnapshot(raw))
@@ -192,6 +192,7 @@ type LinkedSheet = Pick<
   "status" | "accepted_quote_version_id" | "total_amount" | "currency"
 > & {
   locked_at: string | null;
+  accepted_at: string | null;
   account_id: string | null;
   contact_id: string | null;
   client_id: string | null;
@@ -205,14 +206,14 @@ export function sheetStage(q: Candidate, sheet: LinkedSheet) {
     sheet.account_id !== q.account_id ||
     sheet.contact_id !== q.contact_id
   )
-    return "Job sheet mismatch";
-  if (sheet.status === "draft") return "Draft job sheet";
-  if (sheet.status === "cancelled") return "Job sheet cancelled";
+    return "mismatch";
+  if (sheet.status === "draft") return "draft";
+  if (sheet.status === "cancelled") return "cancelled";
   if (sheet.status === "accepted")
-    return sheet.locked_at ? "Accounting accepted" : "Verify Accounting status";
-  if (sheet.locked_at) return "Job sheet locked";
-  if (sheet.status === "change_required") return "Changes requested";
-  return sheet.status === "accounting_review" ? null : "Verify Accounting status";
+    return sheet.locked_at && sheet.accepted_at ? "accounting_accepted" : "unverified";
+  if (sheet.locked_at) return "locked";
+  if (sheet.status === "change_required") return "change_required";
+  return sheet.status === "accounting_review" ? "accounting_review" : "unverified";
 }
 type HandoffVersions = {
   id: string;
@@ -240,7 +241,7 @@ async function handoffVersions(db: Queryable, ids: readonly string[]) {
 type HandoffSheet = Sheet & LinkedSheet & { quote_id: string };
 async function handoffSheets(db: Queryable, owner: string, ids: readonly string[]) {
   return query<HandoffSheet>(
-    `select j.id,j.quote_id,j.account_id,j.contact_id,j.client_id,j.locked_at,coalesce(j.job_number,j.number) as number,j.status,j.accepted_quote_version_id,j.currency,j.total_amount,j.po_number,j.no_po_reason,
+    `select j.id,j.quote_id,j.account_id,j.contact_id,j.client_id,j.locked_at,j.accepted_at,coalesce(j.job_number,j.number) as number,j.status,j.accepted_quote_version_id,j.currency,j.total_amount,j.po_number,j.no_po_reason,
  nullif(btrim(j.special_billing_instructions),'') is not null instructions,
  exists(select 1 from profiles p where p.id=j.accounting_owner and p.status='active' and p.role in ('accounting','admin','super_admin')) owner_active
  from job_sheets j where j.quote_id=any($1::uuid[]) and j.sales_owner=$2 and (select count(*) from job_sheets where quote_id=j.quote_id)=1`,
@@ -252,7 +253,7 @@ async function handoffSheets(db: Queryable, owner: string, ids: readonly string[
 type HandoffPortion = Portion & { id: string; job_sheet_id: string };
 async function handoffPortions(db: Queryable, ids: readonly string[]) {
   return query<HandoffPortion>(
-    "select id,job_sheet_id,amount,currency,target_invoice_date,status from job_sheet_portions where job_sheet_id=any($1::uuid[])",
+    "select id,job_sheet_id,amount,currency,target_invoice_date::text as target_invoice_date,status from job_sheet_portions where job_sheet_id=any($1::uuid[])",
     [ids],
     db,
   );
@@ -340,6 +341,7 @@ async function projectHandoffPlan(
     kind: "handoff",
     quoteStatus: q.issue_stage ?? q.status,
     sheetStatus: sheet?.status ?? null,
+    sheetStage: "unverified",
     number: q.number || "Quote " + q.id.slice(0, 8),
     title,
     next,
@@ -463,6 +465,7 @@ async function projectHandoffPlan(
     const manager = !q.guided || !!(await eligibleReviewer(db, ctx.actor.profileId, q.id));
     if (q.guided)
       checks.push({
+        code: "reviewer",
         label: "Eligible reviewer",
         ok: manager,
         detail: manager ? "Assigned" : "No eligible manager is assigned.",
@@ -485,6 +488,7 @@ async function projectHandoffPlan(
     accepted: !!versions?.proof && matchesCommercialSnapshot(q, versions.accepted),
   };
   checks.push({
+    code: "issued_version",
     label: "Issued version",
     ok: !!evidence?.issued,
     detail: evidence?.issued ? "Bound to this quote" : "Verify the issued document.",
@@ -568,6 +572,7 @@ async function projectHandoffPlan(
   const hasAcceptance =
     q.status === "accepted" && evidence.accepted && (!q.guided || q.accepted_quote_id === q.id);
   checks.push({
+    code: "acceptance_evidence",
     label: "Acceptance evidence",
     ok: hasAcceptance,
     detail: hasAcceptance
@@ -592,10 +597,20 @@ async function projectHandoffPlan(
     ownerProfileId: ctx.actor.profileId,
   });
   const stage = sheetStage(q, sheet);
-  if (stage === "Job sheet mismatch")
-    return result(stage, "Reconcile the customer, version, currency and amount with Accounting.");
-  if (stage === "Job sheet cancelled")
-    return result(stage, "Check the cancellation with Accounting before continuing.", sheet);
+  if (stage === "mismatch")
+    return result(
+      "Job sheet mismatch",
+      "Reconcile the customer, version, currency and amount with Accounting.",
+    );
+  if (stage === "cancelled")
+    return result(
+      "Job sheet cancelled",
+      "Check the cancellation with Accounting before continuing.",
+      sheet,
+      {
+        sheetStage: "cancelled",
+      },
+    );
   const portions = accepted ? accepted.portions : await handoffPortions(db, [sheet.id]);
   for (const p of portions)
     requireResolvedCapability(ctx, "job_sheets.view", {
@@ -605,26 +620,40 @@ async function projectHandoffPlan(
     });
   checks.push(...billingChecks(sheet, portions));
   const first = checks.find((c) => !c.ok);
-  if (stage === "Accounting accepted" && first)
+  if (stage === "accounting_accepted" && first)
     return result(
       "Accounting accepted · reconciliation needed",
       "The locked sheet needs Accounting review. " + first.detail,
       sheet,
+      { sheetStage: "reconciliation_required" },
     );
-  if (stage === "Accounting accepted")
+  if (stage === "accounting_accepted")
     return result(
       "Accounting accepted",
       "The sheet is locked. Refer any changes to Accounting.",
       sheet,
+      { sheetStage: "accounting_accepted" },
     );
-  if (stage === "Changes requested")
+  if (stage === "change_required")
     return result("Changes requested", "Review the requested changes with Accounting.", sheet);
-  if (stage)
-    return result(stage, "Ask Accounting to confirm the handoff status before continuing.", sheet);
-  if (first) return result("Complete the handoff", first.detail, sheet);
+  if (stage !== "accounting_review") {
+    const titles = {
+      draft: "Draft job sheet",
+      locked: "Job sheet locked",
+      unverified: "Verify Accounting status",
+    };
+    return result(
+      titles[stage],
+      "Ask Accounting to confirm the handoff status before continuing.",
+      sheet,
+    );
+  }
+  if (first)
+    return result("Complete the handoff", first.detail, sheet, { sheetStage: "accounting_review" });
   return result(
     "Ready for Accounting review",
     "An authorized reviewer must verify and accept the job sheet.",
     sheet,
+    { sheetStage: "ready_for_accounting" },
   );
 }

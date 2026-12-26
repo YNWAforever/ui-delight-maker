@@ -3,6 +3,8 @@ import { previewCallback } from "@/server/native-ops/callback-preview.server";
 import { client360Input } from "@/lib/client-360";
 import { client360 } from "@/server/native-ops/client-360.server";
 import { briefingInput, salesActionBriefingInput } from "@/lib/sales-briefing";
+import { salesCallInput } from "@/lib/sales-call-log";
+import { prepareSalesCall } from "@/server/commands/sales-call.server";
 import {
   canUseSalesActionCentre,
   getBriefing,
@@ -151,6 +153,13 @@ export const salesActionCentre = createServerFn({ method: "POST" })
     const ctx = await loadRequestAuthorization();
     await requireCapability("agents.run", {}, ctx);
     return getSalesActionCentre(ctx, data);
+  });
+export const prepareSalesCallLog = createServerFn({ method: "POST" })
+  .validator((v: unknown) => salesCallInput.parse(v))
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("agents.run", {}, ctx);
+    return prepareSalesCall(ctx, data);
   });
 export const client360Preview = createServerFn({ method: "POST" })
   .validator((v: unknown) => client360Input.parse(v))

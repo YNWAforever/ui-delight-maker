@@ -93,6 +93,7 @@ describe("getClientOpsSchemaMigrationDecision", () => {
       "neon/migrations/059_guided_quote_approval_reviews.sql",
       "neon/migrations/060_historical_callback_links.sql",
       "neon/migrations/061_proposal_alternatives.sql",
+      "neon/migrations/062_sales_call_logs.sql",
     ]);
   });
 
@@ -108,6 +109,16 @@ describe("getClientOpsSchemaMigrationDecision", () => {
 
     expect(numbers).toEqual([...numbers].sort((a, b) => a - b));
     expect(new Set(numbers).size).toBe(numbers.length);
+  });
+
+  it("requires the sales call review and immutable call log tables", () => {
+    expect(CLIENTOPS_REQUIRED_TABLES).toEqual(
+      expect.arrayContaining([
+        "sales_call_reviews",
+        "sales_call_logs",
+        "campaign_sales_task_links",
+      ]),
+    );
   });
 
   it("requires proposal reviews and their saved results", () => {

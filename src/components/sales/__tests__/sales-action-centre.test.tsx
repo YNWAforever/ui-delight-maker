@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { SalesAction, SalesActionPage } from "@/lib/sales-actions";
 import { SalesActionCentre } from "../sales-action-centre";
 
-const api = vi.hoisted(() => ({ salesActionCentre: vi.fn() }));
+const api = vi.hoisted(() => ({ salesActionCentre: vi.fn(), prepareSalesCallLog: vi.fn() }));
 vi.mock("@/server-functions/native-ops", () => api);
 
 const action = (title: string, fields: Partial<SalesAction> = {}): SalesAction => ({
@@ -55,7 +55,10 @@ const titles = (section: string) =>
     .getAllByRole("heading", { level: 3 })
     .map((heading) => heading.textContent);
 
-beforeEach(() => api.salesActionCentre.mockReset());
+beforeEach(() => {
+  api.salesActionCentre.mockReset();
+  api.prepareSalesCallLog.mockReset();
+});
 afterEach(cleanup);
 
 it("renders the server's order and only its public action facts in each section", async () => {
@@ -277,4 +280,90 @@ it("links a private quotation action to its stable project page", async () => {
   expect((await screen.findByRole("link", { name: "Open project" })).getAttribute("href")).toBe(
     "/sales-projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   );
+});
+
+it("prepares but does not save a factual call from an eligible action", async () => {
+  const reference = "a".repeat(24);
+  const review = "/api/sales-call-review?id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  api.salesActionCentre.mockResolvedValue(
+    page(
+      [
+        action("Expiring quote", {
+          reference,
+          call_log_target: "quote",
+          last_contact: "2026-12-17",
+          due: "2026-12-22",
+        }),
+      ],
+      { call_logging: true },
+    ),
+  );
+  api.prepareSalesCallLog.mockResolvedValue({
+    status: "awaiting_browser",
+    saved: false,
+    review_url: review,
+    preview: { target_label: "Quotation · 2199E3" },
+  });
+  mount();
+  const row = (await screen.findByRole("heading", { name: "Expiring quote" })).closest("li")!;
+  expect(within(row).getByText("Last contact")).toBeTruthy();
+  expect(within(row).getByText("17 Dec 2026")).toBeTruthy();
+  fireEvent.click(within(row).getByRole("button", { name: "Log call" }));
+  const form = screen.getByRole("region", { name: "Log call and next task" });
+  fireEvent.change(within(form).getByLabelText("What happened"), {
+    target: { value: "Buyer requested Friday." },
+  });
+  fireEvent.change(within(form).getByLabelText("Call time"), {
+    target: { value: "2026-12-19T09:30" },
+  });
+  fireEvent.change(within(form).getByLabelText("Next task"), {
+    target: { value: "Call buyer Friday" },
+  });
+  fireEvent.change(within(form).getByLabelText("Follow-up due"), {
+    target: { value: "2026-12-22" },
+  });
+  fireEvent.click(within(form).getByRole("button", { name: "Prepare for confirmation" }));
+  expect(await screen.findByText(/Nothing is saved or sent yet/)).toBeTruthy();
+  expect(api.prepareSalesCallLog).toHaveBeenCalledWith({
+    data: {
+      action_reference: reference,
+      outcome: "connected",
+      occurred_at: new Date("2026-12-19T09:30").toISOString(),
+      summary: "Buyer requested Friday.",
+      next_task_title: "Call buyer Friday",
+      next_due_date: "2026-12-22",
+    },
+  });
+  expect(screen.getByRole("link", { name: "Review and confirm call" }).getAttribute("href")).toBe(
+    review,
+  );
+});
+
+it("offers general call logging without exceeding the header action limit", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    api.salesActionCentre.mockResolvedValue(page([], { call_logging: true }));
+    mount();
+    const header = within(screen.getByRole("banner"));
+    const log = await header.findByRole("button", { name: "Log call" });
+    expect(header.getByRole("link", { name: "My projects" })).toBeTruthy();
+    expect(header.getByRole("button", { name: "Refresh" })).toBeTruthy();
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.stringContaining('WorkspaceHeader "Sales action centre"'),
+    );
+    fireEvent.click(log);
+    expect(screen.getByText(/General note: no existing engagement/)).toBeTruthy();
+    expect(api.prepareSalesCallLog).not.toHaveBeenCalled();
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it("does not expose call logging without the owner-scoped release flag", async () => {
+  api.salesActionCentre.mockResolvedValue(
+    page([action("Stale lead", { kind: "lead", call_log_target: "lead" })]),
+  );
+  mount();
+  await screen.findByRole("heading", { name: "Stale lead" });
+  expect(screen.queryByRole("button", { name: "Log call" })).toBeNull();
 });

@@ -25,7 +25,8 @@ import { getBusinessUnitQuoteTemplate } from "@/server/repositories/quote-templa
 import { QuoteCreateSchema } from "@/lib/operations/input-schemas";
 import type { Quote, JobSheet, JobSheetPortion } from "@/lib/types";
 import { evaluateAuthorization } from "@/lib/admin/policy";
-import { getJobSheet } from "@/server/repositories/job-sheets";
+import { getJobSheetOperationsRead } from "@/server/repositories/job-sheets";
+import { evaluateBillingPlan, hasPoOrException } from "@/lib/quote-to-cash";
 import { isDeepStrictEqual } from "node:util";
 import { storedScope } from "@/lib/guided-quotation-revision";
 import { checkRenewalEdit } from "./renewal-pricing.server";
@@ -468,7 +469,12 @@ export async function getSalesHandoff(ctx: RequestAuthorization, id: string) {
     )
       blockers.push("Job sheet unavailable. Ask Accounting to verify the link.");
     else {
-      const { jobSheet: j, portions } = await getJobSheet(job.id);
+      const {
+        jobSheet: j,
+        portions,
+        accountingOwnerActive,
+        acceptedSnapshotMatches,
+      } = await getJobSheetOperationsRead(job.id);
       if (j.sales_owner !== ctx.actor.profileId || j.quote_id !== id) return denied();
       for (const part of portions)
         requireResolvedCapability(ctx, "job_sheets.view", {
@@ -477,21 +483,23 @@ export async function getSalesHandoff(ctx: RequestAuthorization, id: string) {
           ownerProfileId: j.sales_owner,
         });
       if (
+        !acceptedSnapshotMatches ||
         j.accepted_quote_version_id !== q.accepted_version_id ||
         j.currency !== q.currency ||
         Number(j.total_amount) !== Number(q.total_value)
       )
         blockers.push("Accepted version or amount mismatch");
-      if (!j.po_number && !j.no_po_reason) blockers.push("PO or exception reason");
-      if (!j.special_billing_instructions) blockers.push("Billing instructions");
-      if (!j.accounting_owner) blockers.push("Accounting owner");
-      if (portions.some((p) => !p.target_invoice_date)) blockers.push("Invoice dates");
-      if (
-        !portions.length ||
-        portions.some((p) => p.currency !== q.currency) ||
-        portions.reduce((n, p) => n + Math.round(Number(p.amount) * 100), 0) !==
-          Math.round(Number(j.total_amount) * 100)
-      )
+      if (!hasPoOrException(j.po_number, j.no_po_reason)) blockers.push("PO or exception reason");
+      if (!j.special_billing_instructions?.trim()) blockers.push("Billing instructions");
+      if (!accountingOwnerActive) blockers.push("Accounting owner");
+      const plan = evaluateBillingPlan({
+        totalAmount: j.total_amount,
+        currency: j.currency,
+        portions,
+      });
+      if (plan.blockers.some((part) => part.code === "invoice_date"))
+        blockers.push("Invoice dates");
+      if (plan.blockers.some((part) => part.code !== "invoice_date"))
         blockers.push("Billing allocation");
       sheet = {
         id: j.id,

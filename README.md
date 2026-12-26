@@ -40,7 +40,13 @@ The audit remediation is tracked in [status](docs/audit-fixes/2026-09-27/status.
 with [release checklist](docs/audit-fixes/2026-09-27/release-checklist.md),
 [operator runbook](docs/audit-fixes/2026-09-27/operations-runbook.md),
 and [role UAT results](docs/audit-fixes/2026-09-27/uat-results.md).
-Migrations `001`–`061` are registered in the ClientOps migration contract.
+Migrations `001`–`062` are registered in the ClientOps migration contract.
+`bun run clientops:verify-schema` checks the ordered ledger against that manifest and inspects
+the registered relations and selected columns, constraints, indexes and triggers without writes.
+Stop on missing, unknown or out-of-order paths; investigate drift before approving any migration.
+The check does not verify data, role grants or hosted behavior. A skipped UAT sync is not a
+release: require a matching served commit and the [independent role walkthrough](docs/ai/sales-project-handoff-uat.md).
+See the [Sales call and follow-up pilot](docs/ai/sales-call-follow-up-uat.md) for isolated N4 acceptance.
 All application storage and authentication use Neon. Supabase runtime/SDK/source switches are forbidden; frozen legacy SQL is historical only. [Neon-only implementation, migration and acceptance limits](docs/audit-fixes/2026-09-27/neon-only-2026-10-03.md).
 The read-only `/api/build` endpoint exposes only the deployment commit SHA,
 or `null` if the platform supplied no valid SHA.

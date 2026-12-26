@@ -75,7 +75,7 @@ const jobSheet: JobSheet = {
   client_order_number: null,
   xero_customer_reference: null,
   accounting_notes: null,
-  special_billing_instructions: null,
+  special_billing_instructions: "Bill on completion",
   total_amount: 10_000,
   currency: "HKD",
   accepted_at: null,
@@ -132,6 +132,8 @@ function renderDetail(
     quote: null,
     client: null,
     canAcceptJobSheet: true,
+    accountingOwnerActive: true,
+    acceptedSnapshotMatches: true,
     ...actionAccess,
   } as never);
 
@@ -168,6 +170,37 @@ afterEach(() => {
 });
 
 describe("Accept & lock is confirmed, and the confirmation says what is lost", () => {
+  it.each([
+    ["dated portion", [portion({})], true],
+    [
+      "cancelled history",
+      [
+        portion({}),
+        portion({ id: "old", status: "cancelled", amount: 4000, target_invoice_date: null }),
+      ],
+      true,
+    ],
+    [
+      "short active plan",
+      [portion({ amount: 6000 }), portion({ id: "old", status: "cancelled", amount: 4000 })],
+      false,
+    ],
+    ["foreign currency", [portion({ currency: "USD" })], false],
+    ["missing date", [portion({ target_invoice_date: null })], false],
+  ] as const)("uses the Accounting gate for %s", (_, portions, ready) => {
+    renderDetail([...portions]);
+    const button = screen.getByRole("button", { name: /Accept & lock/ });
+    expect(button.hasAttribute("disabled")).toBe(!ready);
+    expect(!!screen.queryByText(/Billing plan reconciles and can be accepted/)).toBe(ready);
+  });
+
+  it("does not offer sign-off without billing instructions", () => {
+    renderDetail([portion({})], undefined, { special_billing_instructions: " " });
+    expect(screen.getByRole("button", { name: /Accept & lock/ }).hasAttribute("disabled")).toBe(
+      true,
+    );
+  });
+
   it("keeps a dirty plan tied to its original version across background refreshes", async () => {
     const client = renderDetail([portion({})]);
     fireEvent.change(screen.getByLabelText("Portion 1"), { target: { value: "Local edit" } });
@@ -189,7 +222,7 @@ describe("Accept & lock is confirmed, and the confirmation says what is lost", (
     fireEvent.click(screen.getByRole("button", { name: "Discard billing changes" }));
     expect(screen.getByDisplayValue("Final")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Portion 1"), { target: { value: "New edit" } });
-    updatePortionsMock.mockResolvedValue(split);
+    updatePortionsMock.mockResolvedValue({ result: split, receipt: "saved" });
     fireEvent.click(screen.getByRole("button", { name: "Save billing plan" }));
     expect(updatePortionsMock).toHaveBeenCalledWith({
       data: {
@@ -245,7 +278,7 @@ describe("Accept & lock is confirmed, and the confirmation says what is lost", (
     fireEvent.click(within(dialog).getByRole("button", { name: "Accept & lock" }));
 
     await waitFor(() => expect(acceptJobSheetMock).toHaveBeenCalledTimes(1));
-    expect(acceptJobSheetMock).toHaveBeenCalledWith({ data: { id: "js-1" } });
+    expect(acceptJobSheetMock).toHaveBeenCalledWith({ data: { id: "js-1", expectedVersion: 0 } });
   });
 
   it("cancelling leaves the job sheet untouched", async () => {

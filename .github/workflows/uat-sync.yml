@@ -28,7 +28,8 @@ jobs:
       - name: Explain the skip
         if: env.VERCEL_TOKEN == ''
         run: |
-          echo "::notice::UAT sync skipped: add a VERCEL_TOKEN repository secret to enable automatic UAT deploys."
+          echo "::warning::UAT sync skipped: no deployment or served commit verification."
+          echo "### UAT: skipped — not verified" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/checkout@v4
         if: env.VERCEL_TOKEN != ''
@@ -51,6 +52,7 @@ jobs:
           CLIENTOPS_SEED_ON_DEPLOY: "0"
 
       - name: Deploy and alias
+        id: deploy
         if: env.VERCEL_TOKEN != ''
         run: |
           set -euo pipefail
@@ -63,6 +65,7 @@ jobs:
           bunx vercel alias set "$deployment" "$UAT_ALIAS" --token "$VERCEL_TOKEN"
 
       - name: Verify served commit
+        id: verify
         if: env.VERCEL_TOKEN != ''
         run: |
           set -euo pipefail
@@ -78,3 +81,14 @@ jobs:
           done
           echo "UAT alias did not reach $GITHUB_SHA" >&2
           exit 1
+
+      - name: Record release evidence
+        if: always() && env.VERCEL_TOKEN != ''
+        run: |
+          if [ "${{ steps.verify.outcome }}" = success ]; then
+            echo "### UAT: verified served commit $GITHUB_SHA"
+          elif [ "${{ steps.deploy.outcome }}" = success ]; then
+            echo "### UAT: deployed — served commit not verified"
+          else
+            echo "### UAT: deployment incomplete — not verified"
+          fi >> "$GITHUB_STEP_SUMMARY"

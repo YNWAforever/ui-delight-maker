@@ -265,14 +265,19 @@ function CampaignDetailRoute() {
   const canManage = roleGrants ? roleGrants.has("campaigns.manage") : true;
 
   const [isCreatingTasks, setIsCreatingTasks] = useState(false);
+  const [followUpDue, setFollowUpDue] = useState("");
+  const datedHandoff =
+    "datedSalesHandoff" in workspaceQuery.data && workspaceQuery.data.datedSalesHandoff;
   const [editOpen, setEditOpen] = useState(false);
 
   const createFollowUpTasks = async () => {
-    if (isCreatingTasks) return;
+    if (isCreatingTasks || (datedHandoff && !followUpDue)) return;
 
     setIsCreatingTasks(true);
     try {
-      const result = await createCampaignFollowUpTasksFn({ data: { campaignId: campaign.id } });
+      const result = await createCampaignFollowUpTasksFn({
+        data: { campaignId: campaign.id, ...(datedHandoff && { dueDate: followUpDue }) },
+      });
       await invalidateCampaignMutation(queryClient, router, campaign.id, "follow_up_tasks");
       /**
        * `createCampaignFollowUpTasks` only touches members still at `not_started`, so a
@@ -280,7 +285,11 @@ function CampaignDetailRoute() {
        * follow-up tasks" reads as a failure. Say which of the two happened.
        */
       if (result.createdTasks === 0) {
-        toast.success("Every attendee already has a follow-up task.");
+        toast.success(
+          datedHandoff
+            ? "No eligible Sales handoffs. Check attendee matching, contact restrictions and assignment."
+            : "Every attendee already has a follow-up task.",
+        );
       } else {
         toast.success(
           `Created ${formatCount(result.createdTasks)} follow-up task${result.createdTasks === 1 ? "" : "s"}.`,
@@ -528,13 +537,30 @@ function CampaignDetailRoute() {
                     title="Follow-up queue"
                     description={`Attendees on this page that nobody has picked up, unmatched first. ${formatCount(attendeeSummary.openFollowUp)} across the whole campaign still have follow-up open.`}
                     action={
-                      <Button
-                        size="sm"
-                        onClick={() => void createFollowUpTasks()}
-                        disabled={isCreatingTasks || attendeeSummary.total === 0}
-                      >
-                        {isCreatingTasks ? "Creating tasks…" : "Create follow-up tasks"}
-                      </Button>
+                      <div className="flex flex-wrap items-end gap-2">
+                        {datedHandoff && (
+                          <div>
+                            <Label htmlFor="campaign-follow-up-due">Follow-up due</Label>
+                            <Input
+                              id="campaign-follow-up-due"
+                              type="date"
+                              value={followUpDue}
+                              onChange={(event) => setFollowUpDue(event.target.value)}
+                            />
+                          </div>
+                        )}
+                        <Button
+                          size="sm"
+                          onClick={() => void createFollowUpTasks()}
+                          disabled={
+                            isCreatingTasks ||
+                            attendeeSummary.total === 0 ||
+                            (datedHandoff && !followUpDue)
+                          }
+                        >
+                          {isCreatingTasks ? "Creating tasks…" : "Create follow-up tasks"}
+                        </Button>
+                      </div>
                     }
                   />
                   {attendeeQuery.isPending ? (

@@ -258,7 +258,7 @@ import { describe, expect, it } from "vitest";
 // Sales projects add four server functions: three explicit two-capability gates and the
 // quotation manager queue, which verifies its dedicated manager identity inside the command.
 // The shared helper import accounts for the remaining lexical match.
-const EXPECTED_REQUIRE_CAPABILITY_CALLS = 288;
+const EXPECTED_REQUIRE_CAPABILITY_CALLS = 290;
 
 describe("authorization surface", () => {
   it("still enforces the same number of capability checks", () => {

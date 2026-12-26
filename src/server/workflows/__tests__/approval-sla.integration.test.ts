@@ -33,8 +33,12 @@ vi.mock("@/server/db/neon.server", () => ({
 
 import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-relationship-schema";
 import { runClientOpsMigrations } from "@/server/db/clientops-migrations";
-import { listApproverProfileIds } from "@/server/repositories/notifications";
 import { escalateOverdueApprovalsBatch } from "@/server/workflows/approval-sla.server";
+import { scan } from "@/server/native-ops/checks.server";
+import { loadProfileAuthorizations } from "@/server/auth/authorization.server";
+import { approvalRoutes } from "@/server/commands/approval-routing.server";
+import { GOVERNED_REPLY_WORKFLOW_TYPE } from "@/lib/agent-actions";
+import { createApproval } from "@/server/repositories/approvals";
 
 const hasDatabase = Boolean(process.env.DATABASE_TEST_URL);
 
@@ -170,7 +174,7 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
   });
 
   it.runIf(hasDatabase)(
-    "stamps only overdue pending approvals, audits them and notifies approvers minus the proposer",
+    "notifies only the assigned reviewer and records a restricted exception for an unresolved target",
     async () => {
       const proposerApproval = await insertApproval({
         status: "pending",
@@ -200,7 +204,7 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
         limit: 10,
         deadlineAt: Date.now() + 10_000,
       });
-      expect(result).toMatchObject({ escalated: 2, skipped: 0, complete: true, batches: 1 });
+      expect(result).toMatchObject({ escalated: 1, skipped: 1, complete: true, batches: 1 });
       expect(result.scanned).toBe(2);
       expect(new Date(result.cutoff).getTime()).toBeLessThan(Date.now() - 4 * 3600_000 + 2000);
 
@@ -210,7 +214,8 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
       expect(proposerState.row_version).toBe(1);
       expect(proposerState.assigned_to).toBe(approverManagerId);
 
-      expect((await state(plainApproval)).sla_escalated_at).not.toBeNull();
+      expect((await state(plainApproval)).sla_escalated_at).toBeNull();
+      expect(await logs(plainApproval)).toMatchObject([{ action: "approval routing exception" }]);
       for (const untouched of [freshApproval, approvedApproval, escalatedApproval]) {
         expect((await state(untouched)).sla_escalated_at).toBeNull();
       }
@@ -229,29 +234,16 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
       expect(proposerLogs[0].diff_data).toMatchObject({ approval_type: "message_send" });
       expect(proposerLogs[0].diff_data.age_minutes).toBeGreaterThanOrEqual(290);
 
-      // The roster is derived from the live policy, and this shared test database can contain
-      // active approver fixtures from other integration files, so assert against the actual
-      // roster instead of assuming it is exactly this file's two approvers.
-      const roster = [...(await listApproverProfileIds())].sort();
-      expect(roster).toContain(approverAdminId);
-      expect(roster).toContain(approverManagerId);
-      expect(roster).not.toContain(suspendedAdminId);
-      expect(roster).not.toContain(salesId);
-
-      // The proposer is an active approver but must not be nudged about their own proposal.
       const proposerNotifications = await notifications(proposerApproval);
-      expect(proposerNotifications.map((row) => row.user_id)).toEqual(
-        roster.filter((id) => id !== proposerAdminId),
-      );
+      expect(proposerNotifications.map((row) => row.user_id)).toEqual([approverManagerId]);
       expect(proposerNotifications.every((row) => row.user_id !== proposerAdminId)).toBe(true);
       expect(proposerNotifications.every((row) => row.type === "approval_escalated")).toBe(true);
       expect(proposerNotifications[0].title).toBe("Approval overdue: Message send");
-      expect(proposerNotifications[0].body).toBe("Audit overdue message draft");
+      expect(proposerNotifications[0].body).toBeNull();
 
-      // A plain approval has no proposer, so the whole active roster hears about it.
       const plainNotifications = await notifications(plainApproval);
-      expect(plainNotifications.map((row) => row.user_id)).toEqual(roster);
-      expect(plainNotifications[0].title).toBe("Approval overdue: Risk review");
+      expect(plainNotifications).toHaveLength(0);
+      await db().query("update human_approvals set status='rejected' where id=$1", [plainApproval]);
       expect(result.notified).toBe(proposerNotifications.length + plainNotifications.length);
 
       const informedElsewhere = await db().query(
@@ -272,16 +264,18 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
         status: "pending",
         createdMinutesAgo: 280,
         requestedByProfileId: proposerAdminId,
+        assignedTo: approverAdminId,
       });
-      const roster = await listApproverProfileIds();
-      const expectedRecipients = roster.filter((id) => id !== proposerAdminId).length;
-      await escalateOverdueApprovalsBatch({ limit: 10, deadlineAt: Date.now() + 10_000 });
+      await Promise.all([
+        escalateOverdueApprovalsBatch({ limit: 10, deadlineAt: Date.now() + 10_000 }),
+        escalateOverdueApprovalsBatch({ limit: 10, deadlineAt: Date.now() + 10_000 }),
+      ]);
       const firstState = await state(overdue);
       const firstLogs = await logs(overdue);
       const firstNotifications = await notifications(overdue);
       expect(firstState.sla_escalated_at).not.toBeNull();
       expect(firstLogs).toHaveLength(1);
-      expect(firstNotifications).toHaveLength(expectedRecipients);
+      expect(firstNotifications.map((row) => row.user_id)).toEqual([approverAdminId]);
 
       const rerun = await escalateOverdueApprovalsBatch({
         limit: 10,
@@ -336,6 +330,82 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
     },
   );
 
+  it.runIf(hasDatabase)(
+    "routes a no-run MCP proposal at exactly four hours without leaking its payload",
+    async () => {
+      const lead = randomUUID();
+      const now = Date.now();
+      const id = await insertApproval({
+        status: "pending",
+        createdMinutesAgo: 240,
+        approvalType: "agent_action",
+        requestedByProfileId: salesId,
+        assignedTo: approverAdminId,
+      });
+      vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+      vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+      try {
+        await db().query(
+          "insert into leads(id,assigned_to,company_name,status) values($1,$2,'Private lead','new')",
+          [lead, salesId],
+        );
+        await db().query(
+          "update human_approvals set requested_by=$2,context_data=$3,created_at=$4 where id=$1",
+          [
+            id,
+            salesId,
+            {
+              action: "propose_agent_dispatch",
+              lead_id: lead,
+              proposed_by_profile_id: salesId,
+              proposed_by_token_id: randomUUID(),
+              token_name: "Private connection",
+              proposal_key: randomUUID(),
+              workflow_type: GOVERNED_REPLY_WORKFLOW_TYPE,
+            },
+            new Date(now - 4 * 3600000),
+          ],
+        );
+        const actors = await loadProfileAuthorizations(db(), [approverAdminId, salesId]);
+        const routes = await approvalRoutes(db(), [id], actors);
+        expect(routes.get(id)?.reviewer).toBe(approverAdminId);
+        const items = await scan(actors.get(approverAdminId)!, "approvals");
+        expect(items.filter((item) => item.rule === "overdue" && item.subjectId === id)).toEqual([
+          expect.objectContaining({ rule: "overdue", subjectId: id }),
+        ]);
+        expect(JSON.stringify(items)).not.toContain("Private");
+        await escalateOverdueApprovalsBatch({ now });
+        expect(await notifications(id)).toMatchObject([{ user_id: approverAdminId, body: null }]);
+        expect((await state(id)).status).toBe("pending");
+      } finally {
+        vi.unstubAllEnvs();
+        await db().query("delete from leads where id=$1", [lead]);
+      }
+    },
+  );
+
+  it.runIf(hasDatabase)("does not stamp or notify an ineligible reviewer", async () => {
+    for (const assignedTo of [proposerAdminId, suspendedAdminId, salesId]) {
+      const id = await insertApproval({
+        status: "pending",
+        createdMinutesAgo: 300,
+        requestedByProfileId: proposerAdminId,
+        assignedTo,
+      });
+      await escalateOverdueApprovalsBatch({ limit: 1 });
+      await escalateOverdueApprovalsBatch({ limit: 1 });
+      expect(await notifications(id)).toEqual([]);
+      expect((await state(id)).sla_escalated_at).toBeNull();
+      expect(await logs(id)).toHaveLength(1);
+      await db().query("update human_approvals set assigned_to=$2 where id=$1", [
+        id,
+        approverAdminId,
+      ]);
+      await escalateOverdueApprovalsBatch();
+      expect(await notifications(id)).toMatchObject([{ user_id: approverAdminId }]);
+    }
+  });
+
   it.runIf(hasDatabase)("leaves rows inside the 4-hour window untouched", async () => {
     const fresh = await insertApproval({
       status: "pending",
@@ -350,5 +420,40 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
     expect(result.escalated).toBe(0);
     expect((await state(fresh)).sla_escalated_at).toBeNull();
     expect((await state(justInside)).sla_escalated_at).toBeNull();
+  });
+
+  it.runIf(hasDatabase)(
+    "notifies the eligible assignee on creation, not the whole roster",
+    async () => {
+      const approval = await createApproval({
+        approval_type: "message_send",
+        requested_by: proposerAdminId,
+        assigned_to: approverManagerId,
+        context_data: {},
+        context_summary: "Restricted message text",
+      });
+      approvalIds.push(approval.id);
+      expect(await notifications(approval.id)).toEqual([
+        {
+          user_id: approverManagerId,
+          type: "approval_pending",
+          title: "New approval: message send",
+          body: null,
+        },
+      ]);
+    },
+  );
+
+  it.runIf(hasDatabase)("retires the legacy writer on native journal cutover", async () => {
+    vi.stubEnv("CLIENTOPS_NATIVE_CUTOVER", "true");
+    vi.stubEnv("CLIENTOPS_NATIVE_OPS", "true");
+    vi.stubEnv("APP_BASE_URL", "https://clientops-uat-20260930.vercel.app");
+    vi.stubEnv("VERCEL_ENV", "production");
+    vi.stubEnv("VERCEL_PROJECT_ID", "prj_jlIsv7mLYGpZR4XEV4njX05jAZYJ");
+    try {
+      await expect(escalateOverdueApprovalsBatch()).rejects.toMatchObject({ code: "FORBIDDEN" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
