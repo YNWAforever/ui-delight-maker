@@ -1,15 +1,23 @@
 # N4 isolated UAT release checklist
 
-**Owner-only UAT window completed and closed.** Isolated UAT was updated under separate
-approval. Customer production was not deployed, merged, or given new workflows. Hosted
-sign-off remains incomplete: Daily Guide agreement, an unentitled session, Grok
-`get_call_receipt`, and the remaining denial and handoff cases were not run.
+**Hosted N4 owner-only acceptance checks completed; flag-off restored; release sign-off
+BLOCKED.** Isolated UAT was updated under separate approval. Customer production was not
+deployed, merged, or given new workflows. The previously unrun hosted N4 checks completed:
+Daily Guide agreement, a separate signed-in unentitled session, Grok `get_call_receipt`,
+wrong-role/anonymous and revoked-consent denials, unrelated engagement clock isolation,
+and dated campaign handoff idempotency. Details are in section 6.
 
-The earlier hosted blocker is cleared for the restored alias. On 26 December 2026 at
-18:24 HKT, `https://clientops-uat-20260930.vercel.app` resolved to flag-off deployment
-`dpl_HwDSL91TpKtHW6GafRRRitcBdCcQ`, `/api/build` returned HTTP 200 with the reviewed SHA, and
-`/api/native-ops/tick` returned HTTP 404. `/api/build` returns only `commitSha`; the
-deployment ID was confirmed from the Vercel alias record for the same alias.
+The alias is restored to flag-off deployment `dpl_HwDSL91TpKtHW6GafRRRitcBdCcQ`. The latest read-only
+recheck on 26 December 2026 at 21:23 HKT confirmed `/api/build` returned HTTP 200 with the
+reviewed SHA and `/api/native-ops/tick` returned HTTP 404. `/api/build` returns only
+`commitSha`; the deployment ID was confirmed from the Vercel alias record for the same alias.
+
+**Blocker:** at `12:05:56Z` (20:05 HKT), after the final owner-window restoration, the
+isolated `clientops_uat` ledger gained `063_reconcile_sales_call_reviews.sql` and
+`064_lock_accepted_job_sheet_accounting_owner.sql`. They were applied outside this session.
+The reviewed SHA, deployed build, and branch define only migrations `001`–`062`. Release
+sign-off is blocked until the database owner and maintainers reconcile this drift and
+reverify the schema; do not delete or roll back ledger rows to force a pass.
 
 ## 1. Review and pin the candidate
 
@@ -25,13 +33,15 @@ deployment ID was confirmed from the Vercel alias record for the same alias.
   schema-compatible rollback target. The isolated project uses its own Vercel `production`
   target for native cutover; this is **not** the customer production project. Rollback target
   after the window: flag-off `dpl_HwDSL91TpKtHW6GafRRRitcBdCcQ`.
-- [x] Confirm the app and Auth point to the independently approved Neon `clientops_uat`
+- [ ] Confirm the app and Auth point to the independently approved Neon `clientops_uat`
   database, branch, endpoint, and issuer. Use redacted identifiers, not connection strings.
   Confirm migrations `001`–`062` in the ledger and run `bun run clientops:verify-schema`
   with read-only access to the verified UAT database. If `062` is missing or the contract
   fails, stop and obtain separate database-owner approval. The deploy must not migrate or seed.
-  Migration `062` was applied only after separate database-owner approval. The later
-  read-only contract check reported 62 migrations and zero mismatches.
+  Migration `062` was applied only after separate database-owner approval, and the
+  read-only contract check then reported 62 migrations and zero mismatches. **BLOCKED:**
+  external migrations `063` and `064` were added later; the current 64-row ledger no
+  longer matches the reviewed branch and needs reconciliation/reverification.
 - [x] Keep the customer production build hold, N2/N3 permissions, and native cutover
   unchanged. Do not enable the skipped GitHub sync as a workaround. Keep legacy n8n, native
   schedules, outbound messages, paid providers, and accounting integrations inactive.
@@ -120,32 +130,38 @@ onto an existing or unverified deployment. Record the new deployment ID and orig
   work, expiring issued quotations in their original currency, and the 60-day renewal
   boundary. Confirm the header's **Log call**, **My projects**, and **Refresh** actions.
   The signed-in Sales owner session confirmed those header actions. Daily Guide agreement,
-  the unentitled session, quotation currency, and the 60-day renewal boundary were not
-  checked in this hosted window.
-- [ ] Follow the [owner walkthrough](sales-call-follow-up-uat.md#owner-walkthrough). Confirm
+  the unentitled session, and overdue work were checked in the later owner window. Expiring
+  issued quotation currency and the 60-day renewal boundary were not present in the returned
+  top three, so those specific cases remain unverified.
+- [x] Follow the [owner walkthrough](sales-call-follow-up-uat.md#owner-walkthrough). Confirm
   preparation records only a pending review, not a call, task, or business receipt. Browser confirmation creates one call and one dated, owned
   task; replay returns the same receipt without duplicates; `get_call_receipt` verifies it;
   refresh shows the task. Use only disposable records. Check scope denial, revoked consent,
   unrelated engagement clocks, and dated campaign handoff deduplication. Use an existing
   campaign operator with `campaigns.manage` and `tasks.create` for the handoff; its recipient
   must be the approved Sales pilot owner.
-  The browser confirmation path passed and is recorded below. Grok `get_call_receipt`,
-  scope denial, revoked consent, unrelated engagement clocks, and campaign handoff
-  deduplication were not run in this hosted window.
+  The browser path passed initially. The later owner window passed Grok `get_call_receipt`,
+  wrong-role/anonymous and revoked-consent denials, unrelated engagement clocks, and dated
+  campaign handoff deduplication. No existing eligible campaign attendee was available, so a
+  disposable UAT fixture was used with the existing admin operator session.
 - [ ] Confirm the reviewed N2 Finance and N3 routing regressions are green and no existing
   commercial record, receipt, or approval was changed by the walkthrough. Recheck the
   alias SHA at the end. Record expected and served SHA, deployment ID, test time, role,
   stage, counts, task due date, receipt suffix, and pass/fail. Do not record tokens,
   complete review URLs, or client evidence.
-  Local N2/N3/N4 regressions were green before release. The hosted walkthrough added one
-  call, one task, and one receipt, and did not change existing commercial records. Hosted
-  N2/N3 re-acceptance was not repeated.
+  Local N2/N3/N4 regressions were green before release. Hosted N4 wrote only its documented
+  records: two call/task/receipt sets, the selected lead and engagement contact fields, and
+  one disposable campaign fixture/task link. No existing quote, job sheet, approval, or
+  receipt was edited by those commands. Hosted N2/N3 re-acceptance was not repeated. Final
+  N4 totals: 2 calls, 2 saved reviews, 590 tasks, 461 receipts, and 1 campaign handoff link.
 - [ ] On failure, stop new confirmations and record the blocker. Under separate rollback
   approval, return only the isolated alias to the recorded compatible deployment with N4
   off. Keep migration `062`, receipts, and native cutover intact; never replay or delete
   commercial records to make UAT pass. Hosted sign-off is not production approval.
   The walkthrough did not fail. After it, the alias was restored to flag-off
-  `dpl_HwDSL91TpKtHW6GafRRRitcBdCcQ`. Migration `062` and the saved receipt were left in place.
+  `dpl_HwDSL91TpKtHW6GafRRRitcBdCcQ`. After the second owner window it was restored again to the
+  same flag-off deployment. Migration `062` and saved receipts were left in place. The
+  external `063`/`064` drift after that restore is recorded as a blocker above.
 
 ## 5. Recorded evidence — 26 December 2026
 
@@ -161,11 +177,11 @@ are recorded here.
 | Flag-off deployment | `dpl_HwDSL91TpKtHW6GafRRRitcBdCcQ` |
 | Owner-only deployment | `dpl_DQ12LMNjT9PMjkoJotK8MVuhaVGc` |
 | Restored deployment | `dpl_HwDSL91TpKtHW6GafRRRitcBdCcQ` |
-| Restored `/api/build` | HTTP 200, exact reviewed SHA, rechecked 18:24 HKT |
+| Restored `/api/build` | HTTP 200, exact reviewed SHA; latest recheck 21:23 HKT |
 | Restored scheduler | HTTP 404 |
 | UAT cron count after restore | 0 |
 | Customer production | Target and build hold unchanged; cron count 0 |
-| Schema | Migrations `001`–`062`; read-only contract ready |
+| Schema | `001`–`062` initially verified; later external `063`/`064` drift is a blocker |
 
 ### Owner walkthrough
 
@@ -186,3 +202,88 @@ are recorded here.
 - After restoration, `/sales-actions` reported Sales actions unavailable and did not show
   **Log call**. The saved receipt and task remained.
 - Result: owner browser walkthrough **pass**. Full hosted sign-off **not complete**.
+
+## 6. Hosted N4 acceptance and closure — later window, 26 December 2026
+
+The existing owner-only deployment `dpl_DQ12LMNjT9PMjkoJotK8MVuhaVGc` was promoted at 19:35 HKT
+for the remaining checks and the flag-off deployment `dpl_HwDSL91TpKtHW6GafRRRitcBdCcQ` was restored
+at 20:05 HKT. The restored alias ID, exact SHA, scheduler 404, zero UAT crons, and unchanged
+customer production hold were rechecked at 21:23 HKT.
+
+### Daily Guide and unentitled session
+
+- Action Centre at 19:35 HKT returned: `FD6D6C` overdue task due `2026-12-22`; `B1447B`
+  overdue task due `2026-12-22`; `Q202600001` needing review because no eligible manager
+  was assigned.
+- Grok `get_daily_sales_briefing` with `view=guide` returned the same three in the same
+  order at 19:37:51 HKT with the same reasons and due dates. Grok additionally showed ages
+  14 and 8 days for the two overdue items; Action Centre showed "Overdue by 4 days" for
+  both. No amounts were returned for these three items.
+- A separate signed-in admin session (the existing issuer profile) was unentitled to Sales
+  actions: `/sales-actions` reported "Sales actions are unavailable" and showed no **Log call**.
+  That session also received HTTP 403 "Call review unavailable" for the Sales owner's saved
+  review. Anonymous review access returned 403 and anonymous MCP `tools/list` returned 401.
+- Residual gap: the top three contained no expiring issued quotation in its original currency
+  and no day-60/day-61 renewal boundary case. Hosted data had one active owned renewal due
+  `2027-01-10`; currency and renewal-boundary acceptance remain to be exercised.
+
+### Grok receipt and denial cases
+
+- Grok `whoami` on the original OAuth connection confirmed active Sales profile, token kind
+  `oauth`, and scopes `["read"]`. Its cached catalogue first omitted `get_call_receipt`;
+  refreshing that existing connection's catalogue, without reauthorization or a new grant,
+  exposed the tool.
+- Grok `get_call_receipt` returned `saved`, `connected`, task
+  `216f2b10-eebd-4124-ada2-30db17bd468a`, title `N4 UAT follow-up after test call
+  (2fe3cc4e)`, due `2026-12-29`, status `open`, receipt suffix `627f2dd7`.
+- The owner's UAT OAuth consent row was temporarily revoked and restored exactly. During
+  revocation, Grok returned "Call log unavailable. Check your Sales sign-in, the selected
+  work and the supplied facts." and the signed-in browser review returned "Call review
+  unavailable". After exact restoration, Grok read the same receipt again and one current
+  bound consent row was present.
+- Residual gap: explicit per-record Sales scope override and reassignment denials were not
+  exercised on hosted data. Wrong-role and anonymous denials, and revoked consent, passed.
+
+### Engagement clock isolation
+
+- A new owner-confirmed connected call was logged for owned engagement `C9EAD1` (database
+  suffix `074bc293`). Its `last_touch_at` moved from `2026-10-01T04:00:00Z` to
+  `2026-12-26T12:00:00Z`, equal to that call's `occurred_at`.
+- The aggregate hash of all 5,042 other engagement clocks was unchanged before and after:
+  `42f7c8a355bfcdd7ef4efd513adff71b`.
+- Receipt suffix: `ee8919bb`. One new owned open task was created, due `2026-12-31`.
+
+### Dated campaign handoff
+
+- Existing hosted campaigns had no eligible matched attendee, so a clearly marked disposable
+  UAT account, contact, campaign, and member fixture was created. The existing signed-in
+  admin operator had `campaigns.manage` and `tasks.create`; the recipient was the approved
+  Sales pilot owner.
+- First **Create follow-up tasks** action with due date `2026-12-30`: one task created,
+  zero skipped. The link, pilot owner, account, contact, due date, open status, and task
+  description matched the fixture. It appeared in Action Centre as campaign follow-up
+  `9E68DD`.
+- Repeating the identical action returned zero created and zero skipped; task count stayed
+  unchanged and the fixture retained exactly one campaign-to-task link. The UI reported
+  "No eligible Sales handoffs. Check attendee matching, contact restrictions and assignment."
+- Residual gap: held/unmatched attendee exclusion and injected task-write failure were not
+  separately exercised in this hosted window.
+
+### Release blockers and final state
+
+- **Schema drift blocker:** `063_reconcile_sales_call_reviews.sql` and
+  `064_lock_accepted_job_sheet_accounting_owner.sql` appear in
+  `clientops_schema_migrations` with `applied_at` `2026-12-26T12:05:56.406Z` and
+  `2026-12-26T12:05:56.413Z`. This was 37 seconds after the final flag-off restore check.
+  The reviewed SHA `2fe3cc4ea65b777408cdc7fc086f100fbc80bebf`, the branch
+  `codex/clientops-sprint1-n2`, and its migrations directory contain only through `062`.
+  Do not sign off until the external change is reconciled and the contract reverified.
+- **Final runtime:** alias `clientops-uat-20260930.vercel.app` at UID
+  `24f8ffa996fdc50221eeb5a6e0c32ca84895b081d878fedf00d3448fb2d979da2ef59bc68c4dc4b305cec5dece2f4bd55264b8777fc6a005e226923225ce4812`
+  points to `dpl_HwDSL91TpKtHW6GafRRRitcBdCcQ`; `/api/build` returned the exact reviewed SHA twice
+  with no redirects; scheduler returned HTTP 404; UAT cron count 0.
+- **Final data:** 2 calls, 2 saved reviews, 0 pending reviews, 590 tasks, 461 receipts,
+  1 campaign handoff link, 1 current bound owner consent, 64 ledger rows (the last two are
+  the drift). Customer production target and build hold are unchanged with 0 crons.
+- Overall: hosted N4 checks completed with the residual gaps above; flag-off restored;
+  **release sign-off remains blocked on schema drift**.
