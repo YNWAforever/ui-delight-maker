@@ -15,6 +15,7 @@ import {
   type RequestAuthorization,
 } from "@/server/auth/authorization.server";
 import { prepareSalesCall, reviewSalesCall, getCallReceipt } from "../sales-call.server";
+import { confirmSalesCall } from "../call-log.server";
 import {
   getBriefing,
   getSalesActionCentre,
@@ -241,6 +242,47 @@ describe.runIf(enabled)("N4 owner-confirmed sales calls on isolated PostgreSQL",
     expect(guide.status).toBe("ok");
     expect(guide.items.map(({ reference }) => reference)).toEqual(
       queue.items.slice(0, 3).map(({ reference }) => reference),
+    );
+  });
+
+  it("tracks an inline renewal confirmation as a promised follow-up", async () => {
+    const ctx = await newSales();
+    const owner = ctx.actor.profileId;
+    enable(owner);
+    const target = await engagement(owner, "inline renewal", 8);
+    const before = await rank(ctx);
+    expect(
+      before.ranked.some(
+        (item) =>
+          item.kind === "renewal" &&
+          before.winners.get(item.reference)?.sales_action?.work?.id === target,
+      ),
+    ).toBe(true);
+    const due = (
+      await db().query("select ((now() at time zone 'Asia/Singapore')::date+3)::text due")
+    ).rows[0].due as string;
+    const saved = await confirmSalesCall(ctx, {
+      engagementId: target,
+      note: "Owner confirmed renewal call.",
+      nextDate: due,
+      idempotencyKey: randomUUID(),
+    });
+    expect(saved).toMatchObject({ engagementId: target, nextDate: due });
+    const after = await rank(ctx);
+    expect(
+      after.ranked.some(
+        (item) =>
+          ["renewal", "inactivity"].includes(item.kind) &&
+          after.winners.get(item.reference)?.sales_action?.work?.id === target,
+      ),
+    ).toBe(false);
+    expect(after.ranked).toContainEqual(
+      expect.objectContaining({
+        reference: refFor(owner, "task:" + saved.taskId),
+        kind: "task",
+        due,
+        reason: "Promised follow-up after a recorded call",
+      }),
     );
   });
 

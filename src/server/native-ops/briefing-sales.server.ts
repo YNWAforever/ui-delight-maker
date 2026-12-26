@@ -57,8 +57,16 @@ async function renewalSignals(
     detailed
       ? (
           await query<{ target_id: string }>(
-            `select c.target_id from sales_call_logs c join tasks t on t.id=c.task_id
-             where c.actor_id=$1 and c.target_kind='engagement'
+            `select call.target_id::text target_id
+             from sales_call_logs call join tasks t on t.id=call.task_id
+             where call.actor_id=$1 and call.target_kind='engagement'
+               and t.assigned_to=$1 and t.status<>'done' and t.due_date is not null
+             union
+             select receipt.result->>'engagementId' target_id
+             from command_receipts receipt
+             join tasks t on t.id::text=receipt.result->>'taskId'
+             where receipt.scope='sales.call' and receipt.actor_id=$1
+               and receipt.result->>'engagementId' is not null
                and t.assigned_to=$1 and t.status<>'done' and t.due_date is not null`,
             [ctx.actor.profileId],
             db,

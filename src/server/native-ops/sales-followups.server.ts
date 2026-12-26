@@ -246,11 +246,21 @@ export const salesFollowUps: Reader = async (ctx, day, db, snapshot) => {
       }
     >(
       `select t.id,t.due_date::text due,t.created_at::text created,
-         ${taskRelationshipColumns},c.outcome call_outcome,c.occurred_at::text last_call
-       from sales_call_logs c join tasks t on t.id=c.task_id
+         ${taskRelationshipColumns},c.call_outcome,c.last_call
+       from (
+         select call.task_id::text task_id,call.outcome::text call_outcome,call.occurred_at::text last_call
+           from sales_call_logs call where call.actor_id=$1
+         union all
+         select receipt.result->>'taskId' task_id,'recorded'::text call_outcome,
+           coalesce(receipt.result->>'occurredAt',receipt.created_at::text) last_call
+           from command_receipts receipt
+           where receipt.scope='sales.call' and receipt.actor_id=$1
+             and receipt.result->>'taskId' is not null
+       ) c
+       join tasks t on t.id::text=c.task_id
        ${taskRelationshipJoins}
        left join campaign_members m on m.id::text=substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})')
-       where c.actor_id=$1 and t.assigned_to=$1 and t.status<>'done' and t.due_date>$2::date
+       where t.assigned_to=$1 and t.status<>'done' and t.due_date>$2::date
          and ${taskRelationshipScope}
        order by t.due_date,t.id`,
       [owner, day.date],
