@@ -120,11 +120,16 @@ export function BillingPortionsTable({
             !blockers.length ? "text-tone-success-fg" : "text-tone-danger-fg"
           }`}
         >
-          Reconciliation delta:{" "}
-          {mixedCurrency ? "Unavailable" : formatCurrencyAmount(reconciliation.delta, currency)}
-          {!blockers.length
-            ? " · Billing plan reconciles with the accepted quote total."
-            : " · Resolve before acceptance."}
+          {mixedCurrency ? (
+            "Billing currency mismatch · Resolve before acceptance."
+          ) : (
+            <>
+              Reconciliation delta: {formatCurrencyAmount(reconciliation.delta, currency)}
+              {!blockers.length
+                ? " · Billing plan reconciles with the accepted quote total."
+                : " · Resolve before acceptance."}
+            </>
+          )}
         </p>
         {/* Progress as a sentence, never a bar: "2 of 3" says which two are left to raise. */}
         <p className="mt-1 text-xs text-muted-foreground">{describeBillingProgress(portions)}</p>
