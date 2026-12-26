@@ -1,0 +1,30 @@
+import { describe, expect, it } from "vitest";
+import { canAcceptJobSheet } from "@/lib/quote-to-cash";
+import { billingChecks } from "@/server/native-ops/handoff.server";
+
+// Proposed regression fixture. No server calls or data fixtures are required.
+const sheet = {
+  id: "synthetic-job", number: "JS-TEST", accepted_quote_version_id: "v1",
+  status: "accounting_review", owner_active: true, instructions: true,
+  po_number: "P1", no_po_reason: null, total_amount: 100, currency: "HKD",
+};
+function line(amount: number, status = "planned", currency = "HKD", target_invoice_date: string | null = "2026-12-01") {
+  return { amount, status, currency, target_invoice_date };
+}
+const cases = [
+  { name: "valid plan", portions: [line(100)], expected: true },
+  { name: "balanced with cancellation history", portions: [line(100), line(40, "cancelled")], expected: true },
+  { name: "missing date", portions: [line(100, "planned", "HKD", null)], expected: false },
+  { name: "bad allocation", portions: [line(60), line(40, "cancelled")], expected: false },
+  { name: "currency mismatch", portions: [line(100, "planned", "USD")], expected: false },
+];
+describe("Commercial readiness across Finance and Sales", () => {
+  for (const { name, portions, expected } of cases) {
+    it(name, () => {
+      const lockHelper = canAcceptJobSheet({ totalAmount: 100, currency: "HKD", portions,
+        requirePoNumber: false, requirePoOrReason: true, poNumber: sheet.po_number }).ok;
+      const salesReady = billingChecks(sheet, portions).every(check => check.ok);
+      expect({ lockHelper, salesReady }).toEqual({ lockHelper: expected, salesReady: expected });
+    });
+  }
+});

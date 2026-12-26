@@ -1,0 +1,46 @@
+// FIMMICK ClientOps | audit fixtures | Bun 1.3.14 | run from a trusted repository root
+// bun /path/to/ClientOps_checks.mjs [--assert]
+// Uses only existing pure modules and synthetic objects. No services, credentials or DB.
+// No option prints observations. --assert also enforces proposed future invariants.
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+const get = file => import(pathToFileURL(resolve('src/lib/'+file+'.ts')).href);
+const {canAcceptJobSheet} = await get('quote-to-cash');
+const {buildRevenueActions} = await get('sales-workspace');
+const {attributeCampaignRevenue,calculateWeightedForecast} = await get('lifecycle-utils');
+const {getBoundaryCrossed} = await get('retention-sweep-utils');
+const {approvalSlaCutoff,slaChip} = await get('approval-sla');
+const today='2026-12-01', asOf=Date.parse(today+'T00:00:00Z');
+const days=d=>new Date(asOf+d*86400000).toISOString().slice(0,10);
+const data = [];
+function check(name,actual,expected){
+ data.push({name,actual,expected,match:JSON.stringify(actual)===JSON.stringify(expected)});
+}
+function portion(amount, status='planned', currency='HKD', target_invoice_date=today){
+ return {amount,status,currency,target_invoice_date};
+}
+const accept=(portions,poNumber='P1')=>canAcceptJobSheet({totalAmount:100,currency:'HKD',requirePoNumber:false,requirePoOrReason:true,poNumber,portions}).ok;
+check('valid plan',accept([portion(60),portion(40)]),true);
+check('missing PO and exception',accept([portion(100)],''),false);
+check('cancelled 40 cannot fund 100',accept([portion(60),portion(40,'cancelled')]),false);
+check('100 active and 40 cancelled',accept([portion(100),portion(40,'cancelled')]),true);
+check('USD line on HKD job',accept([portion(100,'planned','USD')]),false);
+check('undated active line',accept([portion(100,'planned','HKD',null)]),false);
+const deals=['HKD','USD'].map((currency,i)=>({id:'d'+i,source_campaign_id:'c',currency,status:'open',value:100,stage:'proposal',probability:i?20:50,expected_close_date:today}));
+const forecast=calculateWeightedForecast(deals);
+const won=attributeCampaignRevenue('c',deals.map(d=>({...d,status:'won'})));
+check('mixed-currency weighted pipeline',forecast.byCurrency??forecast.weightedValue,{HKD:50,USD:20});
+check('mixed-currency campaign wins',won.byCurrency??won.wonRevenue,{HKD:100,USD:100});
+const actions=(overrides)=>buildRevenueActions({today,leads:[],tasks:[],quotes:[],approvals:[],...overrides});
+const task={id:'1',title:'Event follow-up',assigned_to:'rep',status:'open',lead_id:null};
+check('undated task visible in Today',actions({tasks:[{...task,due_date:null}]}).length,0);
+check('dated task visible in Today',actions({tasks:[{...task,due_date:today}]}).length,1);
+const approvals=Array.from({length:30},(_,i)=>({id:String(i+1),status:'pending',context_data:{},created_at:days(-i)}));
+check('oldest first for equal pending priorities',actions({approvals})[0]?.id,'approval:30');
+check('renewal boundary buckets -1/0/30/31/60/61',[-1,0,30,31,60,61].map(d=>getBoundaryCrossed(days(d),today)),['overdue','30','30','60','60','90']);
+const cutoff=approvalSlaCutoff(asOf);
+check('elapsed 4h chip',slaChip(cutoff.toISOString(),asOf).text,'SLA breached');
+check('elapsed 4h cutoff ms',asOf-cutoff.getTime(),14400000);
+const mismatches=data.filter(row=>!row.match).length;
+console.log(JSON.stringify({total:data.length,mismatches,data},null,2));
+if (process.argv.includes('--assert') && mismatches) process.exitCode=1;

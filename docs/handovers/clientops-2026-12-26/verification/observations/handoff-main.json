@@ -1,0 +1,82 @@
+[
+  {
+    "portions": [
+      {
+        "amount": 100,
+        "status": "planned",
+        "currency": "HKD",
+        "target_invoice_date": "2026-12-01"
+      }
+    ],
+    "lockHelper": true,
+    "failedReadChecks": []
+  },
+  {
+    "portions": [
+      {
+        "amount": 100,
+        "status": "planned",
+        "currency": "HKD",
+        "target_invoice_date": "2026-12-01"
+      },
+      {
+        "amount": 40,
+        "status": "cancelled",
+        "currency": "HKD",
+        "target_invoice_date": "2026-12-01"
+      }
+    ],
+    "lockHelper": false,
+    "failedReadChecks": [
+      "Billing allocation"
+    ]
+  },
+  {
+    "portions": [
+      {
+        "amount": 100,
+        "status": "planned",
+        "currency": "HKD",
+        "target_invoice_date": null
+      }
+    ],
+    "lockHelper": true,
+    "failedReadChecks": [
+      "Invoice dates"
+    ]
+  },
+  {
+    "portions": [
+      {
+        "amount": 60,
+        "status": "planned",
+        "currency": "HKD",
+        "target_invoice_date": "2026-12-01"
+      },
+      {
+        "amount": 40,
+        "status": "cancelled",
+        "currency": "HKD",
+        "target_invoice_date": "2026-12-01"
+      }
+    ],
+    "lockHelper": true,
+    "failedReadChecks": [
+      "Billing allocation"
+    ]
+  },
+  {
+    "portions": [
+      {
+        "amount": 100,
+        "status": "planned",
+        "currency": "USD",
+        "target_invoice_date": "2026-12-01"
+      }
+    ],
+    "lockHelper": true,
+    "failedReadChecks": [
+      "Billing allocation"
+    ]
+  }
+]

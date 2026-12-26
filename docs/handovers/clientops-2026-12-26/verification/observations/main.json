@@ -1,0 +1,110 @@
+{
+  "total": 14,
+  "mismatches": 7,
+  "data": [
+    {
+      "name": "valid plan",
+      "actual": true,
+      "expected": true,
+      "match": true
+    },
+    {
+      "name": "missing PO and exception",
+      "actual": false,
+      "expected": false,
+      "match": true
+    },
+    {
+      "name": "cancelled 40 cannot fund 100",
+      "actual": true,
+      "expected": false,
+      "match": false
+    },
+    {
+      "name": "100 active and 40 cancelled",
+      "actual": false,
+      "expected": true,
+      "match": false
+    },
+    {
+      "name": "USD line on HKD job",
+      "actual": true,
+      "expected": false,
+      "match": false
+    },
+    {
+      "name": "undated active line",
+      "actual": true,
+      "expected": false,
+      "match": false
+    },
+    {
+      "name": "mixed-currency weighted pipeline",
+      "actual": 70,
+      "expected": {
+        "HKD": 50,
+        "USD": 20
+      },
+      "match": false
+    },
+    {
+      "name": "mixed-currency campaign wins",
+      "actual": 200,
+      "expected": {
+        "HKD": 100,
+        "USD": 100
+      },
+      "match": false
+    },
+    {
+      "name": "undated task visible in Today",
+      "actual": 0,
+      "expected": 0,
+      "match": true
+    },
+    {
+      "name": "dated task visible in Today",
+      "actual": 1,
+      "expected": 1,
+      "match": true
+    },
+    {
+      "name": "oldest first for equal pending priorities",
+      "actual": "approval:1",
+      "expected": "approval:30",
+      "match": false
+    },
+    {
+      "name": "renewal boundary buckets -1/0/30/31/60/61",
+      "actual": [
+        "overdue",
+        "30",
+        "30",
+        "60",
+        "60",
+        "90"
+      ],
+      "expected": [
+        "overdue",
+        "30",
+        "30",
+        "60",
+        "60",
+        "90"
+      ],
+      "match": true
+    },
+    {
+      "name": "elapsed 4h chip",
+      "actual": "SLA breached",
+      "expected": "SLA breached",
+      "match": true
+    },
+    {
+      "name": "elapsed 4h cutoff ms",
+      "actual": 14400000,
+      "expected": 14400000,
+      "match": true
+    }
+  ]
+}
