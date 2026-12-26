@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => {
     updateAgentRunResultMock: vi.fn(),
     createActivityLogMock: vi.fn(),
     createApprovalMock: vi.fn(),
+    notifyPendingApprovalMock: vi.fn(),
     createQuoteMock: vi.fn(),
     applyEngagementScoreMock: vi.fn(),
     upsertRelationshipSignalsMock: vi.fn(),
@@ -51,6 +52,7 @@ vi.mock("@/server/repositories/activity-logs", () => ({
 
 vi.mock("@/server/repositories/approvals", () => ({
   createApproval: mocks.createApprovalMock,
+  notifyPendingApproval: mocks.notifyPendingApprovalMock,
 }));
 
 vi.mock("@/server/repositories/quotes", () => ({
@@ -308,6 +310,19 @@ describe("workflow writebacks", () => {
       "governed-run",
       expect.objectContaining({ status: "waiting_approval", human_review_required: true }),
       mocks.fakeDb,
+    );
+    expect(mocks.notifyPendingApprovalMock).toHaveBeenCalledWith(
+      { id: "review-governed" },
+      mocks.fakeDb,
+    );
+    expect(mocks.createApprovalMock.mock.calls[0][0]).toMatchObject({
+      deferNotification: true,
+    });
+    expect(mocks.createApprovalMock.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.updateAgentRunResultMock.mock.invocationCallOrder[0],
+    );
+    expect(mocks.updateAgentRunResultMock.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.notifyPendingApprovalMock.mock.invocationCallOrder[0],
     );
     expect(mocks.acknowledgeGovernedReplyCallbackMock).toHaveBeenCalledTimes(1);
     expect(mocks.acknowledgeGovernedReplyCallbackMock).toHaveBeenCalledWith(

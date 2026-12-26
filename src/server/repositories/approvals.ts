@@ -351,6 +351,48 @@ export async function findPendingApprovalForQuote(quoteId: string, db?: Queryabl
   );
 }
 
+export async function notifyPendingApproval(approval: HumanApproval, db?: Queryable) {
+  if (approval.status !== "pending" || !approval.approval_type) return;
+  if (
+    legacyWorkflowsRetired() &&
+    (approval.approval_type === "reply_draft_review" ||
+      (approval.approval_type === "agent_action" &&
+        (approval.context_data as { action?: string } | null)?.action === "propose_agent_dispatch"))
+  )
+    return;
+  const targetDb = db ?? {
+    query: async <T>(sql: string, values: readonly unknown[] = []) => ({
+      rows: await query<T>(sql, values),
+    }),
+  };
+  const routes = await approvalRoutes(targetDb, [approval.id]);
+  const reviewer = routes.get(approval.id)?.reviewer;
+  if (!reviewer) return;
+  const proposal =
+    approval.approval_type === "agent_action"
+      ? parseAgentActionProposalPayload(approval.context_data)
+      : null;
+  // Tool credentials and unrestricted summaries stay out of a recipient's inbox.
+  const body =
+    proposal?.action === "propose_touchpoint_note"
+      ? proposal.note
+      : proposal?.action === "record_manual_message_sent"
+        ? proposal.reference
+        : null;
+  await createNotification(
+    {
+      user_id: reviewer,
+      type: "approval_pending",
+      title: `New approval: ${approval.approval_type.replace(/_/g, " ")}`,
+      body,
+      object_type: "approval",
+      object_id: approval.id,
+      dedupe_key: `approval_pending:${approval.id}:${reviewer}`,
+    },
+    db,
+  );
+}
+
 export async function createApproval(
   input: {
     agent_run_id?: string | null;
@@ -369,6 +411,7 @@ export async function createApproval(
     context_data: unknown;
     context_summary?: string | null;
     status?: ApprovalStatus;
+    deferNotification?: boolean;
   },
   db?: Queryable,
 ) {
@@ -395,48 +438,7 @@ export async function createApproval(
   );
 
   if (!approval) throw new Error("Failed to create approval");
-  if (
-    legacyWorkflowsRetired() &&
-    (input.approval_type === "reply_draft_review" ||
-      (input.approval_type === "agent_action" &&
-        (input.context_data as { action?: string } | null)?.action === "propose_agent_dispatch"))
-  )
-    return approval;
-
-  if (approval.status === "pending" && approval.approval_type) {
-    const targetDb = db ?? {
-      query: async <T>(sql: string, values: readonly unknown[] = []) => ({
-        rows: await query<T>(sql, values),
-      }),
-    };
-    const routes = await approvalRoutes(targetDb, [approval.id]);
-    const reviewer = routes.get(approval.id)?.reviewer;
-    if (reviewer) {
-      const proposal =
-        approval.approval_type === "agent_action"
-          ? parseAgentActionProposalPayload(approval.context_data)
-          : null;
-      // Tool credentials and unrestricted summaries stay out of a recipient's inbox.
-      const body =
-        proposal?.action === "propose_touchpoint_note"
-          ? proposal.note
-          : proposal?.action === "record_manual_message_sent"
-            ? proposal.reference
-            : null;
-      await createNotification(
-        {
-          user_id: reviewer,
-          type: "approval_pending",
-          title: `New approval: ${approval.approval_type.replace(/_/g, " ")}`,
-          body,
-          object_type: "approval",
-          object_id: approval.id,
-          dedupe_key: `approval_pending:${approval.id}:${reviewer}`,
-        },
-        db,
-      );
-    }
-  }
+  if (!input.deferNotification) await notifyPendingApproval(approval, db);
 
   return approval;
 }

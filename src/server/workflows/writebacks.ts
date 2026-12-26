@@ -40,7 +40,7 @@ import { n8nTraceArguments, recordN8nTrace } from "./n8n-trace.server";
 import { loadAgentPolicies } from "@/server/repositories/agent-policy";
 import { createActivityLog } from "@/server/repositories/activity-logs";
 import { getAgentRunForUpdate, updateAgentRunResult } from "@/server/repositories/agent-runs";
-import { createApproval } from "@/server/repositories/approvals";
+import { createApproval, notifyPendingApproval } from "@/server/repositories/approvals";
 import { updateAccount } from "@/server/repositories/accounts";
 import { applyEngagementScore, getEngagement } from "@/server/repositories/engagements";
 import { assertLeadExists, updateLead } from "@/server/repositories/leads";
@@ -513,6 +513,7 @@ export async function writeReplyDraftResult(payload: ReplyDraftWritebackPayload)
                 context_summary: payload.context_summary,
               },
               context_summary: payload.context_summary,
+              deferNotification: true,
             },
             db,
           )
@@ -529,6 +530,7 @@ export async function writeReplyDraftResult(payload: ReplyDraftWritebackPayload)
                   risk_notes: payload.risk_notes ?? [],
                 },
                 context_summary: payload.context_summary,
+                deferNotification: true,
               },
               db,
             )
@@ -559,6 +561,7 @@ export async function writeReplyDraftResult(payload: ReplyDraftWritebackPayload)
         },
         db,
       );
+      if (approval) await notifyPendingApproval(approval, db);
 
       await createActivityLog(
         {
@@ -635,6 +638,7 @@ export async function writeScoreRenewalRiskResult(payload: ScoreRenewalRiskWrite
                 suggested_next_action: payload.suggested_next_action,
               },
               context_summary: payload.output_summary,
+              deferNotification: true,
             },
             db,
           )
@@ -658,6 +662,7 @@ export async function writeScoreRenewalRiskResult(payload: ScoreRenewalRiskWrite
         },
         db,
       );
+      if (approval) await notifyPendingApproval(approval, db);
 
       if (parksForApproval && approval) {
         await createActivityLog(
