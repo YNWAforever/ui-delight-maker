@@ -1,5 +1,10 @@
 import { createClientOpsScriptPool } from "../../src/lib/clientops-script-pool";
-import { verifyClientOpsDatabase } from "../../src/server/db/clientops-schema-contract";
+import { CLIENTOPS_MIGRATION_PATHS } from "../../src/lib/clientops-migrations";
+import type { Queryable } from "../../src/server/db/neon.server";
+import {
+  CLIENTOPS_SCHEMA_CONTRACT,
+  verifyClientOpsDatabase,
+} from "../../src/server/db/clientops-schema-contract";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {
@@ -8,10 +13,28 @@ if (!databaseUrl) {
 
 const pool = await createClientOpsScriptPool(databaseUrl);
 try {
-  const result = await verifyClientOpsDatabase(pool);
-  console.log(JSON.stringify(result, null, 2));
-  if (!result.ready) {
-    process.exitCode = 1;
+  const client: Queryable & { release(): void } = await pool.connect();
+  try {
+    await client.query("begin isolation level repeatable read read only");
+    const result = await verifyClientOpsDatabase(client);
+    console.log(
+      JSON.stringify(
+        {
+          ...result,
+          expectedMigrations: CLIENTOPS_MIGRATION_PATHS.length,
+          expectedTables: CLIENTOPS_SCHEMA_CONTRACT.relations.length,
+        },
+        null,
+        2,
+      ),
+    );
+    if (!result.ready) process.exitCode = 1;
+  } finally {
+    try {
+      await client.query("rollback");
+    } finally {
+      client.release();
+    }
   }
 } finally {
   await pool.end();

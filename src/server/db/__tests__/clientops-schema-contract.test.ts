@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { CLIENTOPS_MIGRATION_PATHS } from "@/lib/clientops-migrations";
 import { CLIENTOPS_SCHEMA_CONTRACT, verifyClientOpsDatabase } from "../clientops-schema-contract";
 
 function contractQueryStub(
@@ -7,6 +8,9 @@ function contractQueryStub(
 ) {
   return {
     query: vi.fn(async (text: string) => {
+      if (text.includes("from public.clientops_schema_migrations")) {
+        return { rows: CLIENTOPS_MIGRATION_PATHS.map((path) => ({ path })) };
+      }
       if (text.includes("information_schema.tables")) {
         return {
           rows: CLIENTOPS_SCHEMA_CONTRACT.relations
