@@ -93,6 +93,9 @@ describe("getClientOpsSchemaMigrationDecision", () => {
       "neon/migrations/059_guided_quote_approval_reviews.sql",
       "neon/migrations/060_historical_callback_links.sql",
       "neon/migrations/061_proposal_alternatives.sql",
+      "neon/migrations/062_sales_call_reviews.sql",
+      "neon/migrations/063_reconcile_sales_call_reviews.sql",
+      "neon/migrations/064_lock_accepted_job_sheet_accounting_owner.sql",
     ]);
   });
 

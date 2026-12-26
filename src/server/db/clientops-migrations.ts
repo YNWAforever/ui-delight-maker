@@ -1,4 +1,5 @@
 import type { Queryable } from "./neon.server";
+import { canonicalClientOpsMigrationPath } from "../../lib/clientops-migrations";
 
 const CLIENTOPS_MIGRATION_LOCK = 246813579;
 
@@ -20,7 +21,10 @@ type MigrationDatabase = Queryable & {
 function assertOrderedUniquePaths(migrations: ClientOpsMigration[]) {
   const paths = migrations.map((migration) => migration.path);
   const sorted = [...paths].sort();
-  if (new Set(paths).size !== paths.length || paths.some((path, index) => path !== sorted[index])) {
+  if (
+    new Set(paths.map(canonicalClientOpsMigrationPath)).size !== paths.length ||
+    paths.some((path, index) => path !== sorted[index])
+  ) {
     throw new Error("Migration paths must be unique and sorted");
   }
 }
@@ -41,11 +45,16 @@ export async function runClientOpsMigrations(
     const appliedRows = await connection.query<{ path: string }>(
       "select path from clientops_schema_migrations order by path",
     );
-    const applied = new Set(appliedRows.rows.map((row) => row.path));
+    const applied = new Set(
+      appliedRows.rows.map((row) => canonicalClientOpsMigrationPath(row.path)),
+    );
+    if (applied.size !== appliedRows.rows.length) {
+      throw new Error("Migration ledger contains both Sales call migration 062 candidates");
+    }
     const result: MigrationRunResult = { applied: [], skipped: [] };
 
     for (const migration of migrations) {
-      if (applied.has(migration.path)) {
+      if (applied.has(canonicalClientOpsMigrationPath(migration.path))) {
         result.skipped.push(migration.path);
         continue;
       }

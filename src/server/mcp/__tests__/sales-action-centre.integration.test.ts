@@ -1706,6 +1706,88 @@ describe.runIf(Boolean(process.env.DATABASE_TEST_URL))("sales action centre", ()
     });
   }
 
+  it("prepares a call on read-scoped Sales OAuth and only saves it in the signed browser", async () => {
+    vi.stubEnv("CLIENTOPS_SALES_CALL_LOG", "true");
+    const owner = sales.actor.profileId;
+    const lead = randomUUID();
+    await pool().query(
+      "insert into leads(id,company_name,assigned_to,status) values($1,'Call review lead',$2,'qualified')",
+      [lead, owner],
+    );
+    onTestFinished(async () => {
+      await pool().query("delete from sales_call_reviews where owner_id=$1", [owner]);
+      await pool().query("delete from tasks where lead_id=$1", [lead]);
+      await pool().query("delete from activity_logs where actor_id=$1 and object_id=$2", [
+        owner,
+        lead,
+      ]);
+      await pool().query("delete from command_receipts where actor_id=$1 and scope='sales.call'", [
+        owner,
+      ]);
+      await pool().query("delete from leads where id=$1", [lead]);
+    });
+    const { tools } = await requestMcp("tools/list", {});
+    expect(tools.map((tool: { name: string }) => tool.name)).toEqual(
+      expect.arrayContaining(["prepare_call_log", "get_call_receipt"]),
+    );
+    const prepared = await call(
+      {
+        lead_id: lead,
+        occurred_at: "2026-12-21T09:00:00+08:00",
+        outcome: "Follow-up requested",
+        note: "Private call detail",
+        next_date: "2026-12-29",
+      },
+      "prepare_call_log",
+    );
+    expect(prepared).toMatchObject({ status: "awaiting_browser", saved: false });
+    const count = async () =>
+      (await pool().query("select count(*)::int as count from tasks where lead_id=$1", [lead]))
+        .rows[0].count;
+    expect(await count()).toBe(0);
+    const auth = await import("@/lib/auth/neon-auth.server");
+    const { callLogPage } = await import("@/server/mcp/call-log.server");
+    const browser = vi.spyOn(auth, "getNeonAuthSession").mockResolvedValue(null);
+    expect((await callLogPage(new Request(prepared.review_url))).status).toBe(403);
+    browser.mockResolvedValue({
+      ...sales.session,
+      user: { ...sales.session.user, id: owner },
+      session: { ...sales.session.session, id: "test-call-browser" },
+    });
+    const preview = await callLogPage(new Request(prepared.review_url));
+    const html = await preview.text();
+    expect(html).toContain("Call review lead");
+    expect(html).toContain("Private call detail");
+    const csrf = html.match(/name="csrf" value="([a-f0-9]{64})"/)?.[1] ?? "";
+    expect(csrf).not.toBe("");
+    const submit = (proof: string) =>
+      callLogPage(
+        new Request(prepared.review_url, {
+          method: "POST",
+          headers: { origin },
+          body: new URLSearchParams({ action: "save", csrf: proof }),
+        }),
+      );
+    expect((await submit("0".repeat(64))).status).toBe(403);
+    expect(await count()).toBe(0);
+    expect((await submit(csrf)).status).toBe(303);
+    expect(await count()).toBe(1);
+    const receipt = (
+      await pool().query("select receipt_id from sales_call_reviews where id=$1", [
+        prepared.review_id,
+      ])
+    ).rows[0].receipt_id;
+    const confirmed = await call({ receipt_id: receipt }, "get_call_receipt");
+    expect(confirmed).toMatchObject({
+      receiptId: receipt,
+      leadId: lead,
+      actorId: owner,
+      nextDate: "2026-12-29",
+      occurredAt: "2026-12-21T01:00:00.000Z",
+    });
+    expect(JSON.stringify(confirmed)).not.toContain("Private call detail");
+  });
+
   it("rehearses the published guide and callback forms on the original Sales reader", async () => {
     await callbackFixture();
     await identifySales();

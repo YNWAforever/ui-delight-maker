@@ -18,6 +18,10 @@ import {
 import { nativeCutover } from "@/lib/native-cutover";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import { AdminError } from "@/lib/admin/errors";
+import { confirmSalesCall } from "@/server/commands/call-log.server";
+import { prepareSalesCall } from "@/server/commands/sales-call.server";
+import { salesCallInput, salesCallLogEnabled } from "@/lib/sales-call-log";
 import { checkRole, type CheckRole } from "@/lib/native-ops";
 import { loadRequestAuthorization, requireCapability } from "@/server/auth/authorization.server";
 import { query, queryOne } from "@/server/db/neon.server";
@@ -151,6 +155,31 @@ export const salesActionCentre = createServerFn({ method: "POST" })
     const ctx = await loadRequestAuthorization();
     await requireCapability("agents.run", {}, ctx);
     return getSalesActionCentre(ctx, data);
+  });
+export const confirmOwnedSalesCall = createServerFn({ method: "POST" })
+  .validator((value: unknown) =>
+    z
+      .strictObject({
+        engagementId: z.string().uuid(),
+        note: z.string().trim().min(3).max(500),
+        nextDate: z.iso.date(),
+        idempotencyKey: z.string().uuid(),
+      })
+      .parse(value),
+  )
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("agents.run", {}, ctx);
+    if (!salesCallLogEnabled() || !canUseSalesActionCentre(ctx))
+      throw new AdminError("FORBIDDEN", "Sales actions unavailable");
+    return confirmSalesCall(ctx, data);
+  });
+export const prepareSalesCallLog = createServerFn({ method: "POST" })
+  .validator((data: unknown) => salesCallInput.parse(data))
+  .handler(async ({ data }) => {
+    const ctx = await loadRequestAuthorization();
+    await requireCapability("agents.run", {}, ctx);
+    return prepareSalesCall(ctx, data);
   });
 export const client360Preview = createServerFn({ method: "POST" })
   .validator((v: unknown) => client360Input.parse(v))

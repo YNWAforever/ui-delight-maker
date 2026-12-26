@@ -75,7 +75,7 @@ const jobSheet: JobSheet = {
   client_order_number: null,
   xero_customer_reference: null,
   accounting_notes: null,
-  special_billing_instructions: null,
+  special_billing_instructions: "Invoice at completion",
   total_amount: 10_000,
   currency: "HKD",
   accepted_at: null,
@@ -132,6 +132,8 @@ function renderDetail(
     quote: null,
     client: null,
     canAcceptJobSheet: true,
+    accountingOwnerActive: true,
+    acceptedSnapshotMatches: true,
     ...actionAccess,
   } as never);
 
@@ -214,6 +216,28 @@ describe("Accept & lock is confirmed, and the confirmation says what is lost", (
     expect(screen.queryByRole("button", { name: "Discard billing changes" })).toBeNull();
   });
 
+  it.each([
+    ["dated", [portion({})], true],
+    [
+      "cancelled history",
+      [portion({}), portion({ id: "old", status: "cancelled", target_invoice_date: null })],
+      true,
+    ],
+    [
+      "short allocation",
+      [portion({ amount: 6000 }), portion({ id: "old", status: "cancelled", amount: 4000 })],
+      false,
+    ],
+    ["foreign currency", [portion({ currency: "USD" })], false],
+    ["no invoice date", [portion({ target_invoice_date: null })], false],
+  ] as const)("uses the shared sign-off rule: %s", (_name, rows, ready) => {
+    renderDetail([...rows]);
+    expect(
+      (screen.getByRole("button", { name: /Accept & lock/ }) as HTMLButtonElement).disabled,
+    ).toBe(!ready);
+    expect(acceptJobSheetMock).not.toHaveBeenCalled();
+  });
+
   it("does not accept on the first click — it asks, naming the consequence", async () => {
     renderDetail([portion({})]);
 
@@ -236,6 +260,16 @@ describe("Accept & lock is confirmed, and the confirmation says what is lost", (
     expect(description).toContain("10,000");
   });
 
+  it("flags a historic lock with a missing date without offering another acceptance", () => {
+    renderDetail(
+      [portion({ target_invoice_date: null })],
+      {},
+      { status: "accepted", locked_at: now },
+    );
+    expect(screen.getByText(/locked.*reconciliation needed/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Accept & lock/ })).toBeNull();
+  });
+
   it("accepts only after the confirming control is pressed", async () => {
     renderDetail([portion({})]);
 
@@ -245,7 +279,7 @@ describe("Accept & lock is confirmed, and the confirmation says what is lost", (
     fireEvent.click(within(dialog).getByRole("button", { name: "Accept & lock" }));
 
     await waitFor(() => expect(acceptJobSheetMock).toHaveBeenCalledTimes(1));
-    expect(acceptJobSheetMock).toHaveBeenCalledWith({ data: { id: "js-1" } });
+    expect(acceptJobSheetMock).toHaveBeenCalledWith({ data: { id: "js-1", expectedVersion: 0 } });
   });
 
   it("cancelling leaves the job sheet untouched", async () => {

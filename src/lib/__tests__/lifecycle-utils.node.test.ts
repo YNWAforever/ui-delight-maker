@@ -81,6 +81,7 @@ describe("lifecycle utils", () => {
 
     expect(forecast.openValue).toBe(150000);
     expect(forecast.weightedValue).toBe(70000);
+    expect(forecast.byCurrency).toEqual({ UNSPECIFIED: 70000 });
     expect(forecast.byStage).toEqual({
       proposal: { openValue: 100000, weightedValue: 60000, count: 1 },
       discovery: { openValue: 50000, weightedValue: 10000, count: 1 },
@@ -113,6 +114,51 @@ describe("lifecycle utils", () => {
     expect(attribution.openPipeline).toBe(80000);
     expect(attribution.wonDeals).toBe(1);
     expect(attribution.openDeals).toBe(1);
+    expect(attribution.byCurrency).toEqual({ UNSPECIFIED: 120000 });
+  });
+
+  it("keeps mixed-currency forecast and campaign wins separate", () => {
+    const forecast = calculateWeightedForecast([
+      {
+        id: "hkd",
+        stage: "proposal",
+        status: "open",
+        value: 100,
+        probability: 50,
+        currency: "HKD",
+      },
+      {
+        id: "usd",
+        stage: "proposal",
+        status: "open",
+        value: 100,
+        probability: 20,
+        currency: "USD",
+      },
+    ]);
+    const attribution = attributeCampaignRevenue("campaign-1", [
+      {
+        id: "hkd",
+        source_campaign_id: "campaign-1",
+        status: "won",
+        value: 100,
+        currency: "HKD",
+      },
+      {
+        id: "usd",
+        source_campaign_id: "campaign-1",
+        status: "won",
+        value: 100,
+        currency: "USD",
+      },
+    ]);
+
+    expect(forecast.byCurrency).toEqual({ HKD: 50, USD: 20 });
+    expect(forecast.openByCurrency).toEqual({ HKD: 100, USD: 100 });
+    expect(forecast.weightedValue).toBeNull();
+    expect(forecast.byStage.proposal).toEqual({ openValue: null, weightedValue: null, count: 2 });
+    expect(attribution.byCurrency).toEqual({ HKD: 100, USD: 100 });
+    expect(attribution.wonRevenue).toBeNull();
   });
 
   it("creates a project only from a won deal", () => {

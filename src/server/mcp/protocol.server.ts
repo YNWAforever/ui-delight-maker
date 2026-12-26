@@ -1,5 +1,6 @@
 import { registerCampaignOps, isCampaignOpsTool } from "./campaign-operations.server";
 import { registerOutcomes, isOutcomeTool } from "./callback-outcomes.server";
+import { registerSalesCallTools, isSalesCallTool } from "./sales-call.server";
 import { registerQuotationTools, isQuotationTool } from "./quotation-drafts.server";
 import { registerRenewalDraftTools, isRenewalDraftTool } from "./renewal-drafts.server";
 import {
@@ -339,6 +340,7 @@ export function createMcpServer(
   registerQuotationApprovalStatus(server, context);
   registerCampaignOps(server, context);
   registerOutcomes(server, context);
+  registerSalesCallTools(server, context);
   return server;
 }
 
@@ -380,7 +382,8 @@ function isSalesReviewTool(name: unknown) {
     isRenewalDraftTool(name) ||
     isProposalAlternativeTool(name) ||
     isCampaignOpsTool(name) ||
-    isOutcomeTool(name)
+    isOutcomeTool(name) ||
+    isSalesCallTool(name)
   );
 }
 

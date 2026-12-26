@@ -1,5 +1,6 @@
 import { requireCapability } from "@/server/auth/authorization.server";
 import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
 import { requireNeonAuthSession } from "@/lib/auth/neon-auth.server";
 import {
   createCampaign as createCampaignInNeon,
@@ -15,6 +16,8 @@ import {
 } from "@/server/repositories/campaigns";
 import { createCampaignFollowUpTasks } from "@/server/repositories/campaign-follow-ups";
 import type { Campaign } from "@/lib/types";
+import { DateOnlySchema, UuidSchema } from "@/lib/operations/input-schemas";
+import { salesCallLogEnabled } from "@/lib/sales-call-log";
 
 export const getCampaigns = createServerFn({ method: "GET" })
   .validator((data: unknown) => (data ?? {}) as CampaignFilters)
@@ -67,15 +70,23 @@ export const addCampaignMember = createServerFn({ method: "POST" })
   });
 
 export const createCampaignFollowUpTasksFn = createServerFn({ method: "POST" })
-  .validator((data: unknown) => data as { campaignId: string })
+  .validator((data: unknown) =>
+    z.strictObject({ campaignId: UuidSchema, dueDate: DateOnlySchema.optional() }).parse(data),
+  )
   .handler(async ({ data }) => {
     await requireCapability("tasks.create", {
       resourceType: "campaign",
       resourceId: data.campaignId,
     });
+    if (salesCallLogEnabled())
+      await requireCapability("campaigns.manage", {
+        resourceType: "campaign",
+        resourceId: data.campaignId,
+      });
     const session = await requireNeonAuthSession();
     return createCampaignFollowUpTasks({
       campaignId: data.campaignId,
       actorId: session.profile.id,
+      ...(data.dueDate && { dueDate: data.dueDate }),
     });
   });

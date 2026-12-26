@@ -35,6 +35,9 @@ export type SalesAction = {
   urgency: SalesActionUrgency;
   why_now: string;
   amount?: SalesActionAmount;
+  last_contact?: string;
+  call_log_target?: "lead" | "engagement" | "quote";
+  engagement_id?: string;
   link?: SalesActionLink;
   project_url?: string;
 };
@@ -51,12 +54,15 @@ export type SalesActionPage = {
   next_page: number | null;
   items: SalesAction[];
   notice?: string;
+  call_logging?: boolean;
 };
 
 /** Internal evidence stages shared with the server catalogue. */
 export type SalesActionStage =
   | "task_due"
   | "callback_outcome_review"
+  | "stale_lead_followup"
+  | "quote_expiry"
   | "lead_review"
   | "consultation_followup"
   | "reply_review"
@@ -70,6 +76,7 @@ export type SalesActionStage =
   | "issuance_review"
   | "manual_send"
   | "client_waiting"
+  | "quote_expiring"
   | "outcome_review"
   | "revision_review"
   | "accounting_waiting"
@@ -197,6 +204,9 @@ function project(
     due,
     urgency,
     amount,
+    last_contact,
+    call_log_target,
+    engagement_id,
     link,
     project_url,
   } = candidate;
@@ -221,6 +231,9 @@ function project(
     urgency,
     why_now: whyNow(candidate, calendar?.today),
     ...(amount && { amount: { currency: amount.currency, value: amount.value } }),
+    ...(last_contact && { last_contact }),
+    ...(call_log_target && { call_log_target }),
+    ...(engagement_id && { engagement_id }),
     ...(link && { link: { label: link.label, url: link.url, audience: link.audience } }),
     ...(project_url && { project_url }),
   };

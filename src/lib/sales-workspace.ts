@@ -105,8 +105,16 @@ export function buildRevenueActions(input: RevenueDeskInput): RevenueAction[] {
     });
   }
 
-  for (const approval of input.approvals) {
-    if (approval.status !== "pending") continue;
+  const pendingApprovals = input.approvals
+    .filter((approval) => approval.status === "pending")
+    .sort((left, right) => {
+      const leftTime = Date.parse(left.created_at);
+      const rightTime = Date.parse(right.created_at);
+      const leftOrder = Number.isFinite(leftTime) ? leftTime : Infinity;
+      const rightOrder = Number.isFinite(rightTime) ? rightTime : Infinity;
+      return leftOrder - rightOrder || left.id.localeCompare(right.id);
+    });
+  for (const approval of pendingApprovals) {
     const leadId = approvalLeadId(approval);
     const linkedLead = leadId ? leads.get(leadId) : undefined;
     actions.push({

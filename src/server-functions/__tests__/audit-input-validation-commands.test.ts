@@ -210,7 +210,14 @@ describe("remaining write command input boundaries", () => {
   });
 
   it("rejects an empty job sheet ID before acceptance", async () => {
-    await expect(acceptJobSheetForAccounting({ data: { id: "" } })).rejects.toThrow();
+    await expect(
+      acceptJobSheetForAccounting({ data: { id: "", expectedVersion: 0 } }),
+    ).rejects.toThrow();
+    expect(mocks.requireCapability).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unversioned sign-off before authorization", async () => {
+    await expect(acceptJobSheetForAccounting({ data: { id: ID } } as never)).rejects.toThrow();
     expect(mocks.requireCapability).not.toHaveBeenCalled();
   });
 });

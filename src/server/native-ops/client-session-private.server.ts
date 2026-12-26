@@ -1,4 +1,4 @@
-import { handoffPlan } from "./handoff.server";
+import { handoffPlan, passedHandoffCheck } from "./handoff.server";
 import { evaluateAuthorization } from "@/lib/admin/policy";
 import type { Capability } from "@/lib/admin/types";
 import { z } from "zod";
@@ -255,8 +255,9 @@ async function officialStage(ctx: RequestAuthorization, db: Queryable, node: Nod
   if (node.stage === "approved") return "converted";
   if (node.stage === "expired") return "expired";
   const plan = await handoffPlan(ctx, node.locator.id, db);
-  if (!plan.checks[0]?.ok) return null;
-  if (plan.quoteStatus === "accepted") return plan.checks[1]?.ok ? "accepted" : null;
+  if (!passedHandoffCheck(plan, "issued")) return null;
+  if (plan.quoteStatus === "accepted")
+    return passedHandoffCheck(plan, "acceptance") ? "accepted" : null;
   return plan.quoteStatus === "sent" || plan.quoteStatus === "viewed" ? "issued" : null;
 }
 

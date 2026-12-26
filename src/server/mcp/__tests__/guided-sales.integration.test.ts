@@ -2555,14 +2555,12 @@ describe.runIf(hasDatabase)("guided sales", () => {
     ]) {
       expect(matchesCommercialSnapshot(originalQuote, { ...issued, ...delta })).toBe(false);
     }
-    expect(sheetStage(originalQuote, { ...acceptance.jobSheet, status: "draft" })).toBe(
-      "Draft job sheet",
-    );
+    expect(sheetStage(originalQuote, { ...acceptance.jobSheet, status: "draft" })).toBe("draft");
     expect(
       sheetStage(originalQuote, { ...acceptance.jobSheet, locked_at: new Date().toISOString() }),
-    ).toBe("Job sheet locked");
+    ).toBe("locked");
     expect(sheetStage(originalQuote, { ...acceptance.jobSheet, client_id: randomUUID() })).toBe(
-      "Job sheet mismatch",
+      "mismatch",
     );
     await db().query("update job_sheet_portions set amount=amount+1 where job_sheet_id=$1", [
       sheet,
@@ -2851,10 +2849,25 @@ describe.runIf(hasDatabase)("guided sales", () => {
     expect.soft(incomplete.status).toBe("Accounting accepted · reconciliation needed");
     expect.soft(incomplete.next_action).toMatch(/invoice date/i);
     expect(incomplete.job_sheet?.status).toBe("accepted");
-    await db().query("update job_sheets set accounting_owner=null where id=$1", [sheet.id]);
-    const unassigned = await rpc(sales, "check_job_sheet_status", { job_number: sheet.number });
+    const unassignedQuote = await saveSalesQuote(sales, await proposal());
+    await issue(unassignedQuote.id);
+    const unassignedAccepted = await acceptQuoteCommand(accounting, {
+      id: unassignedQuote.id,
+      acceptanceEvidence: { reference: "Private decision reference" },
+    });
+    await db().query("update job_sheets set accounting_owner=null where id=$1", [
+      unassignedAccepted.jobSheet.id,
+    ]);
+    await db().query(
+      "update job_sheets set status='accepted',po_number='demo',special_billing_instructions='Private billing text',locked_at=now(),accepted_at=now(),accepted_by=$2 where id=$1",
+      [unassignedAccepted.jobSheet.id, accountingId],
+    );
+    const unassigned = await rpc(sales, "check_job_sheet_status", {
+      job_number: unassignedAccepted.jobSheet.number,
+    });
     expect(unassigned.status).toBe("Accounting accepted · reconciliation needed");
     expect(unassigned.next_action).toMatch(/accounting owner/i);
+    expect(JSON.stringify(unassigned)).not.toContain("Private billing text");
     expect(JSON.stringify(incomplete)).not.toContain("Private billing text");
     const currentLead = (await db().query("select lead_id from quotes where id=$1", [id])).rows[0]
       .lead_id;

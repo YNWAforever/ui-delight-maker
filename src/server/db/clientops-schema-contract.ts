@@ -1,4 +1,11 @@
 import type { Queryable } from "./neon.server";
+import {
+  CLIENTOPS_MIGRATION_PATHS,
+  CLIENTOPS_REQUIRED_TABLES,
+  canonicalClientOpsMigrationPath,
+} from "../../lib/clientops-migrations";
+
+const contractVersion = "2026-12-26";
 
 export type DatabaseMismatchCategory =
   | "missing_relation"
@@ -9,6 +16,8 @@ export type DatabaseMismatchCategory =
   | "missing_constraint"
   | "missing_index"
   | "missing_trigger"
+  | "missing_migration"
+  | "unknown_migration"
   | "migration_order_error";
 
 export type DatabaseContractMismatch = {
@@ -19,11 +28,11 @@ export type DatabaseContractMismatch = {
 };
 
 export type DatabaseReadinessResult =
-  | { ready: true; checkedAt: string; contractVersion: "2026-09-27" }
+  | { ready: true; checkedAt: string; contractVersion: typeof contractVersion }
   | {
       ready: false;
       checkedAt: string;
-      contractVersion: "2026-09-27";
+      contractVersion: typeof contractVersion;
       mismatches: DatabaseContractMismatch[];
     };
 
@@ -124,60 +133,46 @@ const ADMIN_SCHEMA_COLUMNS = {
   "admin_audit_logs.created_at": { type: "timestamp with time zone", nullable: false },
 } as const;
 export const CLIENTOPS_SCHEMA_CONTRACT = {
-  relations: [
-    "wfm_import_runs",
-    "wfm_raw_objects",
-    "wfm_staff_map",
-    "wfm_invoices",
-    "wfm_invoice_line_items",
-    "wfm_invoice_payments",
-    "wfm_timesheets",
-    "wfm_timesheet_lines",
-    "wfm_import_receipts",
-    "deals",
-    "projects",
-    "engagement_events",
-    "channel_identities",
-    "automation_playbooks",
-    "automation_runs",
-    "customer_success_profiles",
-    "success_touchpoints",
-    "accounts",
-    "account_contacts",
-    "account_contact_links",
-    "clients",
-    "leads",
-    "quotes",
-    "tasks",
-    "activity_logs",
-    "human_approvals",
-    "command_receipts",
-    "guided_quote_approval_reviews",
-    "quote_versions",
-    "quote_line_items",
-    "quote_templates",
-    "quote_number_years",
-    "agent_runs",
-    "campaign_members",
-    "relationship_signals",
-    "engagements",
-    "touchpoints",
-    "job_sheets",
-    "departments",
-    "teams",
-    "team_memberships",
-    "user_invitations",
-    "permission_overrides",
-    "access_requests",
-    "work_delegations",
-    "admin_audit_logs",
-    "agent_policy_versions",
-    "mcp_access_tokens",
-    "mcp_tool_calls",
-    "governed_reply_dispatches",
-    "agent_tool_calls",
-  ] as const,
+  relations: [...CLIENTOPS_REQUIRED_TABLES, "clientops_schema_migrations"] as const,
   columns: {
+    "clientops_schema_migrations.path": { type: "text", nullable: false },
+    "clientops_schema_migrations.applied_at": { type: "timestamp with time zone", nullable: false },
+    "job_sheets.row_version": { type: "integer", nullable: false },
+    "job_sheets.accepted_quote_version_id": { type: "uuid", nullable: false },
+    "job_sheet_portions.job_sheet_id": { type: "uuid", nullable: false },
+    "job_sheet_portions.target_invoice_date": { type: "date", nullable: true },
+    "job_sheet_portions.currency": { type: "text", nullable: false },
+    "job_sheet_portions.amount": { type: "numeric", nullable: false },
+    "job_sheet_portions.row_version": { type: "integer", nullable: false },
+    "notifications.dedupe_key": { type: "text", nullable: true },
+    "campaign_sessions.campaign_id": { type: "uuid", nullable: false },
+    "native_ops_findings.subject_id": { type: "uuid", nullable: false },
+    "callback_task_links.task_id": { type: "uuid", nullable: false },
+    "sales_quotation_drafts.receipt_id": { type: "uuid", nullable: false },
+    "sales_quotation_drafts.decision_receipt": { type: "uuid", nullable: true },
+    "sales_quotation_drafts.reviewer_id": { type: "text", nullable: true },
+    "official_quotation_conversions.quote_id": { type: "uuid", nullable: false },
+    "official_quotation_conversions.conversion_receipt": { type: "uuid", nullable: false },
+    "guided_quotation_followups.task_id": { type: "uuid", nullable: false },
+    "guided_quotation_followups.due_date": { type: "date", nullable: false },
+    "sales_renewal_drafts.receipt_id": { type: "uuid", nullable: false },
+    "sales_call_reviews.id": { type: "uuid", nullable: false },
+    "sales_call_reviews.owner_id": { type: "text", nullable: false },
+    "sales_call_reviews.receipt_id": { type: "uuid", nullable: true },
+    "sales_call_reviews.expires_at": { type: "timestamp with time zone", nullable: false },
+    "sales_call_reviews.target_key": { type: "text", nullable: true },
+    "sales_call_reviews.client_digest": { type: "text", nullable: true },
+    "sales_call_reviews.subject_digest": { type: "text", nullable: true },
+    "sales_call_logs.review_id": { type: "uuid", nullable: false },
+    "sales_call_logs.task_id": { type: "uuid", nullable: false },
+    "sales_call_logs.receipt_id": { type: "uuid", nullable: false },
+    "campaign_sales_task_links.member_id": { type: "uuid", nullable: false },
+    "campaign_sales_task_links.task_id": { type: "uuid", nullable: false },
+    "guided_quotation_acceptances.job_sheet_id": { type: "uuid", nullable: false },
+    "guided_quotation_acceptances.receipt_id": { type: "uuid", nullable: false },
+    "proposal_option_sets.review_id": { type: "uuid", nullable: false },
+    "proposal_option_sets.receipt_id": { type: "uuid", nullable: false },
+    "proposal_option_sets.snapshot": { type: "jsonb", nullable: false },
     "wfm_staff_map.profile_id": { type: "text", nullable: true },
     "wfm_invoices.account_id": { type: "uuid", nullable: true },
     "wfm_invoices.project_id": { type: "uuid", nullable: true },
@@ -307,6 +302,34 @@ export const CLIENTOPS_SCHEMA_CONTRACT = {
     ...ADMIN_SCHEMA_COLUMNS,
   },
   constraints: [
+    "clientops_schema_migrations_pkey",
+    "job_sheets_quote_id_accepted_quote_version_id_key",
+    "job_sheets_accepted_quote_version_id_fkey",
+    "campaign_sessions_campaign_id_fkey",
+    "native_ops_findings_actor_id_role_key_rule_key_subject_id_key",
+    "sales_quotation_drafts_receipt_id_fkey",
+    "sales_quotation_drafts_decision_receipt_fkey",
+    "sales_quotation_drafts_decision_receipt_key",
+    "sales_call_reviews_owner_id_fkey",
+    "sales_call_reviews_receipt_id_fkey",
+    "sales_call_reviews_receipt_id_key",
+    "sales_call_reviews_layout_check",
+    "sales_call_reviews_expiry_check",
+    "sales_call_logs_review_id_key",
+    "sales_call_logs_task_id_key",
+    "sales_call_logs_receipt_id_key",
+    "campaign_sales_task_links_task_id_key",
+    "official_quotation_conversions_quote_id_key",
+    "official_quotation_conversions_conversion_receipt_fkey",
+    "guided_quotation_followups_task_id_fkey",
+    "guided_quotation_followups_receipt_id_fkey",
+    "guided_quotation_acceptances_receipt_id_fkey",
+    "guided_quotation_acceptances_accepted_version_id_fkey",
+    "guided_quotation_acceptances_issued_version_id_fkey",
+    "guided_quotation_acceptances_job_sheet_id_fkey",
+    "proposal_option_sets_owner_id_review_id_fkey",
+    "proposal_option_sets_receipt_id_fkey",
+    "proposal_option_sets_receipt_id_key",
     "agent_runs_execution_metadata_check",
     "account_contacts_account_id_fkey",
     "account_contact_links_pkey",
@@ -423,6 +446,18 @@ export const CLIENTOPS_SCHEMA_CONTRACT = {
     "agent_tool_calls_source_check",
   ] as const,
   indexes: [
+    "notifications_dedupe_idx",
+    "job_sheet_portions_job_sheet_id_idx",
+    "campaign_session_parent",
+    "quotation_draft_reviewer",
+    "sales_call_review_owner",
+    "sales_call_review_subject",
+    "sales_call_reviews_pending_uidx",
+    "sales_call_logs_actor_occurred_idx",
+    "official_quotation_by_owner",
+    "guided_quotation_one_active_followup",
+    "guided_quotation_acceptance_cycle",
+    "proposal_option_sets_owner",
     "accounts_last_activity_idx",
     "account_contacts_account_id_idx",
     "account_contact_links_account_idx",
@@ -463,6 +498,14 @@ export const CLIENTOPS_SCHEMA_CONTRACT = {
     "agent_tool_calls_called_at_idx",
   ] as const,
   triggers: {
+    sales_call_logs_immutable: ["UPDATE", "DELETE"],
+    sales_call_reviews_saved_immutable: ["UPDATE", "DELETE"],
+    accepted_job_sheet_header_guard: ["UPDATE"],
+    locked_job_sheet_portion_commercial_guard: ["INSERT", "UPDATE", "DELETE"],
+    job_sheets_bulk_row_version: ["UPDATE"],
+    guided_quotation_acceptance_immutable: ["DELETE", "UPDATE"],
+    proposal_option_sets_immutable: ["DELETE", "UPDATE"],
+    proposal_option_promotions_immutable: ["DELETE", "UPDATE"],
     admin_audit_logs_immutable: ["DELETE", "UPDATE"],
     agent_policy_versions_immutable: ["DELETE", "UPDATE"],
     human_approvals_transition_guard: ["UPDATE"],
@@ -480,54 +523,60 @@ async function inspectContract(
   db: Queryable,
   contract: SchemaContract,
 ): Promise<DatabaseContractMismatch[]> {
-  const [relations, columns, constraints, indexes, triggers] = await Promise.all([
-    db.query<{ table_name: string }>(
-      `
+  const relations = await db.query<{ table_name: string }>(
+    `
         select table_name
         from information_schema.tables
         where table_schema = 'public'
+          and table_type = 'BASE TABLE'
           and table_name = any($1::text[])
       `,
-      [contract.relations],
-    ),
-    db.query<{
-      table_name: string;
-      column_name: string;
-      data_type: string;
-      is_nullable: "YES" | "NO";
-    }>(
-      `
+    [contract.relations],
+  );
+  const columns = await db.query<{
+    table_name: string;
+    column_name: string;
+    data_type: string;
+    is_nullable: "YES" | "NO";
+  }>(
+    `
         select table_name, column_name, data_type, is_nullable
         from information_schema.columns
         where table_schema = 'public'
           and (table_name || '.' || column_name) = any($1::text[])
       `,
-      [Object.keys(contract.columns)],
-    ),
-    db.query<{ constraint_name: string }>(
-      `
+    [Object.keys(contract.columns)],
+  );
+  const constraints = await db.query<{ constraint_name: string }>(
+    `
         select con.conname as constraint_name
         from pg_catalog.pg_constraint con
         join pg_catalog.pg_namespace namespace on namespace.oid = con.connamespace
         where namespace.nspname = 'public'
+          and con.convalidated
           and con.conname = any($1::text[])
       `,
-      [contract.constraints],
-    ),
-    db.query<{ indexname: string }>(
-      `
-        select indexname
-        from pg_catalog.pg_indexes
-        where schemaname = 'public'
-          and indexname = any($1::text[])
+    [contract.constraints],
+  );
+  const indexes = await db.query<{ indexname: string }>(
+    `
+        select idx.indexname
+        from pg_catalog.pg_indexes idx
+        join pg_catalog.pg_index state on state.indexrelid=to_regclass(format('%I.%I',idx.schemaname,idx.indexname))
+        where idx.schemaname = 'public' and state.indisvalid and state.indisready
+          and idx.indexname = any($1::text[])
       `,
-      [contract.indexes],
-    ),
-    db.query<{ trigger_name: string; event_manipulation: string }>(
-      "select trigger_name, event_manipulation from information_schema.triggers where trigger_schema = 'public' and trigger_name = any($1::text[])",
-      [Object.keys(contract.triggers)],
-    ),
-  ]);
+    [contract.indexes],
+  );
+  const triggers = await db.query<{ trigger_name: string; event_manipulation: string }>(
+    `select rule.trigger_name, rule.event_manipulation
+       from information_schema.triggers rule
+       join pg_catalog.pg_trigger state on state.tgname=rule.trigger_name
+        and state.tgrelid=to_regclass(format('%I.%I',rule.event_object_schema,rule.event_object_table))
+       where rule.trigger_schema='public' and rule.trigger_name=any($1::text[])
+       and state.tgenabled in ('O','A')`,
+    [Object.keys(contract.triggers)],
+  );
 
   const mismatches: DatabaseContractMismatch[] = [];
   const existingRelations = new Set(relations.rows.map((row) => row.table_name));
@@ -608,8 +657,30 @@ async function inspectContract(
 export async function verifyClientOpsDatabase(db: Queryable): Promise<DatabaseReadinessResult> {
   const checkedAt = new Date().toISOString();
   const mismatches = await inspectContract(db, CLIENTOPS_SCHEMA_CONTRACT);
+  if (!mismatches.some((item) => item.object.startsWith("public.clientops_schema_migrations"))) {
+    const ledger = await db.query<{ path: string }>(
+      "select path from public.clientops_schema_migrations order by applied_at, path",
+    );
+    const expected: readonly string[] = CLIENTOPS_MIGRATION_PATHS;
+    const seen = new Set<string>();
+    let last = -1;
+    for (const { path } of ledger.rows) {
+      const canonical = canonicalClientOpsMigrationPath(path);
+      const index = expected.indexOf(canonical);
+      if (index < 0) {
+        mismatches.push({ category: "unknown_migration", object: path });
+      } else if (index <= last) {
+        mismatches.push({ category: "migration_order_error", object: path });
+      }
+      last = Math.max(index, last);
+      seen.add(canonical);
+    }
+    for (const path of expected) {
+      if (!seen.has(path)) mismatches.push({ category: "missing_migration", object: path });
+    }
+  }
 
   return mismatches.length === 0
-    ? { ready: true, checkedAt, contractVersion: "2026-09-27" }
-    : { ready: false, checkedAt, contractVersion: "2026-09-27", mismatches };
+    ? { ready: true, checkedAt, contractVersion }
+    : { ready: false, checkedAt, contractVersion, mismatches };
 }

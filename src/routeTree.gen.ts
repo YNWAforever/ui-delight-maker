@@ -41,6 +41,7 @@ import { Route as AdminQuoteTemplatesRouteImport } from './routes/admin.quote-te
 import { Route as AdminTeamsRouteImport } from './routes/admin.teams'
 import { Route as AgentsNameRouteImport } from './routes/agents.$name'
 import { Route as ApiBuildRouteImport } from './routes/api/build'
+import { Route as ApiCallLogReviewRouteImport } from './routes/api/call-log-review'
 import { Route as ApiCallbackOutcomeReviewRouteImport } from './routes/api/callback-outcome-review'
 import { Route as ApiCallbackReviewRouteImport } from './routes/api/callback-review'
 import { Route as ApiCampaignBriefReviewRouteImport } from './routes/api/campaign-brief-review'
@@ -72,6 +73,7 @@ import { Route as ApiQuotationPdfRouteImport } from './routes/api/quotation-pdf'
 import { Route as ApiQuotationReviewRouteImport } from './routes/api/quotation-review'
 import { Route as ApiRenewalAcceptanceRouteImport } from './routes/api/renewal-acceptance'
 import { Route as ApiRenewalReviewRouteImport } from './routes/api/renewal-review'
+import { Route as ApiSalesCallReviewRouteImport } from './routes/api/sales-call-review'
 import { Route as AuthConsentRouteImport } from './routes/auth.consent'
 import { Route as CampaignsIdRouteImport } from './routes/campaigns.$id'
 import { Route as ClientsIdRouteImport } from './routes/clients.$id'
@@ -263,6 +265,11 @@ const ApiBuildRoute = ApiBuildRouteImport.update({
   path: '/api/build',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiCallLogReviewRoute = ApiCallLogReviewRouteImport.update({
+  id: '/api/call-log-review',
+  path: '/api/call-log-review',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiCallbackOutcomeReviewRoute =
   ApiCallbackOutcomeReviewRouteImport.update({
     id: '/api/callback-outcome-review',
@@ -427,6 +434,11 @@ const ApiRenewalAcceptanceRoute = ApiRenewalAcceptanceRouteImport.update({
 const ApiRenewalReviewRoute = ApiRenewalReviewRouteImport.update({
   id: '/api/renewal-review',
   path: '/api/renewal-review',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSalesCallReviewRoute = ApiSalesCallReviewRouteImport.update({
+  id: '/api/sales-call-review',
+  path: '/api/sales-call-review',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AuthConsentRoute = AuthConsentRouteImport.update({
@@ -617,6 +629,7 @@ export interface FileRoutesByFullPath {
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
+  '/api/call-log-review': typeof ApiCallLogReviewRoute
   '/api/callback-outcome-review': typeof ApiCallbackOutcomeReviewRoute
   '/api/callback-review': typeof ApiCallbackReviewRoute
   '/api/campaign-brief-review': typeof ApiCampaignBriefReviewRoute
@@ -648,6 +661,7 @@ export interface FileRoutesByFullPath {
   '/api/quotation-review': typeof ApiQuotationReviewRoute
   '/api/renewal-acceptance': typeof ApiRenewalAcceptanceRoute
   '/api/renewal-review': typeof ApiRenewalReviewRoute
+  '/api/sales-call-review': typeof ApiSalesCallReviewRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
@@ -711,6 +725,7 @@ export interface FileRoutesByTo {
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
+  '/api/call-log-review': typeof ApiCallLogReviewRoute
   '/api/callback-outcome-review': typeof ApiCallbackOutcomeReviewRoute
   '/api/callback-review': typeof ApiCallbackReviewRoute
   '/api/campaign-brief-review': typeof ApiCampaignBriefReviewRoute
@@ -742,6 +757,7 @@ export interface FileRoutesByTo {
   '/api/quotation-review': typeof ApiQuotationReviewRoute
   '/api/renewal-acceptance': typeof ApiRenewalAcceptanceRoute
   '/api/renewal-review': typeof ApiRenewalReviewRoute
+  '/api/sales-call-review': typeof ApiSalesCallReviewRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
@@ -807,6 +823,7 @@ export interface FileRoutesById {
   '/admin/teams': typeof AdminTeamsRouteWithChildren
   '/agents/$name': typeof AgentsNameRoute
   '/api/build': typeof ApiBuildRoute
+  '/api/call-log-review': typeof ApiCallLogReviewRoute
   '/api/callback-outcome-review': typeof ApiCallbackOutcomeReviewRoute
   '/api/callback-review': typeof ApiCallbackReviewRoute
   '/api/campaign-brief-review': typeof ApiCampaignBriefReviewRoute
@@ -838,6 +855,7 @@ export interface FileRoutesById {
   '/api/quotation-review': typeof ApiQuotationReviewRoute
   '/api/renewal-acceptance': typeof ApiRenewalAcceptanceRoute
   '/api/renewal-review': typeof ApiRenewalReviewRoute
+  '/api/sales-call-review': typeof ApiSalesCallReviewRoute
   '/auth/consent': typeof AuthConsentRoute
   '/campaigns/$id': typeof CampaignsIdRoute
   '/clients/$id': typeof ClientsIdRoute
@@ -904,6 +922,7 @@ export interface FileRouteTypes {
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
+    | '/api/call-log-review'
     | '/api/callback-outcome-review'
     | '/api/callback-review'
     | '/api/campaign-brief-review'
@@ -935,6 +954,7 @@ export interface FileRouteTypes {
     | '/api/quotation-review'
     | '/api/renewal-acceptance'
     | '/api/renewal-review'
+    | '/api/sales-call-review'
     | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
@@ -998,6 +1018,7 @@ export interface FileRouteTypes {
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
+    | '/api/call-log-review'
     | '/api/callback-outcome-review'
     | '/api/callback-review'
     | '/api/campaign-brief-review'
@@ -1029,6 +1050,7 @@ export interface FileRouteTypes {
     | '/api/quotation-review'
     | '/api/renewal-acceptance'
     | '/api/renewal-review'
+    | '/api/sales-call-review'
     | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
@@ -1093,6 +1115,7 @@ export interface FileRouteTypes {
     | '/admin/teams'
     | '/agents/$name'
     | '/api/build'
+    | '/api/call-log-review'
     | '/api/callback-outcome-review'
     | '/api/callback-review'
     | '/api/campaign-brief-review'
@@ -1124,6 +1147,7 @@ export interface FileRouteTypes {
     | '/api/quotation-review'
     | '/api/renewal-acceptance'
     | '/api/renewal-review'
+    | '/api/sales-call-review'
     | '/auth/consent'
     | '/campaigns/$id'
     | '/clients/$id'
@@ -1182,6 +1206,7 @@ export interface RootRouteChildren {
   SettingsRoute: typeof SettingsRoute
   TasksRoute: typeof TasksRoute
   ApiBuildRoute: typeof ApiBuildRoute
+  ApiCallLogReviewRoute: typeof ApiCallLogReviewRoute
   ApiCallbackOutcomeReviewRoute: typeof ApiCallbackOutcomeReviewRoute
   ApiCallbackReviewRoute: typeof ApiCallbackReviewRoute
   ApiCampaignBriefReviewRoute: typeof ApiCampaignBriefReviewRoute
@@ -1213,6 +1238,7 @@ export interface RootRouteChildren {
   ApiQuotationReviewRoute: typeof ApiQuotationReviewRoute
   ApiRenewalAcceptanceRoute: typeof ApiRenewalAcceptanceRoute
   ApiRenewalReviewRoute: typeof ApiRenewalReviewRoute
+  ApiSalesCallReviewRoute: typeof ApiSalesCallReviewRoute
   AuthConsentRoute: typeof AuthConsentRoute
   InviteTokenRoute: typeof InviteTokenRouteWithChildren
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
@@ -1457,6 +1483,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiBuildRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/call-log-review': {
+      id: '/api/call-log-review'
+      path: '/api/call-log-review'
+      fullPath: '/api/call-log-review'
+      preLoaderRoute: typeof ApiCallLogReviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/callback-outcome-review': {
       id: '/api/callback-outcome-review'
       path: '/api/callback-outcome-review'
@@ -1672,6 +1705,13 @@ declare module '@tanstack/react-router' {
       path: '/api/renewal-review'
       fullPath: '/api/renewal-review'
       preLoaderRoute: typeof ApiRenewalReviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/sales-call-review': {
+      id: '/api/sales-call-review'
+      path: '/api/sales-call-review'
+      fullPath: '/api/sales-call-review'
+      preLoaderRoute: typeof ApiSalesCallReviewRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/auth/consent': {
@@ -2077,6 +2117,7 @@ const rootRouteChildren: RootRouteChildren = {
   SettingsRoute: SettingsRoute,
   TasksRoute: TasksRoute,
   ApiBuildRoute: ApiBuildRoute,
+  ApiCallLogReviewRoute: ApiCallLogReviewRoute,
   ApiCallbackOutcomeReviewRoute: ApiCallbackOutcomeReviewRoute,
   ApiCallbackReviewRoute: ApiCallbackReviewRoute,
   ApiCampaignBriefReviewRoute: ApiCampaignBriefReviewRoute,
@@ -2108,6 +2149,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiQuotationReviewRoute: ApiQuotationReviewRoute,
   ApiRenewalAcceptanceRoute: ApiRenewalAcceptanceRoute,
   ApiRenewalReviewRoute: ApiRenewalReviewRoute,
+  ApiSalesCallReviewRoute: ApiSalesCallReviewRoute,
   AuthConsentRoute: AuthConsentRoute,
   InviteTokenRoute: InviteTokenRouteWithChildren,
   ApiAuthSplatRoute: ApiAuthSplatRoute,

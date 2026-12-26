@@ -7,6 +7,9 @@ import type {
   SalesActionUrgency,
 } from "@/lib/sales-actions";
 import type { BriefingDay, Signal } from "@/lib/sales-briefing";
+import { salesCallLogEnabled } from "@/lib/sales-call-log";
+import { leadConfig } from "@/server/mcp/lead-draft-access.server";
+import { can } from "./access.server";
 import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { refFor } from "./briefing-access.server";
 
@@ -75,6 +78,7 @@ type Rule = {
 // Lower order wins within a family. Urgency is evaluated separately.
 const rules: Record<SalesActionStage, Rule> = {
   task_due: { kind: "task", owner: "You", order: 0 },
+  stale_lead_followup: { kind: "lead", owner: "You", order: 0 },
   callback_outcome_review: {
     kind: "task",
     owner: "You",
@@ -166,6 +170,8 @@ const rules: Record<SalesActionStage, Rule> = {
     },
   },
   client_waiting: { kind: "quote", owner: "Client", order: 40 },
+  quote_expiring: { kind: "quote", owner: "You", order: 30 },
+  quote_expiry: { kind: "quote", owner: "You", order: 95 },
   outcome_review: {
     kind: "quote",
     owner: "You",
@@ -308,11 +314,31 @@ export function catalogActionCandidates(
     // Keep a later unusable stage in the family comparison, so it cannot
     // hand control back to a stale button from an earlier stage.
     if (mismatch && !family) continue;
-    const link = mismatch ? undefined : allowedLink(signal, rule, day.now);
+    const link = mismatch
+      ? undefined
+      : stage === "quote_expiry" && evidence.work?.source === "quote" && uuid.test(evidence.work.id)
+        ? { label: "Open quotation", url: "/quotes/" + evidence.work.id, audience: "you" as const }
+        : allowedLink(signal, rule, day.now);
     const amount = family && !mismatch ? validAmount(evidence.amount) : undefined;
     const projectUrl =
       evidence.project_id && uuid.test(evidence.project_id)
         ? "/sales-projects/" + evidence.project_id
+        : undefined;
+    const callTarget =
+      !mismatch &&
+      salesCallLogEnabled() &&
+      leadConfig()?.owner === actor.profileId &&
+      can(ctx, "tasks.create") &&
+      [
+        "lead_review",
+        "stale_lead_followup",
+        "renewal_review",
+        "account_inactive",
+        "quote_expiry",
+      ].includes(stage) &&
+      evidence.work &&
+      ["lead", "engagement", "quote"].includes(evidence.work.source)
+        ? (evidence.work.source as "lead" | "engagement" | "quote")
         : undefined;
     const restriction = blocked && signal.owner === "Authorized reviewer";
     const next =
@@ -354,6 +380,9 @@ export function catalogActionCandidates(
       age_days: 0,
       urgency: urgency(waiting, due, day.date, link),
       ...(amount && { amount }),
+      ...(signal.last_contact_at && { last_contact: signal.last_contact_at }),
+      ...(callTarget && { call_log_target: callTarget }),
+      ...(evidence.work?.source === "engagement" && { engagement_id: evidence.work.id }),
       ...(link && { link }),
       ...(projectUrl && { project_url: projectUrl }),
     };

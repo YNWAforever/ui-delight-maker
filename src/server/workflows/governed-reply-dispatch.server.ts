@@ -1,7 +1,7 @@
 import { requireCurrentReply } from "@/server/native-ops/reply-scope.server";
 import { nativeCutover, legacyWorkflowsRetired } from "@/lib/native-cutover";
 import { isGovernedReplyEnabled } from "./governed-reply-config.server";
-import { createApproval } from "@/server/repositories/approvals";
+import { createApproval, notifyPendingApproval } from "@/server/repositories/approvals";
 import { updateAgentRunResult } from "@/server/repositories/agent-runs";
 import { replyText } from "@/server/native-ops/sales-preview.server";
 import { AdminError } from "@/lib/admin/errors";
@@ -90,6 +90,7 @@ export async function queueGovernedReply(
           governed_reply_proposal_id: proposalId,
           attempt_id: run.attempt_id,
         },
+        deferNotification: true,
       },
       db,
     );
@@ -108,6 +109,7 @@ export async function queueGovernedReply(
       },
       db,
     );
+    await notifyPendingApproval(review, db);
     await db.query(
       "update governed_reply_dispatches set state='received',updated_at=clock_timestamp() where agent_run_id=$1 and state='queued'",
       [run.id],

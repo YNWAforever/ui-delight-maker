@@ -11,6 +11,8 @@ import { transaction, query, queryOne } from "@/server/db/neon.server";
 import { enqueueJob, guard, lockPolicy, policy, type Job } from "./repository.server";
 import { publishFindings } from "./findings.server";
 import { scan, type FindingInput } from "./checks.server";
+import { applyApprovalSlaBatch } from "@/server/workflows/approval-sla.server";
+import { nativeCutover } from "@/lib/native-cutover";
 const roles = new Set<CheckRole>(runnable);
 export const retryEnabled = () => process.env.CLIENTOPS_OPS_RETRIES !== "false";
 export function scheduledOwners() {
@@ -105,7 +107,7 @@ export async function runJob(id: string, now = Date.now(), execute: typeof scan 
     code = e instanceof AdminError ? "blocked" : transient(e) ? "transient" : "check_failed";
   }
   return transaction(async (db) => {
-    const live = await queryOne<Job>(
+    const live = await queryOne<Job & { origin: "manual" | "schedule" }>(
       "select * from native_ops_jobs where id=$1 and attempt_id=$2 and state='running' and lease_until>clock_timestamp() for update",
       [job.id, job.attempt_id],
       db,
@@ -135,7 +137,19 @@ export async function runJob(id: string, now = Date.now(), execute: typeof scan 
             rows.map((r) => [r.rule, r.subjectId, r.targetId, r.evidence].join(":")).sort(),
           );
         if (signatures(fresh) !== signatures(result)) code = "blocked";
-        else await publishFindings(db, job, fresh);
+        else {
+          if (
+            job.role_key === "approvals" &&
+            live.origin === "schedule" &&
+            nativeCutover() &&
+            scheduleReady()
+          ) {
+            await applyApprovalSlaBatch(db, Date.now(), 25);
+            await publishFindings(db, job, await scan(current, job.role_key, db));
+          } else {
+            await publishFindings(db, job, fresh);
+          }
+        }
       }
     }
     const retry = code === "transient" && retryEnabled() && job.attempts < 3;

@@ -12,6 +12,7 @@ import {
 import { distinguishableConsultationPerson } from "./consultation-person.server";
 import type { Signal } from "@/lib/sales-briefing";
 import { can, canPreview } from "./access.server";
+import { salesCallLogEnabled } from "@/lib/sales-call-log";
 import { campaignPilotEnabled } from "@/server/repositories/campaign-sessions";
 import { readyBriefingReplies } from "@/server/read-models/requested-reply-drafts";
 import {
@@ -34,6 +35,7 @@ import {
   taskRelationshipScope,
   type TaskRelationships,
 } from "./task-visibility.server";
+import { briefingQuotes } from "./briefing-deals.server";
 
 export async function visibleTasks(
   ctx: Parameters<Reader>[0],
@@ -42,6 +44,7 @@ export async function visibleTasks(
   includeUpcomingCallbacks = false,
 ) {
   if (!can(ctx, "tasks.view")) return [];
+  const datedHandoffs = salesCallLogEnabled();
   const rows = await query<
     TaskRelationships & {
       id: string;
@@ -53,22 +56,25 @@ export async function visibleTasks(
       linked: boolean;
       mid: string | null;
       campaign: string | null;
+      sales_handoff: boolean;
     }
   >(
     `
  select t.id,t.status,t.created_at created,t.due_date::date::text due,${taskRelationshipColumns},
- x.member_id is not null as callback,m.id mid,c.id campaign,
+ x.member_id is not null and ${datedHandoffs ? "sales_handoff.task_id is null" : "true"} as callback,m.id mid,c.id campaign,
+ ${datedHandoffs ? "sales_handoff.task_id is not null" : "false"} as sales_handoff,
  link.task_id is not null as linked,
  case when link.task_id is null and m.id is not null then ${callbackHeld} else false end restricted
  from tasks t ${taskRelationshipJoins}
  left join callback_task_links link on link.task_id=t.id
- cross join lateral (select coalesce(link.member_id::text,substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})')) member_id) x
+ ${datedHandoffs ? "left join campaign_sales_task_links sales_handoff on sales_handoff.task_id=t.id" : ""}
+ cross join lateral (select coalesce(link.member_id::text,${datedHandoffs ? "sales_handoff.member_id::text," : ""}substring(t.description from 'Campaign member: ([a-fA-F0-9-]{36})')) member_id) x
  left join campaign_members m on m.id::text=x.member_id left join campaigns c on c.id=m.campaign_id
  ${callbackEndpointJoins()}
  where t.assigned_to=$1 and t.status<>'done' and ($2::date is null or t.due_date<=$2::date
-   or ($3 and link.actor_id=$1 and t.due_date>$2::date))
+   or ($3 and (link.actor_id=$1${datedHandoffs ? " or sales_handoff.task_id is not null" : ""}) and t.due_date>$2::date))
  and ${taskRelationshipScope}
- and (x.member_id is null or (c.owner=$1 and m.follow_up_owner=$1))
+ and (x.member_id is null or (m.follow_up_owner=$1 and (c.owner=$1${datedHandoffs ? " or sales_handoff.task_id is not null" : ""})))
  and not exists(select 1 from guided_quotation_followups gf where gf.task_id=t.id)
  order by t.due_date nulls last,t.created_at,t.id`,
     [ctx.actor.profileId, through, includeUpcomingCallbacks],
@@ -77,7 +83,8 @@ export async function visibleTasks(
   return rows.filter(
     (r) =>
       allowedTask(ctx, r, r.id) &&
-      (!r.callback ||
+      (!r.sales_handoff || !r.restricted) &&
+      (!(r.callback || r.sales_handoff) ||
         (r.mid &&
           r.campaign &&
           visible(ctx, "campaign", r.campaign) &&
@@ -120,8 +127,22 @@ async function taskSignals(
         priority: late ? 1 : 2,
         due: r.due,
         created: stamp(r.created),
-        label: displayRef(ctx, r.callback ? "Consultation callback" : "Follow-up task", r.id),
-        reason: late ? "Overdue task" : r.due === day.date ? "Task due today" : "Upcoming callback",
+        label: displayRef(
+          ctx,
+          r.callback
+            ? "Consultation callback"
+            : r.sales_handoff
+              ? "Campaign follow-up"
+              : "Follow-up task",
+          r.id,
+        ),
+        reason: late
+          ? "Overdue task"
+          : r.due === day.date
+            ? "Task due today"
+            : r.sales_handoff
+              ? "Upcoming Sales handoff"
+              : "Upcoming callback",
         next: state
           ? callbackNext(state)
           : "Review the task and record the outcome after completing it.",
@@ -135,10 +156,10 @@ async function taskSignals(
 export const leads: Reader = async (ctx, day, db) => {
   if (!can(ctx, "leads.view") || !can(ctx, "tasks.view")) return [];
   const rows = await query<
-    LeadLinks & { id: string; created: string; tasks: string[]; quotes: string[] }
+    LeadLinks & { id: string; created: string; updated: string; tasks: string[]; quotes: string[] }
   >(
     `
- select l.id,l.created_at created,${leadColumns},
+ select l.id,l.created_at created,l.updated_at updated,${leadColumns},
  array(select t.id from tasks t where t.lead_id=l.id and t.assigned_to=$1 and t.status<>'done') tasks,
  array(select q.id from quotes q where q.lead_id=l.id and q.created_by=$1 and q.status not in ('expired','rejected')) quotes
  from leads l ${ownedLeadLinks} where l.assigned_to=$1 and l.status not in ('won','lost')
@@ -163,8 +184,45 @@ export const leads: Reader = async (ctx, day, db) => {
       due: null,
       created: stamp(r.created),
       label: displayRef(ctx, "Open enquiry", r.id),
-      reason: "No recorded next step",
+      reason:
+        Date.parse(r.updated) <= Date.parse(day.date) - 7 * 86_400_000
+          ? "Stale lead · no updates in 7 days"
+          : "No recorded next step",
       next: "Check the latest conversation and agree on a next step.",
+      owner: "You",
+    }));
+};
+
+export const expiringQuotes: Reader = async (ctx, day, db, snapshot = briefingQuotes(ctx, db)) => {
+  if (salesCallLogEnabled() || !can(ctx, "quotes.view")) return [];
+  const rows = await snapshot.owned();
+  const finalDay = new Date(Date.parse(day.date) + 7 * 86_400_000).toISOString().slice(0, 10);
+  return rows
+    .filter(
+      (row) =>
+        (row.status === "sent" || row.status === "viewed") &&
+        row.valid_until &&
+        row.valid_until >= day.date &&
+        row.valid_until <= finalDay &&
+        (!row.issued_quote_id || row.issued_quote_id === row.id) &&
+        (!row.accepted_quote_id || row.accepted_quote_id === row.id) &&
+        row.issue_stage !== "reconcile",
+    )
+    .map((row) => ({
+      key: "quote-expiry:" + row.id,
+      subject: subjectFor(row),
+      kind: "quote" as const,
+      sales_action: {
+        stage: "quote_expiring" as const,
+        work: { source: "quote" as const, id: row.id },
+      },
+      group: "my_actions" as const,
+      priority: 2 as const,
+      due: row.valid_until,
+      created: stamp(row.updated_at),
+      label: displayRef(ctx, "Quotation", row.id),
+      reason: "Quotation expires within 7 days",
+      next: "Check whether the quotation was sent and follow up before it expires.",
       owner: "You",
     }));
 };

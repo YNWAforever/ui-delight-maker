@@ -14,7 +14,7 @@ import {
   issuedRecord,
 } from "@/server/commands/quotation-handoff.server";
 import { query, type Queryable } from "@/server/db/neon.server";
-import { handoffPlan } from "./handoff.server";
+import { handoffPlan, passedHandoffCheck } from "./handoff.server";
 
 type CommercialProjection = Pick<
   SalesProjectView,
@@ -85,7 +85,8 @@ async function readIssuedProject(
     const issued = await issuedRecord(db, converted.id);
     if (!issued?.matches) return blocked;
     const plan = await handoffPlan(auth, converted.id, db);
-    if (plan.quoteStatus !== converted.status || !plan.checks[0]?.ok) return blocked;
+    if (plan.quoteStatus !== converted.status || !passedHandoffCheck(plan, "issued"))
+      return blocked;
     const issuedEvidence: CommercialEvidence = {
       ...evidence,
       official_quote: { number: converted.number, issued_version: issued.version_number },
@@ -128,7 +129,7 @@ async function readIssuedProject(
     const sheet = await acceptedSheet(db, converted.id, issued.id);
     if (
       !sheet ||
-      !plan.checks[1]?.ok ||
+      !passedHandoffCheck(plan, "acceptance") ||
       plan.sheet !== sheet.number ||
       plan.sheetStatus !== sheet.status ||
       plan.href !== "/job-sheets/" + sheet.id
@@ -142,11 +143,15 @@ async function readIssuedProject(
       sheet.status === "accepted" &&
       !!sheet.locked_at &&
       !!sheet.sheet_accepted_at &&
-      plan.title === "Accounting accepted";
-    const inReview = sheet.status === "accounting_review" && !sheet.locked_at;
+      plan.accountingStage === "accounting_accepted";
+    const inReview =
+      sheet.status === "accounting_review" &&
+      !sheet.locked_at &&
+      (plan.accountingStage === "accounting_review" ||
+        plan.accountingStage === "ready_for_accounting");
     if (!locked && !inReview) return { ...blocked, ...issuedEvidence };
 
-    const ready = inReview && plan.checks.every((check) => check.ok);
+    const ready = inReview && plan.accountingStage === "ready_for_accounting";
     const events: SalesProjectEvent[] = [
       ...issuedEvidence.events,
       {

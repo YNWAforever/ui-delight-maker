@@ -114,10 +114,22 @@ export async function scan(
   const reviews = await query<Row & Subject & { requested_by: string; claimable: boolean }>(
     `
  select case when a.status='escalated' then 'changes' else 'overdue' end as rule,a.id,a.id as target,'Review '||left(a.id::text,8) as label,a.row_version::text revision,a.assigned_to as owner,a.requested_by,
- (r.status='waiting_approval' or (a.agent_run_id is null and a.approval_type='quote_send')) as claimable,
- case when a.approval_type='quote_send' then 'quote' else r.subject_type end source_role,
- case when a.approval_type='quote_send' then q.id else r.subject_id end source_id,
- case when q.id is not null then q.created_by when r.subject_type='lead' then l.assigned_to when r.subject_type='account' then ac.account_owner when r.subject_type='engagement' then e.owner when r.subject_type='client' then cl.account_owner when r.subject_type='campaign' then c.owner when r.subject_type='task' then t.assigned_to end source_owner,
+ (r.status='waiting_approval' or (a.agent_run_id is null and a.approval_type in ('quote_send','agent_action'))) as claimable,
+ case when a.approval_type='quote_send' then 'quote'
+  when a.approval_type='agent_action' and a.agent_run_id is null and a.context_data->>'action'='propose_touchpoint_note' then 'client'
+  when a.approval_type='agent_action' and a.agent_run_id is null and a.context_data->>'action'='propose_agent_dispatch' then 'lead'
+  when a.approval_type='agent_action' and a.agent_run_id is null and a.context_data->>'action'='record_manual_message_sent' then 'human_approval'
+  else r.subject_type end source_role,
+ case when a.approval_type='quote_send' then q.id
+  when a.approval_type='agent_action' and a.agent_run_id is null and a.context_data->>'action'='propose_touchpoint_note' then proposal_client.id
+  when a.approval_type='agent_action' and a.agent_run_id is null and a.context_data->>'action'='propose_agent_dispatch' then proposal_lead.id
+  when a.approval_type='agent_action' and a.agent_run_id is null and a.context_data->>'action'='record_manual_message_sent' then target.id
+  else r.subject_id end source_id,
+ case when q.id is not null then q.created_by
+  when proposal_client.id is not null then proposal_client.account_owner
+  when proposal_lead.id is not null then proposal_lead.assigned_to
+  when target.id is not null then coalesce(target.assigned_to,target.requested_by_profile_id,target.requested_by)
+  when r.subject_type='lead' then l.assigned_to when r.subject_type='account' then ac.account_owner when r.subject_type='engagement' then e.owner when r.subject_type='client' then cl.account_owner when r.subject_type='campaign' then c.owner when r.subject_type='task' then t.assigned_to end source_owner,
  case when b.lead_id is not null then 'lead' when b.client_id is not null then 'client' end linked_type, coalesce(b.lead_id,b.client_id) linked_id,coalesce(bl.assigned_to,bc.account_owner) linked_owner
  from human_approvals a left join agent_runs r on a.agent_run_id=r.id
  left join quotes q on case when a.approval_type='quote_send' then q.id::text=a.context_data->>'quote_id' else (r.subject_type='quote' and q.id=r.subject_id) end
@@ -128,15 +140,39 @@ export async function scan(
  left join clients cl on r.subject_type='client' and cl.id=r.subject_id
  left join campaigns c on r.subject_type='campaign' and c.id=r.subject_id
  left join tasks t on r.subject_type='task' and t.id=r.subject_id
+ left join clients proposal_client on a.agent_run_id is null and a.approval_type='agent_action' and a.context_data->>'action'='propose_touchpoint_note' and proposal_client.id::text=a.context_data->>'client_id'
+ left join leads proposal_lead on a.agent_run_id is null and a.approval_type='agent_action' and a.context_data->>'action'='propose_agent_dispatch' and proposal_lead.id::text=a.context_data->>'lead_id'
+ left join human_approvals target on a.agent_run_id is null and a.approval_type='agent_action' and a.context_data->>'action'='record_manual_message_sent' and target.id::text=a.context_data->>'target_approval_id'
  where (a.requested_by=$1 or a.assigned_to=$1 or a.assigned_to is null) and a.superseded_by is null
  and (a.status='escalated' or (a.status='pending' and a.created_at<=now()-($2::integer*interval '1 hour')))`,
     [id, SLA_HOURS],
     db,
   );
+  const unresolved = isOperator(ctx)
+    ? await query<Row>(
+        `select 'missing_owner' as rule,a.id,a.id as target,'Review '||left(a.id::text,8) as label,a.row_version::text revision,a.assigned_to as owner
+         from human_approvals a
+         where a.superseded_by is null
+           and a.status='pending' and a.created_at<=now()-($1::integer*interval '1 hour')
+           and (exists(select 1 from activity_logs audit where audit.object_id=a.id and audit.object_type='approval' and audit.action='approval routing exception')
+           or (a.approval_type='agent_action' and a.agent_run_id is null and not coalesce((
+             (a.context_data->>'action'='propose_touchpoint_note' and exists(select 1 from clients c where c.id::text=a.context_data->>'client_id' and c.account_owner is not null))
+             or (a.context_data->>'action'='propose_agent_dispatch' and exists(select 1 from leads l where l.id::text=a.context_data->>'lead_id' and l.assigned_to is not null))
+             or (a.context_data->>'action'='record_manual_message_sent' and exists(select 1 from human_approvals t where t.id::text=a.context_data->>'target_approval_id'))
+           ),false)))`,
+        [SLA_HOURS],
+        db,
+      )
+    : [];
+  const exceptions = unresolved.filter((row) =>
+    permitted(ctx, "human_approval", row.id, row.owner ?? id),
+  );
+  const exceptionIds = new Set(exceptions.map((row) => row.id));
   return [
     ...blocked.filter(current),
+    ...exceptions,
     ...reviews.filter((r) => {
-      if (!current(r) || !r.source_owner) return false;
+      if (exceptionIds.has(r.id) || !current(r) || !r.source_owner) return false;
       const involved =
         r.source_owner === id ||
         (r.owner === id && (isOperator(ctx) || ctx.actor.directReportIds.includes(r.source_owner)));

@@ -40,10 +40,20 @@ The audit remediation is tracked in [status](docs/audit-fixes/2026-09-27/status.
 with [release checklist](docs/audit-fixes/2026-09-27/release-checklist.md),
 [operator runbook](docs/audit-fixes/2026-09-27/operations-runbook.md),
 and [role UAT results](docs/audit-fixes/2026-09-27/uat-results.md).
-Migrations `001`–`061` are registered in the ClientOps migration contract.
+Migrations `001`–`064` are registered in the ClientOps migration contract. Migration `063`
+reconciles either recorded Sales call migration `062` without rewriting its ledger entry or data.
+Migration `064` keeps the reviewed Accounting owner immutable after job-sheet acceptance.
+Run `bun run clientops:verify-schema` only against an approved target. This read-only check compares
+the ordered ledger with the manifest, all required tables, and selected columns, constraints, indexes
+and active triggers. A gap, extra path or mismatch blocks release. Reconcile it separately; do not
+stamp missing rows or use `bun run build` for verification. Use `bunx vite build` for a source-only build.
 All application storage and authentication use Neon. Supabase runtime/SDK/source switches are forbidden; frozen legacy SQL is historical only. [Neon-only implementation, migration and acceptance limits](docs/audit-fixes/2026-09-27/neon-only-2026-10-03.md).
 The read-only `/api/build` endpoint exposes only the deployment commit SHA,
 or `null` if the platform supplied no valid SHA.
+Skipped deployment, a missing SHA or a mismatch is incomplete, even with passing PR checks.
+After verifying the served SHA and the isolated Neon/Auth binding, follow the
+[Sales handoff walkthrough](docs/ai/sales-project-handoff-uat.md) with separate Sales, assigned
+manager, issuer and Accounting sessions. Retain only redacted stage, count and receipt evidence.
 
 ## MCP connector
 

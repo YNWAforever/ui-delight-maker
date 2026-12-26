@@ -6,8 +6,7 @@ const {
   requireNeonAuthSessionMock,
   getJobSheetRepositoryMock,
   listJobSheetsMock,
-  replaceJobSheetPortionsMock,
-  acceptJobSheetMock,
+  jobSheetCommandMock,
   updateXeroNotesCommandMock,
   confirmXeroEntryCommandMock,
   correctXeroEntryCommandMock,
@@ -28,8 +27,7 @@ const {
     requireNeonAuthSessionMock: vi.fn(),
     getJobSheetRepositoryMock: vi.fn(),
     listJobSheetsMock: vi.fn(),
-    replaceJobSheetPortionsMock: vi.fn(),
-    acceptJobSheetMock: vi.fn(),
+    jobSheetCommandMock: vi.fn(),
     updateXeroNotesCommandMock: vi.fn(),
     confirmXeroEntryCommandMock: vi.fn(),
     correctXeroEntryCommandMock: vi.fn(),
@@ -59,8 +57,10 @@ vi.mock("@/server/commands/billing-portion.server", () => ({
 vi.mock("@/server/repositories/job-sheets", () => ({
   getJobSheet: getJobSheetRepositoryMock,
   listJobSheets: listJobSheetsMock,
-  replaceJobSheetPortions: replaceJobSheetPortionsMock,
-  acceptJobSheet: acceptJobSheetMock,
+}));
+
+vi.mock("@/server/commands/job-sheet.server", () => ({
+  runJobSheetCommand: jobSheetCommandMock,
 }));
 
 describe("job sheet server functions", () => {
@@ -82,8 +82,7 @@ describe("job sheet server functions", () => {
     });
     getJobSheetRepositoryMock.mockResolvedValue({ jobSheet: { id: "job-1" }, portions: [] });
     listJobSheetsMock.mockResolvedValue([]);
-    replaceJobSheetPortionsMock.mockResolvedValue([]);
-    acceptJobSheetMock.mockResolvedValue({ id: "job-1", status: "accepted" });
+    jobSheetCommandMock.mockResolvedValue({ portions: [] });
     updateXeroNotesCommandMock.mockResolvedValue({ id: "portion-1", status: "planned" });
     confirmXeroEntryCommandMock.mockResolvedValue({ id: "portion-1", status: "entered_in_xero" });
     correctXeroEntryCommandMock.mockResolvedValue({ id: "portion-1", status: "planned" });
@@ -142,9 +141,11 @@ describe("job sheet server functions", () => {
       },
     });
 
-    expect(replaceJobSheetPortionsMock).toHaveBeenCalledWith(
-      "job-1",
-      [
+    expect(jobSheetCommandMock).toHaveBeenCalledWith("user-1", {
+      id: "job-1",
+      kind: "portions",
+      expectedVersion: 0,
+      portions: [
         {
           name: "Strategy",
           source_quote_line_item_ids: ["11111111-1111-4111-8111-111111111111"],
@@ -157,21 +158,23 @@ describe("job sheet server functions", () => {
           sort_order: 0,
         },
       ],
-      undefined,
-      0,
-    );
+    });
   });
 
   it("passes the accounting user into job sheet acceptance", async () => {
     const { acceptJobSheetForAccounting } = await import("../job-sheets");
 
-    await acceptJobSheetForAccounting({ data: { id: "job-1" } });
+    await acceptJobSheetForAccounting({ data: { id: "job-1", expectedVersion: 3 } });
 
     expect(requireCapabilityMock).toHaveBeenCalledWith("job_sheets.accept", {
       resourceType: "job_sheet",
       resourceId: "job-1",
     });
-    expect(acceptJobSheetMock).toHaveBeenCalledWith("job-1", { accepted_by: "user-1" });
+    expect(jobSheetCommandMock).toHaveBeenCalledWith("user-1", {
+      id: "job-1",
+      kind: "accept",
+      expectedVersion: 3,
+    });
   });
 
   it("authorizes a scoped note save without confirming an invoice", async () => {

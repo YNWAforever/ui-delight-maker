@@ -68,7 +68,7 @@ import {
   type XeroDraft,
 } from "@/lib/job-sheet-editor";
 import { crmQueryKeys } from "@/lib/query-keys";
-import { canAcceptJobSheet } from "@/lib/quote-to-cash";
+import { jobSheetChecks } from "@/lib/quote-to-cash";
 import type { JobSheetBillingType, JobSheetPortion, JobSheetPortionStatus } from "@/lib/types";
 import {
   acceptJobSheetForAccounting,
@@ -287,32 +287,14 @@ function JobSheetDetailPage() {
     [jobSheet.created_at, jobSheet.id, jobSheet.updated_at, portionDrafts, portions],
   );
 
+  const { accountingOwnerActive, acceptedSnapshotMatches } = jobSheetQuery.data;
   const acceptance = useMemo(() => {
-    const gate = canAcceptJobSheet({
-      totalAmount: jobSheet.total_amount,
-      portions: previewPortions,
-      requirePoNumber: false,
-      requirePoOrReason: true,
-      poNumber: jobSheet.po_number,
-      noPoReason: jobSheet.no_po_reason,
-      clientOrderNumber: jobSheet.client_order_number,
-      currency: jobSheet.currency,
-    });
-    return jobSheet.accounting_owner
-      ? gate
-      : {
-          ok: false,
-          reasons: [...gate.reasons, "Assign an active accounting owner before acceptance."],
-        };
-  }, [
-    jobSheet.accounting_owner,
-    jobSheet.client_order_number,
-    jobSheet.currency,
-    jobSheet.no_po_reason,
-    jobSheet.po_number,
-    jobSheet.total_amount,
-    previewPortions,
-  ]);
+    const reasons = jobSheetChecks(jobSheet, previewPortions, accountingOwnerActive)
+      .filter((check) => !check.ok)
+      .map((check) => check.detail);
+    if (!acceptedSnapshotMatches) reasons.unshift("Reconcile the accepted quote snapshot.");
+    return { ok: !reasons.length, reasons };
+  }, [jobSheet, previewPortions, accountingOwnerActive, acceptedSnapshotMatches]);
 
   const updateDraft = <K extends keyof PortionDraft>(
     id: string,
@@ -429,7 +411,9 @@ function JobSheetDetailPage() {
 
     setAccepting(true);
     try {
-      await acceptJobSheetForAccounting({ data: { id: jobSheet.id } });
+      await acceptJobSheetForAccounting({
+        data: { id: jobSheet.id, expectedVersion: jobSheet.row_version },
+      });
       toast.success("Job sheet accepted and locked");
       await invalidateJobSheetReads("accept");
     } catch (error) {
@@ -768,11 +752,15 @@ function JobSheetDetailPage() {
               <div className="space-y-3">
                 {portionDrafts.map((portion, index) => {
                   const persisted = portions.find((row) => row.id === portion.id) ?? null;
+                  const readOnly =
+                    !canEditPlan ||
+                    commercialLocked ||
+                    editorBusy ||
+                    persisted?.status === "cancelled";
                   const enteredInXero = portion.status === "entered_in_xero";
                   const legacyEvidenceReview =
                     persisted && getXeroEvidenceState(persisted) === "needs_review";
-                  const commercialFieldsDisabled =
-                    !canEditPlan || commercialLocked || editorBusy || enteredInXero;
+                  const commercialFieldsDisabled = readOnly || enteredInXero;
                   const removalBlockedReason = persisted
                     ? getPortionRemovalBlockedReason(persisted)
                     : null;
@@ -819,7 +807,7 @@ function JobSheetDetailPage() {
                             onChange={(event) =>
                               updateDraft(portion.id, "name", event.target.value)
                             }
-                            disabled={!canEditPlan || commercialLocked || editorBusy}
+                            disabled={readOnly}
                             aria-invalid={fieldError ? true : undefined}
                             aria-describedby={
                               fieldError ? `portion-error-${portion.id}` : undefined
@@ -876,7 +864,7 @@ function JobSheetDetailPage() {
                               onValueChange={(value) =>
                                 updateDraft(portion.id, "status", value as JobSheetPortionStatus)
                               }
-                              disabled={!canEditPlan || commercialLocked || editorBusy}
+                              disabled={readOnly}
                             >
                               <SelectTrigger aria-label={`Status for ${portion.name}`}>
                                 <SelectValue />
@@ -913,7 +901,7 @@ function JobSheetDetailPage() {
                             onChange={(event) =>
                               updateDraft(portion.id, "description", event.target.value)
                             }
-                            disabled={!canEditPlan || commercialLocked || editorBusy}
+                            disabled={readOnly}
                             className="min-h-[88px]"
                           />
                         </div>
@@ -1236,7 +1224,9 @@ function JobSheetDetailPage() {
             jobSheet={jobSheet}
             editable={jobSheetQuery.data.canUpdateHeader}
             onSave={async (input) => {
-              await updateJobSheetHeader({ data: { id: jobSheet.id, ...input } });
+              await updateJobSheetHeader({
+                data: { id: jobSheet.id, expectedVersion: jobSheet.row_version, ...input },
+              });
               await invalidateJobSheetReads("header");
               toast.success("Handoff header saved");
             }}

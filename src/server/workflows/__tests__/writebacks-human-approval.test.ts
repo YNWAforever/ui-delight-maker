@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => {
     updateAgentRunResultMock: vi.fn(),
     createActivityLogMock: vi.fn(),
     createApprovalMock: vi.fn(),
+    notifyPendingApprovalMock: vi.fn(),
     createQuoteMock: vi.fn(),
     applyEngagementScoreMock: vi.fn(),
     acknowledgeGovernedReplyCallbackMock: vi.fn(),
@@ -69,6 +70,7 @@ vi.mock("@/server/repositories/activity-logs", () => ({
 
 vi.mock("@/server/repositories/approvals", () => ({
   createApproval: mocks.createApprovalMock,
+  notifyPendingApproval: mocks.notifyPendingApprovalMock,
 }));
 
 vi.mock("@/server/repositories/quotes", () => ({

@@ -3,22 +3,20 @@ import { evaluateAuthorization } from "@/lib/admin/policy";
 import { loadRequestAuthorization, requireCapability } from "@/server/auth/authorization.server";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { requireNeonAuthSession } from "@/lib/auth/neon-auth.server";
+import { runJobSheetCommand } from "@/server/commands/job-sheet.server";
 import {
   CommercialReferenceSchema,
   IdSchema,
   JobSheetMutationSchema,
+  JobSheetVersionSchema,
   XeroConfirmSchema,
   XeroCorrectSchema,
   XeroNotesSchema,
 } from "@/lib/operations/input-schemas";
 import {
-  acceptJobSheet as acceptJobSheetInRepository,
   getJobSheet as getJobSheetFromRepository,
   listJobSheets,
   listJobSheetsPage,
-  replaceJobSheetPortions,
-  updateJobSheetHeader as updateJobSheetHeaderInRepository,
 } from "@/server/repositories/job-sheets";
 import {
   confirmXeroEntryCommand,
@@ -90,15 +88,14 @@ export const getJobSheet = createServerFn({ method: "GET" })
 export const updateJobSheetPortions = createServerFn({ method: "POST" })
   .validator((data: unknown) => parseOperationInput(JobSheetMutationSchema, data))
   .handler(async ({ data }) => {
-    await requireCapability("job_sheets.update_billing", {
+    const session = await requireCapability("job_sheets.update_billing", {
       resourceType: "job_sheet",
       resourceId: data.id,
     });
-    return replaceJobSheetPortions(data.id, data.portions, undefined, data.expectedVersion);
+    return (await runJobSheetCommand(session.profile.id, { kind: "portions", ...data })).portions;
   });
 
-const JobSheetHeaderSchema = z.strictObject({
-  id: z.string().uuid(),
+const JobSheetHeaderSchema = JobSheetVersionSchema.extend({
   accountingOwner: z.string().min(1).max(200),
   jobNumber: CommercialReferenceSchema.optional(),
   poNumber: z.string().max(100).nullable(),
@@ -111,24 +108,21 @@ const JobSheetHeaderSchema = z.strictObject({
 export const updateJobSheetHeader = createServerFn({ method: "POST" })
   .validator((data: unknown) => parseOperationInput(JobSheetHeaderSchema, data))
   .handler(async ({ data }) => {
-    const session = await requireNeonAuthSession();
-    const context = await loadRequestAuthorization(session);
-    await requireCapability(
-      "job_sheets.update_billing",
-      { resourceType: "job_sheet", resourceId: data.id },
-      context,
-    );
-    return updateJobSheetHeaderInRepository(data.id, data, session.profile.id);
+    const session = await requireCapability("job_sheets.update_billing", {
+      resourceType: "job_sheet",
+      resourceId: data.id,
+    });
+    return runJobSheetCommand(session.profile.id, { kind: "header", ...data });
   });
 
 export const acceptJobSheetForAccounting = createServerFn({ method: "POST" })
-  .validator((data: unknown) => parseOperationInput(IdSchema, data))
+  .validator((data: unknown) => parseOperationInput(JobSheetVersionSchema, data))
   .handler(async ({ data }) => {
     const session = await requireCapability("job_sheets.accept", {
       resourceType: "job_sheet",
       resourceId: data.id,
     });
-    return acceptJobSheetInRepository(data.id, { accepted_by: session.profile.id });
+    return runJobSheetCommand(session.profile.id, { kind: "accept", ...data });
   });
 
 export const updateXeroNotes = createServerFn({ method: "POST" })

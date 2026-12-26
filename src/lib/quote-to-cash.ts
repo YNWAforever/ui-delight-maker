@@ -1,7 +1,9 @@
 import { getBusinessDateKey } from "@/lib/business-date";
 import { formatCurrencyAmount } from "@/lib/format";
 import { roundToMoney } from "@/lib/money";
+import { z } from "zod";
 import type {
+  JobSheet,
   JobSheetBillingType,
   JobSheetPortionStatus,
   QuoteLineItem,
@@ -115,9 +117,76 @@ export function getPortionReconciliation(
   };
 }
 
+type BillingPortion = {
+  amount: number;
+  status: string;
+  currency: string;
+  target_invoice_date?: string | Date | null;
+};
+
+type BillingBlocker = {
+  code: "active_portions" | "amount" | "currency" | "allocation" | "invoice_dates";
+  message: string;
+};
+
+const invoiceDate = z.iso.date();
+
+export function evaluateBillingPlan(input: {
+  totalAmount: number;
+  currency: string;
+  portions: BillingPortion[];
+}) {
+  const active = input.portions.filter((portion) => portion.status !== "cancelled");
+  const reconciliation = getPortionReconciliation(input.totalAmount, active);
+  const blockers: BillingBlocker[] = [];
+  if (!active.length) {
+    blockers.push({ code: "active_portions", message: "Add an active billing portion." });
+  }
+  if (
+    !Number.isFinite(Number(input.totalAmount)) ||
+    active.some(
+      (portion) =>
+        !["planned", "entered_in_xero"].includes(portion.status) ||
+        roundToMoney(portion.amount) <= 0,
+    )
+  ) {
+    blockers.push({ code: "amount", message: "Active billing amounts must be positive." });
+  }
+  if (!input.currency?.trim() || active.some((portion) => portion.currency !== input.currency)) {
+    blockers.push({
+      code: "currency",
+      message: "Billing portions must use the job sheet currency.",
+    });
+  }
+  if (!reconciliation.reconciled) {
+    const direction = reconciliation.delta > 0 ? "short by" : "over by";
+    blockers.push({
+      code: "allocation",
+      message: `Billing portions are ${direction} ${formatCurrencyAmount(
+        Math.abs(reconciliation.delta),
+        input.currency,
+      )}.`,
+    });
+  }
+  if (
+    active.some(({ target_invoice_date: date }) =>
+      date instanceof Date
+        ? !Number.isFinite(date.getTime())
+        : !invoiceDate.safeParse(date).success,
+    )
+  ) {
+    blockers.push({ code: "invoice_dates", message: "Confirm each target invoice date." });
+  }
+  return { activeCount: active.length, reconciliation, blockers };
+}
+
+function hasPoOrReason(poNumber?: string | null, noPoReason?: string | null) {
+  return Boolean(poNumber?.trim() || noPoReason?.trim());
+}
+
 export function canAcceptJobSheet(input: {
   totalAmount: number;
-  portions: Array<{ amount: number; status?: string; currency?: string | null }>;
+  portions: BillingPortion[];
   requirePoNumber: boolean;
   requirePoOrReason?: boolean;
   poNumber?: string | null;
@@ -130,30 +199,10 @@ export function canAcceptJobSheet(input: {
    */
   currency?: string | null;
 }): JobSheetAcceptanceCheck {
-  const reasons: string[] = [];
-  const billable = input.portions.filter((portion) => portion.status !== "cancelled");
-  const sheetCurrency = input.currency?.trim() || "HKD";
-  if (
-    billable.some(
-      (portion) =>
-        portion.currency && portion.currency.trim() && portion.currency !== sheetCurrency,
-    )
-  ) {
-    reasons.push("Billing portions must use the job sheet currency.");
-  }
-  const reconciliation = getPortionReconciliation(input.totalAmount, billable);
+  const plan = evaluateBillingPlan({ ...input, currency: input.currency ?? "HKD" });
+  const reasons = plan.blockers.map((blocker) => blocker.message);
 
-  if (!reconciliation.reconciled) {
-    const direction = reconciliation.delta > 0 ? "short by" : "over by";
-    reasons.push(
-      `Billing portions are ${direction} ${formatCurrencyAmount(
-        Math.abs(reconciliation.delta),
-        input.currency ?? "HKD",
-      )}.`,
-    );
-  }
-
-  if (input.requirePoOrReason && !input.poNumber?.trim() && !input.noPoReason?.trim()) {
+  if (input.requirePoOrReason && !hasPoOrReason(input.poNumber, input.noPoReason)) {
     reasons.push("PO number or documented reason is required before acceptance.");
   }
 
@@ -165,6 +214,79 @@ export function canAcceptJobSheet(input: {
     ok: reasons.length === 0,
     reasons,
   };
+}
+
+export type BillingCheck = {
+  code: "purchase_order" | "owner" | "instructions" | "allocation" | "invoice_dates";
+  label: string;
+  ok: boolean;
+  detail: string;
+};
+
+export function billingChecks(
+  sheet: Pick<JobSheet, "currency" | "total_amount" | "po_number" | "no_po_reason"> & {
+    owner_active: boolean;
+    instructions: boolean;
+  },
+  portions: BillingPortion[],
+): BillingCheck[] {
+  const plan = evaluateBillingPlan({
+    totalAmount: sheet.total_amount,
+    currency: sheet.currency,
+    portions,
+  });
+  const allocation = plan.blockers.filter((blocker) => blocker.code !== "invoice_dates");
+  const dates = plan.blockers.find((blocker) => blocker.code === "invoice_dates");
+  const po = hasPoOrReason(sheet.po_number, sheet.no_po_reason);
+  return [
+    {
+      code: "purchase_order",
+      label: "PO or exception",
+      ok: po,
+      detail: po ? "Recorded" : "PO number or documented reason is required before acceptance.",
+    },
+    {
+      code: "owner",
+      label: "Accounting owner",
+      ok: sheet.owner_active,
+      detail: sheet.owner_active ? "Active owner" : "Assign an active accounting owner.",
+    },
+    {
+      code: "instructions",
+      label: "Billing instructions",
+      ok: sheet.instructions,
+      detail: sheet.instructions ? "Recorded" : "Confirm the billing instructions.",
+    },
+    {
+      code: "allocation",
+      label: "Billing allocation",
+      ok: allocation.length === 0,
+      detail: allocation.length
+        ? allocation.map((blocker) => blocker.message).join(" ")
+        : `${plan.activeCount} active portions reconcile`,
+    },
+    {
+      code: "invoice_dates",
+      label: "Invoice dates",
+      ok: !dates,
+      detail: dates?.message ?? "All active portions have dates.",
+    },
+  ];
+}
+
+export function jobSheetChecks(
+  sheet: JobSheet,
+  portions: BillingPortion[],
+  accountingOwnerActive: boolean,
+) {
+  return billingChecks(
+    {
+      ...sheet,
+      owner_active: Boolean(sheet.accounting_owner && accountingOwnerActive),
+      instructions: Boolean(sheet.special_billing_instructions?.trim()),
+    },
+    portions,
+  );
 }
 
 /*
