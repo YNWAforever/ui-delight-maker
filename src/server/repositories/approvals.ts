@@ -7,7 +7,9 @@ import type { RequestAuthorization } from "@/server/auth/authorization.server";
 import { buildVisibilityScope } from "@/server/auth/visibility-scope.server";
 import { query, queryOne, transaction, type Queryable } from "@/server/db/neon.server";
 import type { ApprovalStatus, HumanApproval } from "@/lib/types";
-import { createNotification, listApproverProfileIds } from "@/server/repositories/notifications";
+import { createNotification } from "@/server/repositories/notifications";
+import { approvalRoutes } from "@/server/commands/approval-routing.server";
+import { parseAgentActionProposalPayload } from "@/server/repositories/agent-action-proposals";
 import { pilotAssignment, quoteReviewerPilotEnabled } from "@/server/commands/sales-guard.server";
 
 export async function listApprovals(
@@ -401,20 +403,39 @@ export async function createApproval(
   )
     return approval;
 
-  const approverIds = await listApproverProfileIds();
-  for (const userId of approverIds) {
-    await createNotification(
-      {
-        user_id: userId,
-        type: "approval_pending",
-        title: `New approval: ${input.approval_type.replace(/_/g, " ")}`,
-        body: input.context_summary ?? null,
-        object_type: "approval",
-        object_id: approval.id,
-        dedupe_key: `approval_pending:${approval.id}:${userId}`,
-      },
-      db,
-    );
+  if (approval.status === "pending" && approval.approval_type) {
+    const targetDb = db ?? {
+      query: async <T>(sql: string, values: readonly unknown[] = []) => ({
+        rows: await query<T>(sql, values),
+      }),
+    };
+    const routes = await approvalRoutes(targetDb, [approval.id]);
+    const reviewer = routes.get(approval.id)?.reviewer;
+    if (reviewer) {
+      const proposal =
+        approval.approval_type === "agent_action"
+          ? parseAgentActionProposalPayload(approval.context_data)
+          : null;
+      // Tool credentials and unrestricted summaries stay out of a recipient's inbox.
+      const body =
+        proposal?.action === "propose_touchpoint_note"
+          ? proposal.note
+          : proposal?.action === "record_manual_message_sent"
+            ? proposal.reference
+            : null;
+      await createNotification(
+        {
+          user_id: reviewer,
+          type: "approval_pending",
+          title: `New approval: ${approval.approval_type.replace(/_/g, " ")}`,
+          body,
+          object_type: "approval",
+          object_id: approval.id,
+          dedupe_key: `approval_pending:${approval.id}:${reviewer}`,
+        },
+        db,
+      );
+    }
   }
 
   return approval;

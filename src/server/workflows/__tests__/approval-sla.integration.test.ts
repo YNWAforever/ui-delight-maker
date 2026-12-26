@@ -240,19 +240,24 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
 
       // The proposer is an active approver but must not be nudged about their own proposal.
       const proposerNotifications = await notifications(proposerApproval);
-      expect(proposerNotifications.map((row) => row.user_id)).toEqual(
-        roster.filter((id) => id !== proposerAdminId),
-      );
+      expect(proposerNotifications.map((row) => row.user_id)).toEqual([approverManagerId]);
       expect(proposerNotifications.every((row) => row.user_id !== proposerAdminId)).toBe(true);
       expect(proposerNotifications.every((row) => row.type === "approval_escalated")).toBe(true);
       expect(proposerNotifications[0].title).toBe("Approval overdue: Message send");
       expect(proposerNotifications[0].body).toBe("Audit overdue message draft");
 
-      // A plain approval has no proposer, so the whole active roster hears about it.
+      // An unassigned approval with no eligible reviewer is a routing exception, not a roster blast.
       const plainNotifications = await notifications(plainApproval);
-      expect(plainNotifications.map((row) => row.user_id)).toEqual(roster);
-      expect(plainNotifications[0].title).toBe("Approval overdue: Risk review");
-      expect(result.notified).toBe(proposerNotifications.length + plainNotifications.length);
+      expect(plainNotifications).toEqual([]);
+      expect(result.notified).toBe(1);
+      expect(
+        (
+          await db().query(
+            "select action from activity_logs where object_id=$1 and action='approval routing exception'",
+            [plainApproval],
+          )
+        ).rows,
+      ).toHaveLength(1);
 
       const informedElsewhere = await db().query(
         "select 1 from notifications where object_id = any($1::uuid[]) and user_id = any($2::text[])",
@@ -272,16 +277,15 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
         status: "pending",
         createdMinutesAgo: 280,
         requestedByProfileId: proposerAdminId,
+        assignedTo: approverManagerId,
       });
-      const roster = await listApproverProfileIds();
-      const expectedRecipients = roster.filter((id) => id !== proposerAdminId).length;
       await escalateOverdueApprovalsBatch({ limit: 10, deadlineAt: Date.now() + 10_000 });
       const firstState = await state(overdue);
       const firstLogs = await logs(overdue);
       const firstNotifications = await notifications(overdue);
       expect(firstState.sla_escalated_at).not.toBeNull();
       expect(firstLogs).toHaveLength(1);
-      expect(firstNotifications).toHaveLength(expectedRecipients);
+      expect(firstNotifications.map((row) => row.user_id)).toEqual([approverManagerId]);
 
       const rerun = await escalateOverdueApprovalsBatch({
         limit: 10,
@@ -296,13 +300,13 @@ describe("approval SLA escalation writer on isolated PostgreSQL", () => {
       expect(await notifications(overdue)).toHaveLength(firstNotifications.length);
 
       // Dedupe also protects the notification row if a previous stamp were ever lost.
-      const dedupeKey = `approval_escalated:${overdue}:${approverAdminId}`;
+      const dedupeKey = `approval_escalated:${overdue}:${approverManagerId}`;
       const conflict = await db().query(
         `insert into notifications (user_id,type,title,dedupe_key)
        values ($1,'approval_escalated','duplicate',$2)
        on conflict (user_id,type,dedupe_key) where dedupe_key is not null do nothing
        returning id`,
-        [approverAdminId, dedupeKey],
+        [approverManagerId, dedupeKey],
       );
       expect(conflict.rows).toHaveLength(0);
     },
