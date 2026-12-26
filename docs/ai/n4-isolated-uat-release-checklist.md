@@ -3,17 +3,20 @@
 **Prepared only — no release authorized.** Do not run the deployment example, move an alias,
 apply a hosted migration, change settings, or start a workflow until separately approved.
 
-Hosted acceptance is currently **blocked**: the isolated alias returned HTTP 200 with
-`commitSha: null` from `/api/build`. The active CLI deployment has no recorded Git source,
-and the last GitHub UAT sync skipped deployment and SHA verification. The local browser/MCP
-walkthrough passed with disposable PostgreSQL and fixture authentication; live sign-in and
-Grok OAuth remain to be checked. The Sales header fix is local.
+Hosted acceptance is currently **blocked**: the latest read-only check of the isolated alias
+`/api/build` returned HTTP 200 with `commitSha: "2fe3cc4ea65b777408cdc7fc086f100fbc80bebf"`,
+which is the parallel `codex/clientops-sprint1-n2` branch, not the reconciled PR #263
+candidate. That alias cannot be treated as reviewed-candidate evidence. PR #263's Vercel
+preview is authentication-protected. Local integration, MCP, migration, build and bundle
+checks pass with disposable PostgreSQL and fixture authentication; hosted alias target-ID
+verification, live sign-in and Grok OAuth remain to be checked.
 
 ## 1. Review and pin the candidate
 
-- [ ] Review and approve an exact, full, lowercase 40-character commit SHA containing N2, N3,
-  N4, and the Sales header fix. The implementation branch is `codex/clientops-sprint1-n2`;
-  do not use its base `HEAD` as the N4 SHA while the changes are uncommitted.
+- [ ] Review and approve an exact, full, lowercase 40-character commit SHA from PR #263
+  (`codex/clientops-sprint1-reconciled`, stacked on `codex/uat-sales-release2`). Confirm the
+  selected SHA is that PR's current head with green CI; do not treat a mutable branch name or
+  the separately deployed `codex/clientops-sprint1-n2` alias as approval.
 - [ ] Prepare a clean source checkout of that commit without local `.env` files or test
   artifacts. Verify the frozen install, type and runtime checks, lint, source-only Vite build,
   bundle budget, and no-skip focused N2/N3/N4 tests against disposable PostgreSQL 17 + pgvector.
